@@ -1,0 +1,28 @@
+# ariadne-pnr
+
+A from-scratch, MIT-licensed Rust physical implementation engine — LEF/DEF data model, analytical global placement, legalization, clock-tree synthesis, and detailed routing — exposing deterministic JSON cost and congestion surfaces to AI hardware agents.
+
+**Status: seed skeleton only.** This repository holds the plan, the clean-room
+MIT licence boundary, and the Cargo workspace skeleton.
+
+## Why build this
+
+With [chronos](https://github.com/2AMLogic/chronos) handling static timing analysis, [pex](https://github.com/2AMLogic/pex) extracting parasitic RC networks, and [klayout-tools](https://github.com/2AMLogic/klayout-tools) running physical DRC/LVS, place-and-route is the remaining opaque C++/Tcl bottleneck in the RTL-to-GDS loop. `ariadne-pnr` builds a clean-room, multi-threaded Rust physical implementation engine whose placement density, RUDY congestion, wirelength, timing slack, and DRC violations are inspectable and steerable as structured JSON at every stage.
+
+## The plan
+
+1. **Licence gate and LEF 5.8 / DEF 5.8 front end.** Lossless technology-LEF, cell-macro-LEF, and floorplan/netlist-DEF parser and writer with round-trip geometric invariants.
+2. **Row/site Abacus legalizer and physical metric engine.** Standard-cell row snapping, macro keepout enforcement, HPWL, FLUTE/Steiner wirelength estimates, and RUDY congestion maps in bounded JSON.
+3. **Timing- and wirelength-driven analytical global placer.** Smooth log-sum-exp / weighted-average wirelength gradient + spectral/electrostatic density penalty with Nesterov acceleration.
+4. **Zero-/bounded-skew clock-tree synthesis (CTS) and gate buffering.** Topology construction (DME / clustering), buffer insertion against Liberty slew/cap limits, and incremental legalization.
+5. **Negotiated-congestion global router and track-assigned A* detailed router.** Multi-layer track/via grid graph, DRC-aware pin access and maze routing, verified end-to-end by `klayout-tools` DRC/LVS and `chronos` STA on open PDKs (`sky130`, `gf180mcu`, `ihp-sg13g2`, `asap7`).
+
+## Correctness
+
+Every module is tested against analytical / synthetic cases with known exact
+answers and differentially checked against OpenROAD, `klayout-tools` DRC/LVS, and `chronos` / OpenSTA run as external verification oracles — sharing zero
+oracle source code.
+
+## Licence
+
+MIT. See [`LICENSE`](LICENSE) and [`CONTRIBUTING.md`](CONTRIBUTING.md).

@@ -1,0 +1,12 @@
+[package]
+name = "ariadne-pnr"
+description = "Clean-room MIT Rust analytical placer, clock-tree synthesizer, and detailed router with JSON/MCP cost surfaces. Placeholder release: no functionality yet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["place-and-route", "pnr", "lef", "def", "eda"]
+categories = ["science", "algorithms"]

@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["ariadne-pnr"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/2AMLogic/ariadne-pnr"
+homepage = "https://github.com/2AMLogic/ariadne-pnr"
+authors = ["Two AM Logic, Inc"]
