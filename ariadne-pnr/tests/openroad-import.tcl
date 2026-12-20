@@ -1,4 +1,12 @@
-set fixtures [file join [file dirname [file normalize [info script]]] fixtures sky130_like]
+# Some OpenROAD versions evaluate command-line scripts with an empty info script.
+set script [info script]
+if {$script eq ""} {
+    set script tests/openroad-import.tcl
+    if {![file exists $script]} {
+        set script openroad-import.tcl
+    }
+}
+set fixtures [file join [file dirname [file normalize $script]] fixtures sky130_like]
 cd $fixtures
 set failed 0
 foreach file {technology.lef macros.lef} {

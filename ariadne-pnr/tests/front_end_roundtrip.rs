@@ -1,6 +1,4 @@
-use ariadne_pnr::def::{
-    self, Connection, Net, Orientation, Placement, RouteSegment, RouteStatus, ViaDefinition,
-};
+use ariadne_pnr::def::{self, Connection, Net, Orientation, Placement, RouteStatus, ViaDefinition};
 use ariadne_pnr::geometry::Dbu;
 use ariadne_pnr::lef::{self, LayerKind, MacroClass};
 use std::process::Command;
@@ -513,17 +511,19 @@ fn via_span<'a>(
     Some((routing.first()?.1, routing.last()?.1))
 }
 
-fn wire_covers(segment: &RouteSegment, location: (Dbu, Dbu)) -> bool {
+// A route can change layers at any point, so coverage belongs to an edge's
+// active layer. A single-point wire is represented by equal endpoints.
+struct WireEdge<'a> {
+    layer: &'a str,
+    endpoints: [(Dbu, Dbu); 2],
+}
+
+fn wire_covers(edge: &WireEdge, location: (Dbu, Dbu)) -> bool {
     let between = |a: Dbu, b: Dbu, value: Dbu| (a.min(b)..=a.max(b)).contains(&value);
-    segment
-        .points
-        .iter()
-        .any(|point| point.location == location)
-        || segment.points.windows(2).any(|pair| {
-            let (a, b) = (pair[0].location, pair[1].location);
-            (a.0 == b.0 && location.0 == a.0 && between(a.1, b.1, location.1))
-                || (a.1 == b.1 && location.1 == a.1 && between(a.0, b.0, location.0))
-        })
+    let [a, b] = edge.endpoints;
+    edge.endpoints.contains(&location)
+        || (a.0 == b.0 && location.0 == a.0 && between(a.1, b.1, location.1))
+        || (a.1 == b.1 && location.1 == a.1 && between(a.0, b.0, location.0))
 }
 
 fn check_component_pins(set: &Set, design: &def::Design, library: &lef::Technology) {
@@ -557,7 +557,7 @@ fn check_component_pins(set: &Set, design: &def::Design, library: &lef::Technolo
 
 fn check_net_wiring(set: &Set, design: &def::Design, library: &lef::Technology, net: &Net) {
     let label = format!("{}: net {}", set.name, net.name);
-    let wires: Vec<&RouteSegment> = net
+    let wires: Vec<_> = net
         .routes
         .iter()
         .flat_map(|route| &route.segments)
@@ -569,10 +569,20 @@ fn check_net_wiring(set: &Set, design: &def::Design, library: &lef::Technology, 
             .filter(move |point| point.location == location)
             .flat_map(|point| &point.vias)
     };
+    let mut edges = Vec::new();
+    let mut via_exits = Vec::new();
     for wire in &wires {
+        let mut layer = wire.layer.as_str();
+        let mut depth = routing_layer_index(library, layer).unwrap();
+        let mut previous = wire.points[0].location;
         for point in &wire.points {
-            let mut layer = wire.layer.as_str();
-            let mut depth = routing_layer_index(library, layer).unwrap();
+            // The incoming edge is on the layer reached at the previous point.
+            // Include the starting point even for a via-only segment.
+            edges.push(WireEdge {
+                layer,
+                endpoints: [previous, point.location],
+            });
+            previous = point.location;
             let mut direction = 0;
             for via in &point.vias {
                 let (bottom, top) = via_span(design, library, &via.name).unwrap();
@@ -595,33 +605,32 @@ fn check_net_wiring(set: &Set, design: &def::Design, library: &lef::Technology, 
                 layer = next;
             }
             if !point.vias.is_empty() {
-                assert!(
-                    wires
-                        .iter()
-                        .any(|other| other.layer == layer && wire_covers(other, point.location)),
-                    "{label}: the via stack at {:?} ends on {layer}, where the net has no wire",
-                    point.location
-                );
+                via_exits.push((point.location, layer));
             }
         }
     }
-    for first in &wires {
-        for second in &wires {
+    // The landing wire may be an outgoing edge or another route segment.
+    for (location, layer) in via_exits {
+        assert!(
+            edges
+                .iter()
+                .any(|edge| edge.layer == layer && wire_covers(edge, location)),
+            "{label}: the via stack at {location:?} ends on {layer}, where the net has no wire",
+        );
+    }
+    for (index, first) in edges.iter().enumerate() {
+        for second in &edges[index + 1..] {
             if first.layer == second.layer {
                 continue;
             }
-            for point in &first.points {
-                if !second
-                    .points
-                    .iter()
-                    .any(|other| other.location == point.location)
-                {
+            for location in first.endpoints {
+                if !second.endpoints.contains(&location) {
                     continue;
                 }
-                let spans: Vec<(&str, &str)> = vias_at(point.location)
+                let spans: Vec<(&str, &str)> = vias_at(location)
                     .filter_map(|via| via_span(design, library, &via.name))
                     .collect();
-                let mut reached: Vec<&str> = vec![first.layer.as_str()];
+                let mut reached: Vec<&str> = vec![first.layer];
                 let mut grew = true;
                 while grew {
                     grew = false;
@@ -640,11 +649,11 @@ fn check_net_wiring(set: &Set, design: &def::Design, library: &lef::Technology, 
                     }
                 }
                 assert!(
-                    reached.contains(&second.layer.as_str()),
+                    reached.contains(&second.layer),
                     "{label}: wires on {} and {} meet at {:?} without a via",
                     first.layer,
                     second.layer,
-                    point.location
+                    location
                 );
             }
         }
@@ -667,6 +676,47 @@ fn sky130_like_via_transitions_join_the_wires_they_sit_between() {
     for net in design.nets.iter().chain(&design.special_nets) {
         check_net_wiring(set, &design, &library, net);
     }
+}
+
+// The same n_in wires can be expressed as one path instead of three NEW segments.
+const N_IN_ROUTE: &str = "\
++ ROUTED S1 ( 130 1320 ) ( 110 * ) Gen_S1_Cut1_S2
+      NEW S2 ( 110 1320 ) ( 460 * ) Gen_S1_Cut1_S2 N
+      NEW S1 ( 460 1320 ) ( * 1260 ) ;";
+
+#[test]
+fn sky130_like_via_continuations_change_the_active_wire_layer() {
+    let set = &SETS[0];
+    let library = library(set);
+    let (source, _) = replace_token(
+        set.design,
+        N_IN_ROUTE,
+        N_IN_ROUTE,
+        "+ ROUTED S1 ( 130 1320 ) ( 110 * ) Gen_S1_Cut1_S2 ( 460 * ) Gen_S1_Cut1_S2 N ( * 1260 ) ;",
+    );
+    let design = def::validate(&source, &library).unwrap();
+    let net = design.nets.iter().find(|net| net.name == "n_in").unwrap();
+    check_net_wiring(set, &design, &library, net);
+}
+
+#[test]
+#[should_panic(expected = "a wire on S2 lists via Stack_Lok_S1, which joins Lok and S1")]
+fn sky130_like_subsequent_via_must_touch_the_active_wire_layer() {
+    let set = &SETS[0];
+    let library = library(set);
+    // The extra NEW segments cover the apparent via exits if both vias
+    // are incorrectly evaluated from the starting layer S1.
+    let (source, _) = replace_token(
+        set.design,
+        N_IN_ROUTE,
+        N_IN_ROUTE,
+        "+ ROUTED S1 ( 130 1320 ) ( 110 * ) Gen_S1_Cut1_S2 ( 460 * ) Stack_Lok_S1
+      NEW S2 ( 110 1320 ) ( 300 * )
+      NEW Lok ( 460 1320 ) ( * 1260 ) ;",
+    );
+    let design = def::validate(&source, &library).unwrap();
+    let net = design.nets.iter().find(|net| net.name == "n_in").unwrap();
+    check_net_wiring(set, &design, &library, net);
 }
 
 #[test]
