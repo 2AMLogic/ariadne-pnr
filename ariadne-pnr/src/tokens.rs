@@ -1,4 +1,5 @@
-//! A borrowing cursor for whitespace-delimited LEF/DEF records.
+//! A borrowing cursor for whitespace-delimited LEF/DEF records. `;`, `(` and
+//! `)` stand alone as tokens outside of names.
 use crate::diagnostic::{Diagnostic, Span};
 
 #[derive(Clone, Copy)]
@@ -41,19 +42,14 @@ impl<'a> Tokens<'a> {
             rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
         }
         let start = self.source.len() - rest.len();
-        let punctuation = self.def_syntax && !name;
-        let len =
-            if (!name && rest.starts_with(';')) || (punctuation && rest.starts_with(['(', ')'])) {
-                1
-            } else if punctuation && rest.starts_with('"') {
-                rest[1..].find('"').map_or(rest.len(), |end| end + 2)
-            } else {
-                rest.find(|c: char| {
-                    c.is_ascii_whitespace()
-                        || (!name && (c == ';' || (punctuation && matches!(c, '(' | ')'))))
-                })
+        let len = if !name && rest.starts_with([';', '(', ')']) {
+            1
+        } else if self.def_syntax && !name && rest.starts_with('"') {
+            rest[1..].find('"').map_or(rest.len(), |end| end + 2)
+        } else {
+            rest.find(|c: char| c.is_ascii_whitespace() || (!name && matches!(c, ';' | '(' | ')')))
                 .unwrap_or(rest.len())
-            };
+        };
         self.pos = start + len;
         Token {
             text: &rest[..len],

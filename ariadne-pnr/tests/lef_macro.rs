@@ -757,6 +757,15 @@ fn technology_only_libraries_still_round_trip() {
 }
 
 #[test]
+fn macros_and_technology_vias_share_a_library() {
+    let mut tech = lef::parse(include_str!("fixtures/technology.lef")).unwrap();
+    tech.macros = lef::parse(FIXTURE).unwrap().macros;
+    let emitted = lef::write(&tech).unwrap();
+    assert!(emitted.contains("END UnitRow\nMACRO Inv\n"));
+    assert_eq!(lef::parse(&emitted).unwrap(), tech);
+}
+
+#[test]
 fn writer_refuses_models_the_reader_would_reject() {
     let tech = lef::parse(FIXTURE).unwrap();
     for name in ["two words", ";", "#x", ""] {
