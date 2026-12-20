@@ -175,6 +175,17 @@ fn require_header(key: Token<'_>, name: &Option<String>, scale: &Option<DbuScale
     }
 }
 
+/// Refuse a status still waiting for the shapes of the port it would place,
+/// unless it is `UNPLACED`, which has no coordinate to lose.
+fn require_port_geometry(pending: Option<(Token<'_>, Placement)>) -> Result<()> {
+    match pending {
+        Some((key, placement)) if placement != Placement::Unplaced => {
+            Err(key.span.error("pin placement requires port geometry"))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn integer(token: Token<'_>) -> Result<Dbu> {
     token.text.parse().map_err(|_| {
         let digits = token.text.strip_prefix(['-', '+']).unwrap_or(token.text);
@@ -443,6 +454,7 @@ impl<'a> Parser<'a> {
         let (mut special, mut direction, mut purpose) = (None, None, None);
         let mut ports: Vec<Port> = Vec::new();
         let mut placement_seen = false;
+        let mut pending_status: Option<(Token<'a>, Placement)> = None;
         loop {
             let key = if self.tokens.eat("+") {
                 self.tokens.next()
@@ -460,6 +472,7 @@ impl<'a> Parser<'a> {
                 "DIRECTION" => set_once(&mut direction, key, self.pin_direction()?)?,
                 "USE" => set_once(&mut purpose, key, self.use_value()?)?,
                 "PORT" => {
+                    require_port_geometry(pending_status.take())?;
                     ports.push(Port {
                         shapes: Vec::new(),
                         placement: Placement::Unplaced,
@@ -468,13 +481,14 @@ impl<'a> Parser<'a> {
                 }
                 "LAYER" | "POLYGON" => {
                     let shape = self.pin_shape(key)?;
-                    if let Some(port) = ports.last_mut() {
-                        port.shapes.push(shape);
-                    } else {
-                        ports.push(Port {
+                    match ports.last_mut() {
+                        Some(port) => port.shapes.push(shape),
+                        None => ports.push(Port {
                             shapes: vec![shape],
-                            placement: Placement::Unplaced,
-                        });
+                            placement: pending_status
+                                .take()
+                                .map_or(Placement::Unplaced, |(_, placement)| placement),
+                        }),
                     }
                 }
                 "PLACED" | "COVER" | "FIXED" | "UNPLACED" => {
@@ -482,12 +496,12 @@ impl<'a> Parser<'a> {
                     if placement_seen {
                         return Err(key.span.error(format_args!("duplicate {}", key.text)));
                     }
-                    if let Some(port) = ports.last_mut().filter(|port| !port.shapes.is_empty()) {
-                        port.placement = placement;
-                    } else if placement != Placement::Unplaced {
-                        return Err(key.span.error("pin placement requires port geometry"));
-                    }
                     placement_seen = true;
+                    match ports.last_mut() {
+                        Some(port) if !port.shapes.is_empty() => port.placement = placement,
+                        Some(_) => require_port_geometry(Some((key, placement)))?,
+                        None => pending_status = Some((key, placement)),
+                    }
                 }
                 _ => {
                     return Err(key
@@ -497,6 +511,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.tokens.expect(";")?;
+        require_port_geometry(pending_status)?;
         ports.retain(|port| !port.shapes.is_empty());
         Ok(Pin {
             name: name.into(),

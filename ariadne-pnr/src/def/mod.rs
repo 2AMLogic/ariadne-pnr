@@ -10,10 +10,15 @@
 //! unplaced instances.
 //!
 //! A pin keeps its net, `SPECIAL` flag, direction, use, `LAYER` rectangles
-//! and `POLYGON` points with placement status per `PORT`. A regular or
-//! special net keeps its connections to component pins and top-level pins,
-//! and its `USE`. Other pin and net options, including routed wiring, produce
-//! a diagnostic.
+//! and `POLYGON` points with placement status per `PORT`. The grammar lists
+//! a pin's own `PLACED`, `FIXED` or `COVER` before the shapes it places, and
+//! writers also emit it after them; both orders are read. A `+ PORT` takes
+//! its status after its shapes. A coordinate-bearing status that never meets
+//! a shape, alone or ahead of a `+ PORT`, is refused with `pin placement
+//! requires port geometry` rather than dropped, as the OpenROAD reader drops
+//! it. A regular or special net keeps its connections to component pins and
+//! top-level pins, and its `USE`. Other pin and net options, including routed
+//! wiring, produce a diagnostic.
 
 use crate::geometry::{Dbu, DbuScale};
 
