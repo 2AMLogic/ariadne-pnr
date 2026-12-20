@@ -1,0 +1,137 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+
+# Original abstracts on the 0.054 x 0.54 site: a buffer, an SRAM block, a
+# decap and a filler.
+SITE FinRow
+  CLASS CORE ;
+  SYMMETRY Y ;
+  SIZE 0.054 BY 0.54 ;
+END FinRow
+
+MACRO BufF
+  CLASS CORE ;
+  FOREIGN BufF_G 0 0 N ;
+  ORIGIN 0 0 ;
+  SIZE 0.216 BY 0.54 ;
+  SYMMETRY X Y ;
+  SITE FinRow ;
+  PIN I
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER W1 ;
+        RECT 0.018 0.486 0.036 0.504 ;
+    END
+  END I
+  PIN Z
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER W2 ;
+        RECT 0.162 0.018 0.180 0.036 ;
+      LAYER W1 ;
+        POLYGON 0.171 0.045 0.189 0.045 0.189 0.063 0.171 0.063 ;
+    END
+    PORT
+      LAYER W2 ;
+        RECT 0.162 0.261 0.180 0.279 ;
+    END
+  END Z
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER W2 ;
+        RECT 0 0.526 0.216 0.54 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER W2 ;
+        RECT 0 0 0.216 0.014 ;
+    END
+  END VGND
+  OBS
+    LAYER W1 ;
+      RECT 0.045 0.1 0.15 0.44 ;
+  END
+END BufF
+
+MACRO SramF
+  CLASS BLOCK ;
+  FOREIGN SramF_G 0.027 -0.054 S ;
+  ORIGIN 0 0.054 ;
+  SIZE 2.16 BY 1.08 ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER W2 ;
+        RECT 0.018 1.062 0.036 1.08 ;
+        RECT 0.099 1.062 0.117 1.08 ;
+    END
+  END A
+  PIN CLK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT
+      LAYER W3 ;
+        RECT 2.13 1.056 2.15 1.076 ;
+    END
+  END CLK
+  PIN Q
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER W2 ;
+        RECT 2.124 0.504 2.142 0.522 ;
+    END
+  END Q
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER W4 ;
+        RECT 0 1.06 2.16 1.08 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER W4 ;
+        RECT 0 0 2.16 0.02 ;
+    END
+  END VGND
+  OBS
+    LAYER W3 ;
+      RECT 0.054 0.054 2.106 1.026 ;
+    LAYER PadOverlap ;
+      RECT 0 0 2.16 1.08 ;
+  END
+END SramF
+
+MACRO DecapF
+  CLASS CORE ;
+  SIZE 0.108 BY 0.54 ;
+  SYMMETRY Y ;
+  SITE FinRow ;
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER W2 ;
+        RECT 0 0.526 0.108 0.54 ;
+    END
+  END VPWR
+END DecapF
+
+MACRO FillF
+  CLASS COVER ;
+  SIZE 0.054 BY 0.54 ;
+  SYMMETRY Y ;
+END FillF
+END LIBRARY

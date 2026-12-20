@@ -29,6 +29,16 @@ pub enum WriteError {
     EmptyPinPort,
     /// Explicit net order does not account for each regular and special record.
     InvalidNetOrder,
+    /// A route has no wire, or a wire has no point.
+    EmptyRoute,
+    /// A regular net wire carries a width.
+    RegularNetWidth,
+    /// A fixed via has no shapes.
+    EmptyVia,
+    /// A generated via has a nonpositive ROWCOL count.
+    InvalidViaArray,
+    /// A via `POLYGON` has fewer than three points.
+    TooFewViaPolygonPoints,
 }
 
 impl fmt::Display for WriteError {
@@ -53,6 +63,13 @@ impl fmt::Display for WriteError {
             }
             Self::InvalidNetOrder => f.write_str("net order does not match the net records"),
             Self::EmptyPinPort => f.write_str("a pin PORT needs at least one shape"),
+            Self::EmptyRoute => f.write_str("a route needs a wire and a wire needs a point"),
+            Self::RegularNetWidth => f.write_str("a regular net wire has no width"),
+            Self::EmptyVia => f.write_str("a fixed via needs at least one shape"),
+            Self::InvalidViaArray => f.write_str("ROWCOL counts must be positive"),
+            Self::TooFewViaPolygonPoints => {
+                f.write_str("a via POLYGON needs at least three points")
+            }
             Self::InvalidName(name) => write!(f, "invalid DEF identifier {name:?}"),
             Self::InvalidDividerChar(c) => {
                 write!(f, "{c:?} is not a quotable DEF divider character")
@@ -66,11 +83,12 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-/// Emit canonical DEF 5.8. Rows, tracks, components, pins, nets and special
-/// nets keep model order within their sections. Special nets precede regular
-/// nets unless explicit net order is needed to preserve USE precedence.
+/// Emit canonical DEF 5.8. Rows, tracks, components, pins, vias, nets and
+/// special nets keep model order within their sections. Special nets precede
+/// regular nets unless explicit net order is needed to preserve USE precedence.
 /// An unplaced component or port is written without a status, and a pin's
-/// ports each get a `+ PORT` when it has more than one.
+/// ports each get a `+ PORT` when it has more than one. A net's wiring groups
+/// and their `NEW` wires each take a continuation line.
 pub fn write(design: &Design) -> Result<String, WriteError> {
     let divider = quoted(design.divider_char).map_err(WriteError::InvalidDividerChar)?;
     let open = quoted(design.busbit_chars.0).map_err(WriteError::InvalidBusBitChars)?;
@@ -192,6 +210,7 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
         }
         lines.push("END PINS".to_owned());
     }
+    write_vias(&mut lines, &design.vias)?;
     if design.net_order.is_empty() {
         write_nets(&mut lines, "SPECIALNETS", &design.special_nets)?;
         write_nets(&mut lines, "NETS", &design.nets)?;
@@ -223,19 +242,154 @@ fn write_nets(lines: &mut Vec<String>, section: &str, nets: &[Net]) -> Result<()
     }
     lines.push(format!("{section} {} ;", nets.len()));
     for net in nets {
-        let mut line = format!("    - {}", checked_identifier(&net.name)?);
+        let mut block = vec![format!("    - {}", checked_identifier(&net.name)?)];
         for connection in &net.connections {
-            line.push(' ');
-            line.push_str(&connection_text(connection)?);
+            block[0].push(' ');
+            block[0].push_str(&connection_text(connection)?);
         }
         if let Some(purpose) = net.purpose {
-            line.push_str(&format!(" + USE {}", use_keyword(purpose)));
+            block[0].push_str(&format!(" + USE {}", use_keyword(purpose)));
+        }
+        for route in &net.routes {
+            write_route(&mut block, section, route)?;
+        }
+        if let Some(last) = block.last_mut() {
+            last.push_str(" ;");
+        }
+        lines.extend(block);
+    }
+    lines.push(format!("END {section}"));
+    Ok(())
+}
+
+fn write_vias(lines: &mut Vec<String>, vias: &[Via]) -> Result<(), WriteError> {
+    if vias.is_empty() {
+        return Ok(());
+    }
+    lines.push(format!("VIAS {} ;", vias.len()));
+    for via in vias {
+        let mut line = format!("    - {}", checked_identifier(&via.name)?);
+        match &via.definition {
+            ViaDefinition::Fixed(shapes) => {
+                if shapes.is_empty() {
+                    return Err(WriteError::EmptyVia);
+                }
+                for shape in shapes {
+                    line.push_str("\n      + ");
+                    line.push_str(&via_shape(shape)?);
+                }
+            }
+            ViaDefinition::Generated(rule) => write_generated_via(&mut line, rule)?,
         }
         line.push_str(" ;");
         lines.push(line);
     }
-    lines.push(format!("END {section}"));
+    lines.push("END VIAS".to_owned());
     Ok(())
+}
+
+fn write_generated_via(line: &mut String, rule: &GeneratedVia) -> Result<(), WriteError> {
+    let (cut_x, cut_y) = rule.cut_size;
+    let [bottom, cut, top] = &rule.layers;
+    let (spacing_x, spacing_y) = rule.cut_spacing;
+    let [(bottom_x, bottom_y), (top_x, top_y)] = rule.enclosure;
+    line.push_str(&format!(
+        "\n      + VIARULE {}",
+        checked_identifier(&rule.rule)?
+    ));
+    line.push_str(&format!("\n      + CUTSIZE {cut_x} {cut_y}"));
+    line.push_str(&format!(
+        "\n      + LAYERS {} {} {}",
+        checked_identifier(bottom)?,
+        checked_identifier(cut)?,
+        checked_identifier(top)?
+    ));
+    line.push_str(&format!("\n      + CUTSPACING {spacing_x} {spacing_y}"));
+    line.push_str(&format!(
+        "\n      + ENCLOSURE {bottom_x} {bottom_y} {top_x} {top_y}"
+    ));
+    if let Some((rows, columns)) = rule.row_col {
+        if rows <= 0 || columns <= 0 {
+            return Err(WriteError::InvalidViaArray);
+        }
+        line.push_str(&format!("\n      + ROWCOL {rows} {columns}"));
+    }
+    if let Some((x, y)) = rule.origin {
+        line.push_str(&format!("\n      + ORIGIN {x} {y}"));
+    }
+    if let Some([(bx, by), (tx, ty)]) = rule.offset {
+        line.push_str(&format!("\n      + OFFSET {bx} {by} {tx} {ty}"));
+    }
+    if let Some(pattern) = &rule.pattern {
+        line.push_str(&format!(
+            "\n      + PATTERN {}",
+            checked_identifier(pattern)?
+        ));
+    }
+    Ok(())
+}
+
+fn via_shape(shape: &ViaShape) -> Result<String, WriteError> {
+    let layer = checked_identifier(&shape.layer)?;
+    match &shape.geometry {
+        ViaGeometry::Rect([first, second]) => Ok(format!(
+            "RECT {layer} ( {} {} ) ( {} {} )",
+            first.0, first.1, second.0, second.1
+        )),
+        ViaGeometry::Polygon(points) => {
+            if points.len() < 3 {
+                return Err(WriteError::TooFewViaPolygonPoints);
+            }
+            let points: Vec<_> = points.iter().map(|(x, y)| format!("( {x} {y} )")).collect();
+            Ok(format!("POLYGON {layer} {}", points.join(" ")))
+        }
+    }
+}
+
+fn write_route(block: &mut Vec<String>, section: &str, route: &Route) -> Result<(), WriteError> {
+    let status = match route.status {
+        RouteStatus::Routed => "ROUTED",
+        RouteStatus::Fixed => "FIXED",
+        RouteStatus::Cover => "COVER",
+    };
+    let (first, rest) = route.segments.split_first().ok_or(WriteError::EmptyRoute)?;
+    for (index, segment) in std::iter::once(first).chain(rest).enumerate() {
+        let mut line = String::from("      ");
+        if index == 0 {
+            line.push_str(&format!("+ {status} "));
+        } else {
+            line.push_str("NEW ");
+        }
+        line.push_str(&segment_text(section, segment)?);
+        block.push(line);
+    }
+    Ok(())
+}
+
+fn segment_text(section: &str, segment: &RouteSegment) -> Result<String, WriteError> {
+    if segment.points.is_empty() {
+        return Err(WriteError::EmptyRoute);
+    }
+    if section == "NETS" && segment.width.is_some() {
+        return Err(WriteError::RegularNetWidth);
+    }
+    let mut text = checked_identifier(&segment.layer)?.to_owned();
+    if let Some(width) = segment.width {
+        text.push_str(&format!(" {width}"));
+    }
+    for point in &segment.points {
+        let (x, y) = point.location;
+        text.push_str(&format!(" ( {x} {y} )"));
+        for via in &point.vias {
+            text.push(' ');
+            text.push_str(checked_identifier(&via.name)?);
+            if let Some(via_orientation) = via.orientation {
+                text.push(' ');
+                text.push_str(orientation(via_orientation));
+            }
+        }
+    }
+    Ok(text)
 }
 
 fn quoted(c: char) -> Result<char, char> {

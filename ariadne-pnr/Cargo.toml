@@ -1,6 +1,6 @@
 [package]
 name = "ariadne-pnr"
-description = "Clean-room MIT Rust place-and-route engine, under development: currently reads and writes a LEF 5.8 technology subset (units, sites, layers, vias, and generated via rules) and a DEF 5.8 floorplan subset (header statements, die area, rows, tracks, and component placements) using exact database-unit geometry, with source-spanned diagnostics."
+description = "Clean-room MIT Rust place-and-route engine, under development: currently reads and writes a LEF 5.8 subset (units, sites, layers, vias, generated via rules, and macro abstracts) and a DEF 5.8 subset (header statements, die area, rows, tracks, component placements, pins, via definitions, connectivity, and routed wiring) using exact database-unit geometry, cross-checks a DEF design against its LEF library, and reports source-spanned diagnostics."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,0 +1,90 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN AriadneGf180Like ;
+UNITS DISTANCE MICRONS 2000 ;
+DIEAREA ( 0 0 ) ( 24000 25600 ) ;
+
+# Forty 1200 x 6400 sites per row, four rows, one grid per signal level.
+ROW ROW_0 CoreRow 0 0 N DO 40 BY 1 STEP 1200 0 ;
+ROW ROW_1 CoreRow 0 6400 FS DO 40 BY 1 STEP 1200 0 ;
+ROW ROW_2 CoreRow 0 12800 N DO 40 BY 1 STEP 1200 0 ;
+ROW ROW_3 CoreRow 0 19200 FN DO 40 BY 1 STEP 1200 0 ;
+TRACKS X 230 DO 52 STEP 460 LAYER Mtl2 ;
+TRACKS Y 920 DO 28 STEP 1360 LAYER Mtl3 ;
+
+COMPONENTS 9 ;
+    - u_nand0 NandG + PLACED ( 0 0 ) N ;
+    - u_nand1 NandG + FIXED ( 4800 0 ) S ;
+    - u_nand2 NandG + PLACED ( 0 12800 ) FW ;
+    - u_nand3 NandG + COVER ( 4800 12800 ) FN ;
+    - u_decap0 DecapG + PLACED ( 9600 0 ) N ;
+    - u_fill0 FillG + PLACED ( 10800 0 ) FS ;
+    - u_fill1 FillG + PLACED ( 11400 0 ) N ;
+    - u_rom0 RomG + FIXED ( 12000 12800 ) N ;
+    - u_nand4 NandG ;
+END COMPONENTS
+
+PINS 4 ;
+    - data_in + NET n_data + DIRECTION INPUT + USE SIGNAL
+      + LAYER Mtl1 DESIGNRULEWIDTH 40 ( 500 1420 ) ( 960 1650 )
+      + PLACED ( 730 1535 ) N ;
+    - data_out + NET n_z + DIRECTION OUTPUT + USE SIGNAL
+      + POLYGON Mtl2 ( 23720 9200 ) ( 24000 9200 ) ( 24000 9480 ) ( 23720 9480 )
+      + FIXED ( 23860 9340 ) W ;
+    - vdd + NET vdd + SPECIAL + DIRECTION INOUT + USE POWER
+      + LAYER Mtl5 ( -690 25540 ) ( 690 25600 )
+      + COVER ( 0 25570 ) N ;
+    - vss + NET vss + SPECIAL + DIRECTION INOUT + USE GROUND
+      + LAYER Mtl5 ( 23310 0 ) ( 24690 60 ) ;
+END PINS
+
+VIAS 3 ;
+    - Stack_Mtl1_Mtl2
+      + RECT Mtl1 ( -170 -170 ) ( 170 170 )
+      + RECT Cut1 ( -130 -130 ) ( 130 130 )
+      + RECT Mtl2 ( -170 -170 ) ( 170 170 ) ;
+    - Bar_Mtl3_Mtl4
+      + RECT Mtl3 ( -200 -200 ) ( 200 200 )
+      + RECT Cut3 ( -130 -130 ) ( 130 130 )
+      + RECT Cut3 ( 150 -130 ) ( 410 130 )
+      + RECT Mtl3 ( -200 -200 ) ( 410 200 )
+      + POLYGON Mtl4 ( -410 -410 ) ( 410 -410 ) ( 410 410 ) ( -410 410 ) ;
+    - Gen_Mtl3_Cut3_Mtl4 + VIARULE Mtl3_Cut3_Mtl4
+      + CUTSIZE 260 260
+      + LAYERS Mtl3 Cut3 Mtl4
+      + CUTSPACING 260 260
+      + ENCLOSURE 20 20 30 30
+      + ROWCOL 2 1 ;
+END VIAS
+
+NETS 4 ;
+    - n_data ( PIN data_in ) ( u_nand0 A1 ) ( u_nand1 A1 )
+      + ROUTED Mtl1 ( 730 1535 ) ( 4370 * ) Mtl1_Cut1_Mtl2
+      NEW Mtl2 ( 4370 1535 ) ( * 3000 ) Mtl2_Cut2_Mtl3
+      NEW Mtl3 ( 4370 3000 ) ( 5290 * ) Mtl2_Cut2_Mtl3
+      NEW Mtl2 ( 5290 3000 ) ( 5290 1540 ) ;
+    - n_z ( u_nand0 ZN ) ( u_nand2 A2 )
+      + ROUTED Mtl2 ( 2150 3000 ) ( * 6600 ) Gen_Mtl3_Cut3_Mtl4
+      NEW Mtl3 ( 2150 6600 ) ( 1000 * )
+      + FIXED Mtl2 ( 5290 1540 ) ( 5290 3000 ) ;
+    - n_rom ( u_rom0 Z ) ( u_nand3 A1 ) ( PIN data_out )
+      + ROUTED Mtl2 ( 23720 9340 ) ( 23860 * )
+      + COVER Mtl4 ( 23860 9340 ) ( 23860 16000 ) Mtl4_Cut4_Mtl5 ;
+    - n_open ( u_nand4 ZN ) ;
+END NETS
+
+SPECIALNETS 2 ;
+    - vdd ( u_nand0 VPWR ) ( u_nand1 VPWR ) ( u_nand2 VPWR ) ( u_nand3 VPWR ) ( u_decap0 VPWR ) ( u_rom0 VPWR ) ( PIN vdd )
+      + USE POWER
+      + ROUTED Mtl4 460 ( 1380 3130 ) ( * 19260 ) Gen_Mtl3_Cut3_Mtl4
+      NEW Mtl3 ( 1380 19260 ) ( 23620 * )
+      NEW Mtl4 460 ( 23620 19260 ) ( * 25570 )
+      NEW Mtl5 560 ( 23620 25570 ) ( -690 * ) ;
+    - vss ( u_nand0 VGND ) ( u_nand1 VGND ) ( u_nand2 VGND ) ( u_nand3 VGND ) ( u_rom0 VGND ) ( PIN vss )
+      + USE GROUND
+      + ROUTED Mtl4 460 ( 3450 70 ) ( * 19270 )
+      + FIXED Mtl4 460 ( 3450 19270 ) ( 24000 * )
+      NEW Mtl5 560 ( 24000 30 ) ( 0 * ) ;
+END SPECIALNETS
+END DESIGN

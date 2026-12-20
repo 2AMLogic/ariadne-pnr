@@ -1,0 +1,145 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 2000 ;
+END UNITS
+
+# Original abstracts on the 0.6 x 3.2 site: a wide cell, a memory block, a
+# decap and a filler.
+SITE CoreRow
+  CLASS CORE ;
+  SYMMETRY X Y ;
+  SIZE 0.6 BY 3.2 ;
+END CoreRow
+
+MACRO NandG
+  CLASS CORE ;
+  FOREIGN NandG_G 0 0 N ;
+  FOREIGN NandG_Alt -0.15 0.3 W ;
+  ORIGIN 0 0 ;
+  SIZE 2.4 BY 3.2 ;
+  SYMMETRY X Y ;
+  SITE CoreRow ;
+  PIN A1
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER Mtl1 ;
+        RECT 0.2 1.42 0.43 1.65 ;
+    END
+  END A1
+  PIN A2
+    DIRECTION INPUT ;
+    PORT
+      LAYER Mtl1 ;
+        RECT 0.8 1.42 1.03 1.65 ;
+    END
+  END A2
+  PIN ZN
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER Mtl2 ;
+        RECT 1.72 2.86 2.0 3.14 ;
+      LAYER Mtl1 ;
+        POLYGON 1.6 2.7 1.9 2.7 1.9 3.0 1.6 3.0 ;
+    END
+    PORT
+      LAYER Mtl2 ;
+        RECT 0.3 0.1 0.58 0.38 ;
+    END
+  END ZN
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER Mtl2 ;
+        RECT 0 3.06 2.4 3.2 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER Mtl2 ;
+        RECT 0 0 2.4 0.14 ;
+    END
+  END VGND
+  OBS
+    LAYER Mtl1 ;
+      RECT 0.2 0.5 2.2 2.6 ;
+  END
+END NandG
+
+MACRO RomG
+  CLASS BLOCK ;
+  FOREIGN RomG_G -0.3 0.6 FW ;
+  ORIGIN 0.3 0 ;
+  SIZE 12.0 BY 9.6 ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER Mtl3 ;
+        RECT 0.4 9.32 0.68 9.6 ;
+        RECT 1.2 9.32 1.48 9.6 ;
+    END
+  END A
+  PIN CLK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT
+      LAYER Mtl3 ;
+        RECT 11.5 9.32 11.78 9.6 ;
+    END
+  END CLK
+  PIN Z
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER Mtl2 ;
+        RECT 11.72 4.6 12.0 4.88 ;
+    END
+  END Z
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER Mtl4 ;
+        RECT 0 9.14 12.0 9.6 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER Mtl4 ;
+        RECT 0 0 12.0 0.46 ;
+    END
+  END VGND
+  OBS
+    LAYER Mtl3 ;
+      RECT 0.5 0.5 11.5 9.1 ;
+    LAYER CapOverlap ;
+      RECT 0 0 12.0 9.6 ;
+  END
+END RomG
+
+MACRO DecapG
+  CLASS CORE ;
+  SIZE 1.2 BY 3.2 ;
+  SYMMETRY Y ;
+  SITE CoreRow ;
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER Mtl2 ;
+        RECT 0 3.06 1.2 3.2 ;
+    END
+  END VPWR
+END DecapG
+
+MACRO FillG
+  CLASS COVER ;
+  SIZE 0.6 BY 3.2 ;
+  SYMMETRY Y ;
+END FillG
+END LIBRARY

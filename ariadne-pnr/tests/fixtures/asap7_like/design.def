@@ -1,0 +1,95 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN AriadneAsap7Like ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10800 5400 ) ;
+
+# Two hundred 54 x 540 sites per row, ten rows, one grid per lower level.
+ROW ROW_0 FinRow 0 0 N DO 200 BY 1 STEP 54 0 ;
+ROW ROW_1 FinRow 0 540 FS DO 200 BY 1 STEP 54 0 ;
+ROW ROW_2 FinRow 0 1080 N DO 200 BY 1 STEP 54 0 ;
+ROW ROW_3 FinRow 0 1620 FS DO 200 BY 1 STEP 54 0 ;
+ROW ROW_4 FinRow 0 2160 N DO 200 BY 1 STEP 54 0 ;
+ROW ROW_5 FinRow 0 2700 FS DO 200 BY 1 STEP 54 0 ;
+ROW ROW_6 FinRow 0 3240 N DO 200 BY 1 STEP 54 0 ;
+ROW ROW_7 FinRow 0 3780 FS DO 200 BY 1 STEP 54 0 ;
+ROW ROW_8 FinRow 0 4320 N DO 200 BY 1 STEP 54 0 ;
+ROW ROW_9 FinRow 0 4860 FS DO 200 BY 1 STEP 54 0 ;
+TRACKS X 13 DO 200 STEP 27 LAYER W1 ;
+TRACKS Y 13 DO 200 STEP 27 LAYER W2 ;
+
+COMPONENTS 9 ;
+    - u_buf0 BufF + PLACED ( 0 0 ) N ;
+    - u_buf1 BufF + FIXED ( 216 0 ) FS ;
+    - u_buf2 BufF + PLACED ( 0 1080 ) FN ;
+    - u_buf3 BufF + COVER ( 216 1080 ) FW ;
+    - u_decap0 DecapF + PLACED ( 432 0 ) N ;
+    - u_fill0 FillF + PLACED ( 540 0 ) E ;
+    - u_fill1 FillF + PLACED ( 594 0 ) S ;
+    - u_sram0 SramF + FIXED ( 8100 1080 ) N ;
+    - u_buf4 BufF + UNPLACED ;
+END COMPONENTS
+
+PINS 4 ;
+    - a_in + NET n_a + DIRECTION INPUT + USE SIGNAL
+      + LAYER W1 SPACING 4 ( 22 486 ) ( 36 500 )
+      + PLACED ( 29 493 ) N ;
+    - z_out + NET n_z + DIRECTION OUTPUT + USE SIGNAL
+      + POLYGON W2 ( 10782 18 ) ( 10800 18 ) ( 10800 36 ) ( 10782 36 )
+      + FIXED ( 10791 27 ) FE ;
+    - vdd + NET vdd + SPECIAL + DIRECTION INOUT + USE POWER
+      + LAYER W5 ( -400 5360 ) ( 400 5400 )
+      + FIXED ( 0 5380 ) N ;
+    - vss + NET vss + SPECIAL + DIRECTION INOUT + USE GROUND
+      + LAYER W5 ( 10400 0 ) ( 11200 40 ) ;
+END PINS
+
+VIAS 3 ;
+    - Stack_W1_W2
+      + RECT W1 ( -10 -10 ) ( 10 10 )
+      + RECT C1 ( -5 -5 ) ( 5 5 )
+      + RECT W2 ( -10 -10 ) ( 10 10 ) ;
+    - Pillar_W4_W5
+      + RECT W4 ( -32 -20 ) ( 32 20 )
+      + RECT C4 ( -9 -9 ) ( 9 9 )
+      + RECT C4 ( 15 -9 ) ( 33 9 )
+      + POLYGON W5 ( -40 -40 ) ( 40 -40 ) ( 40 40 ) ( -40 40 ) ;
+    - Gen_W2_C2_W3 + VIARULE W2_C2_W3
+      + CUTSIZE 9 9
+      + LAYERS W2 C2 W3
+      + CUTSPACING 9 9
+      + ENCLOSURE 2 2 3 3
+      + ROWCOL 4 2 ;
+END VIAS
+
+NETS 4 ;
+    - n_a ( PIN a_in ) ( u_buf0 I )
+      + ROUTED W1 ( 29 493 ) ( 29 * ) W1_C1_W2
+      NEW W2 ( 29 493 ) ( 243 * ) Gen_W2_C2_W3
+      NEW W3 ( 243 493 ) ( 243 470 ) ;
+    - n_z ( u_buf0 Z ) ( u_buf2 I )
+      + ROUTED W2 ( 171 27 ) ( * 1115 ) Gen_W2_C2_W3 N
+      NEW W3 ( 171 1115 ) ( 29 * )
+      + FIXED W2 ( 171 270 ) ( * 400 ) ;
+    - n_sram ( u_sram0 Q ) ( u_buf3 I ) ( PIN z_out )
+      + ROUTED W2 ( 8214 513 ) ( 8223 * ) W1_C1_W2
+      NEW W1 ( 8223 513 ) ( 8223 1057 )
+      + COVER W4 ( 8223 1057 ) ( 10791 * ) Pillar_W4_W5 ;
+    - n_open ( u_buf4 Z ) ;
+END NETS
+
+SPECIALNETS 2 ;
+    - vdd ( u_buf0 VPWR ) ( u_buf1 VPWR ) ( u_buf2 VPWR ) ( u_buf3 VPWR ) ( u_decap0 VPWR ) ( u_fill0 VPWR ) ( u_sram0 VPWR ) ( PIN vdd )
+      + USE POWER
+      + ROUTED W2 14 ( 27 533 ) ( * 5373 )
+      NEW W3 20 ( 27 5373 ) ( 8100 * ) W4_C4_W5
+      NEW W4 20 ( 8100 5373 ) ( * 5380 )
+      NEW W5 40 ( 8100 5380 ) ( -400 * ) ;
+    - vss ( u_buf0 VGND ) ( u_buf1 VGND ) ( u_buf2 VGND ) ( u_buf3 VGND ) ( u_sram0 VGND ) ( PIN vss )
+      + USE GROUND
+      + ROUTED W2 14 ( 27 7 ) ( * 5347 ) Pillar_W4_W5
+      NEW W5 40 ( 27 5347 ) ( 10800 * )
+      + FIXED W5 40 ( 10800 20 ) ( 0 * ) ;
+END SPECIALNETS
+END DESIGN

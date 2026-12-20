@@ -1,0 +1,98 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN AriadneSkyLike ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 6720 11200 ) ;
+
+# Sixteen 420 x 2800 sites per row, four rows, one grid per signal level.
+ROW ROW_0 LokRow 0 0 N DO 16 BY 1 STEP 420 0 ;
+ROW ROW_1 LokRow 0 2800 FS DO 16 BY 1 STEP 420 0 ;
+ROW ROW_2 LokRow 0 5600 N DO 16 BY 1 STEP 420 0 ;
+ROW ROW_3 LokRow 0 8400 S DO 16 BY 1 STEP 420 0 ;
+TRACKS X 210 DO 16 STEP 420 LAYER S1 ;
+TRACKS Y 140 DO 40 STEP 280 LAYER S2 ;
+
+COMPONENTS 10 ;
+    - u_inv0 InvA + PLACED ( 0 0 ) N ;
+    - u_inv1 InvA + PLACED ( 420 0 ) FS ;
+    - u_inv2 InvA + FIXED ( 840 5600 ) FN ;
+    - u_inv3 InvA + PLACED ( 1260 5600 ) S ;
+    - u_inv4 InvA + COVER ( 0 8400 ) FW ;
+    - u_inv5 InvA + PLACED ( 420 8400 ) E ;
+    - u_inv6 InvA + UNPLACED ;
+    - u_fill0 FillA + PLACED ( 2100 0 ) N ;
+    - u_cap0 CapA + PLACED ( 2520 0 ) N ;
+    - u_bank0 BankA + FIXED ( 2940 2800 ) N ;
+END COMPONENTS
+
+PINS 4 ;
+    - in_a + NET n_in + DIRECTION INPUT + USE SIGNAL
+      + LAYER S1 ( 60 1250 ) ( 200 1390 )
+      + PLACED ( 130 1320 ) N ;
+    - out_y + NET n_out + DIRECTION OUTPUT + USE SIGNAL
+      + LAYER S2 SPACING 60 ( 3300 5460 ) ( 3600 5600 )
+      + FIXED ( 3450 5530 ) FS ;
+    - vdd + NET vdd + SPECIAL + DIRECTION INOUT + USE POWER
+      + LAYER S3 ( 0 11060 ) ( 300 11160 )
+      + FIXED ( 150 11110 ) N ;
+    - vss + NET vss + SPECIAL + DIRECTION INOUT + USE GROUND
+      + LAYER S3 ( 6420 -50 ) ( 6720 50 ) ;
+END PINS
+
+# Two vias by explicit geometry, one with two cuts and a pattern name, and
+# one that a library via rule generates.
+VIAS 3 ;
+    - Stack_Lok_S1
+      + RECT Lok ( -85 -85 ) ( 85 85 )
+      + RECT Kontakt ( -11 -11 ) ( 11 11 )
+      + RECT S1 ( -85 -85 ) ( 85 85 ) ;
+    - Wide_S2_S3
+      + RECT S2 ( -85 -85 ) ( 85 85 )
+      + RECT S2 ( -150 -85 ) ( 150 85 )
+      + RECT Cut2 ( -13 -13 ) ( 13 13 )
+      + RECT Cut2 ( 13 13 ) ( 39 39 )
+      + POLYGON S3 ( -150 -150 ) ( 150 -150 ) ( 150 150 ) ( -150 150 ) ;
+    - Gen_S1_Cut1_S2 + VIARULE S1_Cut1_S2
+      + CUTSIZE 26 26
+      + LAYERS S1 Cut1 S2
+      + CUTSPACING 40 40
+      + ENCLOSURE 5 5 8 8
+      + ROWCOL 1 1 ;
+END VIAS
+
+# A `*` repeats the previous coordinate of its route group, also across NEW.
+NETS 4 ;
+    - n_in ( PIN in_a ) ( u_inv0 A )
+      + ROUTED S1 ( 130 1320 ) ( 110 * ) Gen_S1_Cut1_S2
+      NEW S2 ( 110 1320 ) ( 460 * ) Gen_S1_Cut1_S2 N
+      NEW S1 ( 460 1320 ) ( * 1260 ) ;
+    - n_out ( u_inv0 Y ) ( u_inv1 A ) ( PIN out_y )
+      + ROUTED S2 ( 350 1330 ) ( 590 * )
+      + FIXED S2 ( 3450 5530 ) ( 3450 1400 )
+      + COVER S1 ( 590 1260 ) ;
+    - n_bank ( u_bank0 Q ) ( u_inv2 A ) ( u_inv3 A )
+      + ROUTED Lok ( 2940 5460 ) Stack_Lok_S1
+      NEW S1 ( 2940 5460 ) ( * 5880 )
+      NEW S2 ( 2940 5880 ) ( 1260 5880 ) Wide_S2_S3 Wide_S2_S3
+      NEW S3 ( 1260 5880 ) ( 1260 6020 )
+      NEW S3 ( 1260 6020 ) ( 840 * ) Gen_S1_Cut1_S2 S
+      NEW S1 ( 840 6020 ) ( 840 5860 ) ;
+    - n_hold ( u_inv5 Y ) ;
+END NETS
+
+SPECIALNETS 2 ;
+    - vdd ( u_inv0 VPWR ) ( u_inv1 VPWR ) ( u_fill0 VPWR ) ( u_cap0 VPWR ) ( u_bank0 VPWR ) ( PIN vdd )
+      + USE POWER
+      + ROUTED S2 140 ( 210 2730 ) ( 2730 * )
+      NEW S2 140 ( 2940 5530 ) ( 6300 * )
+      NEW S3 300 ( 210 2730 ) S2_Cut2_S3
+      NEW S3 300 ( 210 2730 ) ( * 11110 )
+      NEW S3 300 ( 210 11110 ) ( 150 * ) Wide_S2_S3 ;
+    - vss ( u_inv0 VGND ) ( u_inv1 VGND ) ( u_cap0 VGND ) ( u_bank0 VGND ) ( PIN vss )
+      + USE GROUND
+      + FIXED S2 140 ( 210 70 ) ( 2730 * )
+      NEW S3 300 ( 210 70 ) ( * 0 )
+      NEW S3 300 ( 210 0 ) ( 6570 * ) ;
+END SPECIALNETS
+END DESIGN

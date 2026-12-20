@@ -972,8 +972,12 @@ fn malformed_pin_and_connection_records_locate_the_offending_token_or_eof() {
             "NETS 1 ; - n ",
         ),
         (
-            format!("{HEADER}NETS 1 ; - n ( u p ) + ROUTED m ( 0 0 ) ; END NETS END DESIGN"),
-            "NETS 1 ; - n ( u p ) + ",
+            format!("{HEADER}NETS 1 ; - n ( u p ) + ROUTED m ; END NETS END DESIGN"),
+            "NETS 1 ; - n ( u p ) + ROUTED m ",
+        ),
+        (
+            format!("{HEADER}NETS 1 ; - n ( u p ) + ROUTED m ( 0 0 ) NEW ; END NETS END DESIGN"),
+            "NETS 1 ; - n ( u p ) + ROUTED m ( 0 0 ) NEW ",
         ),
         (
             format!("{HEADER}NETS 1 ; - n ( u p ) + USE SIGNAL + USE POWER ; END NETS END DESIGN"),
@@ -1032,9 +1036,15 @@ fn malformed_pin_and_connection_records_locate_the_offending_token_or_eof() {
     );
     assert_eq!(
         message(&format!(
+            "{HEADER}NETS 1 ; - n ( u p ) + SHIELDNET s ; END NETS END DESIGN"
+        )),
+        "unsupported NETS option \"SHIELDNET\""
+    );
+    assert_eq!(
+        message(&format!(
             "{HEADER}NETS 1 ; - n ( u p ) + ROUTED m ; END NETS END DESIGN"
         )),
-        "unsupported NETS option \"ROUTED\""
+        "expected a routing point or a wire width"
     );
     assert_eq!(
         message(&format!(

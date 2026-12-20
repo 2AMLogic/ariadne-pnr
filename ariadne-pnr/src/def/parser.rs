@@ -1,5 +1,5 @@
 use super::*;
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, Span};
 use crate::tokens::{Token, Tokens};
 use std::collections::HashMap;
 
@@ -9,8 +9,16 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 /// and default to 5.8, `/` and `[]`; DESIGN must precede every record and
 /// UNITS every coordinate.
 pub fn parse(source: &str) -> Result<Design> {
+    read(source).map(|(design, _)| design)
+}
+
+/// Read a design file and locate the tokens that `validate` reports against:
+/// the UNITS factor, each component's model, the layers of each via and of
+/// each wire, and each via reference.
+pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
     let mut parser = Parser {
         tokens: Tokens::for_def(source),
+        index: SourceIndex::default(),
     };
     let (mut version, mut divider_char, mut busbit_chars) = (None, None, None);
     let (mut name, mut scale) = (None, None);
@@ -19,6 +27,7 @@ pub fn parse(source: &str) -> Result<Design> {
     let mut tracks = Vec::new();
     let mut components = None;
     let mut pins = None;
+    let mut vias = None;
     let mut nets = Vec::new();
     let mut special_nets = Vec::new();
     let mut net_order = Vec::new();
@@ -100,6 +109,11 @@ pub fn parse(source: &str) -> Result<Design> {
                     "special nets"
                 };
                 let parsed = parser.entries(section, noun, |parser| parser.net(section))?;
+                if scale.is_none() && parsed.iter().any(|net| !net.routes.is_empty()) {
+                    return Err(key.span.error(format_args!(
+                        "routed {section} must follow the UNITS statement"
+                    )));
+                }
                 if section == "NETS" {
                     net_order.resize(net_order.len() + parsed.len(), NetKind::Regular);
                     nets.extend(parsed);
@@ -107,6 +121,16 @@ pub fn parse(source: &str) -> Result<Design> {
                     net_order.resize(net_order.len() + parsed.len(), NetKind::Special);
                     special_nets.extend(parsed);
                 }
+            }
+            "VIAS" => {
+                if name.is_none() {
+                    return Err(key.span.error("VIAS must follow the DESIGN statement"));
+                }
+                let parsed = parser.entries("VIAS", "vias", Parser::via)?;
+                if scale.is_none() && !parsed.is_empty() {
+                    return Err(key.span.error("VIAS must follow the UNITS statement"));
+                }
+                set_once(&mut vias, key, parsed)?;
             }
             "END" => {
                 parser.tokens.expect("DESIGN")?;
@@ -127,24 +151,58 @@ pub fn parse(source: &str) -> Result<Design> {
                 {
                     net_order.clear();
                 }
-                return Ok(Design {
-                    divider_char: divider_char.unwrap_or('/'),
-                    busbit_chars: busbit_chars.unwrap_or(('[', ']')),
-                    name,
-                    scale,
-                    die_area,
-                    rows,
-                    tracks,
-                    components: components.unwrap_or_default(),
-                    pins: pins.unwrap_or_default(),
-                    nets,
-                    special_nets,
-                    net_order,
-                });
+                return Ok((
+                    Design {
+                        divider_char: divider_char.unwrap_or('/'),
+                        busbit_chars: busbit_chars.unwrap_or(('[', ']')),
+                        name,
+                        scale,
+                        die_area,
+                        rows,
+                        tracks,
+                        components: components.unwrap_or_default(),
+                        pins: pins.unwrap_or_default(),
+                        vias: vias.unwrap_or_default(),
+                        nets,
+                        special_nets,
+                        net_order,
+                    },
+                    parser.index,
+                ));
             }
             _ => return Err(key.span.error("unsupported DEF statement")),
         }
     }
+}
+
+/// The tokens of a parsed design that validation reports against, parallel to
+/// the model's vectors.
+#[derive(Default)]
+pub(super) struct SourceIndex {
+    /// The UNITS conversion factor.
+    pub units: Option<Span>,
+    /// The model name of each component.
+    pub component_models: Vec<Span>,
+    /// Each `VIAS` entry.
+    pub vias: Vec<ViaSpans>,
+    /// The wiring of the regular nets, then of the special nets.
+    pub nets: [Vec<NetSpans>; 2],
+}
+
+#[derive(Default)]
+pub(super) struct ViaSpans {
+    /// Each fixed shape’s layer, or the generated LAYERS triple.
+    pub layers: Vec<Span>,
+    /// The `VIARULE` name for a generated via.
+    pub rule: Option<Span>,
+}
+
+#[derive(Default)]
+pub(super) struct NetSpans {
+    /// The layer of each wire of the net's routes, in order.
+    pub layers: Vec<Span>,
+    /// The name of each via reference of the net's routes, in order.
+    pub vias: Vec<Span>,
 }
 
 fn effective_uses<'a>(nets: impl Iterator<Item = &'a Net>) -> HashMap<&'a str, Use> {
@@ -154,6 +212,7 @@ fn effective_uses<'a>(nets: impl Iterator<Item = &'a Net>) -> HashMap<&'a str, U
 
 struct Parser<'a> {
     tokens: Tokens<'a>,
+    index: SourceIndex,
 }
 
 fn set_once<T>(field: &mut Option<T>, key: Token<'_>, value: T) -> Result<()> {
@@ -216,6 +275,7 @@ impl<'a> Parser<'a> {
                 "DEF database units per micron must be one of 100, 200, 400, 800, 1000, 2000, 4000, 8000, 10000 or 20000",
             ));
         }
+        self.index.units = Some(token.span);
         DbuScale::new(factor).map_err(|e| token.span.error(e))
     }
 
@@ -411,7 +471,8 @@ impl<'a> Parser<'a> {
 
     fn component(&mut self) -> Result<Component> {
         let name = self.tokens.name()?.text;
-        let model = self.tokens.name()?.text;
+        let model = self.tokens.name()?;
+        self.index.component_models.push(model.span);
         let placement = if self.tokens.eat("+") {
             let key = self.tokens.next();
             self.status(key)?
@@ -421,7 +482,7 @@ impl<'a> Parser<'a> {
         self.tokens.expect(";")?;
         Ok(Component {
             name: name.into(),
-            model: model.into(),
+            model: model.text.into(),
             placement,
         })
     }
@@ -597,8 +658,8 @@ impl<'a> Parser<'a> {
 
     fn polygon_point(&mut self, previous: Option<(Dbu, Dbu)>) -> Result<(Dbu, Dbu)> {
         self.tokens.expect("(")?;
-        let x = polygon_coordinate(self.tokens.next(), previous.map(|p| p.0))?;
-        let y = polygon_coordinate(self.tokens.next(), previous.map(|p| p.1))?;
+        let x = point_coordinate(self.tokens.next(), previous.map(|p| p.0))?;
+        let y = point_coordinate(self.tokens.next(), previous.map(|p| p.1))?;
         self.tokens.expect(")")?;
         Ok((x, y))
     }
@@ -607,6 +668,8 @@ impl<'a> Parser<'a> {
         let name = self.identifier("a net name")?.text;
         let mut connections = Vec::new();
         let mut purpose = None;
+        let mut routes = Vec::new();
+        let mut spans = NetSpans::default();
         loop {
             if self.tokens.peek().text == "(" {
                 connections.push(self.connection()?);
@@ -614,6 +677,9 @@ impl<'a> Parser<'a> {
                 let key = self.tokens.next();
                 match key.text.to_ascii_uppercase().as_str() {
                     "USE" => set_once(&mut purpose, key, self.use_value()?)?,
+                    keyword @ ("ROUTED" | "FIXED" | "COVER") => {
+                        routes.push(self.route(section, keyword, &mut spans)?)
+                    }
                     _ => {
                         return Err(key
                             .span
@@ -625,10 +691,250 @@ impl<'a> Parser<'a> {
             }
         }
         self.tokens.expect(";")?;
+        self.index.nets[usize::from(section == "SPECIALNETS")].push(spans);
         Ok(Net {
             name: name.into(),
             connections,
             purpose,
+            routes,
+        })
+    }
+
+    /// The wires of one `+ ROUTED`, `+ FIXED` or `+ COVER` group, in path
+    /// order and joined by `NEW`. Only a special net wire has a width.
+    fn route(&mut self, section: &str, keyword: &str, spans: &mut NetSpans) -> Result<Route> {
+        let status = match keyword {
+            "ROUTED" => RouteStatus::Routed,
+            "FIXED" => RouteStatus::Fixed,
+            _ => RouteStatus::Cover,
+        };
+        let mut segments = Vec::new();
+        let mut previous = None;
+        loop {
+            let layer = self.identifier("a routing layer name")?;
+            spans.layers.push(layer.span);
+            let key = self.tokens.peek();
+            let width = if is_integer(key.text) {
+                self.tokens.next();
+                let width = integer(key)?;
+                if section != "SPECIALNETS" {
+                    return Err(key.span.error("a regular net wire has no width"));
+                }
+                Some(width)
+            } else {
+                match key.text.to_ascii_uppercase().as_str() {
+                    "(" => None,
+                    "TAPER" | "TAPERULE" | "STYLE" | "MASK" | "RECT" => {
+                        return Err(unsupported_wiring(section, key));
+                    }
+                    _ => return Err(key.span.error("expected a routing point or a wire width")),
+                }
+            };
+            let mut points = Vec::new();
+            loop {
+                let location = self.route_point(previous, section)?;
+                previous = Some(location);
+                let mut vias = Vec::new();
+                while !matches!(self.tokens.peek().text, "(" | ";" | "+")
+                    && !self.tokens.peek().text.eq_ignore_ascii_case("NEW")
+                {
+                    let via = self.identifier("a via name")?;
+                    if matches!(
+                        via.text.to_ascii_uppercase().as_str(),
+                        "MASK" | "RECT" | "TAPER" | "TAPERULE" | "STYLE" | "VIA"
+                    ) {
+                        return Err(unsupported_wiring(section, via));
+                    }
+                    spans.vias.push(via.span);
+                    vias.push(ViaReference {
+                        name: via.text.into(),
+                        orientation: self.optional_orientation()?,
+                    });
+                }
+                points.push(RoutePoint { location, vias });
+                if self.tokens.peek().text != "(" {
+                    break;
+                }
+            }
+            segments.push(RouteSegment {
+                layer: layer.text.into(),
+                width,
+                points,
+            });
+            if !self.tokens.eat("NEW") {
+                break;
+            }
+            if matches!(self.tokens.peek().text, ";" | "+") {
+                return Err(self
+                    .tokens
+                    .peek()
+                    .span
+                    .error("NEW needs a layer and a point"));
+            }
+        }
+        Ok(Route { status, segments })
+    }
+
+    /// `( x y )`, `( * y )` or `( x * )`: a `*` repeats the previous coordinate.
+    fn route_point(&mut self, previous: Option<(Dbu, Dbu)>, section: &str) -> Result<(Dbu, Dbu)> {
+        self.tokens.expect("(")?;
+        let x = point_coordinate(self.tokens.next(), previous.map(|point| point.0))?;
+        let y = point_coordinate(self.tokens.next(), previous.map(|point| point.1))?;
+        let next = self.tokens.peek();
+        if section == "NETS" && is_integer(next.text) {
+            return Err(next.span.error("wire-end extensions are unsupported"));
+        }
+        self.tokens.expect(")")?;
+        Ok((x, y))
+    }
+
+    fn optional_orientation(&mut self) -> Result<Option<Orientation>> {
+        if matches!(
+            self.tokens.peek().text.to_ascii_uppercase().as_str(),
+            "N" | "S" | "W" | "E" | "FN" | "FS" | "FE" | "FW"
+        ) {
+            Ok(Some(self.orientation()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// DEF 5.8 “Vias”: either explicit shapes or a generated via rule.
+    fn via(&mut self) -> Result<Via> {
+        let name = self.identifier("a via name")?.text.into();
+        let mut spans = ViaSpans::default();
+        if self.tokens.peek().text == ";" {
+            return Err(self
+                .tokens
+                .peek()
+                .span
+                .error("a via needs geometry or a VIARULE"));
+        }
+        self.tokens.expect("+")?;
+        let definition = if self.tokens.eat("VIARULE") {
+            ViaDefinition::Generated(Box::new(self.generated_via(&mut spans)?))
+        } else {
+            let mut shapes = Vec::new();
+            loop {
+                let keyword = self.tokens.next();
+                let polygon = match keyword.text.to_ascii_uppercase().as_str() {
+                    "RECT" => false,
+                    "POLYGON" => true,
+                    _ => {
+                        return Err(keyword
+                            .span
+                            .error("expected RECT or POLYGON for a fixed via"))
+                    }
+                };
+                let layer = self.identifier("a via layer name")?;
+                spans.layers.push(layer.span);
+                let geometry = if polygon {
+                    let mut points = Vec::new();
+                    while self.tokens.peek().text == "(" {
+                        points.push(self.polygon_point(points.last().copied())?);
+                    }
+                    if points.len() < 3 {
+                        return Err(keyword
+                            .span
+                            .error("a via POLYGON needs at least three points"));
+                    }
+                    ViaGeometry::Polygon(points)
+                } else {
+                    ViaGeometry::Rect([self.point()?, self.point()?])
+                };
+                shapes.push(ViaShape {
+                    layer: layer.text.into(),
+                    geometry,
+                });
+                if !self.tokens.eat("+") {
+                    break;
+                }
+            }
+            ViaDefinition::Fixed(shapes)
+        };
+        self.tokens.expect(";")?;
+        self.index.vias.push(spans);
+        Ok(Via { name, definition })
+    }
+
+    fn integer_pair(&mut self) -> Result<(Dbu, Dbu)> {
+        Ok((self.integer()?, self.integer()?))
+    }
+
+    fn positive_count(&mut self) -> Result<i64> {
+        let token = self.tokens.next();
+        let n = integer(token)?;
+        if n <= 0 {
+            return Err(token.span.error(WriteError::InvalidViaArray));
+        }
+        Ok(n)
+    }
+
+    fn generated_via(&mut self, spans: &mut ViaSpans) -> Result<GeneratedVia> {
+        let rule = self.identifier("a via rule name")?;
+        spans.rule = Some(rule.span);
+        let (mut cut_size, mut layers, mut cut_spacing, mut enclosure) = (None, None, None, None);
+        let (mut row_col, mut origin, mut offset, mut pattern) = (None, None, None, None);
+        while self.tokens.eat("+") {
+            let key = self.tokens.next();
+            match key.text.to_ascii_uppercase().as_str() {
+                "CUTSIZE" => set_once(&mut cut_size, key, self.integer_pair()?)?,
+                "LAYERS" => {
+                    let bottom = self.identifier("a routing layer name")?;
+                    let cut = self.identifier("a cut layer name")?;
+                    let top = self.identifier("a routing layer name")?;
+                    set_once(
+                        &mut layers,
+                        key,
+                        [bottom.text.into(), cut.text.into(), top.text.into()],
+                    )?;
+                    spans.layers.extend([bottom.span, cut.span, top.span]);
+                }
+                "CUTSPACING" => set_once(&mut cut_spacing, key, self.integer_pair()?)?,
+                "ENCLOSURE" => set_once(
+                    &mut enclosure,
+                    key,
+                    [self.integer_pair()?, self.integer_pair()?],
+                )?,
+                "ROWCOL" => {
+                    let rows = self.positive_count()?;
+                    let columns = self.positive_count()?;
+                    set_once(&mut row_col, key, (rows, columns))?;
+                }
+                "ORIGIN" => set_once(&mut origin, key, self.integer_pair()?)?,
+                "OFFSET" => set_once(
+                    &mut offset,
+                    key,
+                    [self.integer_pair()?, self.integer_pair()?],
+                )?,
+                "PATTERN" => set_once(
+                    &mut pattern,
+                    key,
+                    self.identifier("a cut pattern")?.text.into(),
+                )?,
+                _ => {
+                    return Err(key
+                        .span
+                        .error(format_args!("unsupported VIARULE option {:?}", key.text)))
+                }
+            }
+        }
+        let missing = |name| {
+            self.tokens
+                .peek()
+                .span
+                .error(format_args!("VIARULE requires {name}"))
+        };
+        Ok(GeneratedVia {
+            rule: rule.text.into(),
+            cut_size: cut_size.ok_or_else(|| missing("CUTSIZE"))?,
+            layers: layers.ok_or_else(|| missing("LAYERS"))?,
+            cut_spacing: cut_spacing.ok_or_else(|| missing("CUTSPACING"))?,
+            enclosure: enclosure.ok_or_else(|| missing("ENCLOSURE"))?,
+            row_col,
+            origin,
+            offset,
+            pattern,
         })
     }
 
@@ -649,7 +955,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn polygon_coordinate(token: Token<'_>, previous: Option<Dbu>) -> Result<Dbu> {
+fn point_coordinate(token: Token<'_>, previous: Option<Dbu>) -> Result<Dbu> {
     if token.text == "*" {
         previous.ok_or_else(|| {
             token
@@ -659,4 +965,16 @@ fn polygon_coordinate(token: Token<'_>, previous: Option<Dbu>) -> Result<Dbu> {
     } else {
         integer(token)
     }
+}
+
+fn is_integer(text: &str) -> bool {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn unsupported_wiring(section: &str, key: Token<'_>) -> Diagnostic {
+    key.span.error(format_args!(
+        "unsupported {section} wiring option {:?}",
+        key.text
+    ))
 }
