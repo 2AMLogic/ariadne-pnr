@@ -1,6 +1,6 @@
 [package]
 name = "ariadne-pnr"
-description = "Clean-room MIT Rust analytical placer, clock-tree synthesizer, and detailed router with JSON/MCP cost surfaces. Placeholder release: no functionality yet."
+description = "Clean-room MIT Rust place-and-route engine, under development: currently reads and writes LEF 5.8 technology (units, sites, and layers) using exact database-unit geometry, with source-spanned diagnostics."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
