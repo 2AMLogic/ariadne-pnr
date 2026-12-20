@@ -272,8 +272,8 @@ fn repeated_layer_entries_preserve_order_and_share_cut_mask_validation() {
 #[test]
 fn point_parentheses_do_not_split_names() {
     let source = format!(
-        "{VIA_LAYERS} LAYER Metal;(2) TYPE MASTERSLICE ; END Metal;(2)
-         VIA via(1) LAYER Metal;(2) ; RECT 0 0 1 1 ; LAYER Cut ; RECT 0 0 1 1 ;
+        "LAYER Metal;(2) TYPE MASTERSLICE ; END Metal;(2) {VIA_LAYERS}
+         VIA via(1) LAYER Metal;(2) ; RECT(0 0)(1 1); LAYER Cut ; RECT 0 0 1 1 ;
          LAYER Top ; RECT 0 0 1 1 ; END via(1) END LIBRARY"
     );
     let tech = lef::parse(&source).unwrap();
@@ -500,6 +500,119 @@ fn fixed_via_requires_three_distinct_layers_of_the_correct_types() {
 }
 
 #[test]
+fn vias_and_generated_rules_validate_the_declared_layer_stack() {
+    let tech = lef::parse(FIXTURE).unwrap();
+    for (header, slot, name) in [
+        ("Hole ;\n    RECT", 2, "Typo"),
+        ("Hole ;\n    RECT", 2, "Wire_A"),
+        ("Hole ;\n    RECT", 2, "BaseHole"),
+        ("Wire_B ;\n    ENCLOSURE 0.0085", 1, "Wire_A"),
+        ("Wire_B ;\n    ENCLOSURE", 1, "KeepOut"),
+        ("Wire_A ;\n    ENCLOSURE", 0, "Typo"),
+    ] {
+        let (_, suffix) = header.split_once(' ').unwrap();
+        let offending = format!("{name} {suffix}");
+        assert_offending_span(&FIXTURE.replacen(header, &offending, 1), &offending);
+
+        let mut invalid = tech.clone();
+        let rule = &mut invalid.via_rules[0];
+        if slot == 2 {
+            rule.cut.name = name.into();
+        } else {
+            rule.routing[slot].name = name.into();
+        }
+        assert!(matches!(
+            lef::write(&invalid),
+            Err(WriteError::InvalidViaRuleLayer { rule, layer, .. })
+                if rule == "Wire_A_Wire_B" && layer == name
+        ));
+    }
+
+    assert_offending_span(
+        &FIXTURE.replace(
+            "LAYER Hole ;\n    RECT MASK",
+            "LAYER BaseHole ;\n    RECT MASK",
+        ),
+        "BaseHole ;\n    RECT MASK",
+    );
+    let mut invalid = tech;
+    invalid.vias[0].layers[1].name = "BaseHole".into();
+    assert!(matches!(
+        lef::write(&invalid),
+        Err(WriteError::InvalidViaGeometry { via, layer: Some(layer), .. })
+            if via == "Stitch" && layer == "BaseHole"
+    ));
+}
+
+#[test]
+fn generated_via_defaults_are_unique_per_layer_combination() {
+    let second = "VIARULE Second GENERATE DEFAULT
+                  LAYER Wire_B ; ENCLOSURE 0.01 0.01 ;
+                  LAYER Wire_A ; ENCLOSURE 0.01 0.01 ;
+                  LAYER Hole ; RECT 0 0 0.02 0.02 ; SPACING 0.04 BY 0.04 ;
+                  END Second";
+    let with_second = |rule: &str| FIXTURE.replace("VIA Stitch", &format!("{rule}\nVIA Stitch"));
+    let duplicate = with_second(second);
+    let error = lef::parse(&duplicate).unwrap_err();
+    let start = duplicate.find(second).unwrap() + second.find("DEFAULT").unwrap();
+    assert_eq!(error.span.start..error.span.end, start..start + 7);
+    assert!(error.message.contains("duplicate DEFAULT"));
+
+    let mut mixed = lef::parse(&with_second(&second.replace(" DEFAULT", ""))).unwrap();
+    assert_eq!(lef::parse(&lef::write(&mixed).unwrap()).unwrap(), mixed);
+    mixed.via_rules[1].default = true;
+    assert_eq!(
+        lef::write(&mixed).unwrap_err(),
+        WriteError::DuplicateDefaultViaRule("Second".into())
+    );
+
+    let other_stack = second
+        .replace("LAYER Wire_B", "LAYER Base")
+        .replace("LAYER Hole", "LAYER BaseHole");
+    let two_defaults = lef::parse(&with_second(&other_stack)).unwrap();
+    assert!(two_defaults.via_rules.iter().all(|rule| rule.default));
+    assert_eq!(
+        lef::parse(&lef::write(&two_defaults).unwrap()).unwrap(),
+        two_defaults
+    );
+}
+
+#[test]
+fn fixed_via_polygons_validate_every_edge_in_exact_dbus() {
+    let invalid = FIXTURE.replace("( -0.019 0.019 )", "( -0.018 0.019 )");
+    assert_offending_span(&invalid, "POLYGON");
+
+    let mut tech = lef::parse(FIXTURE).unwrap();
+    let ViaShape::Polygon { points, .. } = &mut tech.vias[0].layers[2].shapes[0] else {
+        panic!("expected via polygon");
+    };
+    points[4].0 += 2;
+    let check_invalid_edge = |tech: &Technology| {
+        assert!(matches!(
+            lef::write(tech),
+            Err(WriteError::InvalidViaGeometry { via, layer: Some(layer), reason })
+                if via == "Stitch" && layer == "Wire_B" && reason.contains("45 degrees")
+        ));
+    };
+    check_invalid_edge(&tech);
+
+    let ViaShape::Polygon { points, .. } = &mut tech.vias[0].layers[2].shapes[0] else {
+        panic!("expected via polygon");
+    };
+    *points = vec![
+        (i64::MIN, i64::MIN),
+        (i64::MAX, i64::MIN),
+        (i64::MAX, i64::MAX),
+    ];
+    assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
+    let ViaShape::Polygon { points, .. } = &mut tech.vias[0].layers[2].shapes[0] else {
+        panic!("expected via polygon");
+    };
+    points[2].1 -= 1;
+    check_invalid_edge(&tech);
+}
+
+#[test]
 fn missing_via_terminators_locate_the_offending_token_or_eof() {
     for (prefix, next) in [
         ("VIA V RESISTANCE 1", "LAYER"),
@@ -575,7 +688,7 @@ fn via_rule_diagnostics_locate_the_offending_token_or_eof() {
     let head = "VIARULE R GENERATE LAYER Top ; ENCLOSURE 0.1 0.3 ; LAYER Bottom ; \
                 ENCLOSURE 0.1 0.3 ; ";
     for (tail, offending) in [
-        ("LAYER Cut ; RECT 0 0 1 1 ; END R", "END"),
+        ("LAYER Cut ; RECT 0 0 1 1 ; END R", "END R"),
         ("LAYER Cut ; RECT 0 0 1 1 ; SPACING 0.2 BY TO ; END R", "TO"),
         ("LAYER Cut ; RECT 0 0 1 1 ; SPACING 0.2 0.4 ; END R", "0.4"),
         (
@@ -595,9 +708,11 @@ fn via_rule_diagnostics_locate_the_offending_token_or_eof() {
             "UNITS",
         ),
     ] {
-        assert_offending_span(&format!("{head}{tail}"), offending);
+        assert_offending_span(&format!("{VIA_LAYERS} {head}{tail}"), offending);
     }
-    let valid = format!("{head}LAYER Cut ; RECT 0 0 1 1 ; SPACING 0.2 BY 0.2 ; END R END LIBRARY");
+    let valid = format!(
+        "{VIA_LAYERS} {head}LAYER Cut ; RECT 0 0 1 1 ; SPACING 0.2 BY 0.2 ; END R END LIBRARY"
+    );
     assert!(lef::parse(&valid).is_ok());
     assert_offending_span(
         &valid.replace("END R END LIBRARY", "END Z END LIBRARY"),

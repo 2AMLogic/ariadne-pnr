@@ -1,6 +1,7 @@
 use super::*;
 use crate::geometry::CoordinateError;
 use crate::tokens::valid_name;
+use std::collections::HashSet;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +15,12 @@ pub enum WriteError {
         layer: Option<String>,
         reason: &'static str,
     },
+    InvalidViaRuleLayer {
+        rule: String,
+        layer: String,
+        reason: &'static str,
+    },
+    DuplicateDefaultViaRule(String),
 }
 
 impl fmt::Display for WriteError {
@@ -31,6 +38,17 @@ impl fmt::Display for WriteError {
                     write!(f, " on layer {layer:?}")?;
                 }
                 write!(f, ": {reason}")
+            }
+            Self::InvalidViaRuleLayer {
+                rule,
+                layer,
+                reason,
+            } => write!(f, "invalid layer {layer:?} in via rule {rule:?}: {reason}"),
+            Self::DuplicateDefaultViaRule(rule) => {
+                write!(
+                    f,
+                    "via rule {rule:?} repeats the DEFAULT for its layer combination"
+                )
             }
         }
     }
@@ -73,8 +91,15 @@ pub fn write(tech: &Technology) -> Result<String, WriteError> {
         }
         lines.push(format!("END {name}"));
     }
+    let mut default_stacks = HashSet::new();
     for rule in &tech.via_rules {
-        via_rule(&mut lines, rule, tech.scale)?;
+        via_rule(
+            &mut lines,
+            rule,
+            &tech.layers,
+            &mut default_stacks,
+            tech.scale,
+        )?;
     }
     for via in &tech.vias {
         fixed_via(&mut lines, via, &tech.layers, tech.scale)?;
@@ -191,10 +216,30 @@ fn cut_layer(lines: &mut Vec<String>, cut: &CutLayer, scale: DbuScale) -> Result
     Ok(())
 }
 
-fn via_rule(lines: &mut Vec<String>, rule: &ViaRule, scale: DbuScale) -> Result<(), WriteError> {
+fn via_rule(
+    lines: &mut Vec<String>,
+    rule: &ViaRule,
+    layers: &[Layer],
+    default_stacks: &mut HashSet<[usize; 3]>,
+    scale: DbuScale,
+) -> Result<(), WriteError> {
     let name = checked_name(&rule.name)?;
     if name == "DEFAULT" {
         return Err(WriteError::InvalidName(name.to_owned()));
+    }
+    let names = rule.layer_names();
+    for layer in names {
+        checked_name(layer)?;
+    }
+    let stack = rule.validate_layers(layers).map_err(|(index, reason)| {
+        WriteError::InvalidViaRuleLayer {
+            rule: rule.name.clone(),
+            layer: names[index].into(),
+            reason,
+        }
+    })?;
+    if rule.default && !default_stacks.insert(stack) {
+        return Err(WriteError::DuplicateDefaultViaRule(rule.name.clone()));
     }
     let decimal = |n| scale.format_microns(n);
     lines.push(format!(
@@ -203,7 +248,7 @@ fn via_rule(lines: &mut Vec<String>, rule: &ViaRule, scale: DbuScale) -> Result<
     ));
     for layer in &rule.routing {
         let (overhang1, overhang2) = layer.enclosure;
-        lines.push(format!("  LAYER {} ;", checked_name(&layer.name)?));
+        lines.push(format!("  LAYER {} ;", layer.name));
         lines.push(format!(
             "    ENCLOSURE {} {} ;",
             decimal(overhang1)?,
@@ -218,7 +263,7 @@ fn via_rule(lines: &mut Vec<String>, rule: &ViaRule, scale: DbuScale) -> Result<
         }
     }
     let (x, y) = rule.cut.spacing;
-    lines.push(format!("  LAYER {} ;", checked_name(&rule.cut.name)?));
+    lines.push(format!("  LAYER {} ;", rule.cut.name));
     lines.push(format!("    RECT {} ;", points(&rule.cut.rect, scale)?));
     lines.push(format!("    SPACING {} BY {} ;", decimal(x)?, decimal(y)?));
     if let Some(Ohms(resistance)) = rule.cut.resistance {
@@ -241,7 +286,13 @@ fn fixed_via(
     via.validate_geometry(layers)
         .map_err(|error| WriteError::InvalidViaGeometry {
             via: via.name.clone(),
-            layer: error.layer.map(|index| via.layers[index].name.clone()),
+            layer: match error.location {
+                ViaGeometryLocation::End => None,
+                ViaGeometryLocation::Layer(index)
+                | ViaGeometryLocation::Shape { layer: index, .. } => {
+                    Some(via.layers[index].name.clone())
+                }
+            },
             reason: error.reason,
         })?;
     lines.push(format!(

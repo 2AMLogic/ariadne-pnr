@@ -1,6 +1,7 @@
 use super::*;
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, Span};
 use crate::tokens::{Token, Tokens};
+use std::collections::HashSet;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
@@ -20,6 +21,7 @@ pub fn parse(source: &str) -> Result<Technology> {
     let mut sites: Vec<CoreSite> = Vec::new();
     let mut vias = Vec::new();
     let mut via_rules = Vec::new();
+    let mut default_stacks = HashSet::new();
     let mut manufacturing_grid = None;
     let mut version_seen = false;
     let mut units_seen = false;
@@ -60,7 +62,7 @@ pub fn parse(source: &str) -> Result<Technology> {
                 sites.push(parser.site(name)?);
             }
             "VIA" => vias.push(parser.via(&layers)?),
-            "VIARULE" => via_rules.push(parser.via_rule()?),
+            "VIARULE" => via_rules.push(parser.via_rule(&layers, &mut default_stacks)?),
             "END" => {
                 parser.tokens.expect("LIBRARY")?;
                 let trailing = parser.tokens.next();
@@ -328,8 +330,9 @@ impl<'a> Parser<'a> {
                 }
                 "LAYER" => {
                     let name = self.tokens.name()?;
-                    layers.push(self.via_layer(name.text)?);
-                    layer_spans.push(name.span);
+                    let (layer, shape_spans) = self.via_layer(name.text)?;
+                    layers.push(layer);
+                    layer_spans.push((name.span, shape_spans));
                 }
                 "END" => {
                     self.tokens.end_name(name)?;
@@ -340,7 +343,13 @@ impl<'a> Parser<'a> {
                         layers,
                     };
                     via.validate_geometry(declared_layers).map_err(|error| {
-                        let span = error.layer.map_or(key.span, |index| layer_spans[index]);
+                        let span = match error.location {
+                            ViaGeometryLocation::End => key.span,
+                            ViaGeometryLocation::Layer(index) => layer_spans[index].0,
+                            ViaGeometryLocation::Shape { layer, shape } => {
+                                layer_spans[layer].1[shape]
+                            }
+                        };
                         span.error(error.reason)
                     })?;
                     return Ok(via);
@@ -351,31 +360,37 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn via_layer(&mut self, name: &str) -> Result<ViaLayer> {
+    fn via_layer(&mut self, name: &str) -> Result<(ViaLayer, Vec<Span>)> {
         self.tokens.expect(";")?;
         let mut shapes = Vec::new();
+        let mut shape_spans = Vec::new();
         loop {
             let key = self.tokens.peek();
-            match key.text {
+            let shape = match key.text {
                 "RECT" => {
                     self.tokens.next();
                     let mask = self.mask()?;
                     let corners = [self.point()?, self.point()?];
                     self.tokens.expect(";")?;
-                    shapes.push(ViaShape::Rect { mask, corners });
+                    ViaShape::Rect { mask, corners }
                 }
                 "POLYGON" => {
                     self.tokens.next();
-                    shapes.push(self.polygon()?);
+                    self.polygon()?
                 }
                 "LAYER" | "END" if !shapes.is_empty() => break,
                 _ => return Err(key.span.error("expected RECT or POLYGON")),
-            }
+            };
+            shapes.push(shape);
+            shape_spans.push(key.span);
         }
-        Ok(ViaLayer {
-            name: name.into(),
-            shapes,
-        })
+        Ok((
+            ViaLayer {
+                name: name.into(),
+                shapes,
+            },
+            shape_spans,
+        ))
     }
 
     fn polygon(&mut self) -> Result<ViaShape> {
@@ -425,28 +440,42 @@ impl<'a> Parser<'a> {
             .ok_or_else(|| token.span.error("expected a resistance in ohms"))
     }
 
-    fn via_rule(&mut self) -> Result<ViaRule> {
+    fn via_rule(
+        &mut self,
+        layers: &[Layer],
+        default_stacks: &mut HashSet<[usize; 3]>,
+    ) -> Result<ViaRule> {
         let name = self.tokens.name()?;
         if name.text == "DEFAULT" {
             return Err(name.span.error("DEFAULT is reserved for a via rule name"));
         }
         self.tokens.expect("GENERATE")?;
+        let default_span = self.tokens.peek().span;
         let default = self.tokens.eat("DEFAULT");
-        let routing = [self.rule_routing()?, self.rule_routing()?];
-        let cut = self.rule_cut()?;
+        let (first, first_span) = self.rule_routing()?;
+        let (second, second_span) = self.rule_routing()?;
+        let (cut, cut_span) = self.rule_cut()?;
         self.tokens.expect("END")?;
         self.tokens.end_name(name.text)?;
-        Ok(ViaRule {
+        let rule = ViaRule {
             name: name.text.into(),
             default,
-            routing,
+            routing: [first, second],
             cut,
-        })
+        };
+        let spans = [first_span, second_span, cut_span];
+        let stack = rule
+            .validate_layers(layers)
+            .map_err(|(index, reason)| spans[index].error(reason))?;
+        if rule.default && !default_stacks.insert(stack) {
+            return Err(default_span.error("duplicate DEFAULT via rule for this layer combination"));
+        }
+        Ok(rule)
     }
 
-    fn rule_routing(&mut self) -> Result<ViaRuleRouting> {
+    fn rule_routing(&mut self) -> Result<(ViaRuleRouting, Span)> {
         self.tokens.expect("LAYER")?;
-        let name = self.tokens.name()?.text;
+        let name = self.tokens.name()?;
         self.tokens.expect(";")?;
         self.tokens.expect("ENCLOSURE")?;
         let enclosure = (self.distance()?, self.distance()?);
@@ -460,16 +489,19 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(ViaRuleRouting {
-            name: name.into(),
-            enclosure,
-            width,
-        })
+        Ok((
+            ViaRuleRouting {
+                name: name.text.into(),
+                enclosure,
+                width,
+            },
+            name.span,
+        ))
     }
 
-    fn rule_cut(&mut self) -> Result<ViaRuleCut> {
+    fn rule_cut(&mut self) -> Result<(ViaRuleCut, Span)> {
         self.tokens.expect("LAYER")?;
-        let name = self.tokens.name()?.text;
+        let name = self.tokens.name()?;
         // Example 1-45 puts RECT directly after the cut layer name.
         if self.tokens.peek().text != "RECT" {
             self.tokens.expect(";")?;
@@ -489,11 +521,14 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(ViaRuleCut {
-            name: name.into(),
-            rect,
-            spacing,
-            resistance,
-        })
+        Ok((
+            ViaRuleCut {
+                name: name.text.into(),
+                rect,
+                spacing,
+                resistance,
+            },
+            name.span,
+        ))
     }
 }
