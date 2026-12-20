@@ -1,24 +1,40 @@
 //! Reader and writer for the LEF 5.8 technology subset.
 //!
 //! Grammar and units follow the *LEF/DEF 5.8 Language Reference*, “LEF
-//! Syntax”, sections “Units”, “Manufacturing Grid”, “Site”, “Layer (Routing)”
-//! and “Layer (Nonrouting)”. Distances in this model are signed DBUs.
-//! Routing spacing supports plain SPACING records; cut spacing additionally
-//! supports CENTERTOCENTER and SAMENET. Other rules produce a diagnostic.
+//! Syntax”, sections “Units”, “Manufacturing Grid”, “Site”, “Layer (Routing)”,
+//! “Layer (Nonrouting)”, “Via” and “Via Rule Generate”. Distances in this
+//! model are signed DBUs. Routing spacing supports plain SPACING records; cut
+//! spacing additionally supports CENTERTOCENTER and SAMENET. Other rules
+//! produce a diagnostic.
+//!
+//! A fixed via keeps its RECT and POLYGON shapes per LAYER entry, in file
+//! order. As described in “Via” and “Order of LEF Statements”, those entries
+//! reference one declared cut layer between two distinct declared routing or
+//! masterslice layers. Generated rules use the same stack roles and allow
+//! one default per layer combination. All cut shapes in a fixed via must
+//! agree on whether they have a mask. Polygon edges must be horizontal,
+//! vertical, or 45 degrees. Points may be bare or parenthesized. Sub-statements
+//! require semicolons, with one exception for “Via Rule Generate” Example 1-45:
+//! the cut layer header may be followed directly by RECT. The writer includes
+//! every semicolon. A via carrying VIARULE parameters, a via rule without
+//! GENERATE, and PROPERTY statements produce a diagnostic.
 
 use crate::geometry::{Dbu, DbuScale};
+use std::num::NonZeroU32;
 
 mod parser;
 mod writer;
 pub use parser::parse;
 pub use writer::{write, WriteError};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Technology {
     pub scale: DbuScale,
     pub manufacturing_grid: Option<Dbu>,
     pub layers: Vec<Layer>,
     pub sites: Vec<CoreSite>,
+    pub vias: Vec<Via>,
+    pub via_rules: Vec<ViaRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +122,221 @@ pub struct Enclosure {
     pub side: Option<Side>,
     pub overhang: (Dbu, Dbu),
     pub condition: Option<EnclosureCondition>,
+}
+
+/// A resistance in ohms. “Via” and “Via Rule Generate” type RESISTANCE as a
+/// float in ohms: an electrical value that is not scaled to DBUs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ohms(pub f64);
+
+/// “Via”: a fixed via, its LAYER entries and shapes in file order. Shape
+/// coordinates are relative to the via center.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Via {
+    pub name: String,
+    pub default: bool,
+    /// Lumped resistance of the whole via.
+    pub resistance: Option<Ohms>,
+    pub layers: Vec<ViaLayer>,
+}
+
+struct ViaGeometryError {
+    location: ViaGeometryLocation,
+    reason: &'static str,
+}
+
+enum ViaGeometryLocation {
+    End,
+    Layer(usize),
+    Shape { layer: usize, shape: usize },
+}
+
+impl Via {
+    fn validate_geometry(&self, layers: &[Layer]) -> Result<(), ViaGeometryError> {
+        let mut cut = None;
+        let mut conductors = Vec::with_capacity(2);
+        let mut cut_colored = None;
+        for (index, entry) in self.layers.iter().enumerate() {
+            let invalid = |reason| ViaGeometryError {
+                location: ViaGeometryLocation::Layer(index),
+                reason,
+            };
+            if entry.shapes.is_empty() {
+                return Err(invalid("via layer must have at least one RECT or POLYGON"));
+            }
+            let (position, layer) = declared_layer(layers, &entry.name)
+                .ok_or_else(|| invalid("via layer is not declared"))?;
+            let is_cut = match layer.kind {
+                LayerKind::Cut(_) => {
+                    if cut.get_or_insert((position, index)).0 != position {
+                        return Err(invalid("fixed via has more than one cut layer"));
+                    }
+                    true
+                }
+                LayerKind::Routing(_) | LayerKind::Masterslice => {
+                    if !conductors.contains(&position) {
+                        if conductors.len() == 2 {
+                            return Err(invalid("fixed via has more than two conductor layers"));
+                        }
+                        conductors.push(position);
+                    }
+                    false
+                }
+                LayerKind::Overlap => {
+                    return Err(invalid("via layer must be CUT, ROUTING or MASTERSLICE"));
+                }
+            };
+            for (shape, geometry) in entry.shapes.iter().enumerate() {
+                let colored = match geometry {
+                    ViaShape::Rect { mask, .. } => mask.is_some(),
+                    ViaShape::Polygon { mask, points } => {
+                        validate_polygon(points).map_err(|reason| ViaGeometryError {
+                            location: ViaGeometryLocation::Shape {
+                                layer: index,
+                                shape,
+                            },
+                            reason,
+                        })?;
+                        mask.is_some()
+                    }
+                };
+                if is_cut && *cut_colored.get_or_insert(colored) != colored {
+                    return Err(invalid(
+                        "fixed via cut shapes must all have masks or all omit them",
+                    ));
+                }
+            }
+        }
+        let (Some((cut, entry)), &[first, second]) = (cut, conductors.as_slice()) else {
+            return Err(ViaGeometryError {
+                location: ViaGeometryLocation::End,
+                reason: "fixed via requires one cut layer and two distinct routing or masterslice layers",
+            });
+        };
+        if via_stack([first, second], cut).is_none() {
+            return Err(ViaGeometryError {
+                location: ViaGeometryLocation::Layer(entry),
+                reason: "cut layer must lie between the conductor layers in the declared stack",
+            });
+        }
+        Ok(())
+    }
+}
+
+fn declared_layer<'a>(layers: &'a [Layer], name: &str) -> Option<(usize, &'a Layer)> {
+    layers
+        .iter()
+        .enumerate()
+        .find(|(_, layer)| layer.name == name)
+}
+
+// Canonicalize the physical combination without changing via entry order.
+fn via_stack([first, second]: [usize; 2], cut: usize) -> Option<[usize; 3]> {
+    let (lower, upper) = (first.min(second), first.max(second));
+    (lower < cut && cut < upper).then_some([lower, cut, upper])
+}
+
+fn validate_polygon(points: &[(Dbu, Dbu)]) -> Result<(), &'static str> {
+    if points.len() < 3 {
+        return Err("via polygon must have at least three points");
+    }
+    for (&(x1, y1), &(x2, y2)) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let dx = x1.abs_diff(x2);
+        let dy = y1.abs_diff(y2);
+        if dx != 0 && dy != 0 && dx != dy {
+            return Err("via polygon edges must be horizontal, vertical, or 45 degrees");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViaLayer {
+    pub name: String,
+    pub shapes: Vec<ViaShape>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViaShape {
+    /// `RECT [MASK maskNum] pt pt`: two opposite corners.
+    Rect {
+        /// A positive integer naming a double- or triple-patterning mask.
+        mask: Option<NonZeroU32>,
+        corners: [(Dbu, Dbu); 2],
+    },
+    /// `POLYGON [MASK maskNum] pt pt pt ...`: at least three points.
+    Polygon {
+        mask: Option<NonZeroU32>,
+        points: Vec<(Dbu, Dbu)>,
+    },
+}
+
+/// “Via Rule Generate”: the formula for via arrays between two routing or
+/// masterslice layers. The name DEFAULT is reserved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViaRule {
+    pub name: String,
+    pub default: bool,
+    /// The two routing layers in file order.
+    pub routing: [ViaRuleRouting; 2],
+    pub cut: ViaRuleCut,
+}
+
+impl ViaRule {
+    fn layer_names(&self) -> [&str; 3] {
+        [&self.routing[0].name, &self.routing[1].name, &self.cut.name]
+    }
+
+    fn validate_layers(&self, layers: &[Layer]) -> Result<[usize; 3], (usize, &'static str)> {
+        let mut positions = [0; 3];
+        for (index, name) in self.layer_names().into_iter().enumerate() {
+            let (position, layer) =
+                declared_layer(layers, name).ok_or((index, "via rule layer is not declared"))?;
+            match (index, &layer.kind) {
+                (2, LayerKind::Cut(_)) => {}
+                (2, _) => return Err((index, "via rule cut layer must have type CUT")),
+                (_, LayerKind::Routing(_) | LayerKind::Masterslice) => {}
+                _ => {
+                    return Err((
+                        index,
+                        "via rule conductor layer must be ROUTING or MASTERSLICE",
+                    ))
+                }
+            }
+            positions[index] = position;
+        }
+        let [first, second, cut] = positions;
+        if first == second {
+            return Err((1, "via rule requires two distinct conductor layers"));
+        }
+        via_stack([first, second], cut).ok_or((
+            2,
+            "cut layer must lie between the conductor layers in the declared stack",
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViaRuleRouting {
+    pub name: String,
+    /// `ENCLOSURE overhang1 overhang2`: the metal covers the via on two
+    /// opposite sides by at least overhang1 and on the other two by overhang2.
+    pub enclosure: (Dbu, Dbu),
+    /// `WIDTH minWidth TO maxWidth`: the inclusive wire width range the rule
+    /// applies to; all widths when `None`.
+    pub width: Option<(Dbu, Dbu)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViaRuleCut {
+    pub name: String,
+    /// `RECT pt pt`: the lower left contact cut rectangle.
+    pub rect: [(Dbu, Dbu); 2],
+    /// `SPACING xSpacing BY ySpacing`: center-to-center.
+    pub spacing: (Dbu, Dbu),
+    /// `RESISTANCE resistancePerCut`: ohms per cut, the cut layer's
+    /// resistance when `None`.
+    pub resistance: Option<Ohms>,
 }
 
 // LEF/DEF 5.8, “Units”, table of LEF convert factors. DEF and the shared

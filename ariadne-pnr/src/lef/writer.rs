@@ -1,6 +1,7 @@
 use super::*;
 use crate::geometry::CoordinateError;
 use crate::tokens::valid_name;
+use std::collections::HashSet;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8,6 +9,20 @@ pub enum WriteError {
     InvalidName(String),
     InvalidLefScale(i64),
     Coordinate(CoordinateError),
+    NonFiniteResistance,
+    InvalidViaGeometry {
+        via: String,
+        layer: Option<String>,
+        reason: &'static str,
+    },
+    InvalidViaRuleLayer {
+        rule: String,
+        layer: String,
+        reason: &'static str,
+    },
+    DuplicateViaName(String),
+    DuplicateViaRuleName(String),
+    DuplicateDefaultViaRule(String),
 }
 
 impl fmt::Display for WriteError {
@@ -18,6 +33,27 @@ impl fmt::Display for WriteError {
                 write!(f, "{scale} is not a LEF 5.8 database conversion factor")
             }
             Self::Coordinate(error) => error.fmt(f),
+            Self::NonFiniteResistance => f.write_str("resistance must be a finite number of ohms"),
+            Self::InvalidViaGeometry { via, layer, reason } => {
+                write!(f, "invalid geometry in via {via:?}")?;
+                if let Some(layer) = layer {
+                    write!(f, " on layer {layer:?}")?;
+                }
+                write!(f, ": {reason}")
+            }
+            Self::InvalidViaRuleLayer {
+                rule,
+                layer,
+                reason,
+            } => write!(f, "invalid layer {layer:?} in via rule {rule:?}: {reason}"),
+            Self::DuplicateViaName(name) => write!(f, "duplicate VIA {name:?}"),
+            Self::DuplicateViaRuleName(name) => write!(f, "duplicate VIARULE {name:?}"),
+            Self::DuplicateDefaultViaRule(rule) => {
+                write!(
+                    f,
+                    "via rule {rule:?} repeats the DEFAULT for its layer combination"
+                )
+            }
         }
     }
 }
@@ -30,7 +66,9 @@ impl From<CoordinateError> for WriteError {
     }
 }
 
-/// Emit canonical LEF 5.8 with explicit units. Layer order is physical stack order.
+/// Emit canonical LEF 5.8 with explicit units. Layer order is physical stack
+/// order; via rules, vias and sites follow in the order of “Order of LEF
+/// Statements”. Via and via rule names must each be unique within their kind.
 pub fn write(tech: &Technology) -> Result<String, WriteError> {
     let scale = tech.scale.dbu_per_micron();
     if !valid_lef_scale(scale) {
@@ -56,6 +94,27 @@ pub fn write(tech: &Technology) -> Result<String, WriteError> {
             LayerKind::Overlap => lines.push("  TYPE OVERLAP ;".into()),
         }
         lines.push(format!("END {name}"));
+    }
+    let mut default_stacks = HashSet::new();
+    let mut rule_names = HashSet::new();
+    for rule in &tech.via_rules {
+        if !rule_names.insert(rule.name.as_str()) {
+            return Err(WriteError::DuplicateViaRuleName(rule.name.clone()));
+        }
+        via_rule(
+            &mut lines,
+            rule,
+            &tech.layers,
+            &mut default_stacks,
+            tech.scale,
+        )?;
+    }
+    let mut via_names = HashSet::new();
+    for via in &tech.vias {
+        if !via_names.insert(via.name.as_str()) {
+            return Err(WriteError::DuplicateViaName(via.name.clone()));
+        }
+        fixed_via(&mut lines, via, &tech.layers, tech.scale)?;
     }
     for site in &tech.sites {
         let name = checked_name(&site.name)?;
@@ -167,4 +226,131 @@ fn cut_layer(lines: &mut Vec<String>, cut: &CutLayer, scale: DbuScale) -> Result
         lines.push(line);
     }
     Ok(())
+}
+
+fn via_rule(
+    lines: &mut Vec<String>,
+    rule: &ViaRule,
+    layers: &[Layer],
+    default_stacks: &mut HashSet<[usize; 3]>,
+    scale: DbuScale,
+) -> Result<(), WriteError> {
+    let name = checked_name(&rule.name)?;
+    if name == "DEFAULT" {
+        return Err(WriteError::InvalidName(name.to_owned()));
+    }
+    let names = rule.layer_names();
+    for layer in names {
+        checked_name(layer)?;
+    }
+    let stack = rule.validate_layers(layers).map_err(|(index, reason)| {
+        WriteError::InvalidViaRuleLayer {
+            rule: rule.name.clone(),
+            layer: names[index].into(),
+            reason,
+        }
+    })?;
+    if rule.default && !default_stacks.insert(stack) {
+        return Err(WriteError::DuplicateDefaultViaRule(rule.name.clone()));
+    }
+    let decimal = |n| scale.format_microns(n);
+    lines.push(format!(
+        "VIARULE {name} GENERATE{}",
+        if rule.default { " DEFAULT" } else { "" }
+    ));
+    for layer in &rule.routing {
+        let (overhang1, overhang2) = layer.enclosure;
+        lines.push(format!("  LAYER {} ;", layer.name));
+        lines.push(format!(
+            "    ENCLOSURE {} {} ;",
+            decimal(overhang1)?,
+            decimal(overhang2)?
+        ));
+        if let Some((min, max)) = layer.width {
+            lines.push(format!(
+                "    WIDTH {} TO {} ;",
+                decimal(min)?,
+                decimal(max)?
+            ));
+        }
+    }
+    let (x, y) = rule.cut.spacing;
+    lines.push(format!("  LAYER {} ;", rule.cut.name));
+    lines.push(format!("    RECT {} ;", points(&rule.cut.rect, scale)?));
+    lines.push(format!("    SPACING {} BY {} ;", decimal(x)?, decimal(y)?));
+    if let Some(Ohms(resistance)) = rule.cut.resistance {
+        lines.push(format!("    RESISTANCE {} ;", checked_ohms(resistance)?));
+    }
+    lines.push(format!("END {name}"));
+    Ok(())
+}
+
+fn fixed_via(
+    lines: &mut Vec<String>,
+    via: &Via,
+    layers: &[Layer],
+    scale: DbuScale,
+) -> Result<(), WriteError> {
+    let name = checked_name(&via.name)?;
+    for layer in &via.layers {
+        checked_name(&layer.name)?;
+    }
+    via.validate_geometry(layers)
+        .map_err(|error| WriteError::InvalidViaGeometry {
+            via: via.name.clone(),
+            layer: match error.location {
+                ViaGeometryLocation::End => None,
+                ViaGeometryLocation::Layer(index)
+                | ViaGeometryLocation::Shape { layer: index, .. } => {
+                    Some(via.layers[index].name.clone())
+                }
+            },
+            reason: error.reason,
+        })?;
+    lines.push(format!(
+        "VIA {name}{}",
+        if via.default { " DEFAULT" } else { "" }
+    ));
+    if let Some(Ohms(resistance)) = via.resistance {
+        lines.push(format!("  RESISTANCE {} ;", checked_ohms(resistance)?));
+    }
+    for layer in &via.layers {
+        lines.push(format!("  LAYER {} ;", layer.name));
+        for shape in &layer.shapes {
+            let (keyword, mask, geometry) = match shape {
+                ViaShape::Rect { mask, corners } => ("RECT", mask, points(corners, scale)?),
+                ViaShape::Polygon {
+                    mask,
+                    points: vertices,
+                } => ("POLYGON", mask, points(vertices, scale)?),
+            };
+            let mask = mask.map_or_else(String::new, |mask| format!(" MASK {mask}"));
+            lines.push(format!("    {keyword}{mask} {geometry} ;"));
+        }
+    }
+    lines.push(format!("END {name}"));
+    Ok(())
+}
+
+/// Points in the “Typographic and Syntax Conventions” spelling: `( x y )`.
+fn points(points: &[(Dbu, Dbu)], scale: DbuScale) -> Result<String, CoordinateError> {
+    let points: Vec<String> = points
+        .iter()
+        .map(|(x, y)| {
+            Ok(format!(
+                "( {} {} )",
+                scale.format_microns(*x)?,
+                scale.format_microns(*y)?
+            ))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(points.join(" "))
+}
+
+fn checked_ohms(ohms: f64) -> Result<f64, WriteError> {
+    if ohms.is_finite() {
+        Ok(ohms)
+    } else {
+        Err(WriteError::NonFiniteResistance)
+    }
 }

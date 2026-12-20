@@ -1,6 +1,7 @@
 use super::*;
-use crate::diagnostic::Diagnostic;
+use crate::diagnostic::{Diagnostic, Span};
 use crate::tokens::{Token, Tokens};
+use std::collections::HashSet;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
@@ -8,9 +9,8 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 ///
 /// The input must end with `END LIBRARY`. Input that runs out before it is a diagnostic, never
 /// a shorter library, so a truncated file cannot yield a [`Technology`] with missing layers or
-/// sites. `LAYER` and `SITE` names are compared case-sensitively and must be unique within
-/// their own kind. Reading a partial file is not a fallback of this function; it would be an
-/// explicit opt-in.
+/// sites. `LAYER`, `SITE`, `VIA` and `VIARULE` names are compared case-sensitively and
+/// must be unique within their own kind. Reading a partial file would require an explicit opt-in.
 pub fn parse(source: &str) -> Result<Technology> {
     let mut parser = Parser {
         tokens: Tokens::new(source),
@@ -18,6 +18,9 @@ pub fn parse(source: &str) -> Result<Technology> {
     };
     let mut layers: Vec<Layer> = Vec::new();
     let mut sites: Vec<CoreSite> = Vec::new();
+    let mut vias: Vec<Via> = Vec::new();
+    let mut via_rules: Vec<ViaRule> = Vec::new();
+    let mut default_stacks = HashSet::new();
     let mut manufacturing_grid = None;
     let mut version_seen = false;
     let mut units_seen = false;
@@ -35,6 +38,8 @@ pub fn parse(source: &str) -> Result<Technology> {
                     || manufacturing_grid.is_some()
                     || !layers.is_empty()
                     || !sites.is_empty()
+                    || !vias.is_empty()
+                    || !via_rules.is_empty()
                 {
                     return Err(key.span.error("UNITS must occur once, before geometry"));
                 }
@@ -55,6 +60,16 @@ pub fn parse(source: &str) -> Result<Technology> {
                 reject_duplicate(sites.iter().map(|s| s.name.as_str()), name, "SITE")?;
                 sites.push(parser.site(name)?);
             }
+            "VIA" => {
+                let name = parser.tokens.name()?;
+                reject_duplicate(vias.iter().map(|v| v.name.as_str()), name, "VIA")?;
+                vias.push(parser.via(name, &layers)?);
+            }
+            "VIARULE" => {
+                let name = parser.tokens.name()?;
+                reject_duplicate(via_rules.iter().map(|r| r.name.as_str()), name, "VIARULE")?;
+                via_rules.push(parser.via_rule(name, &layers, &mut default_stacks)?);
+            }
             "END" => {
                 parser.tokens.expect("LIBRARY")?;
                 let trailing = parser.tokens.next();
@@ -71,6 +86,8 @@ pub fn parse(source: &str) -> Result<Technology> {
         manufacturing_grid,
         layers,
         sites,
+        vias,
+        via_rules,
     })
 }
 
@@ -304,5 +321,220 @@ impl<'a> Parser<'a> {
             overhang,
             condition,
         })
+    }
+
+    fn via(&mut self, name: Token<'a>, declared_layers: &[Layer]) -> Result<Via> {
+        let default = self.tokens.eat("DEFAULT");
+        let (mut resistance, mut layers) = (None, Vec::new());
+        let mut layer_spans = Vec::new();
+        loop {
+            let key = self.tokens.next();
+            match key.text {
+                "RESISTANCE" => {
+                    set_once(&mut resistance, key, self.ohms()?)?;
+                    self.tokens.expect(";")?;
+                }
+                "LAYER" => {
+                    let name = self.tokens.name()?;
+                    let (layer, shape_spans) = self.via_layer(name.text)?;
+                    layers.push(layer);
+                    layer_spans.push((name.span, shape_spans));
+                }
+                "END" => {
+                    self.tokens.end_name(name.text)?;
+                    let via = Via {
+                        name: name.text.into(),
+                        default,
+                        resistance,
+                        layers,
+                    };
+                    via.validate_geometry(declared_layers).map_err(|error| {
+                        let span = match error.location {
+                            ViaGeometryLocation::End => key.span,
+                            ViaGeometryLocation::Layer(index) => layer_spans[index].0,
+                            ViaGeometryLocation::Shape { layer, shape } => {
+                                layer_spans[layer].1[shape]
+                            }
+                        };
+                        span.error(error.reason)
+                    })?;
+                    return Ok(via);
+                }
+                "VIARULE" => return Err(key.span.error("unsupported generated via")),
+                _ => return Err(key.span.error("expected a via property or END")),
+            }
+        }
+    }
+
+    fn via_layer(&mut self, name: &str) -> Result<(ViaLayer, Vec<Span>)> {
+        self.tokens.expect(";")?;
+        let mut shapes = Vec::new();
+        let mut shape_spans = Vec::new();
+        loop {
+            let key = self.tokens.peek();
+            let shape = match key.text {
+                "RECT" => {
+                    self.tokens.next();
+                    let mask = self.mask()?;
+                    let corners = [self.point()?, self.point()?];
+                    self.tokens.expect(";")?;
+                    ViaShape::Rect { mask, corners }
+                }
+                "POLYGON" => {
+                    self.tokens.next();
+                    self.polygon()?
+                }
+                "LAYER" | "END" if !shapes.is_empty() => break,
+                _ => return Err(key.span.error("expected RECT or POLYGON")),
+            };
+            shapes.push(shape);
+            shape_spans.push(key.span);
+        }
+        Ok((
+            ViaLayer {
+                name: name.into(),
+                shapes,
+            },
+            shape_spans,
+        ))
+    }
+
+    fn polygon(&mut self) -> Result<ViaShape> {
+        let mask = self.mask()?;
+        let mut points = vec![self.point()?, self.point()?, self.point()?];
+        while self
+            .tokens
+            .peek()
+            .text
+            .starts_with(|c: char| matches!(c, '(' | '+' | '-' | '.' | '0'..='9'))
+        {
+            points.push(self.point()?);
+        }
+        self.tokens.expect(";")?;
+        Ok(ViaShape::Polygon { mask, points })
+    }
+
+    fn mask(&mut self) -> Result<Option<NonZeroU32>> {
+        if !self.tokens.eat("MASK") {
+            return Ok(None);
+        }
+        let token = self.tokens.next();
+        token
+            .text
+            .parse()
+            .map(Some)
+            .map_err(|_| token.span.error("expected a positive mask number"))
+    }
+
+    fn point(&mut self) -> Result<(Dbu, Dbu)> {
+        let parenthesised = self.tokens.eat("(");
+        let point = (self.distance()?, self.distance()?);
+        if parenthesised {
+            self.tokens.expect(")")?;
+        }
+        Ok(point)
+    }
+
+    fn ohms(&mut self) -> Result<Ohms> {
+        let token = self.tokens.next();
+        token
+            .text
+            .parse::<f64>()
+            .ok()
+            .filter(|ohms| ohms.is_finite())
+            .map(Ohms)
+            .ok_or_else(|| token.span.error("expected a resistance in ohms"))
+    }
+
+    fn via_rule(
+        &mut self,
+        name: Token<'a>,
+        layers: &[Layer],
+        default_stacks: &mut HashSet<[usize; 3]>,
+    ) -> Result<ViaRule> {
+        if name.text == "DEFAULT" {
+            return Err(name.span.error("DEFAULT is reserved for a via rule name"));
+        }
+        self.tokens.expect("GENERATE")?;
+        let default_span = self.tokens.peek().span;
+        let default = self.tokens.eat("DEFAULT");
+        let (first, first_span) = self.rule_routing()?;
+        let (second, second_span) = self.rule_routing()?;
+        let (cut, cut_span) = self.rule_cut()?;
+        self.tokens.expect("END")?;
+        self.tokens.end_name(name.text)?;
+        let rule = ViaRule {
+            name: name.text.into(),
+            default,
+            routing: [first, second],
+            cut,
+        };
+        let spans = [first_span, second_span, cut_span];
+        let stack = rule
+            .validate_layers(layers)
+            .map_err(|(index, reason)| spans[index].error(reason))?;
+        if rule.default && !default_stacks.insert(stack) {
+            return Err(default_span.error("duplicate DEFAULT via rule for this layer combination"));
+        }
+        Ok(rule)
+    }
+
+    fn rule_routing(&mut self) -> Result<(ViaRuleRouting, Span)> {
+        self.tokens.expect("LAYER")?;
+        let name = self.tokens.name()?;
+        self.tokens.expect(";")?;
+        self.tokens.expect("ENCLOSURE")?;
+        let enclosure = (self.distance()?, self.distance()?);
+        self.tokens.expect(";")?;
+        let width = if self.tokens.eat("WIDTH") {
+            let min = self.distance()?;
+            self.tokens.expect("TO")?;
+            let width = (min, self.distance()?);
+            self.tokens.expect(";")?;
+            Some(width)
+        } else {
+            None
+        };
+        Ok((
+            ViaRuleRouting {
+                name: name.text.into(),
+                enclosure,
+                width,
+            },
+            name.span,
+        ))
+    }
+
+    fn rule_cut(&mut self) -> Result<(ViaRuleCut, Span)> {
+        self.tokens.expect("LAYER")?;
+        let name = self.tokens.name()?;
+        // Example 1-45 puts RECT directly after the cut layer name.
+        if self.tokens.peek().text != "RECT" {
+            self.tokens.expect(";")?;
+        }
+        self.tokens.expect("RECT")?;
+        let rect = [self.point()?, self.point()?];
+        self.tokens.expect(";")?;
+        self.tokens.expect("SPACING")?;
+        let x = self.distance()?;
+        self.tokens.expect("BY")?;
+        let spacing = (x, self.distance()?);
+        self.tokens.expect(";")?;
+        let resistance = if self.tokens.eat("RESISTANCE") {
+            let resistance = self.ohms()?;
+            self.tokens.expect(";")?;
+            Some(resistance)
+        } else {
+            None
+        };
+        Ok((
+            ViaRuleCut {
+                name: name.text.into(),
+                rect,
+                spacing,
+                resistance,
+            },
+            name.span,
+        ))
     }
 }
