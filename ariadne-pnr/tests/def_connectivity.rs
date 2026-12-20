@@ -394,8 +394,10 @@ fn placement_stays_with_its_own_port() {
     }
 
     for record in [
-        "- p + NET n + FIXED ( 0 0 ) N ;",
+        "- p + NET n + DIRECTION INPUT + FIXED ( 0 0 ) N ;",
+        "- p + NET n + FIXED ( 0 0 ) N + PORT + LAYER m ( 0 0 ) ( 1 1 ) ;",
         "- p + NET n + PORT + FIXED ( 0 0 ) N ;",
+        "- p + NET n + PORT + FIXED ( 0 0 ) N + LAYER m ( 0 0 ) ( 1 1 ) ;",
         "- p + NET n + LAYER m ( 0 0 ) ( 1 1 ) + PORT + FIXED ( 0 0 ) N ;",
     ] {
         let source = format!("{HEADER}PINS 1 ; {record} END PINS END DESIGN");
@@ -403,6 +405,98 @@ fn placement_stays_with_its_own_port() {
         assert_eq!(error.message, "pin placement requires port geometry");
         assert_eq!(&source[error.span.start..error.span.end], "FIXED");
     }
+}
+
+#[test]
+fn pin_status_may_precede_the_pin_level_geometry() {
+    for (record, shapes, placement, line) in [
+        (
+            "- p + NET n + PLACED ( 0 0 ) N + LAYER M1 ( 0 0 ) ( 10 10 ) ;",
+            vec![PinShape::Rect {
+                layer: "M1".into(),
+                rule: None,
+                corners: [(0, 0), (10, 10)],
+            }],
+            Placement::Placed(at((0, 0), Orientation::N)),
+            "- p + NET n + LAYER M1 ( 0 0 ) ( 10 10 ) + PLACED ( 0 0 ) N ;",
+        ),
+        (
+            "- p + NET n + DIRECTION INPUT + FIXED ( 550 550 ) FS \
+             + LAYER M1 SPACING 5 ( -50 -50 ) ( 50 50 ) + POLYGON M2 ( 0 0 ) ( 1 0 ) ( 1 1 ) ;",
+            vec![
+                PinShape::Rect {
+                    layer: "M1".into(),
+                    rule: Some(PinRule::Spacing(5)),
+                    corners: [(-50, -50), (50, 50)],
+                },
+                PinShape::Polygon {
+                    layer: "M2".into(),
+                    rule: None,
+                    points: vec![(0, 0), (1, 0), (1, 1)],
+                },
+            ],
+            Placement::Fixed(at((550, 550), Orientation::FS)),
+            "- p + NET n + DIRECTION INPUT + LAYER M1 SPACING 5 ( -50 -50 ) ( 50 50 ) + POLYGON M2 ( 0 0 ) ( 1 0 ) ( 1 1 ) + FIXED ( 550 550 ) FS ;",
+        ),
+    ] {
+        let source = format!("{HEADER}PINS 1 ; {record} END PINS END DESIGN");
+        let design = def::parse(&source).unwrap();
+        assert_eq!(
+            design.pins[0].ports,
+            [Port {
+                shapes,
+                placement
+            }]
+        );
+        let written = def::write(&design).unwrap();
+        assert!(
+            written.lines().any(|actual| actual.trim() == line),
+            "{written}"
+        );
+        assert_eq!(def::parse(&written).unwrap(), design);
+    }
+
+    let source = format!(
+        "{HEADER}PINS 1 ; - p + NET n + PLACED ( 1 2 ) N + LAYER m ( 0 0 ) ( 1 1 ) \
+         + PORT + LAYER m ( 2 2 ) ( 3 3 ) + FIXED ( 3 4 ) S ; END PINS END DESIGN"
+    );
+    let design = def::parse(&source).unwrap();
+    assert_eq!(
+        design.pins[0].ports,
+        [
+            Port {
+                shapes: vec![PinShape::Rect {
+                    layer: "m".into(),
+                    rule: None,
+                    corners: [(0, 0), (1, 1)]
+                }],
+                placement: Placement::Placed(at((1, 2), Orientation::N))
+            },
+            Port {
+                shapes: vec![PinShape::Rect {
+                    layer: "m".into(),
+                    rule: None,
+                    corners: [(2, 2), (3, 3)]
+                }],
+                placement: Placement::Fixed(at((3, 4), Orientation::S))
+            }
+        ]
+    );
+    let written = def::write(&design).unwrap();
+    assert!(
+        written.contains("+ PLACED ( 1 2 ) N + PORT + LAYER m ( 2 2 ) ( 3 3 ) + FIXED ( 3 4 ) S ;"),
+        "{written}"
+    );
+    assert_eq!(def::parse(&written).unwrap(), design);
+
+    let source = format!(
+        "{HEADER}PINS 1 ; - p + NET n + UNPLACED + LAYER m ( 0 0 ) ( 1 1 ) ; END PINS END DESIGN"
+    );
+    let design = def::parse(&source).unwrap();
+    assert_eq!(design.pins[0].ports[0].placement, Placement::Unplaced);
+    let written = def::write(&design).unwrap();
+    assert!(!written.contains("UNPLACED"), "{written}");
+    assert_eq!(def::parse(&written).unwrap(), design);
 }
 
 #[test]
@@ -519,6 +613,7 @@ fn pins_need_units_only_for_geometry_or_placement() {
         "- p + NET n + LAYER m ( 0 0 ) ( 1 1 ) ;",
         "- p + NET n + POLYGON m ( 0 0 ) ( 1 0 ) ( 1 1 ) ;",
         "- p + NET n + LAYER m ( 0 0 ) ( 1 1 ) + FIXED ( 0 0 ) N ;",
+        "- p + NET n + PLACED ( 0 0 ) N + LAYER m ( 0 0 ) ( 10 10 ) ;",
     ] {
         let error =
             def::parse(&format!("DESIGN d ; PINS 1 ; {pin} END PINS END DESIGN")).unwrap_err();
@@ -793,6 +888,10 @@ fn malformed_pin_and_connection_records_locate_the_offending_token_or_eof() {
         ),
         (
             format!("{HEADER}PINS 1 ; - p + NET n + LAYER m ( 0 0 ) ( 1 1 ) + FIXED ( 1 2 ) N + COVER ( 3 4 ) S ; END PINS END DESIGN"),
+            "( 1 2 ) N + ",
+        ),
+        (
+            format!("{HEADER}PINS 1 ; - p + NET n + FIXED ( 1 2 ) N + PLACED ( 3 4 ) S + LAYER m ( 0 0 ) ( 1 1 ) ; END PINS END DESIGN"),
             "( 1 2 ) N + ",
         ),
         (
