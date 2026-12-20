@@ -56,8 +56,9 @@
 //!   `ratio` (`demand / supply`, `null` for a zero-supply bin, which ranks
 //!   first), ties by `x`, then `y`, then direction; `total`, `returned` and
 //!   `omitted` count them. Supply counts distinct track coordinates per layer
-//!   and axis. A group of more than 12 distinct grids after clipping to the
-//!   envelope returns `unsupported_track_overlap`.
+//!   and axis. After clipping, distinct grids are visited in order of start,
+//!   step and count. A grid sharing coordinates with 12 or more earlier grids
+//!   returns `unsupported_track_overlap`.
 //! - `operations`: the bin visits made for footprints and for net boxes.
 //!
 //! # Complexity
@@ -72,8 +73,9 @@
 //! detail costs `O(N log N)` time. Reference lookups use binary search, and
 //! displacement sorts at most `C` values. Storage is linear in the indexed
 //! records, converted macro pins, track statements, `C`, `N` and `B`.
-//! Track supply uses at most `2^12 - 1` intersections per layer and axis per
-//! row or column, regardless of how many coordinates each grid defines.
+//! Track supply compares pairs of grids whose clipped spans overlap. For each
+//! grid and row or column, it counts at most `2^11 - 1` subsets of earlier
+//! intersections, regardless of how many coordinates each grid defines.
 use crate::def::{self, Design};
 use crate::geometry::DbuScale;
 use crate::lef::Technology;
@@ -303,7 +305,8 @@ pub struct Reference {
 
 impl Reference {
     /// The reference placement held in `design`, whose DEF DBU must match the
-    /// evaluated design's. A repeated placed component name is refused.
+    /// evaluated design's. Placed coordinates require a declared scale and
+    /// each placed component name must be unique.
     pub fn from_design(design: &Design) -> Result<Self, MetricsError> {
         let mut locations: Vec<_> = design
             .components
@@ -317,6 +320,13 @@ impl Reference {
                 def::Placement::Unplaced => None,
             })
             .collect();
+        if !locations.is_empty() && design.scale.is_none() {
+            return Err(MetricsError::single(
+                Code::MissingDefScale,
+                "reference",
+                "the reference contains placed coordinates but declares no UNITS DISTANCE MICRONS",
+            ));
+        }
         locations.sort_by(|a, b| a.0.cmp(&b.0));
         if let Some(pair) = locations.windows(2).find(|pair| pair[0].0 == pair[1].0) {
             return Err(MetricsError::single(

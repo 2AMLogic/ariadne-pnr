@@ -103,31 +103,26 @@ fn parse_args() -> Result<Args, String> {
     let mut output = None;
     let mut options = MetricsOptions::default();
     let mut envelope = None;
-    let arguments: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect();
-    let mut cursor = 0;
-    while let Some(flag) = arguments.get(cursor) {
-        cursor += 1;
-        let mut value = |what: &str| -> Result<&String, String> {
+    let mut arguments = std::env::args_os().skip(1);
+    while let Some(flag) = arguments.next() {
+        let flag = flag.to_string_lossy();
+        let mut value = || {
             arguments
-                .get(cursor)
-                .ok_or_else(|| format!("{what} needs a value"))
-                .inspect(|_| cursor += 1)
+                .next()
+                .ok_or_else(|| format!("{flag} needs a value"))
         };
-        let mut parse = |what: &str| -> Result<i64, String> {
-            value(what)?
-                .parse()
-                .map_err(|_| format!("{what} takes an integer in DEF DBU"))
+        let mut text = || {
+            value()?
+                .into_string()
+                .map_err(|_| format!("{flag} needs a UTF-8 value"))
         };
-        match flag.as_str() {
-            "--lef" => lef = Some(PathBuf::from(value("--lef")?)),
-            "--def" => def = Some(PathBuf::from(value("--def")?)),
-            "--reference" => reference = Some(PathBuf::from(value("--reference")?)),
-            "--output" => output = Some(PathBuf::from(value("--output")?)),
+        match flag.as_ref() {
+            "--lef" => lef = Some(PathBuf::from(value()?)),
+            "--def" => def = Some(PathBuf::from(value()?)),
+            "--reference" => reference = Some(PathBuf::from(value()?)),
+            "--output" => output = Some(PathBuf::from(value()?)),
             "--grid" => {
-                let grid = value("--grid")?;
+                let grid = text()?;
                 let (columns, rows) = grid
                     .split_once(['x', 'X'])
                     .ok_or("--grid takes COLSxROWS, for example 16x16")?;
@@ -135,17 +130,20 @@ fn parse_args() -> Result<Args, String> {
                 options.rows = bin_count(rows)?;
             }
             "--envelope" => {
-                let corners = [
-                    parse("--envelope")?,
-                    parse("--envelope")?,
-                    parse("--envelope")?,
-                    parse("--envelope")?,
-                ];
-                let [x0, y0, x1, y1] = corners;
-                envelope = Some(Envelope::new(x0, y0, x1, y1));
+                let mut coordinate = || {
+                    text()?
+                        .parse()
+                        .map_err(|_| format!("{flag} takes an integer in DEF DBU"))
+                };
+                envelope = Some(Envelope::new(
+                    coordinate()?,
+                    coordinate()?,
+                    coordinate()?,
+                    coordinate()?,
+                ));
             }
-            "--top-hotspots" => options.top_hotspots = limit(value("--top-hotspots")?)?,
-            "--top-nets" => options.top_nets = limit(value("--top-nets")?)?,
+            "--top-hotspots" => options.top_hotspots = limit(&text()?)?,
+            "--top-nets" => options.top_nets = limit(&text()?)?,
             "--help" | "-h" => return Err(USAGE.to_owned()),
             other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
         }

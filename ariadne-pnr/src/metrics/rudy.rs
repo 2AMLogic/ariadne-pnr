@@ -15,11 +15,12 @@
 //! grid belongs on a `HORIZONTAL` layer and a `TRACKS X` grid on a `VERTICAL`
 //! one; every track is taken to span the whole envelope. On one layer and
 //! axis, a coordinate that several grids define counts once: the distinct
-//! grids are combined by inclusion and exclusion of their intersections,
-//! each itself an arithmetic progression. A layer with more than 12 distinct
-//! grids after clipping returns an unsupported diagnostic. An unknown layer,
-//! a non-routing layer, a diagonal direction, an axis that contradicts the
-//! layer's direction or a nonpositive step supplies nothing and is reported.
+//! grids contribute only coordinates outside their intersections with earlier
+//! grids. Inclusion-exclusion counts those intersections in closed form. A
+//! grid sharing tracks with 12 or more earlier grids is unsupported. An
+//! unknown layer, a non-routing layer, a diagonal direction, an axis that
+//! contradicts the layer's direction or a nonpositive step supplies nothing
+//! and is reported.
 use super::grid::Grid;
 use super::{
     Code, Deduplication, Direction, Hotspot, MetricsError, Operations, Rudy, UnsupportedTracks,
@@ -29,7 +30,7 @@ use crate::def::{Axis, Design, Tracks};
 use crate::lef::{Direction as LayerDirection, LayerKind, Technology};
 use std::collections::BTreeMap;
 
-/// The most grids on one layer and axis whose overlaps are removed exactly.
+/// The largest overlap calculation, including the grid being added.
 const MAX_EXACT_GRIDS: usize = 12;
 
 /// Demand and supply per bin, and the ranked hotspots.
@@ -405,28 +406,39 @@ fn supply(input: &RudyInput<'_>, grid: &Grid) -> Result<Supply, MetricsError> {
             .collect();
         distinct.sort_unstable();
         distinct.dedup();
-        if distinct.len() > MAX_EXACT_GRIDS {
-            let axis = if along_y { "Y" } else { "X" };
-            return Err(MetricsError::single(
-                Code::UnsupportedTrackOverlap,
-                &input.technology.layers[layer].name,
-                format!("{} distinct TRACKS grids on axis {axis} intersect the envelope. Exact overlap counting supports up to {MAX_EXACT_GRIDS}", distinct.len()),
-            ));
-        }
-        // A row or column owns `[low, high)`, except the last, which keeps
-        // the envelope's upper boundary; coordinates are whole DBU.
-        // Each layer contributes at most 2^64 coordinates, and the number of
-        // layers is bounded by the maximum allocation size (isize::MAX).
-        if along_y {
-            for (iy, row) in rows.iter_mut().enumerate() {
-                let (low, high) = grid.y_bounds(iy);
-                *row += union_count(&distinct, low, high - i128::from(iy + 1 < grid.rows()));
+        let counts = if along_y { &mut rows } else { &mut columns };
+        let last = counts.len() - 1;
+        let mut active: Vec<Progression> = Vec::new();
+        for progression in distinct {
+            // Once a grid ends before this start, no later grid can meet it.
+            active.retain(|earlier| earlier.end() >= progression.start);
+            let overlaps: Vec<_> = active
+                .iter()
+                .filter_map(|earlier| progression.intersect(*earlier))
+                .take(MAX_EXACT_GRIDS)
+                .collect();
+            if overlaps.len() == MAX_EXACT_GRIDS {
+                let axis = if along_y { "Y" } else { "X" };
+                return Err(MetricsError::single(
+                    Code::UnsupportedTrackOverlap,
+                    &input.technology.layers[layer].name,
+                    format!("a TRACKS grid on axis {axis} shares coordinates with at least {MAX_EXACT_GRIDS} earlier grids"),
+                ));
             }
-        } else {
-            for (ix, column) in columns.iter_mut().enumerate() {
-                let (low, high) = grid.x_bounds(ix);
-                *column += union_count(&distinct, low, high - i128::from(ix + 1 < grid.columns()));
+            for (index, count) in counts.iter_mut().enumerate() {
+                let (low, high) = if along_y {
+                    grid.y_bounds(index)
+                } else {
+                    grid.x_bounds(index)
+                };
+                // Only the last bin owns its upper boundary.
+                let high = high - i128::from(index < last);
+                let tracks = progression.count_in(low, high);
+                if tracks > 0 {
+                    *count += tracks - union_count(&overlaps, low, high);
+                }
             }
+            active.push(progression);
         }
     }
     Ok(Supply {

@@ -934,6 +934,24 @@ fn displacement_without_a_reference_or_without_movable_components() {
     assert_eq!(code_of(&error), vec![Code::DuplicateComponent]);
 }
 
+#[test]
+fn reference_coordinates_require_a_def_scale() {
+    let mut design = parse_design(
+        2000,
+        &components_section(1, "- m small + PLACED ( 20 20 ) N ;"),
+    );
+    design.scale = None;
+    let error = Reference::from_design(&design).unwrap_err();
+    assert_eq!(code_of(&error), vec![Code::MissingDefScale]);
+    assert_eq!(error.diagnostics[0].subject, "reference");
+
+    design.components[0].placement = Placement::Unplaced;
+    assert_eq!(
+        Reference::from_design(&design).unwrap(),
+        Reference::default()
+    );
+}
+
 /// The RUDY design: a 10 by 20 die in columns of 4, 3 and 3 and two rows of
 /// 10, with the nets of the demand checks.
 fn rudy_design(tracks: &str) -> (Technology, def::Design) {
@@ -1097,6 +1115,29 @@ fn track_supply_keeps_single_point_intersections() {
     let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
     assert_eq!(report.rudy.horizontal_supply, vec![110]);
     assert_eq!(report.rudy.deduplication, metrics::Deduplication::Exact);
+}
+
+#[test]
+fn disjoint_track_grids_do_not_exhaust_the_overlap_limit() {
+    let library = technology(1000, LIBRARY);
+    let mut body = die(10, 40);
+    for start in (0..=36).step_by(3) {
+        body.push_str(&format!("\nTRACKS Y {start} DO 2 STEP 1 LAYER m1 ;"));
+    }
+    let design = parse_design(1000, &body);
+    let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
+    assert_eq!(report.rudy.horizontal_supply, vec![260]);
+
+    // Interleaved grids can also be disjoint. Each column gets 13 tracks.
+    let mut body = die(26, 10);
+    for start in 0..13 {
+        body.push_str(&format!("\nTRACKS X {start} DO 2 STEP 13 LAYER m2 ;"));
+    }
+    // One grid shares 0 and 13 with the first grid and adds 26 on the die edge.
+    body.push_str("\nTRACKS X 0 DO 3 STEP 13 LAYER m2 ;");
+    let design = parse_design(1000, &body);
+    let report = evaluate(&library, &design, &grid(2, 1), None).unwrap();
+    assert_eq!(report.rudy.vertical_supply, vec![130, 140]);
 }
 
 #[test]
@@ -1517,6 +1558,41 @@ fn scratch(name: &str) -> PathBuf {
 
 fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_ariadne-metrics"))
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_preserves_non_utf8_file_arguments() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = scratch("non-utf8");
+    let lef = directory.join(OsStr::from_bytes(b"tech-\xff.lef"));
+    let def = directory.join(OsStr::from_bytes(b"design-\xff.def"));
+    let reference = directory.join(OsStr::from_bytes(b"reference-\xff.def"));
+    let output = directory.join(OsStr::from_bytes(b"report-\xff.json"));
+    std::fs::write(&lef, lef::write(&technology(1000, "")).unwrap()).unwrap();
+    let design = "DESIGN d ; UNITS DISTANCE MICRONS 1000 ; DIEAREA ( 0 0 ) ( 32 32 ) ; END DESIGN";
+    std::fs::write(&def, design).unwrap();
+    std::fs::write(&reference, design).unwrap();
+    let run = cli()
+        .arg("--lef")
+        .arg(&lef)
+        .arg("--def")
+        .arg(&def)
+        .arg("--reference")
+        .arg(&reference)
+        .arg("--output")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    check_json(&std::fs::read_to_string(output).unwrap());
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
