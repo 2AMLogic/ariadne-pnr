@@ -33,8 +33,10 @@ pub enum WriteError {
     EmptyRoute,
     /// A regular net wire carries a width.
     RegularNetWidth,
-    /// A via has neither geometry nor a VIARULE, or a via layer has no shape.
+    /// A fixed via has no shapes.
     EmptyVia,
+    /// A generated via has a nonpositive ROWCOL count.
+    InvalidViaArray,
     /// A via `POLYGON` has fewer than three points.
     TooFewViaPolygonPoints,
 }
@@ -63,7 +65,8 @@ impl fmt::Display for WriteError {
             Self::EmptyPinPort => f.write_str("a pin PORT needs at least one shape"),
             Self::EmptyRoute => f.write_str("a route needs a wire and a wire needs a point"),
             Self::RegularNetWidth => f.write_str("a regular net wire has no width"),
-            Self::EmptyVia => f.write_str("a via needs geometry or a VIARULE"),
+            Self::EmptyVia => f.write_str("a fixed via needs at least one shape"),
+            Self::InvalidViaArray => f.write_str("ROWCOL counts must be positive"),
             Self::TooFewViaPolygonPoints => {
                 f.write_str("a via POLYGON needs at least three points")
             }
@@ -265,63 +268,18 @@ fn write_vias(lines: &mut Vec<String>, vias: &[Via]) -> Result<(), WriteError> {
     }
     lines.push(format!("VIAS {} ;", vias.len()));
     for via in vias {
-        if via.layers.is_empty() && via.rule.is_none() {
-            return Err(WriteError::EmptyVia);
-        }
         let mut line = format!("    - {}", checked_identifier(&via.name)?);
-        if let Some(pattern) = &via.pattern {
-            line.push(' ');
-            line.push_str(checked_identifier(pattern)?);
-        }
-        for layer in &via.layers {
-            if layer.shapes.is_empty() {
-                return Err(WriteError::EmptyVia);
+        match &via.definition {
+            ViaDefinition::Fixed(shapes) => {
+                if shapes.is_empty() {
+                    return Err(WriteError::EmptyVia);
+                }
+                for shape in shapes {
+                    line.push_str("\n      + ");
+                    line.push_str(&via_shape(shape)?);
+                }
             }
-            line.push_str(&format!("\n      {}", checked_identifier(&layer.layer)?));
-            for shape in &layer.shapes {
-                line.push(' ');
-                line.push_str(&via_shape(shape)?);
-            }
-        }
-        if let Some(rule) = &via.rule {
-            line.push_str(&format!(
-                "\n      + VIARULE {}",
-                checked_identifier(&rule.rule)?
-            ));
-            if let Some((x, y)) = rule.cut_size {
-                line.push_str(&format!("\n      + CUTSIZE {x} {y}"));
-            }
-            if let Some([bottom, cut, top]) = &rule.layers {
-                line.push_str(&format!(
-                    "\n      + LAYERS {} {} {}",
-                    checked_identifier(bottom)?,
-                    checked_identifier(cut)?,
-                    checked_identifier(top)?
-                ));
-            }
-            if let Some((x, y)) = rule.cut_spacing {
-                line.push_str(&format!("\n      + CUTSPACING {x} {y}"));
-            }
-            if let Some([(bottom_x, bottom_y), (top_x, top_y)]) = rule.enclosure {
-                line.push_str(&format!(
-                    "\n      + ENCLOSURE {bottom_x} {bottom_y} {top_x} {top_y}"
-                ));
-            }
-            if let Some((columns, rows)) = rule.row_col {
-                line.push_str(&format!("\n      + ROWCOL {columns} {rows}"));
-            }
-            if rule.orientation {
-                line.push_str("\n      + ORIENT");
-            }
-            if let Some(pattern) = &rule.pattern {
-                line.push_str(&format!(
-                    "\n      + PATTERNNAME {}",
-                    checked_identifier(pattern)?
-                ));
-            }
-            if rule.paste {
-                line.push_str("\n      + PASTE");
-            }
+            ViaDefinition::Generated(rule) => write_generated_via(&mut line, rule)?,
         }
         line.push_str(" ;");
         lines.push(line);
@@ -330,18 +288,60 @@ fn write_vias(lines: &mut Vec<String>, vias: &[Via]) -> Result<(), WriteError> {
     Ok(())
 }
 
+fn write_generated_via(line: &mut String, rule: &GeneratedVia) -> Result<(), WriteError> {
+    let (cut_x, cut_y) = rule.cut_size;
+    let [bottom, cut, top] = &rule.layers;
+    let (spacing_x, spacing_y) = rule.cut_spacing;
+    let [(bottom_x, bottom_y), (top_x, top_y)] = rule.enclosure;
+    line.push_str(&format!(
+        "\n      + VIARULE {}",
+        checked_identifier(&rule.rule)?
+    ));
+    line.push_str(&format!("\n      + CUTSIZE {cut_x} {cut_y}"));
+    line.push_str(&format!(
+        "\n      + LAYERS {} {} {}",
+        checked_identifier(bottom)?,
+        checked_identifier(cut)?,
+        checked_identifier(top)?
+    ));
+    line.push_str(&format!("\n      + CUTSPACING {spacing_x} {spacing_y}"));
+    line.push_str(&format!(
+        "\n      + ENCLOSURE {bottom_x} {bottom_y} {top_x} {top_y}"
+    ));
+    if let Some((rows, columns)) = rule.row_col {
+        if rows <= 0 || columns <= 0 {
+            return Err(WriteError::InvalidViaArray);
+        }
+        line.push_str(&format!("\n      + ROWCOL {rows} {columns}"));
+    }
+    if let Some((x, y)) = rule.origin {
+        line.push_str(&format!("\n      + ORIGIN {x} {y}"));
+    }
+    if let Some([(bx, by), (tx, ty)]) = rule.offset {
+        line.push_str(&format!("\n      + OFFSET {bx} {by} {tx} {ty}"));
+    }
+    if let Some(pattern) = &rule.pattern {
+        line.push_str(&format!(
+            "\n      + PATTERN {}",
+            checked_identifier(pattern)?
+        ));
+    }
+    Ok(())
+}
+
 fn via_shape(shape: &ViaShape) -> Result<String, WriteError> {
-    match shape {
-        ViaShape::Rect([first, second]) => Ok(format!(
-            "RECT ( {} {} ) ( {} {} )",
+    let layer = checked_identifier(&shape.layer)?;
+    match &shape.geometry {
+        ViaGeometry::Rect([first, second]) => Ok(format!(
+            "RECT {layer} ( {} {} ) ( {} {} )",
             first.0, first.1, second.0, second.1
         )),
-        ViaShape::Polygon(points) => {
+        ViaGeometry::Polygon(points) => {
             if points.len() < 3 {
                 return Err(WriteError::TooFewViaPolygonPoints);
             }
             let points: Vec<_> = points.iter().map(|(x, y)| format!("( {x} {y} )")).collect();
-            Ok(format!("POLYGON {}", points.join(" ")))
+            Ok(format!("POLYGON {layer} {}", points.join(" ")))
         }
     }
 }
@@ -377,15 +377,16 @@ fn segment_text(section: &str, segment: &RouteSegment) -> Result<String, WriteEr
     if let Some(width) = segment.width {
         text.push_str(&format!(" {width}"));
     }
-    for (x, y) in &segment.points {
+    for point in &segment.points {
+        let (x, y) = point.location;
         text.push_str(&format!(" ( {x} {y} )"));
-    }
-    for via in &segment.vias {
-        text.push(' ');
-        text.push_str(checked_identifier(&via.name)?);
-        if let Some(via_orientation) = via.orientation {
+        for via in &point.vias {
             text.push(' ');
-            text.push_str(orientation(via_orientation));
+            text.push_str(checked_identifier(&via.name)?);
+            if let Some(via_orientation) = via.orientation {
+                text.push(' ');
+                text.push_str(orientation(via_orientation));
+            }
         }
     }
     Ok(text)

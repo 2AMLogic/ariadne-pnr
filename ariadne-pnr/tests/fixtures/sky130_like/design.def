@@ -44,13 +44,15 @@ END PINS
 # one that a library via rule generates.
 VIAS 3 ;
     - Stack_Lok_S1
-      Lok RECT ( -85 -85 ) ( 85 85 )
-      Kontakt RECT ( -11 -11 ) ( 11 11 )
-      S1 RECT ( -85 -85 ) ( 85 85 ) ;
-    - Wide_S2_S3 power_grid
-      S2 RECT ( -85 -85 ) ( 85 85 ) RECT ( -150 -85 ) ( 150 85 )
-      Cut2 RECT ( -13 -13 ) ( 13 13 ) RECT ( 13 13 ) ( 39 39 )
-      S3 POLYGON ( -150 -150 ) ( 150 -150 ) ( 150 150 ) ( -150 150 ) ;
+      + RECT Lok ( -85 -85 ) ( 85 85 )
+      + RECT Kontakt ( -11 -11 ) ( 11 11 )
+      + RECT S1 ( -85 -85 ) ( 85 85 ) ;
+    - Wide_S2_S3
+      + RECT S2 ( -85 -85 ) ( 85 85 )
+      + RECT S2 ( -150 -85 ) ( 150 85 )
+      + RECT Cut2 ( -13 -13 ) ( 13 13 )
+      + RECT Cut2 ( 13 13 ) ( 39 39 )
+      + POLYGON S3 ( -150 -150 ) ( 150 -150 ) ( 150 150 ) ( -150 150 ) ;
     - Gen_S1_Cut1_S2 + VIARULE S1_Cut1_S2
       + CUTSIZE 26 26
       + LAYERS S1 Cut1 S2

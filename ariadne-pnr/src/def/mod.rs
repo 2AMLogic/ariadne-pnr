@@ -3,7 +3,7 @@
 //! Grammar follows the *LEF/DEF 5.8 Language Reference*, “DEF Syntax”: the
 //! header statements “Version”, “Divider Character”, “Bus Bit Characters”,
 //! “Design” and “Units”, then “Die Area”, “Rows”, “Tracks”, the
-//! “Components”, “Pins”, “Nets” and “Special Nets” sections. Coordinates are
+//! “Components”, “Pins”, “Vias”, “Nets” and “Special Nets” sections. Coordinates are
 //! signed DBUs at the file's scale. Keywords are case-insensitive per
 //! “Typographic and Syntax Conventions”. Identifiers retain their spelling.
 //! The writer emits uppercase keywords and uses the bare component entry for
@@ -18,11 +18,12 @@
 //! requires port geometry` rather than dropped, as the OpenROAD reader drops
 //! it. A regular or special net keeps its connections to component pins and
 //! top-level pins, its `USE`, and its `+ ROUTED`, `+ FIXED` and `+ COVER`
-//! wiring: wires of exact points joined by `NEW`, with the vias stacked at
-//! the end of each wire. A `*` coordinate takes the previous point's value.
-//! The `VIAS` section keeps each via's layers, shapes and generated-via
-//! parameters. Other pin and net options, including wiring masks, patch
-//! rectangles and `+ SHAPE`, produce a diagnostic. `validate` reads a design
+//! wiring. Each wire retains the vias at each point. A `*` coordinate takes
+//! the previous point's value, including across `NEW` within a route group.
+//! The “Vias” production describes fixed shapes and generated-via parameters.
+//! Unsupported features include wire-end extensions (the third coordinate of
+//! a regular routing point), mask coloring, patch rectangles and `+ SHAPE`.
+//! Each produces a diagnostic. `validate` reads a design
 //! and checks it against its LEF library.
 
 use crate::geometry::{Dbu, DbuScale};
@@ -296,66 +297,73 @@ pub enum RouteStatus {
     Cover,
 }
 
-/// One wire of a route: its layer and points, with the vias stacked at the
-/// last point.
+/// One wire, beginning on `layer` and continuing through each point's vias.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteSegment {
     pub layer: String,
     /// The explicit width of a special-net wire. `None` on a regular net.
     pub width: Option<Dbu>,
     /// At least one point, in path order.
-    pub points: Vec<(Dbu, Dbu)>,
-    /// The vias at the last point, in declaration order.
+    pub points: Vec<RoutePoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutePoint {
+    pub location: (Dbu, Dbu),
+    /// Vias traversed here before the next point, in declaration order.
     pub vias: Vec<ViaReference>,
 }
 
-/// A via named in a route at the end of a wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViaReference {
     pub name: String,
     pub orientation: Option<Orientation>,
 }
 
-/// A `VIAS` entry: explicit geometry per layer about the via center, and
-/// optionally the parameters that generate its cuts.
+/// A named entry in the DEF `VIAS` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Via {
     pub name: String,
-    pub pattern: Option<String>,
-    pub layers: Vec<ViaLayer>,
-    pub rule: Option<GeneratedVia>,
+    pub definition: ViaDefinition,
 }
 
-/// One layer of a DEF via's geometry, in file order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ViaLayer {
+pub enum ViaDefinition {
+    /// One shape per `+ RECT` or `+ POLYGON`, in declaration order.
+    Fixed(Vec<ViaShape>),
+    Generated(Box<GeneratedVia>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViaShape {
     pub layer: String,
-    /// At least one shape, in file order.
-    pub shapes: Vec<ViaShape>,
+    pub geometry: ViaGeometry,
 }
 
-/// A `RECT` or `POLYGON` of a DEF via, by opposite corners or in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ViaShape {
+pub enum ViaGeometry {
     Rect([(Dbu, Dbu); 2]),
     Polygon(Vec<(Dbu, Dbu)>),
 }
 
-/// The `+ VIARULE` parameters of a DEF via that a LEF via rule generates.
+/// Parameters of a DEF via generated from a LEF via rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedVia {
     pub rule: String,
-    pub cut_size: Option<(Dbu, Dbu)>,
+    pub cut_size: (Dbu, Dbu),
     /// The bottom routing layer, the cut layer and the top routing layer.
-    pub layers: Option<[String; 3]>,
-    pub cut_spacing: Option<(Dbu, Dbu)>,
-    /// The bottom x and y overhangs, then the top x and y overhangs.
-    pub enclosure: Option<[(Dbu, Dbu); 2]>,
-    /// The number of cut columns and rows.
+    pub layers: [String; 3],
+    pub cut_spacing: (Dbu, Dbu),
+    /// The bottom and top enclosure distances, each in x and y.
+    pub enclosure: [(Dbu, Dbu); 2],
+    /// The number of cut rows followed by the number of cut columns.
     pub row_col: Option<(i64, i64)>,
-    pub orientation: bool,
+    /// Translation of the entire via in x and y.
+    pub origin: Option<(Dbu, Dbu)>,
+    /// Additional translations of the bottom and top metal shapes.
+    pub offset: Option<[(Dbu, Dbu); 2]>,
+    /// Encoded cut pattern, retained verbatim.
     pub pattern: Option<String>,
-    pub paste: bool,
 }
 
 /// Where a component or a pin sits. An unplaced one has no location.

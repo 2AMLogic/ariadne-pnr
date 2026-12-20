@@ -1,6 +1,6 @@
 //! Cross-checks of a DEF design against the LEF library it belongs to.
 use super::parser::{self, NetSpans, SourceIndex, ViaSpans};
-use super::{Design, Net, Via};
+use super::{Design, Net, Via, ViaDefinition};
 use crate::diagnostic::Diagnostic;
 use crate::lef::{Layer, LayerKind, Technology};
 
@@ -51,31 +51,37 @@ fn check(design: &Design, index: &SourceIndex, library: &Technology) -> Result<(
 }
 
 fn check_via(via: &Via, spans: &ViaSpans, library: &Technology) -> Result<()> {
-    for (layer, span) in via.layers.iter().zip(&spans.layers) {
-        if library_layer(library, &layer.layer).is_none() {
-            return Err(span.error(format_args!(
-                "via {} uses unknown layer {}",
-                via.name, layer.layer
-            )));
+    match &via.definition {
+        ViaDefinition::Fixed(shapes) => {
+            for (shape, span) in shapes.iter().zip(&spans.layers) {
+                if library_layer(library, &shape.layer).is_none() {
+                    return Err(span.error(format_args!(
+                        "via {} uses unknown layer {}",
+                        via.name, shape.layer
+                    )));
+                }
+            }
         }
-    }
-    if let (Some(rule), [rule_span, layer_spans @ ..]) = (&via.rule, spans.rule.as_slice()) {
-        if !library
-            .via_rules
-            .iter()
-            .any(|candidate| candidate.name == rule.rule)
-        {
-            return Err(rule_span.error(format_args!(
-                "via {} uses unknown via rule {}",
-                via.name, rule.rule
-            )));
-        }
-        for (layer, span) in rule.layers.iter().flatten().zip(layer_spans) {
-            if library_layer(library, layer).is_none() {
-                return Err(span.error(format_args!(
-                    "via {} generates cuts on unknown layer {layer}",
-                    via.name
-                )));
+        ViaDefinition::Generated(rule) => {
+            if let Some(span) = spans.rule {
+                if !library
+                    .via_rules
+                    .iter()
+                    .any(|candidate| candidate.name == rule.rule)
+                {
+                    return Err(span.error(format_args!(
+                        "via {} uses unknown via rule {}",
+                        via.name, rule.rule
+                    )));
+                }
+            }
+            for (layer, span) in rule.layers.iter().zip(&spans.layers) {
+                if library_layer(library, layer).is_none() {
+                    return Err(span.error(format_args!(
+                        "via {} generates cuts on unknown layer {layer}",
+                        via.name
+                    )));
+                }
             }
         }
     }
@@ -112,7 +118,8 @@ fn check_net(
             || library.vias.iter().any(|via| via.name == name)
     };
     for (via, span) in segments()
-        .flat_map(|segment| &segment.vias)
+        .flat_map(|segment| &segment.points)
+        .flat_map(|point| &point.vias)
         .zip(&spans.vias)
     {
         if !declared(&via.name) {

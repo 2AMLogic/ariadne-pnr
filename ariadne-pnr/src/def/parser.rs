@@ -19,9 +19,6 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
     let mut parser = Parser {
         tokens: Tokens::for_def(source),
         index: SourceIndex::default(),
-        net_layers: Vec::new(),
-        net_vias: Vec::new(),
-        net_spans: Vec::new(),
     };
     let (mut version, mut divider_char, mut busbit_chars) = (None, None, None);
     let (mut name, mut scale) = (None, None);
@@ -117,8 +114,6 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
                         "routed {section} must follow the UNITS statement"
                     )));
                 }
-                let spans = std::mem::take(&mut parser.net_spans);
-                parser.index.nets[if section == "NETS" { 0 } else { 1 }] = spans;
                 if section == "NETS" {
                     net_order.resize(net_order.len() + parsed.len(), NetKind::Regular);
                     nets.extend(parsed);
@@ -196,10 +191,10 @@ pub(super) struct SourceIndex {
 
 #[derive(Default)]
 pub(super) struct ViaSpans {
-    /// Each geometry layer name, in order.
+    /// Each fixed shape’s layer, or the generated LAYERS triple.
     pub layers: Vec<Span>,
-    /// The `VIARULE` name, then the names after `LAYERS`.
-    pub rule: Vec<Span>,
+    /// The `VIARULE` name for a generated via.
+    pub rule: Option<Span>,
 }
 
 #[derive(Default)]
@@ -218,9 +213,6 @@ fn effective_uses<'a>(nets: impl Iterator<Item = &'a Net>) -> HashMap<&'a str, U
 struct Parser<'a> {
     tokens: Tokens<'a>,
     index: SourceIndex,
-    net_layers: Vec<Span>,
-    net_vias: Vec<Span>,
-    net_spans: Vec<NetSpans>,
 }
 
 fn set_once<T>(field: &mut Option<T>, key: Token<'_>, value: T) -> Result<()> {
@@ -677,6 +669,7 @@ impl<'a> Parser<'a> {
         let mut connections = Vec::new();
         let mut purpose = None;
         let mut routes = Vec::new();
+        let mut spans = NetSpans::default();
         loop {
             if self.tokens.peek().text == "(" {
                 connections.push(self.connection()?);
@@ -685,7 +678,7 @@ impl<'a> Parser<'a> {
                 match key.text.to_ascii_uppercase().as_str() {
                     "USE" => set_once(&mut purpose, key, self.use_value()?)?,
                     keyword @ ("ROUTED" | "FIXED" | "COVER") => {
-                        routes.push(self.route(section, keyword)?)
+                        routes.push(self.route(section, keyword, &mut spans)?)
                     }
                     _ => {
                         return Err(key
@@ -698,10 +691,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.tokens.expect(";")?;
-        self.net_spans.push(NetSpans {
-            layers: std::mem::take(&mut self.net_layers),
-            vias: std::mem::take(&mut self.net_vias),
-        });
+        self.index.nets[usize::from(section == "SPECIALNETS")].push(spans);
         Ok(Net {
             name: name.into(),
             connections,
@@ -712,7 +702,7 @@ impl<'a> Parser<'a> {
 
     /// The wires of one `+ ROUTED`, `+ FIXED` or `+ COVER` group, in path
     /// order and joined by `NEW`. Only a special net wire has a width.
-    fn route(&mut self, section: &str, keyword: &str) -> Result<Route> {
+    fn route(&mut self, section: &str, keyword: &str, spans: &mut NetSpans) -> Result<Route> {
         let status = match keyword {
             "ROUTED" => RouteStatus::Routed,
             "FIXED" => RouteStatus::Fixed,
@@ -722,7 +712,7 @@ impl<'a> Parser<'a> {
         let mut previous = None;
         loop {
             let layer = self.identifier("a routing layer name")?;
-            self.net_layers.push(layer.span);
+            spans.layers.push(layer.span);
             let key = self.tokens.peek();
             let width = if is_integer(key.text) {
                 self.tokens.next();
@@ -742,35 +732,34 @@ impl<'a> Parser<'a> {
             };
             let mut points = Vec::new();
             loop {
-                let point = self.route_point(previous)?;
-                previous = Some(point);
-                points.push(point);
+                let location = self.route_point(previous, section)?;
+                previous = Some(location);
+                let mut vias = Vec::new();
+                while !matches!(self.tokens.peek().text, "(" | ";" | "+")
+                    && !self.tokens.peek().text.eq_ignore_ascii_case("NEW")
+                {
+                    let via = self.identifier("a via name")?;
+                    if matches!(
+                        via.text.to_ascii_uppercase().as_str(),
+                        "MASK" | "RECT" | "TAPER" | "TAPERULE" | "STYLE" | "VIA"
+                    ) {
+                        return Err(unsupported_wiring(section, via));
+                    }
+                    spans.vias.push(via.span);
+                    vias.push(ViaReference {
+                        name: via.text.into(),
+                        orientation: self.optional_orientation()?,
+                    });
+                }
+                points.push(RoutePoint { location, vias });
                 if self.tokens.peek().text != "(" {
                     break;
                 }
-            }
-            let mut vias = Vec::new();
-            while !matches!(self.tokens.peek().text, "(" | ";" | "+")
-                && !self.tokens.peek().text.eq_ignore_ascii_case("NEW")
-            {
-                let via = self.identifier("a via name")?;
-                if matches!(
-                    via.text.to_ascii_uppercase().as_str(),
-                    "MASK" | "RECT" | "TAPER" | "TAPERULE" | "STYLE" | "VIA"
-                ) {
-                    return Err(unsupported_wiring(section, via));
-                }
-                self.net_vias.push(via.span);
-                vias.push(ViaReference {
-                    name: via.text.into(),
-                    orientation: self.optional_orientation()?,
-                });
             }
             segments.push(RouteSegment {
                 layer: layer.text.into(),
                 width,
                 points,
-                vias,
             });
             if !self.tokens.eat("NEW") {
                 break;
@@ -783,21 +772,18 @@ impl<'a> Parser<'a> {
                     .error("NEW needs a layer and a point"));
             }
         }
-        if self.tokens.peek().text == "(" {
-            return Err(self
-                .tokens
-                .peek()
-                .span
-                .error("a via ends the points of its wire; expected NEW, a via name, ; or +"));
-        }
         Ok(Route { status, segments })
     }
 
     /// `( x y )`, `( * y )` or `( x * )`: a `*` repeats the previous coordinate.
-    fn route_point(&mut self, previous: Option<(Dbu, Dbu)>) -> Result<(Dbu, Dbu)> {
+    fn route_point(&mut self, previous: Option<(Dbu, Dbu)>, section: &str) -> Result<(Dbu, Dbu)> {
         self.tokens.expect("(")?;
         let x = point_coordinate(self.tokens.next(), previous.map(|point| point.0))?;
         let y = point_coordinate(self.tokens.next(), previous.map(|point| point.1))?;
+        let next = self.tokens.peek();
+        if section == "NETS" && is_integer(next.text) {
+            return Err(next.span.error("wire-end extensions are unsupported"));
+        }
         self.tokens.expect(")")?;
         Ok((x, y))
     }
@@ -813,171 +799,143 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A `VIAS` entry: `- viaName [patternName] layer geometry... [+ VIARULE ...] ;`.
-    /// A token followed by a shape keyword is a layer; any other is the pattern.
+    /// DEF 5.8 “Vias”: either explicit shapes or a generated via rule.
     fn via(&mut self) -> Result<Via> {
-        let name = self.identifier("a via name")?.text;
-        let mut pattern = None;
-        if !matches!(self.tokens.peek().text, "+" | ";") {
-            let mut lookahead = self.tokens.clone();
-            lookahead.next();
-            if !matches!(
-                lookahead.peek().text.to_ascii_uppercase().as_str(),
-                "RECT" | "POLYGON" | "MASK"
-            ) {
-                pattern = Some(self.identifier("a via pattern name")?.text.into());
-            }
+        let name = self.identifier("a via name")?.text.into();
+        let mut spans = ViaSpans::default();
+        if self.tokens.peek().text == ";" {
+            return Err(self
+                .tokens
+                .peek()
+                .span
+                .error("a via needs geometry or a VIARULE"));
         }
-        let mut layers = Vec::new();
-        let mut layer_spans = Vec::new();
-        let mut rule = None;
-        let mut rule_spans = Vec::new();
-        let end;
-        loop {
-            let key = self.tokens.peek();
-            match key.text {
-                ";" => {
-                    end = self.tokens.next();
-                    break;
-                }
-                "+" => {
-                    self.tokens.next();
-                    let option = self.tokens.next();
-                    if option.text.eq_ignore_ascii_case("VIARULE") {
-                        set_once(&mut rule, option, self.generated_via(&mut rule_spans)?)?;
-                    } else if let Some(via) = rule.as_mut() {
-                        self.generated_parameter(via, option, &mut rule_spans)?;
-                    } else {
-                        return Err(option
+        self.tokens.expect("+")?;
+        let definition = if self.tokens.eat("VIARULE") {
+            ViaDefinition::Generated(Box::new(self.generated_via(&mut spans)?))
+        } else {
+            let mut shapes = Vec::new();
+            loop {
+                let keyword = self.tokens.next();
+                let polygon = match keyword.text.to_ascii_uppercase().as_str() {
+                    "RECT" => false,
+                    "POLYGON" => true,
+                    _ => {
+                        return Err(keyword
                             .span
-                            .error(format_args!("unsupported VIAS option {:?}", option.text)));
+                            .error("expected RECT or POLYGON for a fixed via"))
                     }
-                }
-                _ => {
-                    if rule.is_some() {
-                        return Err(key.span.error("via geometry must precede its VIARULE"));
-                    }
-                    let (layer, span) = self.via_layer()?;
-                    layers.push(layer);
-                    layer_spans.push(span);
-                }
-            }
-        }
-        if layers.is_empty() && rule.is_none() {
-            return Err(end.span.error("a via needs geometry or a VIARULE"));
-        }
-        self.index.vias.push(ViaSpans {
-            layers: layer_spans,
-            rule: rule_spans,
-        });
-        Ok(Via {
-            name: name.into(),
-            pattern,
-            layers,
-            rule,
-        })
-    }
-
-    /// One `layerName ( RECT | POLYGON )+` entry, with the layer's span.
-    fn via_layer(&mut self) -> Result<(ViaLayer, Span)> {
-        let layer = self.identifier("a via layer name")?;
-        let mut shapes = Vec::new();
-        loop {
-            let key = self.tokens.next();
-            match key.text.to_ascii_uppercase().as_str() {
-                "RECT" => shapes.push(ViaShape::Rect([self.point()?, self.point()?])),
-                "POLYGON" => {
+                };
+                let layer = self.identifier("a via layer name")?;
+                spans.layers.push(layer.span);
+                let geometry = if polygon {
                     let mut points = Vec::new();
                     while self.tokens.peek().text == "(" {
-                        points.push(self.point()?);
+                        points.push(self.polygon_point(points.last().copied())?);
                     }
                     if points.len() < 3 {
-                        return Err(key.span.error("a via POLYGON needs at least three points"));
+                        return Err(keyword
+                            .span
+                            .error("a via POLYGON needs at least three points"));
                     }
-                    shapes.push(ViaShape::Polygon(points));
+                    ViaGeometry::Polygon(points)
+                } else {
+                    ViaGeometry::Rect([self.point()?, self.point()?])
+                };
+                shapes.push(ViaShape {
+                    layer: layer.text.into(),
+                    geometry,
+                });
+                if !self.tokens.eat("+") {
+                    break;
                 }
-                _ => return Err(key.span.error("expected RECT or POLYGON after a via layer")),
             }
-            if !matches!(
-                self.tokens.peek().text.to_ascii_uppercase().as_str(),
-                "RECT" | "POLYGON"
-            ) {
-                break;
-            }
-        }
-        Ok((
-            ViaLayer {
-                layer: layer.text.into(),
-                shapes,
-            },
-            layer.span,
-        ))
+            ViaDefinition::Fixed(shapes)
+        };
+        self.tokens.expect(";")?;
+        self.index.vias.push(spans);
+        Ok(Via { name, definition })
     }
 
-    /// The `VIARULE` name and an empty parameter set.
-    fn generated_via(&mut self, spans: &mut Vec<Span>) -> Result<GeneratedVia> {
+    fn integer_pair(&mut self) -> Result<(Dbu, Dbu)> {
+        Ok((self.integer()?, self.integer()?))
+    }
+
+    fn positive_count(&mut self) -> Result<i64> {
+        let token = self.tokens.next();
+        let n = integer(token)?;
+        if n <= 0 {
+            return Err(token.span.error(WriteError::InvalidViaArray));
+        }
+        Ok(n)
+    }
+
+    fn generated_via(&mut self, spans: &mut ViaSpans) -> Result<GeneratedVia> {
         let rule = self.identifier("a via rule name")?;
-        spans.push(rule.span);
+        spans.rule = Some(rule.span);
+        let (mut cut_size, mut layers, mut cut_spacing, mut enclosure) = (None, None, None, None);
+        let (mut row_col, mut origin, mut offset, mut pattern) = (None, None, None, None);
+        while self.tokens.eat("+") {
+            let key = self.tokens.next();
+            match key.text.to_ascii_uppercase().as_str() {
+                "CUTSIZE" => set_once(&mut cut_size, key, self.integer_pair()?)?,
+                "LAYERS" => {
+                    let bottom = self.identifier("a routing layer name")?;
+                    let cut = self.identifier("a cut layer name")?;
+                    let top = self.identifier("a routing layer name")?;
+                    set_once(
+                        &mut layers,
+                        key,
+                        [bottom.text.into(), cut.text.into(), top.text.into()],
+                    )?;
+                    spans.layers.extend([bottom.span, cut.span, top.span]);
+                }
+                "CUTSPACING" => set_once(&mut cut_spacing, key, self.integer_pair()?)?,
+                "ENCLOSURE" => set_once(
+                    &mut enclosure,
+                    key,
+                    [self.integer_pair()?, self.integer_pair()?],
+                )?,
+                "ROWCOL" => {
+                    let rows = self.positive_count()?;
+                    let columns = self.positive_count()?;
+                    set_once(&mut row_col, key, (rows, columns))?;
+                }
+                "ORIGIN" => set_once(&mut origin, key, self.integer_pair()?)?,
+                "OFFSET" => set_once(
+                    &mut offset,
+                    key,
+                    [self.integer_pair()?, self.integer_pair()?],
+                )?,
+                "PATTERN" => set_once(
+                    &mut pattern,
+                    key,
+                    self.identifier("a cut pattern")?.text.into(),
+                )?,
+                _ => {
+                    return Err(key
+                        .span
+                        .error(format_args!("unsupported VIARULE option {:?}", key.text)))
+                }
+            }
+        }
+        let missing = |name| {
+            self.tokens
+                .peek()
+                .span
+                .error(format_args!("VIARULE requires {name}"))
+        };
         Ok(GeneratedVia {
             rule: rule.text.into(),
-            cut_size: None,
-            layers: None,
-            cut_spacing: None,
-            enclosure: None,
-            row_col: None,
-            orientation: false,
-            pattern: None,
-            paste: false,
+            cut_size: cut_size.ok_or_else(|| missing("CUTSIZE"))?,
+            layers: layers.ok_or_else(|| missing("LAYERS"))?,
+            cut_spacing: cut_spacing.ok_or_else(|| missing("CUTSPACING"))?,
+            enclosure: enclosure.ok_or_else(|| missing("ENCLOSURE"))?,
+            row_col,
+            origin,
+            offset,
+            pattern,
         })
-    }
-
-    fn generated_parameter(
-        &mut self,
-        via: &mut GeneratedVia,
-        option: Token<'_>,
-        spans: &mut Vec<Span>,
-    ) -> Result<()> {
-        match option.text.to_ascii_uppercase().as_str() {
-            "CUTSIZE" => {
-                let (x, y) = (self.integer()?, self.integer()?);
-                set_once(&mut via.cut_size, option, (x, y))
-            }
-            "LAYERS" => {
-                let bottom = self.identifier("a routing layer name")?;
-                let cut = self.identifier("a cut layer name")?;
-                let top = self.identifier("a routing layer name")?;
-                spans.extend([bottom.span, cut.span, top.span]);
-                set_once(
-                    &mut via.layers,
-                    option,
-                    [bottom.text.into(), cut.text.into(), top.text.into()],
-                )
-            }
-            "CUTSPACING" => {
-                let (x, y) = (self.integer()?, self.integer()?);
-                set_once(&mut via.cut_spacing, option, (x, y))
-            }
-            "ENCLOSURE" => {
-                let (bottom, top) = (
-                    (self.integer()?, self.integer()?),
-                    (self.integer()?, self.integer()?),
-                );
-                set_once(&mut via.enclosure, option, [bottom, top])
-            }
-            "ROWCOL" => {
-                let (columns, rows) = (self.integer()?, self.integer()?);
-                set_once(&mut via.row_col, option, (columns, rows))
-            }
-            "PATTERNNAME" => {
-                let pattern = self.identifier("a pattern name")?;
-                set_once(&mut via.pattern, option, pattern.text.into())
-            }
-            "ORIENT" => set_flag(&mut via.orientation, option),
-            "PASTE" => set_flag(&mut via.paste, option),
-            _ => Err(option
-                .span
-                .error(format_args!("unsupported VIAS option {:?}", option.text))),
-        }
     }
 
     /// `( compName pinName )` or `( PIN pinName )`.
@@ -1012,15 +970,6 @@ fn point_coordinate(token: Token<'_>, previous: Option<Dbu>) -> Result<Dbu> {
 fn is_integer(text: &str) -> bool {
     let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn set_flag(field: &mut bool, key: Token<'_>) -> Result<()> {
-    if *field {
-        Err(key.span.error(format_args!("duplicate {}", key.text)))
-    } else {
-        *field = true;
-        Ok(())
-    }
 }
 
 fn unsupported_wiring(section: &str, key: Token<'_>) -> Diagnostic {

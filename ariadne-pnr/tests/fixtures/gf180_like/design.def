@@ -41,14 +41,15 @@ END PINS
 
 VIAS 3 ;
     - Stack_Mtl1_Mtl2
-      Mtl1 RECT ( -170 -170 ) ( 170 170 )
-      Cut1 RECT ( -130 -130 ) ( 130 130 )
-      Mtl2 RECT ( -170 -170 ) ( 170 170 ) ;
-    - Bar_Mtl3_Mtl4 rails
-      Mtl3 RECT ( -200 -200 ) ( 200 200 )
-      Cut3 RECT ( -130 -130 ) ( 130 130 ) RECT ( 150 -130 ) ( 410 130 )
-      Mtl3 RECT ( -200 -200 ) ( 410 200 )
-      Mtl4 POLYGON ( -410 -410 ) ( 410 -410 ) ( 410 410 ) ( -410 410 ) ;
+      + RECT Mtl1 ( -170 -170 ) ( 170 170 )
+      + RECT Cut1 ( -130 -130 ) ( 130 130 )
+      + RECT Mtl2 ( -170 -170 ) ( 170 170 ) ;
+    - Bar_Mtl3_Mtl4
+      + RECT Mtl3 ( -200 -200 ) ( 200 200 )
+      + RECT Cut3 ( -130 -130 ) ( 130 130 )
+      + RECT Cut3 ( 150 -130 ) ( 410 130 )
+      + RECT Mtl3 ( -200 -200 ) ( 410 200 )
+      + POLYGON Mtl4 ( -410 -410 ) ( 410 -410 ) ( 410 410 ) ( -410 410 ) ;
     - Gen_Mtl3_Cut3_Mtl4 + VIARULE Mtl3_Cut3_Mtl4
       + CUTSIZE 260 260
       + LAYERS Mtl3 Cut3 Mtl4

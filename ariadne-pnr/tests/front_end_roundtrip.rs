@@ -171,28 +171,30 @@ fn fixture_sets_round_trip_in_exact_dbus() {
         }
 
         assert_eq!(design.vias.len(), 3, "{}", set.name);
-        assert!(design.vias[1].pattern.is_some());
-        assert!(design.vias[2].layers.is_empty() && design.vias[2].rule.is_some());
-        let first_via = &design.vias[0];
-        assert_eq!(first_via.layers.len(), 3);
+        let def::ViaDefinition::Fixed(shapes) = &design.vias[0].definition else {
+            panic!("expected a fixed via in {}", set.name);
+        };
+        assert_eq!(shapes.len(), 3);
         let cut = [(-stack_cut, -stack_cut), (stack_cut, stack_cut)];
         assert_eq!(
-            first_via.layers[1].shapes,
-            [def::ViaShape::Rect(cut)],
+            shapes[1].geometry,
+            def::ViaGeometry::Rect(cut),
             "{}",
             set.name
         );
-        let rule = design.vias[2].rule.as_ref().unwrap();
+        let def::ViaDefinition::Generated(rule) = &design.vias[2].definition else {
+            panic!("expected a generated via in {}", set.name);
+        };
         assert!(
             library
                 .layers
                 .iter()
-                .any(|layer| layer.name == rule.layers.as_ref().unwrap()[1]
+                .any(|layer| layer.name == rule.layers[1]
                     && matches!(layer.kind, lef::LayerKind::Cut(_))),
             "{}: the generated cut layer is declared",
             set.name
         );
-        assert_eq!(rule.cut_size, Some((generated_cut, generated_cut)));
+        assert_eq!(rule.cut_size, (generated_cut, generated_cut));
 
         assert_eq!(design.nets.len(), 4, "{}", set.name);
         assert_eq!(design.special_nets.len(), 2, "{}", set.name);
@@ -224,7 +226,7 @@ fn fixture_sets_round_trip_in_exact_dbus() {
                     assert!(!route.segments.is_empty());
                     for segment in &route.segments {
                         assert!(!segment.points.is_empty());
-                        for via in &segment.vias {
+                        for via in segment.points.iter().flat_map(|point| &point.vias) {
                             assert!(
                                 design.vias.iter().any(|v| v.name == via.name)
                                     || library.vias.iter().any(|v| v.name == via.name),
@@ -318,7 +320,7 @@ fn validation_reports_each_mismatch_at_its_def_token() {
         ),
         // A DEF via with an undeclared geometry layer.
         (
-            "Kontakt RECT ( -11 -11 ) ( 11 11 )",
+            "+ RECT Kontakt ( -11 -11 ) ( 11 11 )",
             "Kontakt",
             "KontaktX",
             "via Stack_Lok_S1 uses unknown layer KontaktX",
@@ -390,8 +392,8 @@ fn validation_accepts_a_design_without_units_and_reports_malformed_input() {
             "expected a 64-bit integer",
         ),
         (
-            "DESIGN d ; UNITS DISTANCE MICRONS 2000 ; VIAS 1 ; - v m POLYGON ( 0 0 ) ( 1 1 ) ; END VIAS END DESIGN",
-            "VIAS 1 ; - v m ",
+            "DESIGN d ; UNITS DISTANCE MICRONS 2000 ; VIAS 1 ; - v + POLYGON m ( 0 0 ) ( 1 1 ) ; END VIAS END DESIGN",
+            "VIAS 1 ; - v + ",
             "a via POLYGON needs at least three points",
         ),
         (
@@ -416,4 +418,55 @@ fn validation_accepts_a_design_without_units_and_reports_malformed_input() {
         (error.message.as_str(), error.span.start..error.span.end),
         ("expected END DESIGN", 0..0)
     );
+}
+
+#[test]
+fn repeated_net_sections_keep_each_layer_and_via_span() {
+    let library = library(&SETS[2]);
+    for (section, width) in [("NETS", ""), ("SPECIALNETS", " 10")] {
+        let good = format!("W2{width} ( 0 0 ) W2_C2_W3");
+        for bad in [
+            good.replace("W2_C2_W3", "BAD_VIA"),
+            good.replacen("W2", "BAD_LAYER", 1),
+        ] {
+            for (first, second) in [(&good, &bad), (&bad, &good)] {
+                let source = format!(
+                    "DESIGN d ; UNITS DISTANCE MICRONS 1000 ; \
+                     {section} 1 ; - a + ROUTED {first} ; END {section} \
+                     {section} 1 ; - b + ROUTED {second} ; END {section} END DESIGN"
+                );
+                let error = def::validate(&source, &library).unwrap_err();
+                let token = if bad.contains("BAD_VIA") {
+                    "BAD_VIA"
+                } else {
+                    "BAD_LAYER"
+                };
+                let start = source.find(token).unwrap();
+                assert_eq!(
+                    error.span.start..error.span.end,
+                    start..start + token.len(),
+                    "{source}"
+                );
+                assert!(error.message.ends_with(token), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn both_net_kinds_continue_on_the_same_path_after_a_via() {
+    let library = library(&SETS[2]);
+    for (section, width) in [("NETS", ""), ("SPECIALNETS", " 10")] {
+        let source = format!(
+            "DESIGN d ; UNITS DISTANCE MICRONS 1000 ; {section} 1 ; \
+            - n + ROUTED W2{width} ( 0 0 ) W2_C2_W3 N ( 5 * ) W2_C2_W3 ( 9 * ) ; \
+            END {section} END DESIGN"
+        );
+        let design = def::validate(&source, &library).unwrap();
+        let emitted = def::write(&design).unwrap();
+        assert!(emitted.contains(&format!(
+            "+ ROUTED W2{width} ( 0 0 ) W2_C2_W3 N ( 5 0 ) W2_C2_W3 ( 9 0 ) ;"
+        )));
+        assert_eq!(def::validate(&emitted, &library).unwrap(), design);
+    }
 }

@@ -47,13 +47,14 @@ END PINS
 
 VIAS 3 ;
     - Stack_W1_W2
-      W1 RECT ( -10 -10 ) ( 10 10 )
-      C1 RECT ( -5 -5 ) ( 5 5 )
-      W2 RECT ( -10 -10 ) ( 10 10 ) ;
-    - Pillar_W4_W5 grid
-      W4 RECT ( -32 -20 ) ( 32 20 )
-      C4 RECT ( -9 -9 ) ( 9 9 ) RECT ( 15 -9 ) ( 33 9 )
-      W5 POLYGON ( -40 -40 ) ( 40 -40 ) ( 40 40 ) ( -40 40 ) ;
+      + RECT W1 ( -10 -10 ) ( 10 10 )
+      + RECT C1 ( -5 -5 ) ( 5 5 )
+      + RECT W2 ( -10 -10 ) ( 10 10 ) ;
+    - Pillar_W4_W5
+      + RECT W4 ( -32 -20 ) ( 32 20 )
+      + RECT C4 ( -9 -9 ) ( 9 9 )
+      + RECT C4 ( 15 -9 ) ( 33 9 )
+      + POLYGON W5 ( -40 -40 ) ( 40 -40 ) ( 40 40 ) ( -40 40 ) ;
     - Gen_W2_C2_W3 + VIARULE W2_C2_W3
       + CUTSIZE 9 9
       + LAYERS W2 C2 W3
