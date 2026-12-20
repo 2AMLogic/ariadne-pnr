@@ -13,6 +13,8 @@ pub enum WriteError {
     PinWithoutPort(String),
     EmptyPort(String),
     EmptyLayerGeometry(String),
+    NegativeMacroDimension(&'static str),
+    ZeroAreaShape(&'static str),
     DegeneratePolygon,
     InvalidPolygonEdge,
     OrientationWithoutOrigin,
@@ -47,6 +49,10 @@ impl fmt::Display for WriteError {
             Self::EmptyLayerGeometry(name) => {
                 write!(f, "LAYER {name} needs at least one RECT or POLYGON")
             }
+            Self::NegativeMacroDimension(dimension) => {
+                write!(f, "MACRO SIZE {dimension} must be nonnegative")
+            }
+            Self::ZeroAreaShape(keyword) => write!(f, "{keyword} must enclose a nonzero area"),
             Self::DegeneratePolygon => write!(f, "a LEF POLYGON needs at least three points"),
             Self::InvalidPolygonEdge => write!(
                 f,
@@ -429,6 +435,8 @@ fn macro_abstract(lines: &mut Vec<String>, mac: &Macro, scale: DbuScale) -> Resu
     let (x, y) = mac.origin;
     lines.push(format!("  ORIGIN {} {} ;", decimal(x)?, decimal(y)?));
     if let Some((width, height)) = mac.size {
+        check_macro_dimension(width, "width")?;
+        check_macro_dimension(height, "height")?;
         lines.push(format!(
             "  SIZE {} BY {} ;",
             decimal(width)?,
@@ -512,14 +520,12 @@ fn geometry(
             checked_name(&geometry.layer)?
         ));
         for shape in &geometry.shapes {
+            shape.validate_area()?;
             let text = match shape {
                 Shape::Rect(first, second) => {
                     format!("RECT {} {}", point(*first)?, point(*second)?)
                 }
                 Shape::Polygon(points) => {
-                    if points.len() < 3 {
-                        return Err(WriteError::DegeneratePolygon);
-                    }
                     let mut text = String::from("POLYGON");
                     let mut previous = points[points.len() - 1];
                     for &vertex in points {

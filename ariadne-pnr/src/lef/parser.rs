@@ -158,6 +158,11 @@ impl<'a> Parser<'a> {
             .map_err(|e| token.span.error(e))
     }
 
+    fn macro_dimension(&mut self, dimension: &'static str) -> Result<Dbu> {
+        let span = self.tokens.peek().span;
+        check_macro_dimension(self.distance()?, dimension).map_err(|error| span.error(error))
+    }
+
     fn axes(&mut self) -> Result<AxisValues> {
         let x = self.distance()?;
         if self.tokens.peek().text == ";" {
@@ -242,9 +247,10 @@ impl<'a> Parser<'a> {
                 "FOREIGN" => foreign.push(self.foreign()?),
                 "ORIGIN" => set_once(&mut origin, key, self.point()?)?,
                 "SIZE" => {
-                    let width = self.distance()?;
+                    let width = self.macro_dimension("width")?;
                     self.tokens.expect("BY")?;
-                    set_once(&mut size, key, (width, self.distance()?))?;
+                    let height = self.macro_dimension("height")?;
+                    set_once(&mut size, key, (width, height))?;
                 }
                 "SYMMETRY" => set_once(&mut symmetry, key, self.symmetry()?)?,
                 "SITE" => set_once(&mut site, key, self.tokens.name()?.text.into())?,
@@ -398,13 +404,17 @@ impl<'a> Parser<'a> {
         self.tokens.expect(";")?;
         let mut shapes = Vec::new();
         while let "RECT" | "POLYGON" = self.tokens.peek().text {
-            let polygon = self.tokens.next().text == "POLYGON";
-            shapes.push(if polygon {
+            let keyword = self.tokens.next();
+            let shape = if keyword.text == "POLYGON" {
                 self.macro_polygon()?
             } else {
                 self.rect()?
-            });
+            };
             self.tokens.expect(";")?;
+            shape
+                .validate_area()
+                .map_err(|error| keyword.span.error(error))?;
+            shapes.push(shape);
         }
         if shapes.is_empty() {
             return Err(self.tokens.peek().span.error("expected RECT or POLYGON"));

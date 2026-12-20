@@ -607,6 +607,14 @@ fn malformed_macros_report_a_source_span() {
             format!("{UNITS}MACRO Cell CLASS CORE ; SIZE 1 ⟦B⟧ 1 ; END Cell END LIBRARY"),
             "expected BY",
         ),
+        (
+            "MACRO Cell SIZE ⟦-1⟧ BY 2 ; END Cell END LIBRARY".into(),
+            "MACRO SIZE width must be nonnegative",
+        ),
+        (
+            "MACRO Cell SIZE 1 BY ⟦-2⟧ ; END Cell END LIBRARY".into(),
+            "MACRO SIZE height must be nonnegative",
+        ),
         // Invalid geometry coordinates.
         (
             format!(
@@ -663,6 +671,22 @@ fn malformed_macros_report_a_source_span() {
         (
             format!("{UNITS}{CELL}OBS LAYER m ; POLYGON 0 0 2 0 2 ⟦;⟧ END END Cell END LIBRARY"),
             "expected a decimal distance in microns",
+        ),
+        (
+            format!("{CELL}{PIN}PORT LAYER m ; ⟦POLYGON⟧ 0 0 0 0 0 0 ; END END p END Cell END LIBRARY"),
+            "POLYGON must enclose a nonzero area",
+        ),
+        (
+            format!("{CELL}OBS LAYER m ; ⟦POLYGON⟧ -1 1 0 0 1 -1 ; END END Cell END LIBRARY"),
+            "POLYGON must enclose a nonzero area",
+        ),
+        (
+            format!("{CELL}{PIN}PORT LAYER m ; ⟦RECT⟧ 1 -1 1 1 ; END END p END Cell END LIBRARY"),
+            "RECT must enclose a nonzero area",
+        ),
+        (
+            format!("{CELL}OBS LAYER m ; ⟦RECT⟧ -1 1 1 1 ; END END Cell END LIBRARY"),
+            "RECT must enclose a nonzero area",
         ),
         // DBU overflow at 2000 DBUs per micron.
         (
@@ -967,6 +991,37 @@ fn writer_refuses_empty_pin_and_obstruction_geometry() {
 }
 
 #[test]
+fn writer_rejects_negative_macro_dimensions() {
+    let mut tech = lef::parse("MACRO Cell END Cell END LIBRARY").unwrap();
+    for (size, dimension) in [((-1, 2), "width"), ((1, -2), "height")] {
+        tech.macros[0].size = Some(size);
+        assert_eq!(
+            lef::write(&tech),
+            Err(WriteError::NegativeMacroDimension(dimension))
+        );
+    }
+}
+
+#[test]
+fn writer_rejects_zero_area_macro_shapes() {
+    let tech = lef::parse(FIXTURE).unwrap();
+    for (shape, keyword) in [
+        (rect(-1, 1, 1, 1), "RECT"),
+        (rect(1, -1, 1, 1), "RECT"),
+        (Shape::Polygon(vec![(0, 0); 3]), "POLYGON"),
+        (Shape::Polygon(vec![(-1, 1), (0, 0), (1, -1)]), "POLYGON"),
+    ] {
+        let mut pin = tech.clone();
+        pin.macros[0].pins[0].ports[0].geometry[0].shapes[0] = shape.clone();
+        let mut obs = tech.clone();
+        obs.macros[0].obstructions[0].shapes[0] = shape;
+        for model in [pin, obs] {
+            assert_eq!(lef::write(&model), Err(WriteError::ZeroAreaShape(keyword)));
+        }
+    }
+}
+
+#[test]
 fn polygon_edges_can_span_the_entire_dbu_range() {
     let mut tech = lef::parse(FIXTURE).unwrap();
     tech.macros[1].obstructions[0].shapes[0] = Shape::Polygon(vec![
@@ -975,6 +1030,31 @@ fn polygon_edges_can_span_the_entire_dbu_range() {
         (i64::MAX, i64::MAX),
     ]);
     assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
+}
+
+#[test]
+fn polygon_area_is_exact_across_signed_overflow() {
+    // This L has area 2^127 DBU². Twice its area wraps to zero in 128 bits.
+    let s = 1_i64 << 62;
+    let mut vertices = vec![
+        (-2 * s, -2 * s),
+        (s, -2 * s),
+        (s, 0),
+        (0, 0),
+        (0, s),
+        (-2 * s, s),
+    ];
+    let mut tech = lef::parse(FIXTURE).unwrap();
+    for _ in 0..2 {
+        tech.macros[0].obstructions[0].shapes[0] = Shape::Polygon(vertices.clone());
+        assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
+        vertices.reverse();
+    }
+
+    // Retracing that same boundary cancels the entire signed area.
+    vertices.extend(vertices.clone().into_iter().rev());
+    tech.macros[0].obstructions[0].shapes[0] = Shape::Polygon(vertices);
+    assert_eq!(lef::write(&tech), Err(WriteError::ZeroAreaShape("POLYGON")));
 }
 
 struct Lcg(u64);

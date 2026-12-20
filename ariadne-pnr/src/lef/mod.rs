@@ -359,13 +359,21 @@ pub struct Macro {
     pub origin: (Dbu, Dbu),
     /// All FOREIGN references, in declaration order.
     pub foreign: Vec<Foreign>,
-    /// Width and height in DBUs, if the macro declares SIZE.
+    /// Nonnegative width and height in DBUs, if the macro declares SIZE.
     pub size: Option<(Dbu, Dbu)>,
     pub symmetry: Vec<Symmetry>,
     pub site: Option<String>,
     pub pins: Vec<Pin>,
     /// Layer geometry from every OBS block, in declaration order.
     pub obstructions: Vec<LayerGeometry>,
+}
+
+fn check_macro_dimension(value: Dbu, dimension: &'static str) -> Result<Dbu, WriteError> {
+    if value < 0 {
+        Err(WriteError::NegativeMacroDimension(dimension))
+    } else {
+        Ok(value)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +446,38 @@ pub struct LayerGeometry {
 pub enum Shape {
     Rect((Dbu, Dbu), (Dbu, Dbu)),
     Polygon(Vec<(Dbu, Dbu)>),
+}
+
+impl Shape {
+    fn validate_area(&self) -> Result<(), WriteError> {
+        match self {
+            Self::Rect((x1, y1), (x2, y2)) if x1 == x2 || y1 == y2 => {
+                Err(WriteError::ZeroAreaShape("RECT"))
+            }
+            Self::Polygon(points) if points.len() < 3 => Err(WriteError::DegeneratePolygon),
+            Self::Polygon(points) if !polygon_has_area(points) => {
+                Err(WriteError::ZeroAreaShape("POLYGON"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn polygon_has_area(points: &[(Dbu, Dbu)]) -> bool {
+    // The shoelace sum is twice the signed area. Each determinant of two
+    // i64 points fits in i128, but their sum can exceed it in either direction.
+    // Each signed overflow contributes ±2^128; there is at most one per edge.
+    let mut sum = 0_i128;
+    let mut wraps = 0_i128;
+    for (&(x1, y1), &(x2, y2)) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let cross = i128::from(x1) * i128::from(y2) - i128::from(x2) * i128::from(y1);
+        let (next, overflow) = sum.overflowing_add(cross);
+        if overflow {
+            wraps += cross.signum();
+        }
+        sum = next;
+    }
+    sum != 0 || wraps != 0
 }
 
 fn valid_polygon_edge((x1, y1): (Dbu, Dbu), (x2, y2): (Dbu, Dbu)) -> bool {
