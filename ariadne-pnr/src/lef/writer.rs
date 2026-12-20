@@ -10,6 +10,9 @@ pub enum WriteError {
     InvalidLefScale(i64),
     DuplicateMacro(String),
     DuplicatePin(String),
+    PinWithoutPort(String),
+    EmptyPort(String),
+    EmptyLayerGeometry(String),
     DegeneratePolygon,
     InvalidPolygonEdge,
     OrientationWithoutOrigin,
@@ -39,6 +42,11 @@ impl fmt::Display for WriteError {
             }
             Self::DuplicateMacro(name) => write!(f, "duplicate MACRO {name}"),
             Self::DuplicatePin(name) => write!(f, "duplicate PIN {name}"),
+            Self::PinWithoutPort(name) => write!(f, "PIN {name} needs at least one PORT"),
+            Self::EmptyPort(name) => write!(f, "a PORT on PIN {name} needs at least one LAYER"),
+            Self::EmptyLayerGeometry(name) => {
+                write!(f, "LAYER {name} needs at least one RECT or POLYGON")
+            }
             Self::DegeneratePolygon => write!(f, "a LEF POLYGON needs at least three points"),
             Self::InvalidPolygonEdge => write!(
                 f,
@@ -420,8 +428,13 @@ fn macro_abstract(lines: &mut Vec<String>, mac: &Macro, scale: DbuScale) -> Resu
     }
     let (x, y) = mac.origin;
     lines.push(format!("  ORIGIN {} {} ;", decimal(x)?, decimal(y)?));
-    let (x, y) = mac.size;
-    lines.push(format!("  SIZE {} BY {} ;", decimal(x)?, decimal(y)?));
+    if let Some((width, height)) = mac.size {
+        lines.push(format!(
+            "  SIZE {} BY {} ;",
+            decimal(width)?,
+            decimal(height)?
+        ));
+    }
     if !mac.symmetry.is_empty() {
         lines.push(format!("  SYMMETRY {} ;", symmetry_keywords(&mac.symmetry)));
     }
@@ -445,6 +458,9 @@ fn macro_abstract(lines: &mut Vec<String>, mac: &Macro, scale: DbuScale) -> Resu
 }
 
 fn write_pin(lines: &mut Vec<String>, pin: &Pin, scale: DbuScale) -> Result<(), WriteError> {
+    if pin.ports.is_empty() {
+        return Err(WriteError::PinWithoutPort(pin.name.clone()));
+    }
     let direction = match pin.direction {
         PinDirection::Input => "INPUT",
         PinDirection::Output => "OUTPUT",
@@ -463,6 +479,9 @@ fn write_pin(lines: &mut Vec<String>, pin: &Pin, scale: DbuScale) -> Result<(), 
     lines.push(format!("    DIRECTION {direction} ;"));
     lines.push(format!("    USE {purpose} ;"));
     for port in &pin.ports {
+        if port.geometry.is_empty() {
+            return Err(WriteError::EmptyPort(pin.name.clone()));
+        }
         lines.push("    PORT".into());
         geometry(lines, &port.geometry, scale, "      ")?;
         lines.push("    END".into());
@@ -485,6 +504,9 @@ fn geometry(
         ))
     };
     for geometry in layers {
+        if geometry.shapes.is_empty() {
+            return Err(WriteError::EmptyLayerGeometry(geometry.layer.clone()));
+        }
         lines.push(format!(
             "{indent}LAYER {} ;",
             checked_name(&geometry.layer)?

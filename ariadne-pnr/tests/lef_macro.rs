@@ -56,7 +56,7 @@ fn macro_abstracts_round_trip_in_exact_dbus() {
             foreign("Inv_Alternate", Some((-250, 500)), Some(Orientation::W))
         ]
     );
-    assert_eq!(inv.size, (1475, 2480));
+    assert_eq!(inv.size, Some((1475, 2480)));
     assert_eq!(inv.symmetry, [Symmetry::X, Symmetry::Y]);
     assert_eq!(inv.site.as_deref(), Some("UnitRow"));
     let pins: Vec<_> = inv.pins.iter().map(|p| p.name.as_str()).collect();
@@ -128,7 +128,7 @@ fn macro_abstracts_round_trip_in_exact_dbus() {
             Some(Orientation::Fw)
         )]
     );
-    assert_eq!(block.size, (7000, 5500));
+    assert_eq!(block.size, Some((7000, 5500)));
     assert!(block.symmetry.is_empty());
     assert_eq!(block.site, None);
     let pins: Vec<_> = block
@@ -182,7 +182,7 @@ fn macro_abstracts_round_trip_in_exact_dbus() {
 
     let filler = &tech.macros[2];
     assert_eq!(filler.class, MacroClass::Cover);
-    assert_eq!(filler.size, (590, 2480));
+    assert_eq!(filler.size, Some((590, 2480)));
     assert_eq!(filler.symmetry, [Symmetry::Y]);
     assert_eq!(filler.origin, (0, 0));
     assert!(filler.foreign.is_empty());
@@ -315,18 +315,43 @@ END LIBRARY
 #[test]
 fn macro_lookup_by_name_returns_the_exact_size() {
     let tech = lef::parse(FIXTURE).unwrap();
-    assert_eq!(tech.macro_by_name("Inv").unwrap().size, (1475, 2480));
-    assert_eq!(tech.macro_by_name("Mem_Block").unwrap().size, (7000, 5500));
-    assert_eq!(tech.macro_by_name("Fill_Tile").unwrap().size, (590, 2480));
+    assert_eq!(tech.macro_by_name("Inv").unwrap().size, Some((1475, 2480)));
+    assert_eq!(
+        tech.macro_by_name("Mem_Block").unwrap().size,
+        Some((7000, 5500))
+    );
+    assert_eq!(
+        tech.macro_by_name("Fill_Tile").unwrap().size,
+        Some((590, 2480))
+    );
     assert_eq!(tech.macro_by_name("inv"), None);
     assert_eq!(tech.macro_by_name("UnitRow"), None);
+}
+
+#[test]
+fn omitted_macro_size_round_trips_with_geometry() {
+    let source = format!(
+        "{UNITS}MACRO Cover CLASS COVER ; OBS LAYER m ; RECT 0 0 2 1 ; END END Cover END LIBRARY"
+    );
+    let tech = lef::parse(&source).unwrap();
+    let cover = tech.macro_by_name("Cover").unwrap();
+    assert_eq!(cover.size, None);
+    assert_eq!(
+        cover.obstructions,
+        [geometry("m", vec![rect(0, 0, 4000, 2000)])]
+    );
+
+    let written = lef::write(&tech).unwrap();
+    assert!(!written.contains("SIZE"));
+    assert_eq!(lef::parse(&written).unwrap(), tech);
 }
 
 #[test]
 fn macro_defaults_and_foreign_forms() {
     let source = "MACRO a CLASS RING ; FOREIGN G ; SIZE 0.5 BY 1.5 ; END a \
                   MACRO b CLASS PAD ; FOREIGN H 0.25 -0.5 ; SIZE 1 BY 1 ; END b \
-                  MACRO c SIZE 1 BY 1 ; PIN p USE SIGNAL ; END p END c \
+                  MACRO c SIZE 1 BY 1 ; PIN p USE SIGNAL ; \
+                  PORT LAYER m ; RECT 0 0 1 1 ; END END p END c \
                   END LIBRARY";
     let tech = lef::parse(source).unwrap();
     assert_eq!(tech.scale.dbu_per_micron(), 100);
@@ -334,7 +359,7 @@ fn macro_defaults_and_foreign_forms() {
         panic!("expected three macros")
     };
     assert_eq!(a.class, MacroClass::Ring);
-    assert_eq!(a.size, (50, 150));
+    assert_eq!(a.size, Some((50, 150)));
     assert_eq!(a.origin, (0, 0));
     assert_eq!(a.foreign, [foreign("G", None, None)]);
     assert!(a.symmetry.is_empty());
@@ -421,7 +446,8 @@ fn every_supported_keyword_round_trips() {
     for (index, (direction, _)) in directions.into_iter().enumerate() {
         for (use_keyword, _) in uses {
             source.push_str(&format!(
-                "PIN p{index}_{use_keyword} DIRECTION {direction} ; USE {use_keyword} ; END p{index}_{use_keyword} "
+                "PIN p{index}_{use_keyword} DIRECTION {direction} ; USE {use_keyword} ; \
+                 PORT LAYER m ; RECT 0 0 1 1 ; END END p{index}_{use_keyword} "
             ));
         }
     }
@@ -485,7 +511,7 @@ fn macro_statement_order_is_checked() {
         format!("{site}MACRO Cell ORIGIN 0 1 ; SIZE 2 BY 2 ; SITE UnitRow ; END Cell END LIBRARY");
     let tech = lef::parse(&source).unwrap();
     assert_eq!(tech.macros[0].origin, (0, 100));
-    assert_eq!(tech.macros[0].size, (200, 200));
+    assert_eq!(tech.macros[0].size, Some((200, 200)));
     assert_eq!(tech.macros[0].site.as_deref(), Some("UnitRow"));
     assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
 
@@ -505,7 +531,7 @@ fn macro_statement_order_is_checked() {
         ("SIZE", "2 BY 2 ;"),
         ("SYMMETRY", "X Y ;"),
         ("SITE", "UnitRow ;"),
-        ("PIN", "p END p"),
+        ("PIN", "p PORT LAYER m ; RECT 0 0 1 1 ; END END p"),
         ("OBS", "LAYER m ; RECT 0 0 1 1 ; END"),
     ];
     for pair in statements.windows(2) {
@@ -543,7 +569,7 @@ fn malformed_macros_report_a_source_span() {
             "expected a macro property or END",
         ),
         (
-            format!("{UNITS}{CELL}{PIN}END ⟦q⟧ END Cell END LIBRARY"),
+            format!("{UNITS}{CELL}{PIN}PORT LAYER m ; RECT 0 0 1 1 ; END END ⟦q⟧ END Cell END LIBRARY"),
             "expected END p",
         ),
         (
@@ -576,11 +602,7 @@ fn malformed_macros_report_a_source_span() {
             ),
             "expected a pin property or END",
         ),
-        // Required statements.
-        (
-            format!("{UNITS}MACRO Cell CLASS CORE ; ⟦END⟧ Cell END LIBRARY"),
-            "missing SIZE before END",
-        ),
+        // Malformed size.
         (
             format!("{UNITS}MACRO Cell CLASS CORE ; SIZE 1 ⟦B⟧ 1 ; END Cell END LIBRARY"),
             "expected BY",
@@ -672,7 +694,7 @@ fn malformed_macros_report_a_source_span() {
             format!(
                 "{UNITS}{CELL}{PIN}PORT LAYER m ; ⟦VIA⟧ v ; END END p END Cell END LIBRARY"
             ),
-            "expected LAYER or END",
+            "expected RECT or POLYGON",
         ),
         (
             format!(
@@ -726,7 +748,7 @@ fn malformed_macros_report_a_source_span() {
             "duplicate MACRO Cell",
         ),
         (
-            format!("{UNITS}{CELL}{PIN}END p PIN ⟦p⟧ DIRECTION INPUT ; END p END Cell END LIBRARY"),
+            format!("{UNITS}{CELL}{PIN}PORT LAYER m ; RECT 0 0 1 1 ; END END p PIN ⟦p⟧ DIRECTION INPUT ; END p END Cell END LIBRARY"),
             "duplicate PIN p",
         ),
         (
@@ -763,10 +785,41 @@ fn malformed_macros_report_a_source_span() {
 }
 
 #[test]
+fn empty_macro_geometry_reports_where_content_is_missing() {
+    let cases = [
+        ("PIN p ⟦END⟧ p", "missing PORT before END"),
+        ("PIN p PORT ⟦END⟧ END p", "expected LAYER before END"),
+        ("OBS ⟦END⟧", "expected LAYER before END"),
+        (
+            "PIN p PORT LAYER m ; ⟦END⟧ END p",
+            "expected RECT or POLYGON",
+        ),
+        ("OBS LAYER m ; ⟦END⟧", "expected RECT or POLYGON"),
+        (
+            "OBS LAYER m ; ⟦LAYER⟧ n ; RECT 0 0 1 1 ; END",
+            "expected RECT or POLYGON",
+        ),
+        (
+            "OBS LAYER m ; RECT 0 0 1 1 ; END OBS ⟦END⟧",
+            "expected LAYER before END",
+        ),
+    ];
+    for (body, message) in cases {
+        let (source, span) = unmarked(&format!("{UNITS}{CELL}{body} END Cell END LIBRARY"));
+        let error = lef::parse(&source).unwrap_err();
+        assert_eq!(error.message, message, "{source}");
+        assert_eq!(error.span.start..error.span.end, span, "{source}: {error}");
+    }
+}
+
+#[test]
 fn coordinates_overflow_at_the_declared_scale() {
     let body = "MACRO Cell CLASS CORE ; SIZE 46116860184273879.04 BY 1 ; END Cell END LIBRARY";
     let coarse = lef::parse(&format!("UNITS DATABASE MICRONS 100 ; END UNITS {body}")).unwrap();
-    assert_eq!(coarse.macros[0].size, (4_611_686_018_427_387_904, 100));
+    assert_eq!(
+        coarse.macros[0].size,
+        Some((4_611_686_018_427_387_904, 100))
+    );
     let source = format!("UNITS DATABASE MICRONS 2000 ; END UNITS {body}");
     let error = lef::parse(&source).unwrap_err();
     assert_eq!(
@@ -884,6 +937,33 @@ fn writer_refuses_models_the_reader_would_reject() {
     let mut valid = tech.clone();
     valid.macros[1].pins.push(tech.macros[0].pins[0].clone());
     assert_eq!(lef::parse(&lef::write(&valid).unwrap()).unwrap(), valid);
+}
+
+#[test]
+fn writer_refuses_empty_pin_and_obstruction_geometry() {
+    let tech = lef::parse(FIXTURE).unwrap();
+    let mut broken = tech.clone();
+    broken.macros[0].pins[0].ports.clear();
+    assert_eq!(
+        lef::write(&broken),
+        Err(WriteError::PinWithoutPort("A".into()))
+    );
+
+    let mut broken = tech.clone();
+    broken.macros[0].pins[1].ports[1].geometry.clear();
+    assert_eq!(lef::write(&broken), Err(WriteError::EmptyPort("ZN".into())));
+
+    let mut broken = tech.clone();
+    let layer = &mut broken.macros[0].pins[0].ports[0].geometry[0];
+    layer.shapes.clear();
+    let error = WriteError::EmptyLayerGeometry(layer.layer.clone());
+    assert_eq!(lef::write(&broken), Err(error));
+
+    let mut broken = tech;
+    let layer = &mut broken.macros[0].obstructions[1];
+    layer.shapes.clear();
+    let error = WriteError::EmptyLayerGeometry(layer.layer.clone());
+    assert_eq!(lef::write(&broken), Err(error));
 }
 
 #[test]

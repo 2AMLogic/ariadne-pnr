@@ -259,7 +259,6 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 "END" => {
-                    let size = required(size, "SIZE", key)?;
                     self.tokens.end_name(name.text)?;
                     return Ok(Macro {
                         name: name.text.into(),
@@ -362,6 +361,9 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 "END" => {
+                    if ports.is_empty() {
+                        return Err(key.span.error("missing PORT before END"));
+                    }
                     self.tokens.end_name(name.text)?;
                     return Ok(Pin {
                         name: name.text.into(),
@@ -378,15 +380,17 @@ impl<'a> Parser<'a> {
 
     fn geometry_block(&mut self) -> Result<Vec<LayerGeometry>> {
         let mut geometry = Vec::new();
-        while self.tokens.peek().text != "END" {
+        loop {
             let key = self.tokens.next();
             match key.text {
                 "LAYER" => geometry.push(self.layer_geometry()?),
+                "END" if geometry.is_empty() => {
+                    return Err(key.span.error("expected LAYER before END"));
+                }
+                "END" => return Ok(geometry),
                 _ => return Err(key.span.error("expected LAYER or END")),
             }
         }
-        self.tokens.expect("END")?;
-        Ok(geometry)
     }
 
     fn layer_geometry(&mut self) -> Result<LayerGeometry> {
@@ -401,6 +405,9 @@ impl<'a> Parser<'a> {
                 self.rect()?
             });
             self.tokens.expect(";")?;
+        }
+        if shapes.is_empty() {
+            return Err(self.tokens.peek().span.error("expected RECT or POLYGON"));
         }
         Ok(LayerGeometry {
             layer: layer.text.into(),

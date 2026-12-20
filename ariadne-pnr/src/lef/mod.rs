@@ -359,7 +359,8 @@ pub struct Macro {
     pub origin: (Dbu, Dbu),
     /// All FOREIGN references, in declaration order.
     pub foreign: Vec<Foreign>,
-    pub size: (Dbu, Dbu),
+    /// Width and height in DBUs, if the macro declares SIZE.
+    pub size: Option<(Dbu, Dbu)>,
     pub symmetry: Vec<Symmetry>,
     pub site: Option<String>,
     pub pins: Vec<Pin>,
