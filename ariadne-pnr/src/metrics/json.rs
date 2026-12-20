@@ -1,0 +1,496 @@
+//! The report as JSON: objects keep their key order, integers print exactly,
+//! and a float prints as Rust's shortest round-trip decimal, which is never
+//! an exponent and so is always a JSON number. A non-finite float, which the
+//! evaluation never produces, prints as `null` rather than as an invalid
+//! token.
+use super::{BinDensity, Displacement, NetMetrics, UnsupportedTracks, SCHEMA};
+use std::fmt::Write as _;
+
+/// Writes one JSON value, keeping one comma state per open container.
+pub(crate) struct Writer<'a> {
+    out: &'a mut String,
+    commas: Vec<bool>,
+}
+
+impl<'a> Writer<'a> {
+    pub fn new(out: &'a mut String) -> Self {
+        Self {
+            out,
+            commas: vec![false],
+        }
+    }
+
+    fn separate(&mut self) {
+        if let Some(need) = self.commas.last_mut() {
+            if *need {
+                self.out.push(',');
+            }
+            *need = true;
+        }
+    }
+
+    pub fn begin_object(&mut self) {
+        self.separate();
+        self.out.push('{');
+        self.commas.push(false);
+    }
+
+    pub fn end_object(&mut self) {
+        self.commas.pop();
+        self.out.push('}');
+    }
+
+    pub fn begin_array(&mut self) {
+        self.separate();
+        self.out.push('[');
+        self.commas.push(false);
+    }
+
+    pub fn end_array(&mut self) {
+        self.commas.pop();
+        self.out.push(']');
+    }
+
+    pub fn key(&mut self, key: &str) {
+        self.separate();
+        self.write_string(key);
+        self.out.push(':');
+        *self.commas.last_mut().expect("a container") = false;
+    }
+
+    pub fn string(&mut self, value: &str) {
+        self.separate();
+        self.write_string(value);
+    }
+
+    fn write_string(&mut self, value: &str) {
+        self.out.push('"');
+        for character in value.chars() {
+            match character {
+                '"' => self.out.push_str("\\\""),
+                '\\' => self.out.push_str("\\\\"),
+                '\n' => self.out.push_str("\\n"),
+                '\r' => self.out.push_str("\\r"),
+                '\t' => self.out.push_str("\\t"),
+                '\u{8}' => self.out.push_str("\\b"),
+                '\u{c}' => self.out.push_str("\\f"),
+                control if control.is_control() => {
+                    let code = u32::from(control);
+                    write!(self.out, "\\u{code:04x}").expect("a String takes writes");
+                }
+                other => self.out.push(other),
+            }
+        }
+        self.out.push('"');
+    }
+
+    pub fn null(&mut self) {
+        self.separate();
+        self.out.push_str("null");
+    }
+
+    pub fn int(&mut self, value: impl Into<i128>) {
+        self.separate();
+        write!(self.out, "{}", value.into()).expect("a String takes writes");
+    }
+
+    pub fn usize(&mut self, value: usize) {
+        self.int(i128::try_from(value).expect("a usize fits 128 bits"));
+    }
+
+    pub fn half(&mut self, value: super::HalfDbu) {
+        self.separate();
+        self.out.push_str(&value.to_string());
+    }
+
+    pub fn float(&mut self, value: f64) {
+        self.separate();
+        if value.is_finite() {
+            write!(self.out, "{value}").expect("a String takes writes");
+        } else {
+            self.out.push_str("null");
+        }
+    }
+
+    pub fn optional_float(&mut self, value: Option<f64>) {
+        match value {
+            Some(value) => self.float(value),
+            None => self.null(),
+        }
+    }
+
+    pub fn optional_int(&mut self, value: Option<i128>) {
+        match value {
+            Some(value) => self.int(value),
+            None => self.null(),
+        }
+    }
+
+    pub fn int_array(&mut self, values: impl IntoIterator<Item = i128>) {
+        self.begin_array();
+        for value in values {
+            self.int(value);
+        }
+        self.end_array();
+    }
+
+    pub fn float_array(&mut self, values: impl IntoIterator<Item = f64>) {
+        self.begin_array();
+        for value in values {
+            self.float(value);
+        }
+        self.end_array();
+    }
+}
+
+impl super::Report {
+    /// Appends the report as JSON to `out`.
+    pub fn write_json(&self, out: &mut String) {
+        let mut w = Writer::new(out);
+        let grid = &self.grid;
+        w.begin_object();
+        w.key("schema");
+        w.string(SCHEMA);
+        w.key("design");
+        w.string(&self.design);
+        w.key("units");
+        w.begin_object();
+        w.key("distance");
+        w.string("DEF DBU");
+        w.key("area");
+        w.string("DEF DBU^2");
+        w.key("def_dbu_per_micron");
+        w.int(self.def_dbu_per_micron);
+        w.key("lef_dbu_per_micron");
+        w.int(self.lef_dbu_per_micron);
+        w.end_object();
+        w.key("envelope");
+        let envelope = self.envelope;
+        w.begin_object();
+        w.key("source");
+        w.string(self.envelope_source.as_str());
+        w.key("x");
+        w.int_array([i128::from(envelope.x0), i128::from(envelope.x1)]);
+        w.key("y");
+        w.int_array([i128::from(envelope.y0), i128::from(envelope.y1)]);
+        w.key("outside");
+        w.string("clipped");
+        w.end_object();
+        w.key("grid");
+        w.begin_object();
+        w.key("columns");
+        w.usize(grid.columns());
+        w.key("rows");
+        w.usize(grid.rows());
+        w.key("bins");
+        w.usize(grid.len());
+        w.key("bin_width");
+        w.int_array(grid.widths());
+        w.key("bin_height");
+        w.int_array(grid.heights());
+        w.key("order");
+        w.string("row-major: index = y * columns + x");
+        w.key("boundary");
+        w.string("[low, high) per bin, [low, high] for the last bin on an axis");
+        w.end_object();
+        w.key("limits");
+        w.begin_object();
+        w.key("top_hotspots");
+        w.usize(self.top_hotspots);
+        w.key("top_nets");
+        w.usize(self.top_nets);
+        w.end_object();
+        w.key("population");
+        let population = self.population;
+        w.begin_object();
+        w.key("components");
+        w.begin_object();
+        for (name, value) in [
+            ("total", population.components),
+            ("movable", population.movable),
+            ("fixed", population.fixed),
+            ("cover", population.cover),
+            ("unplaced", population.unplaced),
+        ] {
+            w.key(name);
+            w.usize(value);
+        }
+        w.end_object();
+        w.key("regular_nets");
+        w.usize(population.regular_nets);
+        w.key("special_nets");
+        w.usize(population.special_nets);
+        w.key("top_level_pins");
+        w.usize(population.top_level_pins);
+        w.end_object();
+        w.key("wirelength");
+        self.write_wirelength(&mut w);
+        w.key("density");
+        self.write_density(&mut w);
+        w.key("displacement");
+        self.write_displacement(&mut w);
+        w.key("rudy");
+        self.write_rudy(&mut w);
+        w.key("operations");
+        w.begin_object();
+        w.key("footprint_bin_visits");
+        w.int(i128::try_from(self.operations.footprint_bin_visits).expect("a count fits 128 bits"));
+        w.key("net_box_bin_visits");
+        w.int(i128::try_from(self.operations.net_box_bin_visits).expect("a count fits 128 bits"));
+        w.end_object();
+        w.end_object();
+    }
+
+    fn write_wirelength(&self, w: &mut Writer<'_>) {
+        let wirelength = &self.wirelength;
+        w.begin_object();
+        w.key("total_hpwl");
+        w.half(wirelength.total);
+        w.key("nets");
+        w.begin_object();
+        let mut ranked: Vec<&NetMetrics> = wirelength.nets.iter().collect();
+        ranked.sort_by(|a, b| b.hpwl.cmp(&a.hpwl).then_with(|| a.name.cmp(&b.name)));
+        let total = ranked.len();
+        let returned = total.min(self.top_nets);
+        w.key("total");
+        w.usize(total);
+        w.key("returned");
+        w.usize(returned);
+        w.key("omitted");
+        w.usize(total - returned);
+        w.key("items");
+        w.begin_array();
+        for net in &ranked[..returned] {
+            w.begin_object();
+            w.key("name");
+            w.string(&net.name);
+            w.key("pins");
+            w.usize(net.pins);
+            w.key("hpwl");
+            w.half(net.hpwl);
+            w.key("bbox");
+            match net.bbox {
+                Some(bbox) => {
+                    w.begin_array();
+                    for coordinate in bbox {
+                        w.half(coordinate);
+                    }
+                    w.end_array();
+                }
+                None => w.null(),
+            }
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+        w.end_object();
+    }
+
+    fn write_density(&self, w: &mut Writer<'_>) {
+        let density = &self.density;
+        w.begin_object();
+        let sum = |select: fn(&BinDensity) -> i128| density.bins.iter().map(select).sum::<i128>();
+        w.key("movable_area");
+        w.int(sum(|bin| bin.movable));
+        w.key("immutable_area");
+        w.int(sum(|bin| bin.immutable));
+        w.key("occupied_area");
+        w.int(sum(|bin| bin.occupied()));
+        w.key("outside_envelope_area");
+        w.begin_object();
+        w.key("movable");
+        w.int(density.outside_movable);
+        w.key("immutable");
+        w.int(density.outside_immutable);
+        w.end_object();
+        for (name, select) in [
+            ("bin_area", bin_area as fn(&BinDensity) -> i128),
+            ("movable", |bin| bin.movable),
+            ("immutable", |bin| bin.immutable),
+            ("occupied", BinDensity::occupied),
+        ] {
+            w.key(name);
+            w.int_array(density.bins.iter().map(select));
+        }
+        w.key("utilization");
+        w.float_array(density.bins.iter().map(BinDensity::utilization));
+        w.key("histogram");
+        w.begin_object();
+        w.key("buckets");
+        w.begin_array();
+        for (bucket, &count) in density.histogram.iter().enumerate() {
+            w.begin_object();
+            w.key("lower");
+            w.float(bucket as f64 / 10.0);
+            w.key("upper");
+            if bucket + 1 < density.histogram.len() {
+                w.float((bucket + 1) as f64 / 10.0);
+            } else {
+                w.null();
+            }
+            w.key("count");
+            w.usize(count);
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+        w.end_object();
+    }
+
+    fn write_displacement(&self, w: &mut Writer<'_>) {
+        match self.displacement {
+            None => w.null(),
+            Some(Displacement {
+                count,
+                l1_sum,
+                mean,
+                p95,
+                max,
+            }) => {
+                w.begin_object();
+                w.key("count");
+                w.usize(count);
+                w.key("l1_sum");
+                w.int(l1_sum);
+                w.key("mean");
+                w.optional_float(mean);
+                w.key("p95");
+                w.optional_int(p95);
+                w.key("max");
+                w.optional_int(max);
+                w.end_object();
+            }
+        }
+    }
+
+    fn write_rudy(&self, w: &mut Writer<'_>) {
+        let rudy = &self.rudy;
+        w.begin_object();
+        for (name, values) in [
+            ("horizontal_demand", &rudy.horizontal_demand),
+            ("vertical_demand", &rudy.vertical_demand),
+        ] {
+            w.key(name);
+            w.float_array(values.iter().copied());
+        }
+        for (name, values) in [
+            ("horizontal_supply", &rudy.horizontal_supply),
+            ("vertical_supply", &rudy.vertical_supply),
+        ] {
+            w.key(name);
+            w.int_array(values.iter().copied());
+        }
+        w.key("horizontal_demand_total");
+        w.float(rudy.horizontal_demand_total);
+        w.key("vertical_demand_total");
+        w.float(rudy.vertical_demand_total);
+        w.key("horizontal_supply_total");
+        w.int(rudy.horizontal_supply_total);
+        w.key("vertical_supply_total");
+        w.int(rudy.vertical_supply_total);
+        w.key("supply");
+        w.begin_object();
+        w.key("track_statements");
+        w.usize(rudy.track_statements);
+        w.key("layer_entries");
+        w.usize(rudy.layer_entries);
+        w.key("supported_layer_entries");
+        w.usize(rudy.layer_entries - rudy.unsupported.len() - rudy.unsupported_omitted);
+        w.key("deduplication");
+        w.string(match rudy.deduplication {
+            super::Deduplication::Exact => "exact",
+            super::Deduplication::Partial => "partial",
+        });
+        w.key("unsupported");
+        w.begin_object();
+        w.key("total");
+        w.usize(rudy.unsupported.len() + rudy.unsupported_omitted);
+        w.key("omitted");
+        w.usize(rudy.unsupported_omitted);
+        w.key("items");
+        w.begin_array();
+        for UnsupportedTracks {
+            statement,
+            layer,
+            reason,
+        } in &rudy.unsupported
+        {
+            w.begin_object();
+            w.key("tracks");
+            w.usize(*statement);
+            w.key("layer");
+            w.string(layer);
+            w.key("reason");
+            w.string(reason);
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+        w.end_object();
+        w.key("hotspots");
+        w.begin_object();
+        w.key("total");
+        w.usize(rudy.hotspot_total);
+        w.key("returned");
+        w.usize(rudy.hotspots.len());
+        w.key("omitted");
+        w.usize(rudy.hotspot_total - rudy.hotspots.len());
+        w.key("items");
+        w.begin_array();
+        for hotspot in &rudy.hotspots {
+            w.begin_object();
+            w.key("x");
+            w.usize(hotspot.x);
+            w.key("y");
+            w.usize(hotspot.y);
+            w.key("direction");
+            w.string(hotspot.direction.as_str());
+            w.key("demand");
+            w.float(hotspot.demand);
+            w.key("supply");
+            w.int(hotspot.supply);
+            w.key("ratio");
+            w.optional_float(hotspot.ratio);
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+        w.end_object();
+    }
+}
+
+fn bin_area(bin: &BinDensity) -> i128 {
+    bin.area
+}
+
+impl super::MetricsError {
+    /// The error as JSON: the schema, then `error` with `stage`,
+    /// `diagnostics` (each `code`, `subject` and `message`) and `omitted`.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        let mut w = Writer::new(&mut out);
+        w.begin_object();
+        w.key("schema");
+        w.string(SCHEMA);
+        w.key("error");
+        w.begin_object();
+        w.key("diagnostics");
+        w.begin_array();
+        for diagnostic in &self.diagnostics {
+            w.begin_object();
+            w.key("code");
+            w.string(diagnostic.code.as_str());
+            w.key("subject");
+            w.string(&diagnostic.subject);
+            w.key("message");
+            w.string(&diagnostic.message);
+            w.end_object();
+        }
+        w.end_array();
+        w.key("omitted");
+        w.usize(self.omitted);
+        w.end_object();
+        w.end_object();
+        out
+    }
+}

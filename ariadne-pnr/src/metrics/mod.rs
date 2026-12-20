@@ -1,0 +1,741 @@
+//! Deterministic physical metrics for a placed DEF design: half-perimeter
+//! wirelength, bin density, displacement from a reference placement and
+//! directional RUDY congestion, reported as bounded JSON.
+//!
+//! [`evaluate`] reads a [`Design`], its LEF [`Technology`] and
+//! [`MetricsOptions`], and returns a [`Report`] whose integers are exact.
+//! Distances are DEF database units (DBU), areas square DEF DBU. A
+//! representative point, and every quantity derived from one, may be a half
+//! DBU; such values are held exactly as [`HalfDbu`] and printed as a decimal
+//! with at most one fractional digit. Only the utilization, displacement
+//! mean and RUDY densities are floating point: IEEE 754 results of a fixed
+//! operation order, never NaN or infinite. [`Report::total_hpwl`] needs no
+//! serialization.
+//!
+//! # Report schema, version `ariadne-pnr/metrics/1`
+//!
+//! Every object lists its keys in the order below.
+//!
+//! - `schema`: `"ariadne-pnr/metrics/1"`.
+//! - `design`: the `DESIGN` name.
+//! - `units`: `distance` `"DEF DBU"`, `area` `"DEF DBU^2"`, and the DEF and
+//!   LEF `*_dbu_per_micron`. LEF geometry is converted to DEF DBU first.
+//! - `envelope`: the closed rectangle evaluated, as `x` and `y` pairs, its
+//!   `source` (`"die"` or `"option"`), and `outside` `"clipped"`: geometry
+//!   beyond the envelope is cut off and, for footprints, only counted under
+//!   `density.outside_envelope_area`.
+//! - `grid`: `columns`, `rows`, `bins`; `bin_width` and `bin_height`, the size
+//!   of each column and row, so an envelope's unit remainder falls on its
+//!   first bins; `order` `"row-major: index = y * columns + x"`, the index of
+//!   every per-bin array; and `boundary`: a bin owns `[low, high)` except the
+//!   last on an axis, which owns `[low, high]`, so a line on a shared
+//!   boundary belongs to the bin above or right of it.
+//! - `limits`: the `top_hotspots` and `top_nets` requested.
+//! - `population`: the components `total`, `movable` (`PLACED`), `fixed`,
+//!   `cover` and `unplaced`; the `regular_nets` evaluated; the
+//!   `special_nets` count, which enter no wirelength or congestion value; and
+//!   the top-level `pins`.
+//! - `wirelength`: `total_hpwl`, the sum over regular nets; `nets` with the
+//!   `total`, `returned` and `omitted` counts of its `items`, the `top_nets`
+//!   nets of highest HPWL, ties by ascending name, each with `name`, `pins`,
+//!   `hpwl` and `bbox` (`[x_low, y_low, x_high, y_high]`, `null` for a net
+//!   without endpoints).
+//! - `density`: the `movable_area`, `immutable_area` and `occupied_area`
+//!   summed over bins, where overlapping footprints each count in full; the
+//!   per-bin arrays `bin_area`, `movable`, `immutable`, `occupied` and
+//!   `utilization` (`occupied / bin_area`); and `histogram`, the number of
+//!   bins in each utilization bucket `[k / 10, (k + 1) / 10)` for `k < 10`
+//!   and `[1, infinity)` for `k = 10`.
+//! - `displacement`: `null` without a reference; otherwise the `count` of
+//!   movable components, their `l1_sum`, and `mean`, `p95` (nearest rank) and
+//!   `max`, each `null` when the count is zero.
+//! - `rudy`: the per-bin `horizontal_demand` and `vertical_demand` (wire
+//!   length), `horizontal_supply` and `vertical_supply` (track length), the
+//!   four `*_total` sums over bins, `supply` describing the `TRACKS` read, and
+//!   `hotspots`: every bin and direction of positive demand, ranked by
+//!   `ratio` (`demand / supply`, `null` for a zero-supply bin, which ranks
+//!   first), ties by `x`, then `y`, then direction; `total`, `returned` and
+//!   `omitted` count them.
+//! - `operations`: the bin visits made for footprints and for net boxes.
+//!
+//! # Complexity
+//!
+//! With `E` net endpoints, `C` components, `B` bins and `V` the bin visits a
+//! footprint or net box makes, evaluation is `O(E + C + B + V)` time and
+//! `O(C + B)` space, plus the `O(B log B)` hotspot and `O(M log M)`
+//! displacement sorts for `M` movable components: components, macros and
+//! pins are found by name, and each footprint or box visits only the bins it
+//! meets. `V` is the sum of the bins each rectangle intersects, which stays
+//! small while boxes stay small. Track grids are counted in closed form, so
+//! a grid of any track count costs the same.
+use crate::def::{self, Design};
+use crate::geometry::DbuScale;
+use crate::lef::Technology;
+use std::fmt;
+
+mod density;
+mod geometry;
+pub mod grid;
+mod json;
+mod rudy;
+
+pub use density::HISTOGRAM_BUCKETS;
+
+pub use grid::{Envelope, Grid};
+
+use geometry::{by_name, Library, Scale};
+
+/// The schema spelling of every report.
+pub const SCHEMA: &str = "ariadne-pnr/metrics/1";
+
+/// The default `top_hotspots` and `top_nets`.
+pub const DEFAULT_DETAIL_LIMIT: usize = 100;
+/// The largest permitted `top_hotspots` and `top_nets`.
+pub const MAX_DETAIL_LIMIT: usize = 1000;
+/// The default number of bins on each axis.
+pub const DEFAULT_GRID_AXIS: usize = 16;
+/// The largest permitted number of bins on each axis.
+pub const MAX_GRID_AXIS: usize = 256;
+/// The most diagnostics an error lists; any further are counted only.
+pub const MAX_DIAGNOSTICS: usize = 100;
+
+/// A distance in half DEF DBU: an exact multiple of 0.5 DBU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct HalfDbu(pub i128);
+
+impl HalfDbu {
+    /// The distance in DBU.
+    pub fn to_f64(self) -> f64 {
+        self.0 as f64 / 2.0
+    }
+
+    /// Whether the distance is a whole number of DBU.
+    pub fn is_whole(self) -> bool {
+        self.0 % 2 == 0
+    }
+}
+
+impl From<i128> for HalfDbu {
+    fn from(dbu: i128) -> Self {
+        Self(dbu * 2)
+    }
+}
+
+impl fmt::Display for HalfDbu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (whole, half) = (self.0 / 2, self.0 % 2 != 0);
+        write!(f, "{whole}")?;
+        if half {
+            f.write_str(".5")?;
+        }
+        Ok(())
+    }
+}
+
+/// Why an endpoint, a bin or a whole evaluation could not be measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Code {
+    LimitOutOfRange,
+    GridOutOfRange,
+    InvalidEnvelope,
+    ZeroAreaBin,
+    MissingDefScale,
+    MissingEnvelope,
+    PolygonalDieUnsupported,
+    InexactScaleConversion,
+    DuplicateComponent,
+    DuplicateTopLevelPin,
+    UnknownMacro,
+    MacroWithoutSize,
+    UnknownComponent,
+    UnplacedComponent,
+    UnknownPin,
+    UnknownTopLevelPin,
+    PinPortUnplaced,
+    MissingReference,
+    ReferenceScaleMismatch,
+    Overflow,
+    /// A file the command-line tool could not read or parse.
+    InvalidInput,
+}
+
+impl Code {
+    /// The stable spelling of the code.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LimitOutOfRange => "limit_out_of_range",
+            Self::GridOutOfRange => "grid_out_of_range",
+            Self::InvalidEnvelope => "invalid_envelope",
+            Self::ZeroAreaBin => "zero_area_bin",
+            Self::MissingDefScale => "missing_def_scale",
+            Self::MissingEnvelope => "missing_envelope",
+            Self::PolygonalDieUnsupported => "polygonal_die_unsupported",
+            Self::InexactScaleConversion => "inexact_scale_conversion",
+            Self::DuplicateComponent => "duplicate_component",
+            Self::DuplicateTopLevelPin => "duplicate_top_level_pin",
+            Self::UnknownMacro => "unknown_macro",
+            Self::MacroWithoutSize => "macro_without_size",
+            Self::UnknownComponent => "unknown_component",
+            Self::UnplacedComponent => "unplaced_component",
+            Self::UnknownPin => "unknown_pin",
+            Self::UnknownTopLevelPin => "unknown_top_level_pin",
+            Self::PinPortUnplaced => "pin_port_unplaced",
+            Self::MissingReference => "missing_reference",
+            Self::ReferenceScaleMismatch => "reference_scale_mismatch",
+            Self::Overflow => "overflow",
+            Self::InvalidInput => "invalid_input",
+        }
+    }
+}
+
+/// One defect found while evaluating, and the record it concerns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricDiagnostic {
+    pub code: Code,
+    pub subject: String,
+    pub message: String,
+}
+
+impl MetricDiagnostic {
+    pub(crate) fn new(code: Code, subject: String, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            subject,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for MetricDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} [{}]: {}",
+            self.subject,
+            self.code.as_str(),
+            self.message
+        )
+    }
+}
+
+/// An evaluation that produced no report: every diagnostic found, up to
+/// [`MAX_DIAGNOSTICS`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetricsError {
+    pub diagnostics: Vec<MetricDiagnostic>,
+    /// Diagnostics beyond [`MAX_DIAGNOSTICS`].
+    pub omitted: usize,
+}
+
+impl MetricsError {
+    /// An error holding one diagnostic.
+    pub fn single(code: Code, subject: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            diagnostics: vec![MetricDiagnostic::new(code, subject.into(), message)],
+            omitted: 0,
+        }
+    }
+}
+
+impl fmt::Display for MetricsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} diagnostic(s)", self.diagnostics.len() + self.omitted)?;
+        for diagnostic in &self.diagnostics {
+            write!(f, "\n{diagnostic}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for MetricsError {}
+
+/// Gathers diagnostics as the evaluation proceeds.
+#[derive(Debug, Default)]
+pub(crate) struct Collector {
+    error: MetricsError,
+}
+
+impl Collector {
+    pub(crate) fn push(
+        &mut self,
+        code: Code,
+        subject: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.record(MetricDiagnostic::new(code, subject.into(), message));
+    }
+
+    pub(crate) fn record(&mut self, diagnostic: MetricDiagnostic) {
+        if self.error.diagnostics.len() < MAX_DIAGNOSTICS {
+            self.error.diagnostics.push(diagnostic);
+        } else {
+            self.error.omitted += 1;
+        }
+    }
+
+    pub(crate) fn is_clear(&self) -> bool {
+        self.error.diagnostics.is_empty()
+    }
+
+    pub(crate) fn finish(self) -> Option<MetricsError> {
+        (!self.is_clear()).then_some(self.error)
+    }
+}
+
+/// A reference placement: the location of each placed component, by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reference {
+    locations: Vec<(String, (i64, i64))>,
+    scale: Option<DbuScale>,
+}
+
+impl Reference {
+    /// The reference placement held in `design`, whose DEF DBU must match the
+    /// evaluated design's. A repeated placed component name is refused.
+    pub fn from_design(design: &Design) -> Result<Self, MetricsError> {
+        let mut locations: Vec<_> = design
+            .components
+            .iter()
+            .filter_map(|component| match component.placement {
+                def::Placement::Placed(position)
+                | def::Placement::Fixed(position)
+                | def::Placement::Cover(position) => {
+                    Some((component.name.clone(), position.location))
+                }
+                def::Placement::Unplaced => None,
+            })
+            .collect();
+        locations.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(pair) = locations.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            return Err(MetricsError::single(
+                Code::DuplicateComponent,
+                pair[0].0.clone(),
+                "the reference declares two placed components of this name",
+            ));
+        }
+        Ok(Self {
+            locations,
+            scale: design.scale,
+        })
+    }
+
+    fn location(&self, name: &str) -> Option<(i64, i64)> {
+        self.locations
+            .binary_search_by(|entry| entry.0.as_str().cmp(name))
+            .ok()
+            .map(|index| self.locations[index].1)
+    }
+}
+
+/// What an evaluation measures, and how much of it it reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricsOptions {
+    /// Bins on the x axis, 1 to [`MAX_GRID_AXIS`].
+    pub columns: usize,
+    /// Bins on the y axis, 1 to [`MAX_GRID_AXIS`].
+    pub rows: usize,
+    /// The rectangle to evaluate; the rectangular `DIEAREA` when `None`.
+    pub envelope: Option<Envelope>,
+    /// Hotspots to list, 0 to [`MAX_DETAIL_LIMIT`].
+    pub top_hotspots: usize,
+    /// Nets to list, 0 to [`MAX_DETAIL_LIMIT`].
+    pub top_nets: usize,
+}
+
+impl Default for MetricsOptions {
+    fn default() -> Self {
+        Self {
+            columns: DEFAULT_GRID_AXIS,
+            rows: DEFAULT_GRID_AXIS,
+            envelope: None,
+            top_hotspots: DEFAULT_DETAIL_LIMIT,
+            top_nets: DEFAULT_DETAIL_LIMIT,
+        }
+    }
+}
+
+impl MetricsOptions {
+    /// Whether every option lies in its permitted range.
+    pub fn validate(&self) -> Result<(), MetricsError> {
+        for (name, value) in [
+            ("top_hotspots", self.top_hotspots),
+            ("top_nets", self.top_nets),
+        ] {
+            if value > MAX_DETAIL_LIMIT {
+                return Err(MetricsError::single(
+                    Code::LimitOutOfRange,
+                    format!("--{name}"),
+                    format!("the limit must lie between 0 and {MAX_DETAIL_LIMIT}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where the envelope came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvelopeSource {
+    /// The `DIEAREA`, a rectangle.
+    Die,
+    /// [`MetricsOptions::envelope`].
+    Option,
+}
+
+impl EnvelopeSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Die => "die",
+            Self::Option => "option",
+        }
+    }
+}
+
+/// One regular net's wirelength.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetMetrics {
+    pub name: String,
+    /// The connections the net declares.
+    pub pins: usize,
+    pub hpwl: HalfDbu,
+    /// `[x_low, y_low, x_high, y_high]` of the endpoints; `None` without any.
+    pub bbox: Option<[HalfDbu; 4]>,
+}
+
+/// Wirelength over the regular nets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wirelength {
+    pub total: HalfDbu,
+    /// Every regular net, in `NETS` order.
+    pub nets: Vec<NetMetrics>,
+}
+
+/// The footprint area in one bin, in square DEF DBU.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BinDensity {
+    /// The bin's own area.
+    pub area: i128,
+    pub movable: i128,
+    pub immutable: i128,
+}
+
+impl BinDensity {
+    /// `movable + immutable`, so overlapping footprints each count in full.
+    pub fn occupied(&self) -> i128 {
+        self.movable + self.immutable
+    }
+
+    /// `occupied / area`.
+    pub fn utilization(&self) -> f64 {
+        self.occupied() as f64 / self.area as f64
+    }
+}
+
+/// Footprint area per bin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Density {
+    /// Every bin in grid order.
+    pub bins: Vec<BinDensity>,
+    /// Footprint area of movable and of immutable components beyond the
+    /// envelope.
+    pub outside_movable: i128,
+    pub outside_immutable: i128,
+    /// Bin counts per utilization bucket; see the schema.
+    pub histogram: Vec<usize>,
+}
+
+/// L1 displacement of the movable components from a reference placement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Displacement {
+    pub count: usize,
+    pub l1_sum: i128,
+    pub mean: Option<f64>,
+    pub p95: Option<i128>,
+    pub max: Option<i128>,
+}
+
+/// A wire or track direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Direction {
+    Horizontal,
+    Vertical,
+}
+
+impl Direction {
+    /// The stable spelling of the direction.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Vertical => "vertical",
+        }
+    }
+}
+
+/// One bin and direction with positive demand.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hotspot {
+    pub x: usize,
+    pub y: usize,
+    pub direction: Direction,
+    pub demand: f64,
+    pub supply: i128,
+    /// `demand / supply`; `None` for a zero-supply bin.
+    pub ratio: Option<f64>,
+}
+
+/// A `TRACKS` layer entry that supplies no track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedTracks {
+    /// The zero-based `TRACKS` statement.
+    pub statement: usize,
+    pub layer: String,
+    pub reason: &'static str,
+}
+
+/// How overlapping `TRACKS` grids on one layer were reconciled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deduplication {
+    /// Each track coordinate counts once.
+    Exact,
+    /// More grids share a layer and axis than are reconciled, so a
+    /// coordinate two of them define counts twice.
+    Partial,
+}
+
+/// Directional RUDY per bin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rudy {
+    pub horizontal_demand: Vec<f64>,
+    pub vertical_demand: Vec<f64>,
+    pub horizontal_demand_total: f64,
+    pub vertical_demand_total: f64,
+    pub horizontal_supply: Vec<i128>,
+    pub vertical_supply: Vec<i128>,
+    pub horizontal_supply_total: i128,
+    pub vertical_supply_total: i128,
+    /// The `TRACKS` statements read.
+    pub track_statements: usize,
+    /// The layer entries on them.
+    pub layer_entries: usize,
+    /// The first entries that supply no track; see the schema.
+    pub unsupported: Vec<UnsupportedTracks>,
+    pub unsupported_omitted: usize,
+    pub deduplication: Deduplication,
+    /// Bin and direction pairs of positive demand.
+    pub hotspot_total: usize,
+    /// The `top_hotspots` of them; see the schema.
+    pub hotspots: Vec<Hotspot>,
+}
+
+/// What the design holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Population {
+    pub components: usize,
+    pub movable: usize,
+    pub fixed: usize,
+    pub cover: usize,
+    pub unplaced: usize,
+    pub regular_nets: usize,
+    pub special_nets: usize,
+    pub top_level_pins: usize,
+}
+
+/// How much work an evaluation did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Operations {
+    /// Bins entered by component footprints.
+    pub footprint_bin_visits: u128,
+    /// Bins entered by net boxes.
+    pub net_box_bin_visits: u128,
+}
+
+/// The result of an evaluation; see the schema in the module documentation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    pub design: String,
+    pub def_dbu_per_micron: i64,
+    pub lef_dbu_per_micron: i64,
+    pub envelope: Envelope,
+    pub envelope_source: EnvelopeSource,
+    pub grid: Grid,
+    pub top_hotspots: usize,
+    pub top_nets: usize,
+    pub population: Population,
+    pub wirelength: Wirelength,
+    pub density: Density,
+    pub displacement: Option<Displacement>,
+    pub rudy: Rudy,
+    pub operations: Operations,
+}
+
+impl Report {
+    /// The HPWL summed over the regular nets.
+    pub fn total_hpwl(&self) -> HalfDbu {
+        self.wirelength.total
+    }
+
+    /// The report as JSON, in the schema of the module documentation.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out);
+        out
+    }
+}
+
+/// Measures `design` against `library`.
+///
+/// Every defect is collected and reported together as a [`MetricsError`];
+/// no report is produced for a design with any. The DEF `UNITS` scale is
+/// required, as is a rectangular envelope: the option, or a `DIEAREA` that is
+/// a rectangle.
+pub fn evaluate(
+    design: &Design,
+    library: &Technology,
+    options: &MetricsOptions,
+    reference: Option<&Reference>,
+) -> Result<Report, MetricsError> {
+    options.validate()?;
+    let def_scale = design.scale.ok_or_else(|| {
+        MetricsError::single(
+            Code::MissingDefScale,
+            "UNITS",
+            "the DEF design declares no UNITS DISTANCE MICRONS, so DEF DBU is undefined",
+        )
+    })?;
+    if let Some(reference) = reference {
+        if reference.scale.is_some_and(|scale| scale != def_scale) {
+            return Err(MetricsError::single(
+                Code::ReferenceScaleMismatch,
+                "reference",
+                "the reference declares another UNITS DISTANCE MICRONS than the design",
+            ));
+        }
+    }
+    let (envelope, envelope_source) = match options.envelope {
+        Some(envelope) => (envelope, EnvelopeSource::Option),
+        None => (die_envelope(design)?, EnvelopeSource::Die),
+    };
+    let grid = Grid::new(envelope, options.columns, options.rows)?;
+    let mut collector = Collector::default();
+    let scale = Scale::new(def_scale.dbu_per_micron(), library.scale.dbu_per_micron());
+    let lef_dbu_per_micron = library.scale.dbu_per_micron();
+    let index = Library::build(design, library, &scale, &mut collector);
+    let components = by_name(
+        design.components.iter().map(|c| c.name.as_str()),
+        Code::DuplicateComponent,
+        &mut collector,
+    );
+    let pins = by_name(
+        design.pins.iter().map(|p| p.name.as_str()),
+        Code::DuplicateTopLevelPin,
+        &mut collector,
+    );
+    let mut operations = Operations::default();
+    let wirelength = geometry::wirelength(design, &index, &components, &pins, &mut collector);
+    let density = density::density(design, &index, &grid, &mut collector, &mut operations);
+    let displacement = reference.map(|r| density::displacement(design, r, &mut collector));
+    let rudy = rudy::rudy(
+        &rudy::RudyInput {
+            design,
+            technology: library,
+            grid: &grid,
+            wirelength: &wirelength,
+            top_hotspots: options.top_hotspots,
+        },
+        &mut collector,
+        &mut operations,
+    );
+    if let Some(error) = collector.finish() {
+        return Err(error);
+    }
+    let population = population(design);
+    Ok(Report {
+        design: design.name.clone(),
+        def_dbu_per_micron: def_scale.dbu_per_micron(),
+        lef_dbu_per_micron,
+        envelope,
+        envelope_source,
+        grid,
+        top_hotspots: options.top_hotspots,
+        top_nets: options.top_nets,
+        population,
+        wirelength,
+        density,
+        displacement,
+        rudy,
+        operations,
+    })
+}
+
+/// What `design` holds, by placement status.
+fn population(design: &Design) -> Population {
+    let mut population = Population {
+        components: design.components.len(),
+        regular_nets: design.nets.len(),
+        special_nets: design.special_nets.len(),
+        top_level_pins: design.pins.len(),
+        ..Population::default()
+    };
+    for component in &design.components {
+        match component.placement {
+            def::Placement::Placed(_) => population.movable += 1,
+            def::Placement::Fixed(_) => population.fixed += 1,
+            def::Placement::Cover(_) => population.cover += 1,
+            def::Placement::Unplaced => population.unplaced += 1,
+        }
+    }
+    population
+}
+
+/// The `DIEAREA`, when it is a rectangle.
+fn die_envelope(design: &Design) -> Result<Envelope, MetricsError> {
+    let Some(die) = &design.die_area else {
+        return Err(MetricsError::single(
+            Code::MissingEnvelope,
+            "DIEAREA",
+            "the design declares no DIEAREA; supply an envelope",
+        ));
+    };
+    let points = &die.points;
+    let rectangle = match points.as_slice() {
+        [a, b] => Some(Envelope::new(a.0, a.1, b.0, b.1)),
+        _ => {
+            let x0 = points.iter().map(|p| p.0).min().unwrap_or(0);
+            let x1 = points.iter().map(|p| p.0).max().unwrap_or(0);
+            let y0 = points.iter().map(|p| p.1).min().unwrap_or(0);
+            let y1 = points.iter().map(|p| p.1).max().unwrap_or(0);
+            is_rectangle(points).then_some(Envelope::new(x0, y0, x1, y1))
+        }
+    };
+    rectangle.ok_or_else(|| {
+        MetricsError::single(
+            Code::PolygonalDieUnsupported,
+            "DIEAREA",
+            "the die is not a rectangle; supply a rectangular envelope",
+        )
+    })
+}
+
+/// Twice the area a point ring bounds, by the shoelace formula.
+fn twice_area(points: &[(i64, i64)]) -> i128 {
+    points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(a, b)| i128::from(a.0) * i128::from(b.1) - i128::from(b.0) * i128::from(a.1))
+        .sum::<i128>()
+        .abs()
+}
+
+/// Whether a rectilinear point ring bounds exactly its bounding box.
+fn is_rectangle(points: &[(i64, i64)]) -> bool {
+    let x0 = points.iter().map(|p| p.0).min().unwrap_or(0);
+    let x1 = points.iter().map(|p| p.0).max().unwrap_or(0);
+    let y0 = points.iter().map(|p| p.1).min().unwrap_or(0);
+    let y1 = points.iter().map(|p| p.1).max().unwrap_or(0);
+    let axis_aligned = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .all(|(a, b)| a.0 == b.0 || a.1 == b.1);
+    let twice_box = 2 * i128::from(x1 - x0) * i128::from(y1 - y0);
+    axis_aligned && twice_area(points) == twice_box
+}
