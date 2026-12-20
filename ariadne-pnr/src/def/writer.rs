@@ -19,6 +19,16 @@ pub enum WriteError {
     InvalidScale(i64),
     /// Coordinates are present but there is no scale to declare.
     MissingUnits,
+    /// A pin `POLYGON` has fewer than three points.
+    TooFewPolygonPoints,
+    /// The edge starting at the given one-based point number has an invalid angle.
+    InvalidPolygonEdge {
+        point: usize,
+    },
+    /// A pin `PORT` has no shape.
+    EmptyPinPort,
+    /// Explicit net order does not account for each regular and special record.
+    InvalidNetOrder,
 }
 
 impl fmt::Display for WriteError {
@@ -37,6 +47,12 @@ impl fmt::Display for WriteError {
                 write!(f, "{n} is not a DEF database units per micron factor")
             }
             Self::MissingUnits => f.write_str("coordinates require a UNITS statement"),
+            Self::TooFewPolygonPoints => f.write_str("a pin POLYGON needs at least three points"),
+            Self::InvalidPolygonEdge { point } => {
+                write!(f, "pin POLYGON edge following point {point} must be horizontal, vertical or 45 degrees")
+            }
+            Self::InvalidNetOrder => f.write_str("net order does not match the net records"),
+            Self::EmptyPinPort => f.write_str("a pin PORT needs at least one shape"),
             Self::InvalidName(name) => write!(f, "invalid DEF identifier {name:?}"),
             Self::InvalidDividerChar(c) => {
                 write!(f, "{c:?} is not a quotable DEF divider character")
@@ -50,8 +66,11 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-/// Emit canonical DEF 5.8. Rows, tracks and components keep model order; an
-/// unplaced component is written without a status.
+/// Emit canonical DEF 5.8. Rows, tracks, components, pins, nets and special
+/// nets keep model order within their sections. Special nets precede regular
+/// nets unless explicit net order is needed to preserve USE precedence.
+/// An unplaced component or port is written without a status, and a pin's
+/// ports each get a `+ PORT` when it has more than one.
 pub fn write(design: &Design) -> Result<String, WriteError> {
     let divider = quoted(design.divider_char).map_err(WriteError::InvalidDividerChar)?;
     let open = quoted(design.busbit_chars.0).map_err(WriteError::InvalidBusBitChars)?;
@@ -140,8 +159,83 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
         }
         lines.push("END COMPONENTS".to_owned());
     }
+    if !design.pins.is_empty() {
+        lines.push(format!("PINS {} ;", design.pins.len()));
+        for pin in &design.pins {
+            let mut line = format!("    - {}", checked_identifier(&pin.name)?);
+            line.push_str(&format!(" + NET {}", checked_identifier(&pin.net)?));
+            if pin.special {
+                line.push_str(" + SPECIAL");
+            }
+            if let Some(direction) = pin.direction {
+                line.push_str(&format!(" + DIRECTION {}", pin_direction(direction)));
+            }
+            if let Some(purpose) = pin.purpose {
+                line.push_str(&format!(" + USE {}", use_keyword(purpose)));
+            }
+            for port in &pin.ports {
+                if port.shapes.is_empty() {
+                    return Err(WriteError::EmptyPinPort);
+                }
+                if pin.ports.len() > 1 {
+                    line.push_str(" + PORT");
+                }
+                for shape in &port.shapes {
+                    shape.validate()?;
+                    line.push(' ');
+                    line.push_str(&pin_shape(shape)?);
+                }
+                line.push_str(&placement(port.placement));
+            }
+            line.push_str(" ;");
+            lines.push(line);
+        }
+        lines.push("END PINS".to_owned());
+    }
+    if design.net_order.is_empty() {
+        write_nets(&mut lines, "SPECIALNETS", &design.special_nets)?;
+        write_nets(&mut lines, "NETS", &design.nets)?;
+    } else {
+        let mut regular = design.nets.as_slice();
+        let mut special = design.special_nets.as_slice();
+        for run in design.net_order.chunk_by(|a, b| a == b) {
+            let (section, remaining) = match run[0] {
+                NetKind::Regular => ("NETS", &mut regular),
+                NetKind::Special => ("SPECIALNETS", &mut special),
+            };
+            let (nets, rest) = remaining
+                .split_at_checked(run.len())
+                .ok_or(WriteError::InvalidNetOrder)?;
+            write_nets(&mut lines, section, nets)?;
+            *remaining = rest;
+        }
+        if !regular.is_empty() || !special.is_empty() {
+            return Err(WriteError::InvalidNetOrder);
+        }
+    }
     lines.push("END DESIGN\n".to_owned());
     Ok(lines.join("\n"))
+}
+
+fn write_nets(lines: &mut Vec<String>, section: &str, nets: &[Net]) -> Result<(), WriteError> {
+    if nets.is_empty() {
+        return Ok(());
+    }
+    lines.push(format!("{section} {} ;", nets.len()));
+    for net in nets {
+        let mut line = format!("    - {}", checked_identifier(&net.name)?);
+        for connection in &net.connections {
+            line.push(' ');
+            line.push_str(&connection_text(connection)?);
+        }
+        if let Some(purpose) = net.purpose {
+            line.push_str(&format!(" + USE {}", use_keyword(purpose)));
+        }
+        line.push_str(" ;");
+        lines.push(line);
+    }
+    lines.push(format!("END {section}"));
+    Ok(())
 }
 
 fn quoted(c: char) -> Result<char, char> {
@@ -157,6 +251,13 @@ fn checked_name(name: &str) -> Result<&str, WriteError> {
         return Err(WriteError::InvalidName(name.to_owned()));
     }
     Ok(name)
+}
+
+fn checked_identifier(name: &str) -> Result<&str, WriteError> {
+    if matches!(name, "(" | ")") {
+        return Err(WriteError::InvalidName(name.to_owned()));
+    }
+    checked_name(name)
 }
 
 fn orientation(orientation: Orientation) -> &'static str {
@@ -184,4 +285,68 @@ fn placement(placement: Placement) -> String {
         " + {status} ( {x} {y} ) {}",
         orientation(position.orientation)
     )
+}
+
+fn pin_direction(direction: PinDirection) -> &'static str {
+    match direction {
+        PinDirection::Input => "INPUT",
+        PinDirection::Output => "OUTPUT",
+        PinDirection::Inout => "INOUT",
+        PinDirection::Feedthru => "FEEDTHRU",
+    }
+}
+
+fn use_keyword(purpose: Use) -> &'static str {
+    match purpose {
+        Use::Signal => "SIGNAL",
+        Use::Analog => "ANALOG",
+        Use::Power => "POWER",
+        Use::Ground => "GROUND",
+        Use::Clock => "CLOCK",
+        Use::Tieoff => "TIEOFF",
+        Use::Reset => "RESET",
+        Use::Scan => "SCAN",
+    }
+}
+
+fn pin_shape(shape: &PinShape) -> Result<String, WriteError> {
+    let (keyword, layer, rule, points) = match shape {
+        PinShape::Rect {
+            layer,
+            rule,
+            corners,
+        } => ("LAYER", layer, *rule, corners.iter().collect::<Vec<_>>()),
+        PinShape::Polygon {
+            layer,
+            rule,
+            points,
+        } => ("POLYGON", layer, *rule, points.iter().collect()),
+    };
+    let rule = match rule {
+        None => String::new(),
+        Some(PinRule::Spacing(spacing)) => format!(" SPACING {spacing}"),
+        Some(PinRule::DesignRuleWidth(width)) => format!(" DESIGNRULEWIDTH {width}"),
+    };
+    let points: Vec<_> = points.iter().map(|(x, y)| format!("( {x} {y} )")).collect();
+    Ok(format!(
+        "+ {keyword} {}{rule} {}",
+        checked_identifier(layer)?,
+        points.join(" ")
+    ))
+}
+
+fn connection_text(connection: &Connection) -> Result<String, WriteError> {
+    match connection {
+        Connection::Component { component, pin } => {
+            if component.eq_ignore_ascii_case("PIN") {
+                return Err(WriteError::InvalidName(component.to_owned()));
+            }
+            Ok(format!(
+                "( {} {} )",
+                checked_identifier(component)?,
+                checked_identifier(pin)?
+            ))
+        }
+        Connection::Pin(pin) => Ok(format!("( PIN {} )", checked_identifier(pin)?)),
+    }
 }

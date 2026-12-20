@@ -1,0 +1,63 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN AriadneConnectivity ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( -6000 -5000 ) ( 6000 5000 ) ;
+
+ROW ROW_core_0 UnitRow -5900 -2480 N DO 40 BY 1 STEP 295 0 ;
+TRACKS X -5700 DO 20 STEP 600 LAYER Wire_B Wire_C ;
+
+COMPONENTS 4 ;
+    - u_inv1 InvX1 + PLACED ( -5900 -2480 ) N ;
+    - u_nand2 NandX2 + PLACED ( -4900 -2480 ) S ;
+    - u_ff1 DffX1 + FIXED ( 0 0 ) E ;
+    - u_tie0 TieCell + COVER ( 4425 0 ) FE ;
+END COMPONENTS
+
+# Top-level ports. The shapes cover SPACING, DESIGNRULEWIDTH, two shapes on
+# one layer and a polygon; the statuses cover PLACED, COVER, FIXED and none.
+PINS 8 ;
+    - in_a + NET n1 + DIRECTION INPUT + USE SIGNAL
+      + LAYER Wire_A SPACING 20 ( -5900 -4960 ) ( -5700 -4760 )
+      + PLACED ( -5800 -4860 ) N ;
+    - out_y + NET n2 + DIRECTION OUTPUT + USE SIGNAL
+      + LAYER Wire_B DESIGNRULEWIDTH 30 ( 5700 4760 ) ( 5900 4960 )
+      + LAYER Wire_B ( -100 4760 ) ( 100 4960 )
+      + COVER ( 5800 4860 ) FW ;
+    - clk + NET clk + DIRECTION INPUT + USE CLOCK
+      + POLYGON Wire_A ( -300 -100 ) ( 300 -100 ) ( 300 100 ) ( -300 100 )
+      + FIXED ( 0 5000 ) FS ;
+    - vdd + NET vdd + SPECIAL + USE POWER
+      + LAYER Wire_C ( 0 0 ) ( 200 400 )
+      + FIXED ( -100 200 ) N ;
+    - vss + NET vss + SPECIAL + USE GROUND
+      + LAYER Wire_C ( 0 -400 ) ( 200 0 ) ;
+    - io_bare + NET n2 + DIRECTION INOUT
+      + LAYER Wire_A ( -1000 -1000 ) ( -900 -900 )
+      + PLACED ( -950 -950 ) W ;
+    - pad + NET pad_net + DIRECTION FEEDTHRU + USE SIGNAL
+      + PORT
+        + LAYER Wire_A ( -100 -50 ) ( 100 50 )
+        + FIXED ( 10 20 ) N
+      + PORT
+        + LAYER Wire_B ( -50 -100 ) ( 50 100 )
+        + PLACED ( 30 40 ) S ;
+    - probe + NET probe_net + DIRECTION INPUT ;
+END PINS
+
+# A connection names a component pin, or a top-level pin after the PIN keyword.
+NETS 6 ;
+    - n1 ( u_inv1 A ) ( u_nand2 B ) ( PIN in_a ) ;
+    - n2 ( u_inv1 Y ) ( u_nand2 A ) ( u_ff1 D ) ( PIN out_y ) ( PIN io_bare ) ;
+    - clk ( PIN clk ) ( u_ff1 CK ) + USE CLOCK ;
+    - pad_net ( PIN pad ) ;
+    - probe_net ( PIN probe ) ;
+    - vdd ( u_inv1 VDD ) ( u_nand2 VDD ) ( u_ff1 VDD ) ( PIN vdd ) + USE POWER ;
+END NETS
+
+SPECIALNETS 2 ;
+    - vdd ( u_tie0 VDD ) ( PIN vdd ) + USE POWER ;
+    - vss ( u_tie0 VSS ) ( PIN vss ) + USE GROUND ;
+END SPECIALNETS
+END DESIGN

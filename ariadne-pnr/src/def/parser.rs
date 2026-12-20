@@ -1,12 +1,13 @@
 use super::*;
 use crate::diagnostic::Diagnostic;
 use crate::tokens::{Token, Tokens};
+use std::collections::HashMap;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
 /// Read one design file. VERSION, DIVIDERCHAR and BUSBITCHARS may be omitted
-/// and default to 5.8, `/` and `[]`; DESIGN and UNITS must precede the
-/// floorplan records.
+/// and default to 5.8, `/` and `[]`; DESIGN must precede every record and
+/// UNITS every coordinate.
 pub fn parse(source: &str) -> Result<Design> {
     let mut parser = Parser {
         tokens: Tokens::for_def(source),
@@ -17,6 +18,10 @@ pub fn parse(source: &str) -> Result<Design> {
     let mut rows = Vec::new();
     let mut tracks = Vec::new();
     let mut components = None;
+    let mut pins = None;
+    let mut nets = Vec::new();
+    let mut special_nets = Vec::new();
+    let mut net_order = Vec::new();
     loop {
         let key = parser.tokens.next();
         match key.text.to_ascii_uppercase().as_str() {
@@ -71,6 +76,38 @@ pub fn parse(source: &str) -> Result<Design> {
                 }
                 set_once(&mut components, key, parsed)?;
             }
+            "PINS" => {
+                if name.is_none() {
+                    return Err(key.span.error("PINS must follow the DESIGN statement"));
+                }
+                let parsed = parser.entries("PINS", "pins", Parser::pin)?;
+                if scale.is_none() && parsed.iter().any(Pin::has_coordinates) {
+                    return Err(key
+                        .span
+                        .error("PINS geometry or placement must follow the UNITS statement"));
+                }
+                set_once(&mut pins, key, parsed)?;
+            }
+            section @ ("NETS" | "SPECIALNETS") => {
+                if name.is_none() {
+                    return Err(key
+                        .span
+                        .error(format_args!("{section} must follow the DESIGN statement")));
+                }
+                let noun = if section == "NETS" {
+                    "nets"
+                } else {
+                    "special nets"
+                };
+                let parsed = parser.entries(section, noun, |parser| parser.net(section))?;
+                if section == "NETS" {
+                    net_order.resize(net_order.len() + parsed.len(), NetKind::Regular);
+                    nets.extend(parsed);
+                } else {
+                    net_order.resize(net_order.len() + parsed.len(), NetKind::Special);
+                    special_nets.extend(parsed);
+                }
+            }
             "END" => {
                 parser.tokens.expect("DESIGN")?;
                 let trailing = parser.tokens.next();
@@ -78,6 +115,18 @@ pub fn parse(source: &str) -> Result<Design> {
                     return Err(trailing.span.error("unexpected input after END DESIGN"));
                 }
                 let name = name.ok_or_else(|| key.span.error("missing DESIGN statement"))?;
+                // Prefer the recommended special-first order when it keeps the
+                // last explicit USE of every net. Otherwise keep source order.
+                let mut regular = nets.iter();
+                let mut special = special_nets.iter();
+                let source_order = net_order.iter().filter_map(|kind| match kind {
+                    NetKind::Regular => regular.next(),
+                    NetKind::Special => special.next(),
+                });
+                if effective_uses(source_order) == effective_uses(special_nets.iter().chain(&nets))
+                {
+                    net_order.clear();
+                }
                 return Ok(Design {
                     divider_char: divider_char.unwrap_or('/'),
                     busbit_chars: busbit_chars.unwrap_or(('[', ']')),
@@ -87,11 +136,20 @@ pub fn parse(source: &str) -> Result<Design> {
                     rows,
                     tracks,
                     components: components.unwrap_or_default(),
+                    pins: pins.unwrap_or_default(),
+                    nets,
+                    special_nets,
+                    net_order,
                 });
             }
             _ => return Err(key.span.error("unsupported DEF statement")),
         }
     }
+}
+
+fn effective_uses<'a>(nets: impl Iterator<Item = &'a Net>) -> HashMap<&'a str, Use> {
+    nets.filter_map(|net| net.purpose.map(|purpose| (net.name.as_str(), purpose)))
+        .collect()
 }
 
 struct Parser<'a> {
@@ -306,27 +364,38 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn components(&mut self) -> Result<Vec<Component>> {
+    /// Read `count ;`, one `-` entry per record up to `END section`, and
+    /// check the declared count.
+    fn entries<T>(
+        &mut self,
+        section: &str,
+        noun: &str,
+        mut entry: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
         let token = self.tokens.next();
         let declared = integer(token)?;
         self.tokens.expect(";")?;
-        let mut components = Vec::new();
+        let mut entries = Vec::new();
         loop {
             let key = self.tokens.next();
             match key.text {
-                "-" => components.push(self.component()?),
+                "-" => entries.push(entry(self)?),
                 word if word.eq_ignore_ascii_case("END") => break,
-                _ => return Err(key.span.error("expected - or END COMPONENTS")),
+                _ => return Err(key.span.error(format_args!("expected - or END {section}"))),
             }
         }
-        self.tokens.expect("COMPONENTS")?;
-        if declared != components.len() as i64 {
+        self.tokens.expect(section)?;
+        if declared != entries.len() as i64 {
             return Err(token.span.error(format_args!(
-                "declared {declared} components, found {}",
-                components.len()
+                "declared {declared} {noun}, found {}",
+                entries.len()
             )));
         }
-        Ok(components)
+        Ok(entries)
+    }
+
+    fn components(&mut self) -> Result<Vec<Component>> {
+        self.entries("COMPONENTS", "components", Self::component)
     }
 
     fn component(&mut self) -> Result<Component> {
@@ -334,13 +403,7 @@ impl<'a> Parser<'a> {
         let model = self.tokens.name()?.text;
         let placement = if self.tokens.eat("+") {
             let key = self.tokens.next();
-            match key.text.to_ascii_uppercase().as_str() {
-                "PLACED" => Placement::Placed(self.position()?),
-                "FIXED" => Placement::Fixed(self.position()?),
-                "COVER" => Placement::Cover(self.position()?),
-                "UNPLACED" => Placement::Unplaced,
-                _ => return Err(key.span.error("expected PLACED, FIXED, COVER or UNPLACED")),
-            }
+            self.status(key)?
         } else {
             Placement::Unplaced
         };
@@ -350,5 +413,235 @@ impl<'a> Parser<'a> {
             model: model.into(),
             placement,
         })
+    }
+
+    /// A `PLACED`, `FIXED`, `COVER` or `UNPLACED` keyword and its position.
+    fn status(&mut self, key: Token<'_>) -> Result<Placement> {
+        match key.text.to_ascii_uppercase().as_str() {
+            "PLACED" => Ok(Placement::Placed(self.position()?)),
+            "FIXED" => Ok(Placement::Fixed(self.position()?)),
+            "COVER" => Ok(Placement::Cover(self.position()?)),
+            "UNPLACED" => Ok(Placement::Unplaced),
+            _ => Err(key.span.error("expected PLACED, FIXED, COVER or UNPLACED")),
+        }
+    }
+
+    /// An identifier, which a lone parenthesis never is.
+    fn identifier(&mut self, expected: &str) -> Result<Token<'a>> {
+        let token = self.tokens.name()?;
+        match token.text {
+            "(" | ")" => Err(token.span.error(format_args!("expected {expected}"))),
+            _ => Ok(token),
+        }
+    }
+
+    fn pin(&mut self) -> Result<Pin> {
+        let name = self.identifier("a pin name")?.text;
+        self.tokens.expect("+")?;
+        self.tokens.expect("NET")?;
+        let net = self.identifier("a net name")?.text;
+        let (mut special, mut direction, mut purpose) = (None, None, None);
+        let mut ports: Vec<Port> = Vec::new();
+        let mut placement_seen = false;
+        loop {
+            let key = if self.tokens.eat("+") {
+                self.tokens.next()
+            } else if matches!(
+                self.tokens.peek().text.to_ascii_uppercase().as_str(),
+                "PLACED" | "COVER" | "FIXED" | "UNPLACED"
+            ) {
+                // Also accept a status without a leading "+".
+                self.tokens.next()
+            } else {
+                break;
+            };
+            match key.text.to_ascii_uppercase().as_str() {
+                "SPECIAL" => set_once(&mut special, key, true)?,
+                "DIRECTION" => set_once(&mut direction, key, self.pin_direction()?)?,
+                "USE" => set_once(&mut purpose, key, self.use_value()?)?,
+                "PORT" => {
+                    ports.push(Port {
+                        shapes: Vec::new(),
+                        placement: Placement::Unplaced,
+                    });
+                    placement_seen = false;
+                }
+                "LAYER" | "POLYGON" => {
+                    let shape = self.pin_shape(key)?;
+                    if let Some(port) = ports.last_mut() {
+                        port.shapes.push(shape);
+                    } else {
+                        ports.push(Port {
+                            shapes: vec![shape],
+                            placement: Placement::Unplaced,
+                        });
+                    }
+                }
+                "PLACED" | "COVER" | "FIXED" | "UNPLACED" => {
+                    let placement = self.status(key)?;
+                    if placement_seen {
+                        return Err(key.span.error(format_args!("duplicate {}", key.text)));
+                    }
+                    if let Some(port) = ports.last_mut().filter(|port| !port.shapes.is_empty()) {
+                        port.placement = placement;
+                    } else if placement != Placement::Unplaced {
+                        return Err(key.span.error("pin placement requires port geometry"));
+                    }
+                    placement_seen = true;
+                }
+                _ => {
+                    return Err(key
+                        .span
+                        .error(format_args!("unsupported PINS option {:?}", key.text)))
+                }
+            }
+        }
+        self.tokens.expect(";")?;
+        ports.retain(|port| !port.shapes.is_empty());
+        Ok(Pin {
+            name: name.into(),
+            net: net.into(),
+            special: special.unwrap_or(false),
+            direction,
+            purpose,
+            ports,
+        })
+    }
+
+    fn pin_direction(&mut self) -> Result<PinDirection> {
+        let token = self.tokens.next();
+        match token.text.to_ascii_uppercase().as_str() {
+            "INPUT" => Ok(PinDirection::Input),
+            "OUTPUT" => Ok(PinDirection::Output),
+            "INOUT" => Ok(PinDirection::Inout),
+            "FEEDTHRU" => Ok(PinDirection::Feedthru),
+            _ => Err(token
+                .span
+                .error("expected INPUT, OUTPUT, INOUT or FEEDTHRU")),
+        }
+    }
+
+    fn use_value(&mut self) -> Result<Use> {
+        let token = self.tokens.next();
+        match token.text.to_ascii_uppercase().as_str() {
+            "SIGNAL" => Ok(Use::Signal),
+            "ANALOG" => Ok(Use::Analog),
+            "POWER" => Ok(Use::Power),
+            "GROUND" => Ok(Use::Ground),
+            "CLOCK" => Ok(Use::Clock),
+            "TIEOFF" => Ok(Use::Tieoff),
+            "RESET" => Ok(Use::Reset),
+            "SCAN" => Ok(Use::Scan),
+            _ => Err(token
+                .span
+                .error("expected SIGNAL, ANALOG, POWER, GROUND, CLOCK, TIEOFF, RESET or SCAN")),
+        }
+    }
+
+    fn pin_shape(&mut self, keyword: Token<'_>) -> Result<PinShape> {
+        let layer = self.identifier("a layer name")?.text;
+        let key = self.tokens.peek();
+        let rule = match key.text.to_ascii_uppercase().as_str() {
+            "SPACING" => {
+                self.tokens.next();
+                Some(PinRule::Spacing(self.integer()?))
+            }
+            "DESIGNRULEWIDTH" => {
+                self.tokens.next();
+                Some(PinRule::DesignRuleWidth(self.integer()?))
+            }
+            _ => None,
+        };
+        if keyword.text.eq_ignore_ascii_case("POLYGON") {
+            let mut points = Vec::new();
+            let mut point_starts = Vec::new();
+            while points.len() < 3 || self.tokens.peek().text == "(" {
+                point_starts.push(self.tokens.peek().span);
+                points.push(self.polygon_point(points.last().copied())?);
+            }
+            validate_pin_polygon(&points).map_err(|error| {
+                let span = match error {
+                    WriteError::InvalidPolygonEdge { point } => point_starts[point % points.len()],
+                    _ => keyword.span,
+                };
+                span.error(error)
+            })?;
+            Ok(PinShape::Polygon {
+                layer: layer.into(),
+                rule,
+                points,
+            })
+        } else {
+            Ok(PinShape::Rect {
+                layer: layer.into(),
+                rule,
+                corners: [self.point()?, self.point()?],
+            })
+        }
+    }
+
+    fn polygon_point(&mut self, previous: Option<(Dbu, Dbu)>) -> Result<(Dbu, Dbu)> {
+        self.tokens.expect("(")?;
+        let x = polygon_coordinate(self.tokens.next(), previous.map(|p| p.0))?;
+        let y = polygon_coordinate(self.tokens.next(), previous.map(|p| p.1))?;
+        self.tokens.expect(")")?;
+        Ok((x, y))
+    }
+
+    fn net(&mut self, section: &str) -> Result<Net> {
+        let name = self.identifier("a net name")?.text;
+        let mut connections = Vec::new();
+        let mut purpose = None;
+        loop {
+            if self.tokens.peek().text == "(" {
+                connections.push(self.connection()?);
+            } else if self.tokens.eat("+") {
+                let key = self.tokens.next();
+                match key.text.to_ascii_uppercase().as_str() {
+                    "USE" => set_once(&mut purpose, key, self.use_value()?)?,
+                    _ => {
+                        return Err(key
+                            .span
+                            .error(format_args!("unsupported {section} option {:?}", key.text)))
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        self.tokens.expect(";")?;
+        Ok(Net {
+            name: name.into(),
+            connections,
+            purpose,
+        })
+    }
+
+    /// `( compName pinName )` or `( PIN pinName )`.
+    fn connection(&mut self) -> Result<Connection> {
+        self.tokens.expect("(")?;
+        let first = self.identifier("a component name or PIN")?;
+        let connection = if first.text.eq_ignore_ascii_case("PIN") {
+            Connection::Pin(self.identifier("a top-level pin name")?.text.into())
+        } else {
+            Connection::Component {
+                component: first.text.into(),
+                pin: self.identifier("a pin name")?.text.into(),
+            }
+        };
+        self.tokens.expect(")")?;
+        Ok(connection)
+    }
+}
+
+fn polygon_coordinate(token: Token<'_>, previous: Option<Dbu>) -> Result<Dbu> {
+    if token.text == "*" {
+        previous.ok_or_else(|| {
+            token
+                .span
+                .error("a repeated coordinate needs a previous point")
+        })
+    } else {
+        integer(token)
     }
 }
