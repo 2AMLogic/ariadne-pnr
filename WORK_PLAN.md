@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-19T22:28:09Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T05:13:58Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -18,19 +18,21 @@ _None._
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#4**: Enforce the clean-room licence boundary in Cargo and CI
+- **#8**: Read and write DEF 5.8 headers, floorplan geometry, and components
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-_None._
+- **#6**: Handle LEF 5.8 VIA and VIARULE GENERATE definitions
+- **#7**: Handle LEF 5.8 macro abstracts, pins, and obstructions
+- **#15**: LEF reader accepts input the 5.8 grammar forbids: missing END LIBRARY and duplicate layer/site names
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#4**: Enforce the clean-room licence boundary in Cargo and CI
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -60,7 +62,10 @@ _None._
 
 Issues carrying `loom:curated`.
 
-- **#4**: Enforce the clean-room licence boundary in Cargo and CI *(curated)*
+- **#6**: Handle LEF 5.8 VIA and VIARULE GENERATE definitions *(curated)*
+- **#7**: Handle LEF 5.8 macro abstracts, pins, and obstructions *(curated)*
+- **#8**: Read and write DEF 5.8 headers, floorplan geometry, and components *(curated)*
+- **#16**: ariadne-pnr crate description still says "no functionality yet" *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -76,13 +81,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 1 |
-| Important | 0 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| Important | 3 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 0 |
-| Held, no other bucket | 10 |
+| Held, no other bucket | 6 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 1 |
+| Curated | 4 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
