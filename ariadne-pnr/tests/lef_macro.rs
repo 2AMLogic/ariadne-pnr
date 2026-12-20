@@ -167,7 +167,7 @@ fn macro_abstracts_round_trip_in_exact_dbus() {
             (
                 "Wire_A",
                 vec![Shape::Polygon(vec![
-                    (1000, 1000),
+                    (3000, 1000),
                     (6000, 1000),
                     (6000, 4000)
                 ])]
@@ -208,8 +208,8 @@ SITE UnitRow
 END UnitRow
 MACRO Inv
   CLASS CORE ;
-  ORIGIN 0 0 ;
   FOREIGN Inv_Gate 0 0 N ;
+  ORIGIN 0 0 ;
   SIZE 0.7375 BY 1.24 ;
   SYMMETRY X Y ;
   SITE UnitRow ;
@@ -218,7 +218,7 @@ MACRO Inv
     USE SIGNAL ;
     PORT
       LAYER Wire_A ;
-        RECT ( -0.07 0.105 ) ( 0.07 0.245 ) ;
+        RECT -0.07 0.105 0.07 0.245 ;
     END
   END A
   PIN ZN
@@ -226,13 +226,13 @@ MACRO Inv
     USE SIGNAL ;
     PORT
       LAYER Wire_A ;
-        RECT ( 0.6675 0.54 ) ( 0.8075 0.68 ) ;
+        RECT 0.6675 0.54 0.8075 0.68 ;
       LAYER Wire_B ;
-        POLYGON ( 0.7175 0.5 ) ( 0.8175 0.6 ) ( 0.7175 0.7 ) ( 0.6175 0.6 ) ;
+        POLYGON 0.7175 0.5 0.8175 0.6 0.7175 0.7 0.6175 0.6 ;
     END
     PORT
       LAYER Wire_B ;
-        RECT ( 0.3 1.1 ) ( 0.4 1.3 ) ;
+        RECT 0.3 1.1 0.4 1.3 ;
     END
   END ZN
   PIN VPWR
@@ -240,7 +240,7 @@ MACRO Inv
     USE POWER ;
     PORT
       LAYER Wire_B ;
-        RECT ( 0 1.14 ) ( 0.7375 1.24 ) ;
+        RECT 0 1.14 0.7375 1.24 ;
     END
   END VPWR
   PIN VGND
@@ -248,27 +248,27 @@ MACRO Inv
     USE GROUND ;
     PORT
       LAYER Wire_B ;
-        RECT ( 0 0 ) ( 0.7375 0.1 ) ;
+        RECT 0 0 0.7375 0.1 ;
     END
   END VGND
   OBS
     LAYER Wire_A ;
-      RECT ( 0.14 0.3 ) ( 0.56 1.04 ) ;
+      RECT 0.14 0.3 0.56 1.04 ;
     LAYER KeepOut ;
-      RECT ( 0.1 0.1 ) ( 0.2 0.2 ) ;
+      RECT 0.1 0.1 0.2 0.2 ;
   END
 END Inv
 MACRO Mem_Block
   CLASS BLOCK ;
-  ORIGIN 0.25 0.5 ;
   FOREIGN Mem_Block_Gate -0.25 0 FW ;
+  ORIGIN 0.25 0.5 ;
   SIZE 3.5 BY 2.75 ;
   PIN CLK
     DIRECTION INPUT ;
     USE CLOCK ;
     PORT
       LAYER Wire_A ;
-        RECT ( 1.7 2.65 ) ( 1.8 2.75 ) ;
+        RECT 1.7 2.65 1.8 2.75 ;
     END
   END CLK
   PIN D
@@ -276,8 +276,8 @@ MACRO Mem_Block
     USE SIGNAL ;
     PORT
       LAYER Wire_B ;
-        RECT ( 0.2 0.2 ) ( 0.4 0.4 ) ;
-        RECT ( 0.2 0.6 ) ( 0.4 0.8 ) ;
+        RECT 0.2 0.2 0.4 0.4 ;
+        RECT 0.2 0.6 0.4 0.8 ;
     END
   END D
   PIN FEED
@@ -285,16 +285,16 @@ MACRO Mem_Block
     USE ANALOG ;
     PORT
       LAYER Wire_A ;
-        RECT ( -0.1 1 ) ( 3.6 1.2 ) ;
+        RECT -0.1 1 3.6 1.2 ;
     END
   END FEED
   OBS
     LAYER Wire_A ;
-      POLYGON ( 0.5 0.5 ) ( 3 0.5 ) ( 3 2 ) ;
+      POLYGON 1.5 0.5 3 0.5 3 2 ;
     LAYER Wire_B ;
-      RECT ( 0 0 ) ( 3.5 2.75 ) ;
+      RECT 0 0 3.5 2.75 ;
     LAYER KeepOut ;
-      RECT ( 0 0 ) ( 3.5 2.75 ) ;
+      RECT 0 0 3.5 2.75 ;
   END
 END Mem_Block
 MACRO Fill_Tile
@@ -320,9 +320,9 @@ fn macro_lookup_by_name_returns_the_exact_size() {
 
 #[test]
 fn macro_defaults_and_foreign_forms() {
-    let source = "MACRO a FOREIGN G ; CLASS RING ; SIZE 0.5 BY 1.5 ; END a \
+    let source = "MACRO a CLASS RING ; FOREIGN G ; SIZE 0.5 BY 1.5 ; END a \
                   MACRO b CLASS PAD ; FOREIGN H 0.25 -0.5 ; SIZE 1 BY 1 ; END b \
-                  MACRO c CLASS ENDCAP ; SIZE 1 BY 1 ; END c \
+                  MACRO c SIZE 1 BY 1 ; PIN p USE SIGNAL ; END p END c \
                   END LIBRARY";
     let tech = lef::parse(source).unwrap();
     assert_eq!(tech.scale.dbu_per_micron(), 100);
@@ -339,7 +339,8 @@ fn macro_defaults_and_foreign_forms() {
     assert!(a.obstructions.is_empty());
     assert_eq!(b.class, MacroClass::Pad);
     assert_eq!(b.foreign, Some(foreign("H", Some((25, -50)), None)));
-    assert_eq!(c.class, MacroClass::Endcap);
+    assert_eq!(c.class, MacroClass::Core);
+    assert_eq!(c.pins[0].direction, PinDirection::Input);
     assert_eq!(c.foreign, None);
     assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
 
@@ -376,7 +377,6 @@ fn every_supported_keyword_round_trips() {
         ("BLOCK", MacroClass::Block),
         ("CORE", MacroClass::Core),
         ("PAD", MacroClass::Pad),
-        ("ENDCAP", MacroClass::Endcap),
     ];
     let orientations = [
         ("N", Orientation::N),
@@ -391,6 +391,7 @@ fn every_supported_keyword_round_trips() {
     let directions = [
         ("INPUT", PinDirection::Input),
         ("OUTPUT", PinDirection::Output),
+        ("OUTPUT TRISTATE", PinDirection::OutputTristate),
         ("INOUT", PinDirection::Inout),
         ("FEEDTHRU", PinDirection::Feedthru),
     ];
@@ -400,9 +401,6 @@ fn every_supported_keyword_round_trips() {
         ("POWER", PinUse::Power),
         ("GROUND", PinUse::Ground),
         ("CLOCK", PinUse::Clock),
-        ("TIEOFF", PinUse::Tieoff),
-        ("RESET", PinUse::Reset),
-        ("SCAN", PinUse::Scan),
     ];
     let mut source = String::from(UNITS);
     for (keyword, _) in classes {
@@ -416,10 +414,10 @@ fn every_supported_keyword_round_trips() {
         ));
     }
     source.push_str("MACRO pins CLASS CORE ; SIZE 1 BY 1 ; ");
-    for (direction, _) in directions {
+    for (index, (direction, _)) in directions.into_iter().enumerate() {
         for (use_keyword, _) in uses {
             source.push_str(&format!(
-                "PIN {direction}_{use_keyword} DIRECTION {direction} ; USE {use_keyword} ; END {direction}_{use_keyword} "
+                "PIN p{index}_{use_keyword} DIRECTION {direction} ; USE {use_keyword} ; END p{index}_{use_keyword} "
             ));
         }
     }
@@ -444,8 +442,8 @@ fn every_supported_keyword_round_trips() {
     for (index, (direction, value)) in directions.into_iter().enumerate() {
         for (offset, (use_keyword, purpose)) in uses.into_iter().enumerate() {
             let pin = &pins[index * uses.len() + offset];
-            assert_eq!(pin.name, format!("{direction}_{use_keyword}"));
-            assert_eq!(pin.direction, value);
+            assert_eq!(pin.name, format!("p{index}_{use_keyword}"));
+            assert_eq!(pin.direction, value, "{direction}");
             assert_eq!(pin.purpose, purpose);
         }
     }
@@ -532,16 +530,8 @@ fn malformed_macros_report_a_source_span() {
         ),
         // Required statements.
         (
-            format!("{UNITS}MACRO Cell SIZE 1 BY 1 ; ⟦END⟧ Cell END LIBRARY"),
-            "missing CLASS before END",
-        ),
-        (
             format!("{UNITS}MACRO Cell CLASS CORE ; ⟦END⟧ Cell END LIBRARY"),
             "missing SIZE before END",
-        ),
-        (
-            format!("{UNITS}{CELL}PIN p USE SIGNAL ; ⟦END⟧ p END Cell END LIBRARY"),
-            "missing DIRECTION before END",
         ),
         (
             format!("{UNITS}MACRO Cell CLASS CORE ; SIZE 1 ⟦B⟧ 1 ; END Cell END LIBRARY"),
@@ -567,12 +557,12 @@ fn malformed_macros_report_a_source_span() {
             "expected a decimal distance in microns",
         ),
         (
-            format!("{UNITS}{CELL}OBS LAYER m ; RECT ⟦0⟧ 0 ) ( 1 1 ) ; END END Cell END LIBRARY"),
-            "expected (",
+            format!("{UNITS}{CELL}OBS LAYER m ; RECT 0 0 ⟦)⟧ ( 1 1 ) ; END END Cell END LIBRARY"),
+            "expected a decimal distance in microns",
         ),
         (
             format!("{UNITS}{CELL}OBS LAYER m ; RECT ( 0 0 ) ⟦;⟧ END END Cell END LIBRARY"),
-            "expected (",
+            "expected a decimal distance in microns",
         ),
         (
             format!("{UNITS}{CELL}OBS LAYER m ; RECT ( 0 0 ) ( 1 1 ⟦END⟧ END Cell END LIBRARY"),
@@ -591,6 +581,18 @@ fn malformed_macros_report_a_source_span() {
         (
             format!("{UNITS}{CELL}OBS LAYER ⟦;⟧ END END Cell END LIBRARY"),
             "expected a LEF/DEF identifier",
+        ),
+        (
+            format!("{UNITS}{CELL}{PIN}PORT LAYER m ; POLYGON 0 0 ⟦2⟧ 1 0 1 ; END END p END Cell END LIBRARY"),
+            "POLYGON edge must be horizontal, vertical, or 45 degrees",
+        ),
+        (
+            format!("{UNITS}{CELL}OBS LAYER m ; POLYGON 0 0 2 0 2 1 ⟦;⟧ END END Cell END LIBRARY"),
+            "POLYGON closing edge must be horizontal, vertical, or 45 degrees",
+        ),
+        (
+            format!("{UNITS}{CELL}OBS LAYER m ; POLYGON 0 0 2 0 2 ⟦;⟧ END END Cell END LIBRARY"),
+            "expected a decimal distance in microns",
         ),
         // DBU overflow at 2000 DBUs per micron.
         (
@@ -651,6 +653,14 @@ fn malformed_macros_report_a_source_span() {
             "unsupported macro class",
         ),
         (
+            format!("{UNITS}MACRO Cell CLASS ⟦ENDCAP⟧ ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
+            "unsupported macro class",
+        ),
+        (
+            format!("{UNITS}MACRO Cell CLASS ⟦ENDCAP⟧ TOPLEFT ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
+            "unsupported macro class",
+        ),
+        (
             format!("{UNITS}{CELL}PIN p DIRECTION ⟦NORTH⟧ ; END p END Cell END LIBRARY"),
             "unsupported pin direction",
         ),
@@ -690,7 +700,13 @@ fn malformed_macros_report_a_source_span() {
             "UNITS must occur once, before geometry",
         ),
     ];
-    for (marked, message) in cases {
+    let unsupported_uses = ["TIEOFF", "RESET", "SCAN"].map(|purpose| {
+        (
+            format!("{UNITS}{CELL}PIN p USE ⟦{purpose}⟧ ; END p END Cell END LIBRARY"),
+            "unsupported pin use",
+        )
+    });
+    for (marked, message) in cases.into_iter().chain(unsupported_uses) {
         let (source, span) = unmarked(&marked);
         let error = lef::parse(&source).unwrap_err();
         assert_eq!(error.message, message, "{source}");
@@ -789,7 +805,39 @@ fn writer_refuses_models_the_reader_would_reject() {
     let mut broken = tech.clone();
     broken.macros[1].obstructions[0].shapes[0] = Shape::Polygon(vec![]);
     assert_eq!(lef::write(&broken), Err(WriteError::DegeneratePolygon));
-    assert!(lef::write(&tech).is_ok());
+    for points in [vec![(0, 0), (2, 1), (0, 1)], vec![(0, 0), (2, 0), (2, 1)]] {
+        let mut broken = tech.clone();
+        broken.macros[1].obstructions[0].shapes[0] = Shape::Polygon(points);
+        assert_eq!(lef::write(&broken), Err(WriteError::InvalidPolygonEdge));
+    }
+    let mut broken = tech.clone();
+    broken.macros.push(tech.macros[0].clone());
+    assert_eq!(
+        lef::write(&broken),
+        Err(WriteError::DuplicateMacro("Inv".into()))
+    );
+
+    let mut broken = tech.clone();
+    broken.macros[0].pins.push(tech.macros[0].pins[0].clone());
+    assert_eq!(
+        lef::write(&broken),
+        Err(WriteError::DuplicatePin("A".into()))
+    );
+
+    let mut valid = tech.clone();
+    valid.macros[1].pins.push(tech.macros[0].pins[0].clone());
+    assert_eq!(lef::parse(&lef::write(&valid).unwrap()).unwrap(), valid);
+}
+
+#[test]
+fn polygon_edges_can_span_the_entire_dbu_range() {
+    let mut tech = lef::parse(FIXTURE).unwrap();
+    tech.macros[1].obstructions[0].shapes[0] = Shape::Polygon(vec![
+        (i64::MIN, i64::MIN),
+        (i64::MAX, i64::MIN),
+        (i64::MAX, i64::MAX),
+    ]);
+    assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
 }
 
 struct Lcg(u64);
@@ -818,9 +866,9 @@ fn token_mutations_never_panic_and_preserve_round_trips() {
         ),
         String::from(
             "UNITS DATABASE MICRONS 1000 ; END UNITS \
-             MACRO a CLASS ENDCAP ; FOREIGN g 0.5 -0.5 FS ; ORIGIN 0.25 0.75 ; SIZE 2 BY 3 ; \
+             MACRO a CLASS BLOCK ; FOREIGN g 0.5 -0.5 FS ; ORIGIN 0.25 0.75 ; SIZE 2 BY 3 ; \
              SYMMETRY R90 ; SITE row ; \
-             PIN p DIRECTION FEEDTHRU ; USE SCAN ; \
+             PIN p DIRECTION FEEDTHRU ; USE SIGNAL ; \
              PORT LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; RECT ( 2 2 ) ( 3 3 ) ; END \
              PORT LAYER n ; POLYGON ( 0 0 ) ( 1 0 ) ( 1 1 ) ( 0 1 ) ; END \
              END p \

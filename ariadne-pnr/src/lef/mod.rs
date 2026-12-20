@@ -3,12 +3,12 @@
 //!
 //! Grammar and units follow the *LEF/DEF 5.8 Language Reference*, “LEF
 //! Syntax”, sections “Units”, “Manufacturing Grid”, “Site”, “Layer (Routing)”,
-//! “Layer (Nonrouting)”, “Macro”, “Pin” and “Obs”. Distances in this model are
-//! signed DBUs. Routing spacing supports plain SPACING records; cut spacing
-//! additionally supports CENTERTOCENTER and SAMENET. A macro keeps its class,
-//! origin, foreign reference, size, symmetry and site; a pin keeps its
-//! direction and use with `RECT` and `POLYGON` geometry on explicit layers in
-//! each `PORT` and in `OBS`. Other rules and attributes produce a diagnostic.
+//! “Layer (Nonrouting)”, “Macro”, “Macro Pin”, “Obs” and “Layer Geometries”.
+//! Distances in this model are signed DBUs. Routing spacing supports plain
+//! SPACING records. Cut spacing additionally supports CENTERTOCENTER and SAMENET.
+//! A macro keeps its class, origin, foreign reference, size, symmetry and site.
+//! A pin keeps its direction and use. Each `PORT` and `OBS` keeps `RECT` and
+//! `POLYGON` geometry on explicit layers. Other rules and attributes produce a diagnostic.
 
 use crate::geometry::{Dbu, DbuScale};
 
@@ -140,7 +140,6 @@ pub enum MacroClass {
     Block,
     Core,
     Pad,
-    Endcap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +173,7 @@ pub struct Pin {
 pub enum PinDirection {
     Input,
     Output,
+    OutputTristate,
     Inout,
     Feedthru,
 }
@@ -186,9 +186,6 @@ pub enum PinUse {
     Power,
     Ground,
     Clock,
-    Tieoff,
-    Reset,
-    Scan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +203,10 @@ pub struct LayerGeometry {
 pub enum Shape {
     Rect((Dbu, Dbu), (Dbu, Dbu)),
     Polygon(Vec<(Dbu, Dbu)>),
+}
+
+fn valid_polygon_edge((x1, y1): (Dbu, Dbu), (x2, y2): (Dbu, Dbu)) -> bool {
+    x1 == x2 || y1 == y2 || x1.abs_diff(x2) == y1.abs_diff(y2)
 }
 
 // LEF/DEF 5.8, “Units”, table of LEF convert factors. DEF and the shared

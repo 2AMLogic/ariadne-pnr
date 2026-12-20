@@ -1,13 +1,17 @@
 use super::*;
 use crate::geometry::CoordinateError;
 use crate::tokens::valid_name;
+use std::collections::HashSet;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteError {
     InvalidName(String),
     InvalidLefScale(i64),
+    DuplicateMacro(String),
+    DuplicatePin(String),
     DegeneratePolygon,
+    InvalidPolygonEdge,
     OrientationWithoutOrigin,
     Coordinate(CoordinateError),
 }
@@ -19,7 +23,13 @@ impl fmt::Display for WriteError {
             Self::InvalidLefScale(scale) => {
                 write!(f, "{scale} is not a LEF 5.8 database conversion factor")
             }
+            Self::DuplicateMacro(name) => write!(f, "duplicate MACRO {name}"),
+            Self::DuplicatePin(name) => write!(f, "duplicate PIN {name}"),
             Self::DegeneratePolygon => write!(f, "a LEF POLYGON needs at least three points"),
+            Self::InvalidPolygonEdge => write!(
+                f,
+                "POLYGON edge must be horizontal, vertical, or 45 degrees"
+            ),
             Self::OrientationWithoutOrigin => {
                 write!(f, "a LEF FOREIGN orientation needs an origin")
             }
@@ -78,7 +88,11 @@ pub fn write(tech: &Technology) -> Result<String, WriteError> {
         lines.push(format!("  SIZE {} BY {} ;", decimal(x)?, decimal(y)?));
         lines.push(format!("END {name}"));
     }
+    let mut macro_names = HashSet::new();
     for mac in &tech.macros {
+        if !macro_names.insert(mac.name.as_str()) {
+            return Err(WriteError::DuplicateMacro(mac.name.clone()));
+        }
         macro_abstract(&mut lines, mac, tech.scale)?;
     }
     lines.push("END LIBRARY\n".into());
@@ -193,12 +207,9 @@ fn macro_abstract(lines: &mut Vec<String>, mac: &Macro, scale: DbuScale) -> Resu
         MacroClass::Block => "BLOCK",
         MacroClass::Core => "CORE",
         MacroClass::Pad => "PAD",
-        MacroClass::Endcap => "ENDCAP",
     };
-    let (x, y) = mac.origin;
     lines.push(format!("MACRO {name}"));
     lines.push(format!("  CLASS {class} ;"));
-    lines.push(format!("  ORIGIN {} {} ;", decimal(x)?, decimal(y)?));
     if let Some(foreign) = &mac.foreign {
         if foreign.origin.is_none() && foreign.orientation.is_some() {
             return Err(WriteError::OrientationWithoutOrigin);
@@ -223,6 +234,8 @@ fn macro_abstract(lines: &mut Vec<String>, mac: &Macro, scale: DbuScale) -> Resu
         line.push_str(" ;");
         lines.push(line);
     }
+    let (x, y) = mac.origin;
+    lines.push(format!("  ORIGIN {} {} ;", decimal(x)?, decimal(y)?));
     let (x, y) = mac.size;
     lines.push(format!("  SIZE {} BY {} ;", decimal(x)?, decimal(y)?));
     if !mac.symmetry.is_empty() {
@@ -231,7 +244,11 @@ fn macro_abstract(lines: &mut Vec<String>, mac: &Macro, scale: DbuScale) -> Resu
     if let Some(site) = &mac.site {
         lines.push(format!("  SITE {} ;", checked_name(site)?));
     }
+    let mut pin_names = HashSet::new();
     for pin in &mac.pins {
+        if !pin_names.insert(pin.name.as_str()) {
+            return Err(WriteError::DuplicatePin(pin.name.clone()));
+        }
         write_pin(lines, pin, scale)?;
     }
     if !mac.obstructions.is_empty() {
@@ -247,6 +264,7 @@ fn write_pin(lines: &mut Vec<String>, pin: &Pin, scale: DbuScale) -> Result<(), 
     let direction = match pin.direction {
         PinDirection::Input => "INPUT",
         PinDirection::Output => "OUTPUT",
+        PinDirection::OutputTristate => "OUTPUT TRISTATE",
         PinDirection::Inout => "INOUT",
         PinDirection::Feedthru => "FEEDTHRU",
     };
@@ -256,9 +274,6 @@ fn write_pin(lines: &mut Vec<String>, pin: &Pin, scale: DbuScale) -> Result<(), 
         PinUse::Power => "POWER",
         PinUse::Ground => "GROUND",
         PinUse::Clock => "CLOCK",
-        PinUse::Tieoff => "TIEOFF",
-        PinUse::Reset => "RESET",
-        PinUse::Scan => "SCAN",
     };
     lines.push(format!("  PIN {}", checked_name(&pin.name)?));
     lines.push(format!("    DIRECTION {direction} ;"));
@@ -280,7 +295,7 @@ fn geometry(
 ) -> Result<(), WriteError> {
     let point = |(x, y)| -> Result<String, CoordinateError> {
         Ok(format!(
-            "( {} {} )",
+            "{} {}",
             scale.format_microns(x)?,
             scale.format_microns(y)?
         ))
@@ -300,7 +315,12 @@ fn geometry(
                         return Err(WriteError::DegeneratePolygon);
                     }
                     let mut text = String::from("POLYGON");
+                    let mut previous = points[points.len() - 1];
                     for &vertex in points {
+                        if !valid_polygon_edge(previous, vertex) {
+                            return Err(WriteError::InvalidPolygonEdge);
+                        }
+                        previous = vertex;
                         text.push(' ');
                         text.push_str(&point(vertex)?);
                     }

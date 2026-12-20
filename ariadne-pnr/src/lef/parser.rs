@@ -237,12 +237,11 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 "END" => {
-                    let class = required(class, "CLASS", key)?;
                     let size = required(size, "SIZE", key)?;
                     self.tokens.end_name(name.text)?;
                     return Ok(Macro {
                         name: name.text.into(),
-                        class,
+                        class: class.unwrap_or(MacroClass::Core),
                         origin: origin.unwrap_or((0, 0)),
                         foreign,
                         size,
@@ -266,7 +265,6 @@ impl<'a> Parser<'a> {
             "BLOCK" => Ok(MacroClass::Block),
             "CORE" => Ok(MacroClass::Core),
             "PAD" => Ok(MacroClass::Pad),
-            "ENDCAP" => Ok(MacroClass::Endcap),
             _ => Err(token.span.error("unsupported macro class")),
         }
     }
@@ -315,6 +313,7 @@ impl<'a> Parser<'a> {
                     let token = self.tokens.next();
                     let value = match token.text {
                         "INPUT" => PinDirection::Input,
+                        "OUTPUT" if self.tokens.eat("TRISTATE") => PinDirection::OutputTristate,
                         "OUTPUT" => PinDirection::Output,
                         "INOUT" => PinDirection::Inout,
                         "FEEDTHRU" => PinDirection::Feedthru,
@@ -330,9 +329,6 @@ impl<'a> Parser<'a> {
                         "POWER" => PinUse::Power,
                         "GROUND" => PinUse::Ground,
                         "CLOCK" => PinUse::Clock,
-                        "TIEOFF" => PinUse::Tieoff,
-                        "RESET" => PinUse::Reset,
-                        "SCAN" => PinUse::Scan,
                         _ => return Err(token.span.error("unsupported pin use")),
                     };
                     set_once(&mut purpose, key, value)?;
@@ -344,11 +340,10 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 "END" => {
-                    let direction = required(direction, "DIRECTION", key)?;
                     self.tokens.end_name(name.text)?;
                     return Ok(Pin {
                         name: name.text.into(),
-                        direction,
+                        direction: direction.unwrap_or(PinDirection::Input),
                         purpose: purpose.unwrap_or_default(),
                         ports,
                     });
@@ -391,23 +386,33 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn paren_point(&mut self) -> Result<(Dbu, Dbu)> {
-        self.tokens.expect("(")?;
+    fn geometry_point(&mut self) -> Result<(Dbu, Dbu)> {
+        let parenthesized = self.tokens.eat("(");
         let point = self.point()?;
-        self.tokens.expect(")")?;
+        if parenthesized {
+            self.tokens.expect(")")?;
+        }
         Ok(point)
     }
 
     fn rect(&mut self) -> Result<Shape> {
-        let first = self.paren_point()?;
-        Ok(Shape::Rect(first, self.paren_point()?))
+        let first = self.geometry_point()?;
+        Ok(Shape::Rect(first, self.geometry_point()?))
     }
 
     fn polygon(&mut self) -> Result<Shape> {
         let mut points = Vec::new();
-        while self.tokens.eat("(") {
-            points.push(self.point()?);
-            self.tokens.expect(")")?;
+        while self.tokens.peek().text != ";" {
+            let start = self.tokens.peek().span;
+            let vertex = self.geometry_point()?;
+            if let Some(&prev) = points.last() {
+                if !valid_polygon_edge(prev, vertex) {
+                    return Err(
+                        start.error("POLYGON edge must be horizontal, vertical, or 45 degrees")
+                    );
+                }
+            }
+            points.push(vertex);
         }
         if points.len() < 3 {
             return Err(self
@@ -415,6 +420,13 @@ impl<'a> Parser<'a> {
                 .peek()
                 .span
                 .error("expected at least three points in a POLYGON"));
+        }
+        if !valid_polygon_edge(points[points.len() - 1], points[0]) {
+            return Err(self
+                .tokens
+                .peek()
+                .span
+                .error("POLYGON closing edge must be horizontal, vertical, or 45 degrees"));
         }
         Ok(Shape::Polygon(points))
     }
