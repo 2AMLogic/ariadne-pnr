@@ -1,4 +1,4 @@
-//! `ariadne_pnr` — clean-room mit rust analytical placer, clock-tree synthesizer, and detailed router with json/mcp cost surfaces.
+#![doc = env!("CARGO_PKG_DESCRIPTION")]
 
 pub mod def;
 pub mod diagnostic;
