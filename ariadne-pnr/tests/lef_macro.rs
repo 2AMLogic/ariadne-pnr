@@ -481,9 +481,8 @@ fn every_supported_keyword_round_trips() {
 #[test]
 fn macro_statement_order_is_checked() {
     let site = "SITE UnitRow CLASS CORE ; SIZE 1 BY 1 ; END UnitRow ";
-    let source = format!(
-        "{site}MACRO Cell ORIGIN 0 1 ; SIZE 2 BY 2 ; SITE UnitRow ; END Cell END LIBRARY"
-    );
+    let source =
+        format!("{site}MACRO Cell ORIGIN 0 1 ; SIZE 2 BY 2 ; SITE UnitRow ; END Cell END LIBRARY");
     let tech = lef::parse(&source).unwrap();
     assert_eq!(tech.macros[0].origin, (0, 100));
     assert_eq!(tech.macros[0].size, (200, 200));
