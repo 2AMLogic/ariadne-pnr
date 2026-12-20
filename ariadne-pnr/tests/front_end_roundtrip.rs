@@ -1,5 +1,9 @@
-use ariadne_pnr::def::{self, Orientation, Placement, RouteStatus};
-use ariadne_pnr::lef::{self, MacroClass};
+use ariadne_pnr::def::{
+    self, Connection, Net, Orientation, Placement, RouteSegment, RouteStatus, ViaDefinition,
+};
+use ariadne_pnr::geometry::Dbu;
+use ariadne_pnr::lef::{self, LayerKind, MacroClass};
+use std::process::Command;
 
 /// One original, synthetic technology, macro and design set.
 struct Set {
@@ -469,4 +473,231 @@ fn both_net_kinds_continue_on_the_same_path_after_a_via() {
         )));
         assert_eq!(def::validate(&emitted, &library).unwrap(), design);
     }
+}
+
+fn routing_layer_index(library: &lef::Technology, name: &str) -> Option<usize> {
+    library
+        .layers
+        .iter()
+        .position(|layer| layer.name == name)
+        .filter(|&index| matches!(library.layers[index].kind, LayerKind::Routing(_)))
+}
+
+fn via_span<'a>(
+    design: &'a def::Design,
+    library: &'a lef::Technology,
+    name: &str,
+) -> Option<(&'a str, &'a str)> {
+    let names: Vec<&str> = if let Some(via) = design.vias.iter().find(|via| via.name == name) {
+        match &via.definition {
+            ViaDefinition::Fixed(shapes) => {
+                shapes.iter().map(|shape| shape.layer.as_str()).collect()
+            }
+            ViaDefinition::Generated(rule) => rule.layers.iter().map(String::as_str).collect(),
+        }
+    } else {
+        library
+            .vias
+            .iter()
+            .find(|via| via.name == name)?
+            .layers
+            .iter()
+            .map(|layer| layer.name.as_str())
+            .collect()
+    };
+    let mut routing = names
+        .into_iter()
+        .filter_map(|name| Some((routing_layer_index(library, name)?, name)))
+        .collect::<Vec<_>>();
+    routing.sort_by_key(|&(index, _)| index);
+    Some((routing.first()?.1, routing.last()?.1))
+}
+
+fn wire_covers(segment: &RouteSegment, location: (Dbu, Dbu)) -> bool {
+    let between = |a: Dbu, b: Dbu, value: Dbu| (a.min(b)..=a.max(b)).contains(&value);
+    segment
+        .points
+        .iter()
+        .any(|point| point.location == location)
+        || segment.points.windows(2).any(|pair| {
+            let (a, b) = (pair[0].location, pair[1].location);
+            (a.0 == b.0 && location.0 == a.0 && between(a.1, b.1, location.1))
+                || (a.1 == b.1 && location.1 == a.1 && between(a.0, b.0, location.0))
+        })
+}
+
+fn check_component_pins(set: &Set, design: &def::Design, library: &lef::Technology) {
+    for net in design.nets.iter().chain(&design.special_nets) {
+        for connection in &net.connections {
+            let Connection::Component {
+                component: name,
+                pin,
+            } = connection
+            else {
+                continue;
+            };
+            let instance = design
+                .components
+                .iter()
+                .find(|component| component.name == *name)
+                .unwrap();
+            let model = library.macro_by_name(&instance.model).unwrap();
+            assert!(
+                model.pins.iter().any(|candidate| candidate.name == *pin),
+                "{}: net {} connects {}.{}, which {} does not declare",
+                set.name,
+                net.name,
+                instance.name,
+                pin,
+                model.name
+            );
+        }
+    }
+}
+
+fn check_net_wiring(set: &Set, design: &def::Design, library: &lef::Technology, net: &Net) {
+    let label = format!("{}: net {}", set.name, net.name);
+    let wires: Vec<&RouteSegment> = net
+        .routes
+        .iter()
+        .flat_map(|route| &route.segments)
+        .collect();
+    let vias_at = |location| {
+        wires
+            .iter()
+            .flat_map(|wire| &wire.points)
+            .filter(move |point| point.location == location)
+            .flat_map(|point| &point.vias)
+    };
+    for wire in &wires {
+        for point in &wire.points {
+            let mut layer = wire.layer.as_str();
+            let mut depth = routing_layer_index(library, layer).unwrap();
+            let mut direction = 0;
+            for via in &point.vias {
+                let (bottom, top) = via_span(design, library, &via.name).unwrap();
+                assert!(
+                    layer == bottom || layer == top,
+                    "{label}: a wire on {layer} lists via {}, which joins {bottom} and {top}",
+                    via.name
+                );
+                let next = if layer == bottom { top } else { bottom };
+                let next_depth = routing_layer_index(library, next).unwrap();
+                let next_direction = i32::from(next_depth > depth) - i32::from(next_depth < depth);
+                assert!(
+                    direction == 0 || direction == next_direction,
+                    "{label}: via {} stacked at {:?} returns from {layer} to {next}",
+                    via.name,
+                    point.location
+                );
+                direction = next_direction;
+                depth = next_depth;
+                layer = next;
+            }
+            if !point.vias.is_empty() {
+                assert!(
+                    wires
+                        .iter()
+                        .any(|other| other.layer == layer && wire_covers(other, point.location)),
+                    "{label}: the via stack at {:?} ends on {layer}, where the net has no wire",
+                    point.location
+                );
+            }
+        }
+    }
+    for first in &wires {
+        for second in &wires {
+            if first.layer == second.layer {
+                continue;
+            }
+            for point in &first.points {
+                if !second
+                    .points
+                    .iter()
+                    .any(|other| other.location == point.location)
+                {
+                    continue;
+                }
+                let spans: Vec<(&str, &str)> = vias_at(point.location)
+                    .filter_map(|via| via_span(design, library, &via.name))
+                    .collect();
+                let mut reached: Vec<&str> = vec![first.layer.as_str()];
+                let mut grew = true;
+                while grew {
+                    grew = false;
+                    for &(bottom, top) in &spans {
+                        let outside = if reached.contains(&bottom) {
+                            top
+                        } else if reached.contains(&top) {
+                            bottom
+                        } else {
+                            continue;
+                        };
+                        if !reached.contains(&outside) {
+                            reached.push(outside);
+                            grew = true;
+                        }
+                    }
+                }
+                assert!(
+                    reached.contains(&second.layer.as_str()),
+                    "{label}: wires on {} and {} meet at {:?} without a via",
+                    first.layer,
+                    second.layer,
+                    point.location
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sky130_like_connections_name_pins_their_macros_declare() {
+    let set = &SETS[0];
+    let library = library(set);
+    let design = def::validate(set.design, &library).unwrap();
+    check_component_pins(set, &design, &library);
+}
+
+#[test]
+fn sky130_like_via_transitions_join_the_wires_they_sit_between() {
+    let set = &SETS[0];
+    let library = library(set);
+    let design = def::validate(set.design, &library).unwrap();
+    for net in design.nets.iter().chain(&design.special_nets) {
+        check_net_wiring(set, &design, &library, net);
+    }
+}
+
+#[test]
+fn openroad_imports_the_sky130_like_set_end_to_end() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let run = Command::new("openroad")
+        .current_dir(root)
+        .args(["-no_init", "-exit", "tests/openroad-import.tcl"])
+        .output();
+    let output = match run {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("openroad is not installed; the import check is skipped");
+            return;
+        }
+        Err(error) => panic!("cannot run openroad: {error}"),
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{text}");
+    assert!(
+        text.contains("ARIADNE IMPORT OK regular_nets=4 special_nets=2"),
+        "{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.contains("[WARNING") || line.contains("[ERROR")),
+        "{text}"
+    );
 }

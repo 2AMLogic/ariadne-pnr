@@ -52,7 +52,7 @@ VIAS 3 ;
       + RECT S2 ( -150 -85 ) ( 150 85 )
       + RECT Cut2 ( -13 -13 ) ( 13 13 )
       + RECT Cut2 ( 13 13 ) ( 39 39 )
-      + POLYGON S3 ( -150 -150 ) ( 150 -150 ) ( 150 150 ) ( -150 150 ) ;
+      + RECT S3 ( -150 -150 ) ( 150 150 ) ;
     - Gen_S1_Cut1_S2 + VIARULE S1_Cut1_S2
       + CUTSIZE 26 26
       + LAYERS S1 Cut1 S2
@@ -73,10 +73,10 @@ NETS 4 ;
       + COVER S1 ( 590 1260 ) ;
     - n_bank ( u_bank0 Q ) ( u_inv2 A ) ( u_inv3 A )
       + ROUTED Lok ( 2940 5460 ) Stack_Lok_S1
-      NEW S1 ( 2940 5460 ) ( * 5880 )
-      NEW S2 ( 2940 5880 ) ( 1260 5880 ) Wide_S2_S3 Wide_S2_S3
+      NEW S1 ( 2940 5460 ) ( * 5880 ) S1_Cut1_S2
+      NEW S2 ( 2940 5880 ) ( 1260 5880 ) Wide_S2_S3
       NEW S3 ( 1260 5880 ) ( 1260 6020 )
-      NEW S3 ( 1260 6020 ) ( 840 * ) Gen_S1_Cut1_S2 S
+      NEW S3 ( 1260 6020 ) ( 840 * ) Wide_S2_S3 Gen_S1_Cut1_S2 S
       NEW S1 ( 840 6020 ) ( 840 5860 ) ;
     - n_hold ( u_inv5 Y ) ;
 END NETS
@@ -88,10 +88,11 @@ SPECIALNETS 2 ;
       NEW S2 140 ( 2940 5530 ) ( 6300 * )
       NEW S3 300 ( 210 2730 ) S2_Cut2_S3
       NEW S3 300 ( 210 2730 ) ( * 11110 )
-      NEW S3 300 ( 210 11110 ) ( 150 * ) Wide_S2_S3 ;
+      NEW S3 300 ( 210 11110 ) ( 150 * ) ;
     - vss ( u_inv0 VGND ) ( u_inv1 VGND ) ( u_cap0 VGND ) ( u_bank0 VGND ) ( PIN vss )
       + USE GROUND
       + FIXED S2 140 ( 210 70 ) ( 2730 * )
+      NEW S3 300 ( 210 70 ) S2_Cut2_S3
       NEW S3 300 ( 210 70 ) ( * 0 )
       NEW S3 300 ( 210 0 ) ( 6570 * ) ;
 END SPECIALNETS

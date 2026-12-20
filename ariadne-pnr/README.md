@@ -3,3 +3,31 @@
 A from-scratch, MIT-licensed Rust physical implementation engine — LEF/DEF data model, analytical global placement, legalization, clock-tree synthesis, and detailed routing — exposing deterministic JSON cost and congestion surfaces to AI hardware agents.
 
 See the [workspace README](../README.md) for the architecture and plan.
+
+## OpenROAD import check
+
+The SKY130-like fixture set in `tests/fixtures/sky130_like` is a routed design that OpenROAD reads end to end. With `openroad` on `PATH`, run from this directory:
+
+```
+openroad -no_init -exit tests/openroad-import.tcl
+```
+
+The script reads `technology.lef`, then `macros.lef`, then `design.def`, lists every imported net with its connection count, and exits 0 after printing:
+
+```
+ARIADNE IMPORT OK regular_nets=4 special_nets=2 connections=20
+```
+
+Recorded with OpenROAD `26Q3-1510-g6cb3f2b704` on the committed fixture: `Created 4 nets and 7 connections.`, `Created 2 special nets and 9 connections.` and `Finished DEF file: design.def.`, with no warning or error lines. `cargo test -p ariadne-pnr --test front_end_roundtrip` runs the same script and fails on any `[WARNING]` or `[ERROR]` line or on a changed net count; without an `openroad` binary the test is skipped. A connection to a pin its macro does not declare (`ODB-0158`), a via that does not touch its wire (`ODB-0108`) and a via whose layers OpenROAD cannot resolve (`ODB-0242`) each produce such a line, so the test also guards the routed topology.
+
+### Polygons in vias and pins
+
+DEF 5.8 and LEF 5.8 allow `POLYGON` shapes, which this crate reads and writes. OpenROAD `26Q3-1510-g6cb3f2b704` treats the three placements below differently, so the SKY130-like set uses a `RECT` of the same extents in each and keeps polygons everywhere else:
+
+| Placement | OpenROAD `26Q3-1510-g6cb3f2b704` | Crate coverage |
+|-----------|----------------------------------|----------------|
+| `+ POLYGON` in a DEF `VIAS` entry | Refuses the file: `[WARNING ODB-0126] error: POLYGON in via is unsupported`, then `[WARNING ODB-0003] ERROR (DEFPARS-6010)` at the entry's `;` and `[ERROR ODB-0421] DEF parser returns an error!` | `vias_and_routes_round_trip` in `tests/def_routing.rs` |
+| `POLYGON` plate in a LEF `VIA` | Counts the via (`created 8 layers, 3 vias`) but drops the plate from its layer stack: `S2_Cut2_S3` got `top=Cut2` instead of `top=S3`, so a route naming it from S3 failed with `[WARNING ODB-0242] Can not determine which direction to continue path` and `[ERROR ODB-0421]` | `tests/lef_technology.rs`, and the GF180-like and ASAP7-like sets |
+| `+ POLYGON` on a DEF pin | Refuses the file: `[WARNING ODB-0126] error: polygons in pins are not supported`, then `[WARNING ODB-0003] ERROR (DEFPARS-6010)` and `[ERROR ODB-0421]` | `tests/def_connectivity.rs`, and the GF180-like and ASAP7-like sets |
+
+The import check reads the fixture as committed and rewrites nothing. The GF180-like and ASAP7-like sets carry DEF pin polygons, so OpenROAD stops in their `PINS` section; they are not import references yet.
