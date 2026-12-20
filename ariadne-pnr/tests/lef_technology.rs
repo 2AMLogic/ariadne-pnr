@@ -366,6 +366,7 @@ fn diagnostics_locate_the_offending_token_or_eof() {
         ("# μ\nMANUFACTURINGGRID λ ;", "λ"),
         ("END LIBRARY trailing", "trailing"),
         ("SITE R CLASS CORE ; SIZE 1 BY", ""),
+        ("LAYER L TYPE OVERLAP ; END L", ""),
     ] {
         assert_offending_span(source, offending);
     }
@@ -488,7 +489,8 @@ fn via_rule_diagnostics_locate_the_offending_token_or_eof() {
 fn default_scale_and_optional_fields() {
     let source =
         "LAYER metal#1 TYPE ROUTING ; DIRECTION DIAG135 ; PITCH .25 ; WIDTH .1 ; END metal#1
-                  SITE U CLASS CORE ; SIZE 1 BY 2 ; END U";
+                  SITE U CLASS CORE ; SIZE 1 BY 2 ; END U
+                  END LIBRARY";
     let tech = lef::parse(source).unwrap();
     assert_eq!(tech.scale.dbu_per_micron(), 100);
     assert!(tech.sites[0].symmetry.is_empty());
@@ -503,7 +505,7 @@ fn default_scale_and_optional_fields() {
 #[test]
 fn every_lef_scale_preserves_dbu_extrema() {
     for factor in [100, 200, 400, 800, 1000, 2000, 4000, 8000, 10000, 20000] {
-        let source = format!("UNITS DATABASE MICRONS {factor} ; END UNITS");
+        let source = format!("UNITS DATABASE MICRONS {factor} ; END UNITS END LIBRARY");
         let tech = lef::parse(&source).unwrap();
         assert_eq!(tech.scale.dbu_per_micron(), factor);
         for value in [i64::MIN, -1, 0, 1, i64::MAX] {
@@ -515,6 +517,72 @@ fn every_lef_scale_preserves_dbu_extrema() {
     let smallest_step = binary_scale.format_microns(1).unwrap();
     assert_eq!(smallest_step.len(), 64);
     assert_eq!(binary_scale.parse_microns(&smallest_step).unwrap(), 1);
+}
+
+#[test]
+fn missing_end_library_is_rejected_at_end_of_input() {
+    let cut = FIXTURE.find("LAYER Hole").unwrap();
+    let without_terminator = FIXTURE.replace("END LIBRARY", "");
+    for source in [&FIXTURE[..cut], without_terminator.as_str(), ""] {
+        let error = lef::parse(source).unwrap_err();
+        assert_eq!(error.message, "expected END LIBRARY", "{source:?}");
+        assert_eq!(error.span.start..error.span.end, source.len()..source.len());
+    }
+}
+
+#[test]
+fn every_truncated_fixture_prefix_is_rejected_or_complete() {
+    let complete = lef::parse(FIXTURE).unwrap();
+    for (end, _) in FIXTURE.char_indices() {
+        let prefix = &FIXTURE[..end];
+        if let Ok(tech) = lef::parse(prefix) {
+            assert_eq!(tech, complete);
+        }
+    }
+}
+
+#[test]
+fn duplicate_layer_and_site_names_locate_the_repeated_declaration() {
+    for (source, repeated, message) in [
+        (
+            "LAYER M TYPE OVERLAP ; END M LAYER M TYPE OVERLAP ; END M END LIBRARY",
+            "LAYER M",
+            "duplicate LAYER M",
+        ),
+        (
+            "SITE S CLASS CORE ; SIZE 1 BY 2 ; END S \
+             SITE S CLASS CORE ; SIZE 1 BY 2 ; END S END LIBRARY",
+            "SITE S",
+            "duplicate SITE S",
+        ),
+        (
+            "LAYER A TYPE OVERLAP ; END A LAYER B TYPE OVERLAP ; END B \
+             LAYER A TYPE OVERLAP ; END A END LIBRARY",
+            "LAYER A",
+            "duplicate LAYER A",
+        ),
+    ] {
+        let error = lef::parse(source).unwrap_err();
+        assert_eq!(error.message, message, "{source}");
+        let name = repeated.split_whitespace().nth(1).unwrap();
+        let start = source.rfind(repeated).unwrap() + repeated.len() - name.len();
+        assert_eq!(&source[error.span.start..error.span.end], name, "{source}");
+        assert_eq!(error.span.start, start, "{source}");
+    }
+}
+
+#[test]
+fn layer_and_site_names_are_case_sensitive_and_independent() {
+    let source = "LAYER S TYPE OVERLAP ; END S \
+                  LAYER s TYPE OVERLAP ; END s \
+                  SITE S CLASS CORE ; SIZE 1 BY 2 ; END S \
+                  SITE s CLASS CORE ; SIZE 1 BY 2 ; END s \
+                  END LIBRARY";
+    let tech = lef::parse(source).unwrap();
+    let layers: Vec<_> = tech.layers.iter().map(|l| l.name.as_str()).collect();
+    let sites: Vec<_> = tech.sites.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(layers, ["S", "s"]);
+    assert_eq!(sites, ["S", "s"]);
 }
 
 #[test]

@@ -4,14 +4,20 @@ use crate::tokens::{Token, Tokens};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
-/// Read one technology file. An omitted DATABASE MICRONS uses the LEF default of 100.
+/// Read one complete technology file. An omitted DATABASE MICRONS uses the LEF default of 100.
+///
+/// The input must end with `END LIBRARY`. Input that runs out before it is a diagnostic, never
+/// a shorter library, so a truncated file cannot yield a [`Technology`] with missing layers or
+/// sites. `LAYER` and `SITE` names are compared case-sensitively and must be unique within
+/// their own kind. Reading a partial file is not a fallback of this function; it would be an
+/// explicit opt-in.
 pub fn parse(source: &str) -> Result<Technology> {
     let mut parser = Parser {
         tokens: Tokens::new(source),
         scale: DbuScale::new(100).expect("positive LEF default scale"),
     };
-    let mut layers = Vec::new();
-    let mut sites = Vec::new();
+    let mut layers: Vec<Layer> = Vec::new();
+    let mut sites: Vec<CoreSite> = Vec::new();
     let mut vias = Vec::new();
     let mut via_rules = Vec::new();
     let mut manufacturing_grid = None;
@@ -20,7 +26,7 @@ pub fn parse(source: &str) -> Result<Technology> {
     loop {
         let key = parser.tokens.next();
         match key.text {
-            "" => break,
+            "" => return Err(key.span.error("expected END LIBRARY")),
             "VERSION" if !version_seen => {
                 version_seen = true;
                 parser.tokens.expect("5.8")?;
@@ -43,8 +49,16 @@ pub fn parse(source: &str) -> Result<Technology> {
                 set_once(&mut manufacturing_grid, key, parser.distance()?)?;
                 parser.tokens.expect(";")?;
             }
-            "LAYER" => layers.push(parser.layer()?),
-            "SITE" => sites.push(parser.site()?),
+            "LAYER" => {
+                let name = parser.tokens.name()?;
+                reject_duplicate(layers.iter().map(|l| l.name.as_str()), name, "LAYER")?;
+                layers.push(parser.layer(name)?);
+            }
+            "SITE" => {
+                let name = parser.tokens.name()?;
+                reject_duplicate(sites.iter().map(|s| s.name.as_str()), name, "SITE")?;
+                sites.push(parser.site(name)?);
+            }
             "VIA" => vias.push(parser.via()?),
             "VIARULE" => via_rules.push(parser.via_rule()?),
             "END" => {
@@ -85,7 +99,20 @@ fn required<T>(field: Option<T>, key: &str, end: Token<'_>) -> Result<T> {
     field.ok_or_else(|| end.span.error(format_args!("missing {key} before END")))
 }
 
-impl Parser<'_> {
+fn reject_duplicate<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    name: Token<'_>,
+    kind: &str,
+) -> Result<()> {
+    if names.into_iter().any(|seen| seen == name.text) {
+        return Err(name
+            .span
+            .error(format_args!("duplicate {kind} {}", name.text)));
+    }
+    Ok(())
+}
+
+impl<'a> Parser<'a> {
     fn units(&mut self) -> Result<()> {
         if self.tokens.eat("DATABASE") {
             self.tokens.expect("MICRONS")?;
@@ -123,8 +150,7 @@ impl Parser<'_> {
         }
     }
 
-    fn site(&mut self) -> Result<CoreSite> {
-        let name = self.tokens.name()?.text;
+    fn site(&mut self, name: Token<'a>) -> Result<CoreSite> {
         let (mut class, mut size, mut symmetry) = (None, None, None);
         loop {
             let key = self.tokens.next();
@@ -157,9 +183,9 @@ impl Parser<'_> {
                 "END" => {
                     required(class, "CLASS", key)?;
                     let size = required(size, "SIZE", key)?;
-                    self.tokens.end_name(name)?;
+                    self.tokens.end_name(name.text)?;
                     return Ok(CoreSite {
-                        name: name.into(),
+                        name: name.text.into(),
                         size,
                         symmetry: symmetry.unwrap_or_default(),
                     });
@@ -170,8 +196,7 @@ impl Parser<'_> {
         }
     }
 
-    fn layer(&mut self) -> Result<Layer> {
-        let name = self.tokens.name()?.text;
+    fn layer(&mut self, name: Token<'a>) -> Result<Layer> {
         self.tokens.expect("TYPE")?;
         let layer_type = self.tokens.next();
         let kind = match layer_type.text {
@@ -194,9 +219,9 @@ impl Parser<'_> {
             _ => return Err(layer_type.span.error("unsupported layer type")),
         };
         self.tokens.expect("END")?;
-        self.tokens.end_name(name)?;
+        self.tokens.end_name(name.text)?;
         Ok(Layer {
-            name: name.into(),
+            name: name.text.into(),
             kind,
         })
     }
