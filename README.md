@@ -2,8 +2,9 @@
 
 A from-scratch, MIT-licensed Rust physical implementation engine — LEF/DEF data model, analytical global placement, legalization, clock-tree synthesis, and detailed routing — exposing deterministic JSON cost and congestion surfaces to AI hardware agents.
 
-**Status: seed skeleton only.** This repository holds the plan, the clean-room
-MIT licence boundary, and the Cargo workspace skeleton.
+**Status: LEF 5.8 technology support.** The Rust crate reads and writes
+technology LEF units, sites, and layers using exact database-unit geometry. CI
+enforces the clean-room licence boundary.
 
 ## Why build this
 
