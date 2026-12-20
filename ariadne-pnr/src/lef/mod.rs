@@ -8,14 +8,17 @@
 //! produce a diagnostic.
 //!
 //! A fixed via keeps its RECT and POLYGON shapes per LAYER entry, in file
-//! order, and a via rule is the `VIARULE … GENERATE` form. The reference's
-//! “Typographic and Syntax Conventions” enclose a point in parentheses while
-//! its via examples omit them, so either spelling is read, and the terminator
-//! after a via's sub-statements is optional. A via carrying VIARULE
-//! parameters, a via rule without GENERATE, and PROPERTY statements produce a
-//! diagnostic.
+//! order. As described in “Via” and “Order of LEF Statements”, those entries
+//! reference one declared cut layer and two distinct declared routing or
+//! masterslice layers. All cut shapes in a fixed via must agree on whether
+//! they have a mask. Points may be bare or parenthesized. Sub-statements
+//! require semicolons, with one exception for “Via Rule Generate” Example 1-45:
+//! the cut layer header may be followed directly by RECT. The writer includes
+//! every semicolon. A via carrying VIARULE parameters, a via rule without
+//! GENERATE, and PROPERTY statements produce a diagnostic.
 
 use crate::geometry::{Dbu, DbuScale};
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 
 mod parser;
@@ -134,6 +137,73 @@ pub struct Via {
     /// Lumped resistance of the whole via.
     pub resistance: Option<Ohms>,
     pub layers: Vec<ViaLayer>,
+}
+
+struct ViaGeometryError {
+    layer: Option<usize>,
+    reason: &'static str,
+}
+
+impl Via {
+    fn validate_geometry(&self, layers: &[Layer]) -> Result<(), ViaGeometryError> {
+        let mut seen = HashSet::new();
+        let (mut cuts, mut conductors) = (0, 0);
+        let mut cut_colored = None;
+        for (index, entry) in self.layers.iter().enumerate() {
+            let invalid = |reason| ViaGeometryError {
+                layer: Some(index),
+                reason,
+            };
+            if entry.shapes.is_empty() {
+                return Err(invalid("via layer must have at least one RECT or POLYGON"));
+            }
+            let layer = layers
+                .iter()
+                .find(|layer| layer.name == entry.name)
+                .ok_or_else(|| invalid("via layer is not declared"))?;
+            let distinct = usize::from(seen.insert(entry.name.as_str()));
+            let is_cut = match layer.kind {
+                LayerKind::Cut(_) => {
+                    cuts += distinct;
+                    if cuts > 1 {
+                        return Err(invalid("fixed via has more than one cut layer"));
+                    }
+                    true
+                }
+                LayerKind::Routing(_) | LayerKind::Masterslice => {
+                    conductors += distinct;
+                    if conductors > 2 {
+                        return Err(invalid("fixed via has more than two conductor layers"));
+                    }
+                    false
+                }
+                LayerKind::Overlap => {
+                    return Err(invalid("via layer must be CUT, ROUTING or MASTERSLICE"));
+                }
+            };
+            for shape in &entry.shapes {
+                let colored = match shape {
+                    ViaShape::Rect { mask, .. } => mask.is_some(),
+                    ViaShape::Polygon { points, .. } if points.len() < 3 => {
+                        return Err(invalid("via polygon must have at least three points"));
+                    }
+                    ViaShape::Polygon { mask, .. } => mask.is_some(),
+                };
+                if is_cut && *cut_colored.get_or_insert(colored) != colored {
+                    return Err(invalid(
+                        "fixed via cut shapes must all have masks or all omit them",
+                    ));
+                }
+            }
+        }
+        if cuts != 1 || conductors != 2 {
+            return Err(ViaGeometryError {
+                layer: None,
+                reason: "fixed via requires one cut layer and two distinct routing or masterslice layers",
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

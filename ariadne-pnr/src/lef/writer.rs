@@ -9,6 +9,11 @@ pub enum WriteError {
     InvalidLefScale(i64),
     Coordinate(CoordinateError),
     NonFiniteResistance,
+    InvalidViaGeometry {
+        via: String,
+        layer: Option<String>,
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for WriteError {
@@ -20,6 +25,13 @@ impl fmt::Display for WriteError {
             }
             Self::Coordinate(error) => error.fmt(f),
             Self::NonFiniteResistance => f.write_str("resistance must be a finite number of ohms"),
+            Self::InvalidViaGeometry { via, layer, reason } => {
+                write!(f, "invalid geometry in via {via:?}")?;
+                if let Some(layer) = layer {
+                    write!(f, " on layer {layer:?}")?;
+                }
+                write!(f, ": {reason}")
+            }
         }
     }
 }
@@ -65,7 +77,7 @@ pub fn write(tech: &Technology) -> Result<String, WriteError> {
         via_rule(&mut lines, rule, tech.scale)?;
     }
     for via in &tech.vias {
-        fixed_via(&mut lines, via, tech.scale)?;
+        fixed_via(&mut lines, via, &tech.layers, tech.scale)?;
     }
     for site in &tech.sites {
         let name = checked_name(&site.name)?;
@@ -216,8 +228,22 @@ fn via_rule(lines: &mut Vec<String>, rule: &ViaRule, scale: DbuScale) -> Result<
     Ok(())
 }
 
-fn fixed_via(lines: &mut Vec<String>, via: &Via, scale: DbuScale) -> Result<(), WriteError> {
+fn fixed_via(
+    lines: &mut Vec<String>,
+    via: &Via,
+    layers: &[Layer],
+    scale: DbuScale,
+) -> Result<(), WriteError> {
     let name = checked_name(&via.name)?;
+    for layer in &via.layers {
+        checked_name(&layer.name)?;
+    }
+    via.validate_geometry(layers)
+        .map_err(|error| WriteError::InvalidViaGeometry {
+            via: via.name.clone(),
+            layer: error.layer.map(|index| via.layers[index].name.clone()),
+            reason: error.reason,
+        })?;
     lines.push(format!(
         "VIA {name}{}",
         if via.default { " DEFAULT" } else { "" }
@@ -226,7 +252,7 @@ fn fixed_via(lines: &mut Vec<String>, via: &Via, scale: DbuScale) -> Result<(), 
         lines.push(format!("  RESISTANCE {} ;", checked_ohms(resistance)?));
     }
     for layer in &via.layers {
-        lines.push(format!("  LAYER {} ;", checked_name(&layer.name)?));
+        lines.push(format!("  LAYER {} ;", layer.name));
         for shape in &layer.shapes {
             let (keyword, mask, geometry) = match shape {
                 ViaShape::Rect { mask, corners } => ("RECT", mask, points(corners, scale)?),

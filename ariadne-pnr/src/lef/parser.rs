@@ -59,7 +59,7 @@ pub fn parse(source: &str) -> Result<Technology> {
                 reject_duplicate(sites.iter().map(|s| s.name.as_str()), name, "SITE")?;
                 sites.push(parser.site(name)?);
             }
-            "VIA" => vias.push(parser.via()?),
+            "VIA" => vias.push(parser.via(&layers)?),
             "VIARULE" => via_rules.push(parser.via_rule()?),
             "END" => {
                 parser.tokens.expect("LIBRARY")?;
@@ -314,29 +314,36 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn via(&mut self) -> Result<Via> {
+    fn via(&mut self, declared_layers: &[Layer]) -> Result<Via> {
         let name = self.tokens.name()?.text;
         let default = self.tokens.eat("DEFAULT");
         let (mut resistance, mut layers) = (None, Vec::new());
+        let mut layer_spans = Vec::new();
         loop {
             let key = self.tokens.next();
             match key.text {
                 "RESISTANCE" => {
                     set_once(&mut resistance, key, self.ohms()?)?;
-                    self.tokens.eat(";");
+                    self.tokens.expect(";")?;
                 }
-                "LAYER" => layers.push(self.via_layer()?),
+                "LAYER" => {
+                    let name = self.tokens.name()?;
+                    layers.push(self.via_layer(name.text)?);
+                    layer_spans.push(name.span);
+                }
                 "END" => {
-                    if layers.is_empty() {
-                        return Err(key.span.error("missing LAYER before END"));
-                    }
                     self.tokens.end_name(name)?;
-                    return Ok(Via {
+                    let via = Via {
                         name: name.into(),
                         default,
                         resistance,
                         layers,
-                    });
+                    };
+                    via.validate_geometry(declared_layers).map_err(|error| {
+                        let span = error.layer.map_or(key.span, |index| layer_spans[index]);
+                        span.error(error.reason)
+                    })?;
+                    return Ok(via);
                 }
                 "VIARULE" => return Err(key.span.error("unsupported generated via")),
                 _ => return Err(key.span.error("expected a via property or END")),
@@ -344,9 +351,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn via_layer(&mut self) -> Result<ViaLayer> {
-        let name = self.tokens.name()?.text;
-        self.tokens.eat(";");
+    fn via_layer(&mut self, name: &str) -> Result<ViaLayer> {
+        self.tokens.expect(";")?;
         let mut shapes = Vec::new();
         loop {
             let key = self.tokens.peek();
@@ -355,7 +361,7 @@ impl<'a> Parser<'a> {
                     self.tokens.next();
                     let mask = self.mask()?;
                     let corners = [self.point()?, self.point()?];
-                    self.tokens.eat(";");
+                    self.tokens.expect(";")?;
                     shapes.push(ViaShape::Rect { mask, corners });
                 }
                 "POLYGON" => {
@@ -383,7 +389,7 @@ impl<'a> Parser<'a> {
         {
             points.push(self.point()?);
         }
-        self.tokens.eat(";");
+        self.tokens.expect(";")?;
         Ok(ViaShape::Polygon { mask, points })
     }
 
@@ -441,7 +447,7 @@ impl<'a> Parser<'a> {
     fn rule_routing(&mut self) -> Result<ViaRuleRouting> {
         self.tokens.expect("LAYER")?;
         let name = self.tokens.name()?.text;
-        self.tokens.eat(";");
+        self.tokens.expect(";")?;
         self.tokens.expect("ENCLOSURE")?;
         let enclosure = (self.distance()?, self.distance()?);
         self.tokens.expect(";")?;
@@ -464,7 +470,10 @@ impl<'a> Parser<'a> {
     fn rule_cut(&mut self) -> Result<ViaRuleCut> {
         self.tokens.expect("LAYER")?;
         let name = self.tokens.name()?.text;
-        self.tokens.eat(";");
+        // Example 1-45 puts RECT directly after the cut layer name.
+        if self.tokens.peek().text != "RECT" {
+            self.tokens.expect(";")?;
+        }
         self.tokens.expect("RECT")?;
         let rect = [self.point()?, self.point()?];
         self.tokens.expect(";")?;

@@ -6,6 +6,9 @@ use ariadne_pnr::lef::{
 use std::num::NonZeroU32;
 
 const FIXTURE: &str = include_str!("fixtures/technology.lef");
+const VIA_LAYERS: &str = "LAYER Bottom TYPE MASTERSLICE ; END Bottom
+                         LAYER Cut TYPE CUT ; END Cut
+                         LAYER Top TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 1 ; WIDTH 0.1 ; END Top";
 
 #[test]
 fn technology_round_trip() {
@@ -21,11 +24,11 @@ fn technology_round_trip() {
             .iter()
             .map(|l| l.name.as_str())
             .collect::<Vec<_>>(),
-        ["Base", "Wire_A", "Hole", "KeepOut", "Wire_B"]
+        ["Base", "BaseHole", "Wire_A", "Hole", "KeepOut", "Wire_B"]
     );
     assert_eq!(tech.layers[0].kind, LayerKind::Masterslice);
-    assert_eq!(tech.layers[3].kind, LayerKind::Overlap);
-    let LayerKind::Routing(wire) = &tech.layers[1].kind else {
+    assert_eq!(tech.layers[4].kind, LayerKind::Overlap);
+    let LayerKind::Routing(wire) = &tech.layers[2].kind else {
         panic!("expected wire")
     };
     assert_eq!(wire.direction, Direction::Horizontal);
@@ -33,12 +36,12 @@ fn technology_round_trip() {
     assert_eq!(wire.offset, Some(AxisValues::Two(-15, 26)));
     assert_eq!(wire.width, 108);
     assert_eq!(wire.spacing, [126]);
-    let LayerKind::Routing(wire) = &tech.layers[4].kind else {
+    let LayerKind::Routing(wire) = &tech.layers[5].kind else {
         panic!("expected wire")
     };
     assert_eq!(wire.pitch, AxisValues::One(400));
     assert_eq!(wire.offset, Some(AxisValues::One(38)));
-    let LayerKind::Cut(cut) = &tech.layers[2].kind else {
+    let LayerKind::Cut(cut) = &tech.layers[3].kind else {
         panic!("expected cut")
     };
     assert_eq!(cut.width, Some(48));
@@ -131,7 +134,7 @@ fn technology_round_trip() {
             .iter()
             .map(|l| l.name.as_str())
             .collect::<Vec<_>>(),
-        ["Base", "Hole"]
+        ["Base", "BaseHole", "Wire_A"]
     );
     assert_eq!(
         via.layers[0].shapes,
@@ -140,12 +143,19 @@ fn technology_round_trip() {
             corners: [(-147, -123), (147, 123)]
         }]
     );
+    assert_eq!(
+        via.layers[2].shapes,
+        [ViaShape::Rect {
+            mask: None,
+            corners: [(-60, -54), (60, 54)]
+        }]
+    );
     let emitted = lef::write(&tech).unwrap();
     assert_eq!(lef::parse(&emitted).unwrap(), tech);
 }
 
 #[test]
-fn via_substatements_accept_optional_terminators_and_parentheses() {
+fn via_points_and_generated_rule_cut_header_compatibility() {
     let rule = "VIARULE R GENERATE DEFAULT LAYER Top ; ENCLOSURE 0.05 0.02 ; WIDTH 0.1 TO 1 ; \
                 LAYER Bottom ; ENCLOSURE 0.05 0.02 ; LAYER Cut ; RECT ( 0 0 ) ( 0.1 0.1 ) ; \
                 SPACING 0.2 BY 0.2 ; RESISTANCE 1.5 ; END R";
@@ -154,13 +164,19 @@ fn via_substatements_accept_optional_terminators_and_parentheses() {
                              LAYER Bottom ; ENCLOSURE 0.05 0.02 ; LAYER Cut RECT 0 0 0.1 0.1 ; \
                              SPACING 0.2 BY 0.2 ; RESISTANCE 1.5 ; END R";
     let bare = "VIA V DEFAULT RESISTANCE 2.5 ; LAYER Top ; RECT -0.25 0 0.25 0.5 ; \
-                POLYGON 0 0 0.1 0 0.1 0.1 ; LAYER Cut ; RECT MASK 3 -0.1 -0.1 0.1 0.1 ; END V";
-    let parenthesised = "VIA V DEFAULT RESISTANCE 2.5 LAYER Top RECT ( -0.25 0 ) ( 0.25 0.5 ) \
-                         POLYGON ( 0 0 ) ( 0.1 0 ) ( 0.1 0.1 ) LAYER Cut \
-                         RECT MASK 3 ( -0.1 -0.1 ) ( 0.1 0.1 ) END V END LIBRARY";
-    let tech = lef::parse(&format!("{rule} {bare} END LIBRARY")).unwrap();
+                POLYGON 0 0 0.1 0 0.1 0.1 ; LAYER Cut ; RECT MASK 3 -0.1 -0.1 0.1 0.1 ; \
+                LAYER Bottom ; RECT -0.2 -0.2 0.2 0.2 ; END V";
+    let parenthesised =
+        "VIA V DEFAULT RESISTANCE 2.5 ; LAYER Top ; RECT ( -0.25 0 ) ( 0.25 0.5 ) ; \
+                         POLYGON ( 0 0 ) ( 0.1 0 ) ( 0.1 0.1 ) ; LAYER Cut ; \
+                         RECT MASK 3 ( -0.1 -0.1 ) ( 0.1 0.1 ) ; \
+                         LAYER Bottom ; RECT ( -0.2 -0.2 ) ( 0.2 0.2 ) ; END V";
+    let tech = lef::parse(&format!("{VIA_LAYERS} {rule} {bare} END LIBRARY")).unwrap();
     assert_eq!(
-        lef::parse(&format!("{unterminated_cut} {parenthesised}")).unwrap(),
+        lef::parse(&format!(
+            "{VIA_LAYERS} {unterminated_cut} {parenthesised} END LIBRARY"
+        ))
+        .unwrap(),
         tech
     );
     let rule = &tech.via_rules[0];
@@ -187,7 +203,7 @@ fn via_substatements_accept_optional_terminators_and_parentheses() {
             .iter()
             .map(|l| l.name.as_str())
             .collect::<Vec<_>>(),
-        ["Top", "Cut"]
+        ["Top", "Cut", "Bottom"]
     );
     assert_eq!(
         via.layers[0].shapes,
@@ -222,29 +238,45 @@ fn vias_write_in_canonical_text() {
 }
 
 #[test]
-fn repeated_layer_entries_stay_in_file_order() {
-    let source = "VIA V LAYER M RECT 0 0 1 1 ; LAYER C RECT 0 0 1 1 ; LAYER C RECT 2 2 3 3 ; END V END LIBRARY";
-    let tech = lef::parse(source).unwrap();
+fn repeated_layer_entries_preserve_order_and_share_cut_mask_validation() {
+    let source = format!(
+        "{VIA_LAYERS} VIA V LAYER Top ; RECT 0 0 3 3 ; LAYER Cut ; RECT MASK 1 0 0 1 1 ; \
+         LAYER Bottom ; RECT 0 0 3 3 ; LAYER Cut ; POLYGON MASK 2 2 2 3 2 3 3 ; END V END LIBRARY"
+    );
+    let tech = lef::parse(&source).unwrap();
     let layers: Vec<_> = tech.vias[0]
         .layers
         .iter()
         .map(|l| l.name.as_str())
         .collect();
-    assert_eq!(layers, ["M", "C", "C"]);
+    assert_eq!(layers, ["Top", "Cut", "Bottom", "Cut"]);
     assert_eq!(
-        tech.vias[0].layers[2].shapes,
-        [ViaShape::Rect {
-            mask: None,
-            corners: [(200, 200), (300, 300)]
+        tech.vias[0].layers[3].shapes,
+        [ViaShape::Polygon {
+            mask: mask(2),
+            points: vec![(200, 200), (300, 200), (300, 300)]
         }]
     );
     assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
+    let uncolored = lef::parse(&source.replace("MASK 1 ", "").replace("MASK 2 ", "")).unwrap();
+    assert_eq!(
+        lef::parse(&lef::write(&uncolored).unwrap()).unwrap(),
+        uncolored
+    );
+    for removed in ["MASK 1 ", "MASK 2 "] {
+        assert_offending_span(&source.replace(removed, ""), "Cut ; POLYGON");
+    }
+    assert_offending_span(&FIXTURE.replace("MASK 2 ", ""), "Hole ;\n    RECT MASK 1");
 }
 
 #[test]
 fn point_parentheses_do_not_split_names() {
-    let tech =
-        lef::parse("VIA via(1) LAYER Metal;(2) RECT 0 0 1 1 ; END via(1) END LIBRARY").unwrap();
+    let source = format!(
+        "{VIA_LAYERS} LAYER Metal;(2) TYPE MASTERSLICE ; END Metal;(2)
+         VIA via(1) LAYER Metal;(2) ; RECT 0 0 1 1 ; LAYER Cut ; RECT 0 0 1 1 ;
+         LAYER Top ; RECT 0 0 1 1 ; END via(1) END LIBRARY"
+    );
+    let tech = lef::parse(&source).unwrap();
     assert_eq!(tech.vias[0].name, "via(1)");
     assert_eq!(tech.vias[0].layers[0].name, "Metal;(2)");
     assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
@@ -256,21 +288,17 @@ fn mask(mask: u32) -> Option<NonZeroU32> {
 
 #[test]
 fn via_writer_rejects_what_it_cannot_emit() {
-    let source =
-        "VIA V LAYER M RECT 0 0 1 1 ; END V VIARULE R GENERATE LAYER A ; ENCLOSURE 0.1 0.2 ; \
-                  LAYER B ; ENCLOSURE 0.1 0.2 ; LAYER M ; RECT 0 0 0.1 0.1 ; \
-                  SPACING 0.2 BY 0.2 ; END R END LIBRARY";
-    let mut tech = lef::parse(source).unwrap();
+    let mut tech = lef::parse(FIXTURE).unwrap();
     let write_error = |tech: &Technology| lef::write(tech).unwrap_err();
     tech.vias[0].name = "bad name".into();
     assert_eq!(
         write_error(&tech),
         WriteError::InvalidName("bad name".into())
     );
-    tech.vias[0].name = "V".into();
+    tech.vias[0].name = "Stitch".into();
     tech.vias[0].layers[0].name = ";".into();
     assert_eq!(write_error(&tech), WriteError::InvalidName(";".into()));
-    tech.vias[0].layers[0].name = "M".into();
+    tech.vias[0].layers[0].name = "Wire_A".into();
     tech.vias[0].resistance = Some(Ohms(f64::NAN));
     assert_eq!(write_error(&tech), WriteError::NonFiniteResistance);
     tech.vias[0].resistance = None;
@@ -279,11 +307,41 @@ fn via_writer_rejects_what_it_cannot_emit() {
         write_error(&tech),
         WriteError::InvalidName("DEFAULT".into())
     );
-    tech.via_rules[0].name = "R".into();
+    tech.via_rules[0].name = "Wire_A_Wire_B".into();
     tech.via_rules[0].cut.resistance = Some(Ohms(f64::INFINITY));
     assert_eq!(write_error(&tech), WriteError::NonFiniteResistance);
     tech.via_rules[0].cut.resistance = None;
     assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
+}
+
+#[test]
+fn via_writer_rejects_malformed_geometry() {
+    let tech = lef::parse(FIXTURE).unwrap();
+    let check = |mutate: fn(&mut lef::Via)| {
+        let mut invalid = tech.clone();
+        mutate(&mut invalid.vias[0]);
+        assert!(matches!(
+            lef::write(&invalid),
+            Err(WriteError::InvalidViaGeometry { via, .. }) if via == "Stitch"
+        ));
+    };
+    check(|via| via.layers.clear());
+    check(|via| via.layers[0].shapes.clear());
+    check(|via| {
+        via.layers[0].shapes[0] = ViaShape::Polygon {
+            mask: None,
+            points: vec![(0, 0), (1, 1)],
+        };
+    });
+    check(|via| {
+        via.layers.pop();
+    });
+    check(|via| {
+        let ViaShape::Rect { mask, .. } = &mut via.layers[1].shapes[1] else {
+            panic!("expected cut rectangle");
+        };
+        *mask = None;
+    });
 }
 
 #[test]
@@ -374,8 +432,11 @@ fn diagnostics_locate_the_offending_token_or_eof() {
 
 #[test]
 fn via_diagnostics_locate_the_offending_token_or_eof() {
-    let via = "VIA V LAYER M RECT 0 0 1 1 ; END V END LIBRARY";
-    assert!(lef::parse(via).is_ok());
+    let via = format!(
+        "{VIA_LAYERS} VIA V LAYER Top ; RECT 0 0 1 1 ; LAYER Cut ; RECT 0 0 1 1 ;
+                       LAYER Bottom ; RECT 0 0 1 1 ; END V"
+    );
+    assert_offending_span(&format!("{via} UNITS END UNITS"), "UNITS");
     for (source, offending) in [
         ("VIA", ""),
         ("VIA V DEFAULT", ""),
@@ -388,26 +449,85 @@ fn via_diagnostics_locate_the_offending_token_or_eof() {
         ("VIA V LAYER M", ""),
         ("VIA V LAYER M END V", "END"),
         ("VIA V LAYER M ; RECT", ""),
-        ("VIA V LAYER M RECT ( 0.25 0.5 0.75 ) ; END V", "0.75"),
-        ("VIA V LAYER M RECT 0.25 ( 0.5 ) ; END V", "("),
-        ("VIA V LAYER M RECT 0.25 0.5 0.75 ) ; END V", ")"),
-        ("VIA V LAYER M RECT MASK 0 ( 1 1 ) ( 2 2 ) ; END V", "0"),
-        ("VIA V LAYER M RECT MASK ( 1 1 ) ( 2 2 ) ; END V", "("),
-        ("VIA V LAYER M POLYGON 0 0 1 1 ; END V", ";"),
-        ("VIA V LAYER M POLYGON 0 0 1 1 2 2 JUNK ; END V", "JUNK"),
-        ("VIA V LAYER M RECT ( -0.00025 0 ) ( 0.25 0.5 ) ; END V", "-0.00025"),
+        ("VIA V LAYER M ; RECT ( 0.25 0.5 0.75 ) ; END V", "0.75"),
+        ("VIA V LAYER M ; RECT 0.25 ( 0.5 ) ; END V", "("),
+        ("VIA V LAYER M ; RECT 0.25 0.5 0.75 ) ; END V", ")"),
+        ("VIA V LAYER M ; RECT MASK 0 ( 1 1 ) ( 2 2 ) ; END V", "0"),
+        ("VIA V LAYER M ; RECT MASK ( 1 1 ) ( 2 2 ) ; END V", "("),
+        ("VIA V LAYER M ; POLYGON 0 0 1 1 ; END V", "; END"),
+        ("VIA V LAYER M ; POLYGON 0 0 1 1 2 2 JUNK ; END V", "JUNK"),
+        ("VIA V LAYER M ; RECT ( -0.00025 0 ) ( 0.25 0.5 ) ; END V", "-0.00025"),
         (
-            "UNITS DATABASE MICRONS 2000 ; END UNITS VIA V LAYER M RECT ( 0.00025 0 ) ( 0.25 0.5 ) ; END V",
+            "UNITS DATABASE MICRONS 2000 ; END UNITS VIA V LAYER M ; RECT ( 0.00025 0 ) ( 0.25 0.5 ) ; END V",
             "0.00025",
         ),
         (
-            "VIA V LAYER M RECT ( 92233720368547758.08 0 ) ( 0.25 0.5 ) ; END V",
+            "VIA V LAYER M ; RECT ( 92233720368547758.08 0 ) ( 0.25 0.5 ) ; END V",
             "92233720368547758.08",
         ),
-        ("VIA V LAYER M RECT 0 0 1 1 ; END Z", "Z"),
-        ("VIA V LAYER M RECT 0 0 1 1 ; END V UNITS END UNITS", "UNITS"),
+        ("VIA V LAYER M ; RECT 0 0 1 1 ; END Z", "Z"),
     ] {
         assert_offending_span(source, offending);
+    }
+}
+
+#[test]
+fn fixed_via_requires_three_distinct_layers_of_the_correct_types() {
+    let source = format!(
+        "{VIA_LAYERS} VIA V LAYER Top ; RECT 0 0 1 1 ;
+         LAYER Cut ; RECT 0 0 1 1 ; LAYER Bottom ; RECT 0 0 1 1 ; END V END LIBRARY"
+    );
+    assert_offending_span(
+        &source.replace("LAYER Bottom ; RECT 0 0 1 1 ;", ""),
+        "END V END LIBRARY",
+    );
+    assert_offending_span(
+        &source.replace("LAYER Bottom ;", "LAYER Top ;"),
+        "END V END LIBRARY",
+    );
+    assert_offending_span(
+        &source.replace("LAYER Bottom ;", "LAYER Unknown ;"),
+        "Unknown",
+    );
+    assert_offending_span(
+        &source.replace("TYPE MASTERSLICE", "TYPE OVERLAP"),
+        "Bottom ; RECT",
+    );
+    assert_offending_span(
+        &source.replace("TYPE MASTERSLICE", "TYPE CUT"),
+        "Bottom ; RECT",
+    );
+}
+
+#[test]
+fn missing_via_terminators_locate_the_offending_token_or_eof() {
+    for (prefix, next) in [
+        ("VIA V RESISTANCE 1", "LAYER"),
+        ("VIA V LAYER Top", "RECT"),
+        ("VIA V LAYER Top ; RECT 0 0 1 1", "LAYER Cut"),
+        ("VIA V LAYER Top ; POLYGON 0 0 1 0 1 1", "END V"),
+        ("VIARULE R GENERATE LAYER Top", "ENCLOSURE"),
+        (
+            "VIARULE R GENERATE LAYER Top ; ENCLOSURE 0.1 0.1 ; LAYER Bottom",
+            "ENCLOSURE 0.2",
+        ),
+        (
+            "VIARULE R GENERATE LAYER Top ; ENCLOSURE 0.1 0.1 ; \
+             LAYER Bottom ; ENCLOSURE 0.2 0.2 ; LAYER Cut",
+            "SPACING",
+        ),
+    ] {
+        let partial = format!("{VIA_LAYERS} {prefix}");
+        let error = lef::parse(&partial).unwrap_err();
+        assert_eq!(&partial[error.span.start..error.span.end], "");
+        assert_eq!(error.span.start, partial.len());
+        assert_eq!(error.message, "expected ;");
+        let source = format!("{partial} {next}");
+        let error = lef::parse(&source).unwrap_err();
+        let keyword = next.split_whitespace().next().unwrap();
+        assert_eq!(error.span.start, partial.len() + 1);
+        assert_eq!(&source[error.span.start..error.span.end], keyword);
+        assert_eq!(error.message, "expected ;");
     }
 }
 
