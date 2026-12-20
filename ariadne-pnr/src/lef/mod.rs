@@ -1,24 +1,36 @@
 //! Reader and writer for the LEF 5.8 technology subset.
 //!
 //! Grammar and units follow the *LEF/DEF 5.8 Language Reference*, “LEF
-//! Syntax”, sections “Units”, “Manufacturing Grid”, “Site”, “Layer (Routing)”
-//! and “Layer (Nonrouting)”. Distances in this model are signed DBUs.
-//! Routing spacing supports plain SPACING records; cut spacing additionally
-//! supports CENTERTOCENTER and SAMENET. Other rules produce a diagnostic.
+//! Syntax”, sections “Units”, “Manufacturing Grid”, “Site”, “Layer (Routing)”,
+//! “Layer (Nonrouting)”, “Via” and “Via Rule Generate”. Distances in this
+//! model are signed DBUs. Routing spacing supports plain SPACING records; cut
+//! spacing additionally supports CENTERTOCENTER and SAMENET. Other rules
+//! produce a diagnostic.
+//!
+//! A fixed via keeps its RECT and POLYGON shapes per LAYER entry, in file
+//! order, and a via rule is the `VIARULE … GENERATE` form. The reference's
+//! “Typographic and Syntax Conventions” enclose a point in parentheses while
+//! its via examples omit them, so either spelling is read, and the terminator
+//! after a via's sub-statements is optional. A via carrying VIARULE
+//! parameters, a via rule without GENERATE, and PROPERTY statements produce a
+//! diagnostic.
 
 use crate::geometry::{Dbu, DbuScale};
+use std::num::NonZeroU32;
 
 mod parser;
 mod writer;
 pub use parser::parse;
 pub use writer::{write, WriteError};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Technology {
     pub scale: DbuScale,
     pub manufacturing_grid: Option<Dbu>,
     pub layers: Vec<Layer>,
     pub sites: Vec<CoreSite>,
+    pub vias: Vec<Via>,
+    pub via_rules: Vec<ViaRule>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +118,77 @@ pub struct Enclosure {
     pub side: Option<Side>,
     pub overhang: (Dbu, Dbu),
     pub condition: Option<EnclosureCondition>,
+}
+
+/// A resistance in ohms. “Via” and “Via Rule Generate” type RESISTANCE as a
+/// float in ohms: an electrical value that is not scaled to DBUs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ohms(pub f64);
+
+/// “Via”: a fixed via, its LAYER entries and shapes in file order. Shape
+/// coordinates are relative to the via center.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Via {
+    pub name: String,
+    pub default: bool,
+    /// Lumped resistance of the whole via.
+    pub resistance: Option<Ohms>,
+    pub layers: Vec<ViaLayer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViaLayer {
+    pub name: String,
+    pub shapes: Vec<ViaShape>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViaShape {
+    /// `RECT [MASK maskNum] pt pt`: two opposite corners.
+    Rect {
+        /// A positive integer naming a double- or triple-patterning mask.
+        mask: Option<NonZeroU32>,
+        corners: [(Dbu, Dbu); 2],
+    },
+    /// `POLYGON [MASK maskNum] pt pt pt ...`: at least three points.
+    Polygon {
+        mask: Option<NonZeroU32>,
+        points: Vec<(Dbu, Dbu)>,
+    },
+}
+
+/// “Via Rule Generate”: the formula for via arrays between two routing or
+/// masterslice layers. The name DEFAULT is reserved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViaRule {
+    pub name: String,
+    pub default: bool,
+    /// The two routing layers in file order.
+    pub routing: [ViaRuleRouting; 2],
+    pub cut: ViaRuleCut,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViaRuleRouting {
+    pub name: String,
+    /// `ENCLOSURE overhang1 overhang2`: the metal covers the via on two
+    /// opposite sides by at least overhang1 and on the other two by overhang2.
+    pub enclosure: (Dbu, Dbu),
+    /// `WIDTH minWidth TO maxWidth`: the inclusive wire width range the rule
+    /// applies to; all widths when `None`.
+    pub width: Option<(Dbu, Dbu)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViaRuleCut {
+    pub name: String,
+    /// `RECT pt pt`: the lower left contact cut rectangle.
+    pub rect: [(Dbu, Dbu); 2],
+    /// `SPACING xSpacing BY ySpacing`: center-to-center.
+    pub spacing: (Dbu, Dbu),
+    /// `RESISTANCE resistancePerCut`: ohms per cut, the cut layer's
+    /// resistance when `None`.
+    pub resistance: Option<Ohms>,
 }
 
 // LEF/DEF 5.8, “Units”, table of LEF convert factors. DEF and the shared

@@ -12,6 +12,8 @@ pub fn parse(source: &str) -> Result<Technology> {
     };
     let mut layers = Vec::new();
     let mut sites = Vec::new();
+    let mut vias = Vec::new();
+    let mut via_rules = Vec::new();
     let mut manufacturing_grid = None;
     let mut version_seen = false;
     let mut units_seen = false;
@@ -29,6 +31,8 @@ pub fn parse(source: &str) -> Result<Technology> {
                     || manufacturing_grid.is_some()
                     || !layers.is_empty()
                     || !sites.is_empty()
+                    || !vias.is_empty()
+                    || !via_rules.is_empty()
                 {
                     return Err(key.span.error("UNITS must occur once, before geometry"));
                 }
@@ -41,6 +45,8 @@ pub fn parse(source: &str) -> Result<Technology> {
             }
             "LAYER" => layers.push(parser.layer()?),
             "SITE" => sites.push(parser.site()?),
+            "VIA" => vias.push(parser.via()?),
+            "VIARULE" => via_rules.push(parser.via_rule()?),
             "END" => {
                 parser.tokens.expect("LIBRARY")?;
                 let trailing = parser.tokens.next();
@@ -57,6 +63,8 @@ pub fn parse(source: &str) -> Result<Technology> {
         manufacturing_grid,
         layers,
         sites,
+        vias,
+        via_rules,
     })
 }
 
@@ -278,6 +286,180 @@ impl Parser<'_> {
             side,
             overhang,
             condition,
+        })
+    }
+
+    fn via(&mut self) -> Result<Via> {
+        let name = self.tokens.name()?.text;
+        let default = self.tokens.eat("DEFAULT");
+        let (mut resistance, mut layers) = (None, Vec::new());
+        loop {
+            let key = self.tokens.next();
+            match key.text {
+                "RESISTANCE" => {
+                    set_once(&mut resistance, key, self.ohms()?)?;
+                    self.tokens.eat(";");
+                }
+                "LAYER" => layers.push(self.via_layer()?),
+                "END" => {
+                    if layers.is_empty() {
+                        return Err(key.span.error("missing LAYER before END"));
+                    }
+                    self.tokens.end_name(name)?;
+                    return Ok(Via {
+                        name: name.into(),
+                        default,
+                        resistance,
+                        layers,
+                    });
+                }
+                "VIARULE" => return Err(key.span.error("unsupported generated via")),
+                _ => return Err(key.span.error("expected a via property or END")),
+            }
+        }
+    }
+
+    fn via_layer(&mut self) -> Result<ViaLayer> {
+        let name = self.tokens.name()?.text;
+        self.tokens.eat(";");
+        let mut shapes = Vec::new();
+        loop {
+            let key = self.tokens.peek();
+            match key.text {
+                "RECT" => {
+                    self.tokens.next();
+                    let mask = self.mask()?;
+                    let corners = [self.point()?, self.point()?];
+                    self.tokens.eat(";");
+                    shapes.push(ViaShape::Rect { mask, corners });
+                }
+                "POLYGON" => {
+                    self.tokens.next();
+                    shapes.push(self.polygon()?);
+                }
+                "LAYER" | "END" if !shapes.is_empty() => break,
+                _ => return Err(key.span.error("expected RECT or POLYGON")),
+            }
+        }
+        Ok(ViaLayer {
+            name: name.into(),
+            shapes,
+        })
+    }
+
+    fn polygon(&mut self) -> Result<ViaShape> {
+        let mask = self.mask()?;
+        let mut points = vec![self.point()?, self.point()?, self.point()?];
+        while self
+            .tokens
+            .peek()
+            .text
+            .starts_with(|c: char| matches!(c, '(' | '+' | '-' | '.' | '0'..='9'))
+        {
+            points.push(self.point()?);
+        }
+        self.tokens.eat(";");
+        Ok(ViaShape::Polygon { mask, points })
+    }
+
+    fn mask(&mut self) -> Result<Option<NonZeroU32>> {
+        if !self.tokens.eat("MASK") {
+            return Ok(None);
+        }
+        let token = self.tokens.next();
+        token
+            .text
+            .parse()
+            .map(Some)
+            .map_err(|_| token.span.error("expected a positive mask number"))
+    }
+
+    fn point(&mut self) -> Result<(Dbu, Dbu)> {
+        let parenthesised = self.tokens.eat("(");
+        let point = (self.distance()?, self.distance()?);
+        if parenthesised {
+            self.tokens.expect(")")?;
+        }
+        Ok(point)
+    }
+
+    fn ohms(&mut self) -> Result<Ohms> {
+        let token = self.tokens.next();
+        token
+            .text
+            .parse::<f64>()
+            .ok()
+            .filter(|ohms| ohms.is_finite())
+            .map(Ohms)
+            .ok_or_else(|| token.span.error("expected a resistance in ohms"))
+    }
+
+    fn via_rule(&mut self) -> Result<ViaRule> {
+        let name = self.tokens.name()?;
+        if name.text == "DEFAULT" {
+            return Err(name.span.error("DEFAULT is reserved for a via rule name"));
+        }
+        self.tokens.expect("GENERATE")?;
+        let default = self.tokens.eat("DEFAULT");
+        let routing = [self.rule_routing()?, self.rule_routing()?];
+        let cut = self.rule_cut()?;
+        self.tokens.expect("END")?;
+        self.tokens.end_name(name.text)?;
+        Ok(ViaRule {
+            name: name.text.into(),
+            default,
+            routing,
+            cut,
+        })
+    }
+
+    fn rule_routing(&mut self) -> Result<ViaRuleRouting> {
+        self.tokens.expect("LAYER")?;
+        let name = self.tokens.name()?.text;
+        self.tokens.eat(";");
+        self.tokens.expect("ENCLOSURE")?;
+        let enclosure = (self.distance()?, self.distance()?);
+        self.tokens.expect(";")?;
+        let width = if self.tokens.eat("WIDTH") {
+            let min = self.distance()?;
+            self.tokens.expect("TO")?;
+            let width = (min, self.distance()?);
+            self.tokens.expect(";")?;
+            Some(width)
+        } else {
+            None
+        };
+        Ok(ViaRuleRouting {
+            name: name.into(),
+            enclosure,
+            width,
+        })
+    }
+
+    fn rule_cut(&mut self) -> Result<ViaRuleCut> {
+        self.tokens.expect("LAYER")?;
+        let name = self.tokens.name()?.text;
+        self.tokens.eat(";");
+        self.tokens.expect("RECT")?;
+        let rect = [self.point()?, self.point()?];
+        self.tokens.expect(";")?;
+        self.tokens.expect("SPACING")?;
+        let x = self.distance()?;
+        self.tokens.expect("BY")?;
+        let spacing = (x, self.distance()?);
+        self.tokens.expect(";")?;
+        let resistance = if self.tokens.eat("RESISTANCE") {
+            let resistance = self.ohms()?;
+            self.tokens.expect(";")?;
+            Some(resistance)
+        } else {
+            None
+        };
+        Ok(ViaRuleCut {
+            name: name.into(),
+            rect,
+            spacing,
+            resistance,
         })
     }
 }

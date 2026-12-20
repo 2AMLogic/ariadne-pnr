@@ -35,6 +35,35 @@ LAYER Wire_B
   WIDTH 0.07 ;
   OFFSET 0.019 ;
 END Wire_B
+
+# A generated-via rule and two fixed vias on the same stack.
+VIARULE Wire_A_Wire_B GENERATE DEFAULT
+  LAYER Wire_A ;
+    ENCLOSURE 0.0125 0.0065 ;
+    WIDTH 0.054 TO 1.24 ;
+  LAYER Wire_B ;
+    ENCLOSURE 0.0085 0.0095 ;
+  LAYER Hole ;
+    RECT ( -0.012 -0.012 ) ( 0.012 0.012 ) ;
+    SPACING 0.075 BY 0.063 ;
+    RESISTANCE 4.25 ;
+END Wire_A_Wire_B
+VIA Stitch DEFAULT
+  RESISTANCE 9.5 ;
+  LAYER Wire_A ;
+    RECT ( -0.0305 -0.0145 ) ( 0.0305 0.0145 ) ;
+  LAYER Hole ;
+    RECT MASK 1 ( -0.012 -0.012 ) ( 0.012 0.012 ) ;
+    RECT MASK 2 ( -0.012 0.024 ) ( 0.012 0.048 ) ;
+  LAYER Wire_B ;
+    POLYGON ( -0.019 -0.038 ) ( 0.019 -0.038 ) ( 0.038 -0.019 ) ( 0.038 0.019 ) ( -0.019 0.019 ) ;
+END Stitch
+VIA Base_Wire_A
+  LAYER Base ;
+    RECT ( -0.0735 -0.0615 ) ( 0.0735 0.0615 ) ;
+  LAYER Hole ;
+    RECT ( -0.012 -0.012 ) ( 0.012 0.012 ) ;
+END Base_Wire_A
 SITE UnitRow
   CLASS CORE ;
   SYMMETRY X Y R90 ;
