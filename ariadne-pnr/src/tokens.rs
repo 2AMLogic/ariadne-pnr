@@ -11,11 +11,24 @@ pub(crate) struct Token<'a> {
 pub(crate) struct Tokens<'a> {
     source: &'a str,
     pos: usize,
+    def_punctuation: bool,
 }
 
 impl<'a> Tokens<'a> {
     pub fn new(source: &'a str) -> Self {
-        Self { source, pos: 0 }
+        Self {
+            source,
+            pos: 0,
+            def_punctuation: false,
+        }
+    }
+
+    pub fn with_def_punctuation(source: &'a str) -> Self {
+        Self {
+            source,
+            pos: 0,
+            def_punctuation: true,
+        }
     }
 
     fn scan(&mut self, name: bool) -> Token<'a> {
@@ -28,12 +41,19 @@ impl<'a> Tokens<'a> {
             rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
         }
         let start = self.source.len() - rest.len();
-        let len = if !name && rest.starts_with(';') {
-            1
-        } else {
-            rest.find(|c: char| c.is_ascii_whitespace() || (!name && c == ';'))
+        let punctuation = self.def_punctuation && !name;
+        let len =
+            if (!name && rest.starts_with(';')) || (punctuation && rest.starts_with(['(', ')'])) {
+                1
+            } else if punctuation && rest.starts_with('"') {
+                rest[1..].find('"').map_or(rest.len(), |end| end + 2)
+            } else {
+                rest.find(|c: char| {
+                    c.is_ascii_whitespace()
+                        || (!name && (c == ';' || (punctuation && matches!(c, '(' | ')'))))
+                })
                 .unwrap_or(rest.len())
-        };
+            };
         self.pos = start + len;
         Token {
             text: &rest[..len],

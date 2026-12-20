@@ -1,0 +1,329 @@
+use super::*;
+use crate::diagnostic::Diagnostic;
+use crate::tokens::{Token, Tokens};
+
+type Result<T> = std::result::Result<T, Diagnostic>;
+
+/// Read one design file. VERSION, DIVIDERCHAR and BUSBITCHARS may be omitted
+/// and default to 5.8, `/` and `[]`; DESIGN and UNITS must precede the
+/// floorplan records.
+pub fn parse(source: &str) -> Result<Design> {
+    let mut parser = Parser {
+        tokens: Tokens::with_def_punctuation(source),
+    };
+    let (mut version, mut divider_char, mut busbit_chars) = (None, None, None);
+    let (mut name, mut scale) = (None, None);
+    let mut die_area = None;
+    let mut rows = Vec::new();
+    let mut tracks = Vec::new();
+    let mut components = None;
+    loop {
+        let key = parser.tokens.next();
+        match key.text {
+            "" => return Err(key.span.error("expected END DESIGN")),
+            "VERSION" => {
+                set_once(&mut version, key, ())?;
+                let token = parser.tokens.next();
+                if token.text != "5.8" {
+                    return Err(token.span.error("expected DEF version 5.8"));
+                }
+                parser.tokens.expect(";")?;
+            }
+            "DIVIDERCHAR" => {
+                set_once(&mut divider_char, key, parser.quoted_char()?)?;
+                parser.tokens.expect(";")?;
+            }
+            "BUSBITCHARS" => {
+                set_once(&mut busbit_chars, key, parser.busbit_chars()?)?;
+                parser.tokens.expect(";")?;
+            }
+            "DESIGN" => {
+                set_once(&mut name, key, parser.tokens.name()?.text.into())?;
+                parser.tokens.expect(";")?;
+            }
+            "UNITS" => {
+                set_once(&mut scale, key, parser.units()?)?;
+                parser.tokens.expect(";")?;
+            }
+            "DIEAREA" => {
+                require_header(key, &name, &scale)?;
+                set_once(&mut die_area, key, parser.die_area()?)?;
+            }
+            "ROW" => {
+                require_header(key, &name, &scale)?;
+                rows.push(parser.row()?);
+            }
+            "TRACKS" => {
+                require_header(key, &name, &scale)?;
+                tracks.push(parser.tracks()?);
+            }
+            "COMPONENTS" => {
+                require_header(key, &name, &scale)?;
+                set_once(&mut components, key, parser.components()?)?;
+            }
+            "END" => {
+                parser.tokens.expect("DESIGN")?;
+                let trailing = parser.tokens.next();
+                if !trailing.text.is_empty() {
+                    return Err(trailing.span.error("unexpected input after END DESIGN"));
+                }
+                let name = name.ok_or_else(|| key.span.error("missing DESIGN statement"))?;
+                let scale = scale.ok_or_else(|| key.span.error("missing UNITS statement"))?;
+                return Ok(Design {
+                    divider_char: divider_char.unwrap_or('/'),
+                    busbit_chars: busbit_chars.unwrap_or(('[', ']')),
+                    name,
+                    scale,
+                    die_area,
+                    rows,
+                    tracks,
+                    components: components.unwrap_or_default(),
+                });
+            }
+            _ => return Err(key.span.error("unsupported DEF statement")),
+        }
+    }
+}
+
+struct Parser<'a> {
+    tokens: Tokens<'a>,
+}
+
+fn set_once<T>(field: &mut Option<T>, key: Token<'_>, value: T) -> Result<()> {
+    if field.is_some() {
+        return Err(key.span.error(format_args!("duplicate {}", key.text)));
+    }
+    *field = Some(value);
+    Ok(())
+}
+
+fn require_header(key: Token<'_>, name: &Option<String>, scale: &Option<DbuScale>) -> Result<()> {
+    if name.is_none() || scale.is_none() {
+        Err(key.span.error(format_args!(
+            "{} must follow the DESIGN and UNITS statements",
+            key.text
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn integer(token: Token<'_>) -> Result<Dbu> {
+    token.text.parse().map_err(|_| {
+        let digits = token.text.strip_prefix(['-', '+']).unwrap_or(token.text);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            token.span.error("integer exceeds the signed 64-bit range")
+        } else {
+            token.span.error("expected a 64-bit integer")
+        }
+    })
+}
+
+impl<'a> Parser<'a> {
+    fn integer(&mut self) -> Result<Dbu> {
+        integer(self.tokens.next())
+    }
+
+    fn units(&mut self) -> Result<DbuScale> {
+        self.tokens.expect("DISTANCE")?;
+        self.tokens.expect("MICRONS")?;
+        let token = self.tokens.next();
+        let factor = token.text.parse().map_err(|_| {
+            token
+                .span
+                .error("expected a DEF database conversion factor")
+        })?;
+        DbuScale::new(factor).map_err(|e| token.span.error(e))
+    }
+
+    fn quoted(&mut self) -> Result<Token<'a>> {
+        let token = self.tokens.next();
+        match token.text.strip_prefix('"') {
+            Some(_) if token.text.len() >= 2 && token.text.ends_with('"') => Ok(token),
+            Some(_) => Err(token.span.error("unterminated string")),
+            None => Err(token.span.error("expected a quoted string")),
+        }
+    }
+
+    fn quoted_char(&mut self) -> Result<char> {
+        let token = self.quoted()?;
+        let mut chars = token.text[1..token.text.len() - 1].chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) if c.is_ascii_graphic() => Ok(c),
+            _ => Err(token.span.error("expected one quoted ASCII character")),
+        }
+    }
+
+    fn busbit_chars(&mut self) -> Result<(char, char)> {
+        let token = self.quoted()?;
+        let mut chars = token.text[1..token.text.len() - 1].chars();
+        match (chars.next(), chars.next(), chars.next()) {
+            (Some(open), Some(close), None)
+                if open.is_ascii_graphic() && close.is_ascii_graphic() =>
+            {
+                Ok((open, close))
+            }
+            _ => Err(token.span.error("expected two quoted ASCII characters")),
+        }
+    }
+
+    fn point(&mut self) -> Result<(Dbu, Dbu)> {
+        self.tokens.expect("(")?;
+        let x = self.integer()?;
+        let y = self.integer()?;
+        self.tokens.expect(")")?;
+        Ok((x, y))
+    }
+
+    fn orientation(&mut self) -> Result<Orientation> {
+        let token = self.tokens.next();
+        match token.text {
+            "N" => Ok(Orientation::N),
+            "S" => Ok(Orientation::S),
+            "W" => Ok(Orientation::W),
+            "E" => Ok(Orientation::E),
+            "FN" => Ok(Orientation::FN),
+            "FS" => Ok(Orientation::FS),
+            "FE" => Ok(Orientation::FE),
+            "FW" => Ok(Orientation::FW),
+            _ => Err(token.span.error("expected N, S, W, E, FN, FS, FE or FW")),
+        }
+    }
+
+    fn position(&mut self) -> Result<Position> {
+        Ok(Position {
+            location: self.point()?,
+            orientation: self.orientation()?,
+        })
+    }
+
+    fn die_area(&mut self) -> Result<DieArea> {
+        let mut points = Vec::new();
+        while self.tokens.peek().text == "(" {
+            points.push(self.point()?);
+        }
+        let end = self.tokens.next();
+        if end.text != ";" {
+            return Err(end.span.error("expected ( or ; in DIEAREA"));
+        }
+        if points.len() < 2 {
+            return Err(end.span.error("DIEAREA needs at least two points"));
+        }
+        Ok(DieArea { points })
+    }
+
+    fn row(&mut self) -> Result<Row> {
+        let name = self.tokens.name()?.text;
+        let site = self.tokens.name()?.text;
+        let origin = (self.integer()?, self.integer()?);
+        let orientation = self.orientation()?;
+        let mut count = None;
+        let mut step = None;
+        if self.tokens.eat("DO") {
+            let sites_x = self.integer()?;
+            self.tokens.expect("BY")?;
+            count = Some((sites_x, self.integer()?));
+        }
+        if self.tokens.eat("STEP") {
+            let step_x = self.integer()?;
+            let step_y = if self.tokens.peek().text == ";" {
+                None
+            } else {
+                Some(self.integer()?)
+            };
+            step = Some((step_x, step_y));
+        }
+        self.tokens.expect(";")?;
+        Ok(Row {
+            name: name.into(),
+            site: site.into(),
+            origin,
+            orientation,
+            count,
+            step,
+        })
+    }
+
+    fn tracks(&mut self) -> Result<Tracks> {
+        let token = self.tokens.next();
+        let axis = match token.text {
+            "X" => Axis::X,
+            "Y" => Axis::Y,
+            _ => return Err(token.span.error("expected X or Y")),
+        };
+        let start = self.integer()?;
+        self.tokens.expect("DO")?;
+        let count = self.integer()?;
+        self.tokens.expect("STEP")?;
+        let step = self.integer()?;
+        let mut layers = Vec::new();
+        while self.tokens.eat("LAYER") {
+            layers.push(self.tokens.name()?.text.into());
+        }
+        let end = self.tokens.next();
+        if end.text != ";" {
+            return Err(end.span.error("expected LAYER or ; in TRACKS"));
+        }
+        if layers.is_empty() {
+            return Err(end.span.error("TRACKS needs a LAYER"));
+        }
+        Ok(Tracks {
+            axis,
+            start,
+            count,
+            step,
+            layers,
+        })
+    }
+
+    fn components(&mut self) -> Result<Vec<Component>> {
+        let token = self.tokens.next();
+        let declared = integer(token)?;
+        self.tokens.expect(";")?;
+        let mut components = Vec::new();
+        loop {
+            let key = self.tokens.peek();
+            match key.text {
+                "-" => components.push(self.component()?),
+                "END" => break,
+                _ => return Err(key.span.error("expected - or END COMPONENTS")),
+            }
+        }
+        self.tokens.expect("END")?;
+        self.tokens.expect("COMPONENTS")?;
+        if declared != components.len() as i64 {
+            return Err(token.span.error(format_args!(
+                "declared {declared} components, found {}",
+                components.len()
+            )));
+        }
+        Ok(components)
+    }
+
+    fn component(&mut self) -> Result<Component> {
+        self.tokens.expect("-")?;
+        let name = self.tokens.name()?.text;
+        let model = self.tokens.name()?.text;
+        self.tokens.eat("+");
+        let key = self.tokens.next();
+        let placement = match key.text {
+            "PLACED" => Placement::Placed(self.position()?),
+            "FIXED" => Placement::Fixed(self.position()?),
+            "COVER" => Placement::Cover(self.position()?),
+            "UNPLACED" | ";" => Placement::Unplaced,
+            _ => {
+                return Err(key
+                    .span
+                    .error("expected PLACED, FIXED, COVER, UNPLACED or ;"))
+            }
+        };
+        if key.text != ";" {
+            self.tokens.expect(";")?;
+        }
+        Ok(Component {
+            name: name.into(),
+            model: model.into(),
+            placement,
+        })
+    }
+}
