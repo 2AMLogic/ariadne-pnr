@@ -84,15 +84,18 @@ jobs:
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.event.after }}
         run: |
+          # Merge groups and main pushes can contain several PR merge commits.
+          # Keep spec-route isolation per PR, and scan the combined additions.
+          mode=()
           case "$EVENT" in
             pull_request) base="$PR_BASE" head="$PR_HEAD" ;;
-            merge_group) base="$GROUP_BASE" head="$GITHUB_SHA" ;;
-            push) base="$PUSH_BEFORE" head="$PUSH_AFTER" ;;
+            merge_group) base="$GROUP_BASE" head="$GITHUB_SHA"; mode=(--batch) ;;
+            push) base="$PUSH_BEFORE" head="$PUSH_AFTER"; mode=(--batch) ;;
             *) echo "licence gate: unsupported event '$EVENT'" >&2; exit 2 ;;
           esac
           if [[ "$base" =~ ^0+$ ]]; then
             base="$(git rev-parse "${head}^")"
           fi
-          scripts/licence-gate.sh --base "$base" --head "$head"
+          scripts/licence-gate.sh "${mode[@]}" --base "$base" --head "$head"
       - name: Licence gate self-test
         run: scripts/licence-gate-selftest.sh

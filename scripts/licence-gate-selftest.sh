@@ -179,6 +179,7 @@ printf '%s\n' 'pub fn hpwl() {}' >>"$REPO/ariadne-pnr/src/lib.rs"
 put ariadne-pnr/src/notice_free.rs <<'EOF'
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Two AM Logic, Inc
+// Copyright (c) 2026 Free Software Foundation, Inc.
 //! The original is GPL-licensed and was not consulted.
 EOF
 put Cargo.lock <<'EOF'
@@ -281,7 +282,14 @@ the FSF later-version clause	either version 2 of the License, or (at your option
 the FSF licence URL	You should have received a copy of the GNU General Public License along with this program; if not, see <https://www.gnu.org/licenses/>.
 the tail of a pasted licence	END OF TERMS AND CONDITIONS
 a pasted licence heading	TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION
-an FSF copyright line	Copyright (C) 1991, 1999 Free Software Foundation, Inc.
+an unversioned GPL licence field	// License: GPL
+an unversioned LGPL declaration	// This file is licensed under the LGPL.
+an unversioned AGPL release declaration	// Released under the AGPL.
+an unversioned GPL licence assignment	license = "GPL"
+an unversioned GPL distribution declaration	// Distributed under GPL.
+an unversioned GPL terms declaration	// Licensed under the terms of the GPL.
+a dual licence declaration with an unversioned acronym	// Licence: (MIT OR LGPL)
+a quoted licence field with an unversioned acronym	"license": "AGPL"
 a lowercase licence name	licensed under the gnu lesser general public license
 an all-caps licence name	GNU GENERAL PUBLIC LICENSE
 EOF
@@ -302,6 +310,42 @@ END INV
 EOF
 commit 'add a fixture carrying a notice'
 check 'a notice in a test fixture is rejected' 1 'FAIL' 'ariadne-pnr/tests/fixtures/cell.lef:1:' -- --base main
+
+case_repo notice-markdown-fixture
+put tests/fixtures/upstream.md <<'EOF'
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+EOF
+put ariadne-pnr/tests/fixtures/nested.md <<'EOF'
+<!-- License: LGPL -->
+EOF
+put ariadne-pnr/src/embedded.md <<'EOF'
+<!-- License: AGPL -->
+EOF
+put docs/fixtures/sample.md <<'EOF'
+<!-- License: GPL -->
+EOF
+commit 'add Markdown implementation inputs'
+check 'Markdown implementation inputs are scanned' 1 'FAIL' 'tests/fixtures/upstream.md:1:' 'ariadne-pnr/tests/fixtures/nested.md:1:' 'ariadne-pnr/src/embedded.md:1:' 'docs/fixtures/sample.md:1:' -- --base main
+
+case_repo notice-hunk-plus
+put ariadne-pnr/src/count.cpp <<'EOF'
+int count = 0;
+void update() {
+    count++;
+}
+EOF
+commit 'seed source'
+source_base="$(cg rev-parse HEAD)"
+put ariadne-pnr/src/count.cpp <<'EOF'
+int count = 0;
+void update() {
+++count; // SPDX-License-Identifier: GPL-3.0-only
+// License: AGPL
+    count++;
+}
+EOF
+commit 'add notices inside a hunk'
+check 'added lines starting with two plus signs and their successors are scanned' 1 'FAIL' 'ariadne-pnr/src/count.cpp:3:' 'ariadne-pnr/src/count.cpp:4:' -- --base "$source_base"
 
 case_repo notice-script
 printf '%s\n' '# GNU General Public License' 'print("bench")' >"$REPO/scripts/bench.py"
@@ -532,6 +576,45 @@ base_sha="$(cg rev-parse main)"
 cg checkout -q main
 check 'base and head may be commit ids' 1 'FAIL' 'spec-route: REJECTED' 'M ariadne-pnr/src/lib.rs' -- --base "$base_sha" --head "$head_sha"
 
+echo '# batched changes'
+
+case_repo batch-clean
+write_spec
+commit 'spec-only PR'
+cg checkout -q main
+cg merge --no-ff -qm 'merge spec PR' feature
+cg checkout -q -b implementation origin/main
+printf '%s\n' 'pub fn route() {}' >>"$REPO/ariadne-pnr/src/lib.rs"
+commit 'code-only PR'
+cg checkout -q main
+cg merge --no-ff -qm 'merge code PR' implementation
+check 'a batch containing valid spec-only and code-only PRs passes' 0 'PASS' -- --batch --base origin/main --head main
+check 'the same tree as a single PR is rejected' 1 'spec-route: REJECTED' -- --base origin/main --head main
+
+case_repo batch-mixed
+write_spec
+commit 'spec commit in mixed PR'
+printf '%s\n' 'pub fn route() {}' >>"$REPO/ariadne-pnr/src/lib.rs"
+commit 'code commit in mixed PR'
+cg checkout -q main
+cg merge --no-ff -qm 'merge mixed PR' feature
+check 'a batch containing one mixed multi-commit PR is rejected' 1 'spec-route: REJECTED' 'M ariadne-pnr/src/lib.rs' -- --batch --base origin/main --head main
+check 'a linear mixed change is rejected as one unit' 1 'spec-route: REJECTED' -- --batch --base origin/main --head feature
+check 'a batch base off the first-parent chain is rejected' 2 'first-parent' -- --batch --base feature --head main
+
+case_repo batch-notices
+write_spec
+commit 'spec-only PR'
+cg checkout -q main
+cg merge --no-ff -qm 'merge spec PR' feature
+cg checkout -q -b implementation origin/main
+put ariadne-pnr/src/upstream.rs <<'EOF'
+// License: GPL
+EOF
+commit 'code-only PR with a notice'
+cg checkout -q main
+cg merge --no-ff -qm 'merge code PR' implementation
+check 'a batch still scans combined implementation additions for notices' 1 'notices: REJECTED' 'ariadne-pnr/src/upstream.rs:1:' --without 'spec-route: REJECTED' -- --batch --base origin/main --head main
 echo '# default base and arguments'
 
 case_repo default-base
