@@ -21,11 +21,30 @@ pub struct Design {
     pub divider_char: char,
     pub busbit_chars: (char, char),
     pub name: String,
-    pub scale: DbuScale,
+    /// `None` when the file has no UNITS statement, which is legal only while
+    /// no coordinate is present.
+    pub scale: Option<DbuScale>,
     pub die_area: Option<DieArea>,
     pub rows: Vec<Row>,
     pub tracks: Vec<Tracks>,
     pub components: Vec<Component>,
+}
+
+/// Database units per micron that DEF 5.8 allows (“Units” table).
+const DEF_CONVERSION_FACTORS: [i64; 10] =
+    [100, 200, 400, 800, 1000, 2000, 4000, 8000, 10000, 20000];
+
+impl Design {
+    /// Whether any record carries a coordinate, which needs UNITS.
+    fn has_coordinates(&self) -> bool {
+        self.die_area.is_some()
+            || !self.rows.is_empty()
+            || !self.tracks.is_empty()
+            || self
+                .components
+                .iter()
+                .any(|c| !matches!(c.placement, Placement::Unplaced))
+    }
 }
 
 /// The die outline: two opposite corners, or the corners of a rectilinear

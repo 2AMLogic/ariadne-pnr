@@ -28,7 +28,7 @@ const LOCATIONS: [(Dbu, Dbu); 8] = [
 #[test]
 fn floorplan_round_trip() {
     let design = def::parse(FIXTURE).unwrap();
-    assert_eq!(design.scale.dbu_per_micron(), 2000);
+    assert_eq!(design.scale.unwrap().dbu_per_micron(), 2000);
     assert_eq!(design.divider_char, '/');
     assert_eq!(design.busbit_chars, ('[', ']'));
     assert_eq!(design.name, "AriadneFloorplan");
@@ -261,7 +261,12 @@ fn diagnostics_locate_the_offending_token_or_eof() {
             "UNITS DISTANCE MICRONS 1000 ; END DESIGN".into(),
             "UNITS DISTANCE MICRONS 1000 ; ",
         ),
-        ("DESIGN d ; END DESIGN".into(), "DESIGN d ; "),
+        ("DESIGN d ; ROW r s 0 0 N ;".into(), "DESIGN d ; "),
+        (
+            "DESIGN d ; COMPONENTS 1 ; - u M + PLACED ( 1 2 ) N ; END COMPONENTS END DESIGN".into(),
+            "DESIGN d ; ",
+        ),
+        ("UNITS DISTANCE MICRONS 123 ;".into(), "MICRONS "),
         (format!("{HEADER}END DESIGN extra ;"), "END DESIGN "),
         (format!("{HEADER}END DESIGN ;"), "END DESIGN "),
         (
@@ -421,10 +426,7 @@ fn diagnostics_locate_the_offending_token_or_eof() {
     let non_integer = def::parse(&format!("{HEADER}DIEAREA ( 0 0 ) ( 1.5 1 ) ;")).unwrap_err();
     assert_eq!(non_integer.message, "expected a 64-bit integer");
     let scale = def::parse("UNITS DISTANCE MICRONS 0 ;").unwrap_err();
-    assert_eq!(
-        scale.message,
-        "the number of database units per micron must be positive"
-    );
+    assert!(scale.message.contains("must be one of"), "{scale}");
     let count = def::parse(&format!(
         "{HEADER}COMPONENTS 7 ; - a M + PLACED ( 1 2 ) N ; END COMPONENTS"
     ))
@@ -529,4 +531,34 @@ fn truncated_fixture_spans_always_slice_the_input() {
             );
         }
     }
+}
+
+#[test]
+fn units_are_optional_until_a_coordinate_needs_them() {
+    for source in [
+        "VERSION 5.8 ; DESIGN d ; END DESIGN",
+        "DESIGN d ; COMPONENTS 1 ; - u MyCell ; END COMPONENTS END DESIGN",
+    ] {
+        let design = def::parse(source).unwrap();
+        assert_eq!(design.scale, None);
+        let written = def::write(&design).unwrap();
+        assert!(!written.contains("UNITS"), "{written}");
+        assert_eq!(def::parse(&written).unwrap(), design);
+    }
+    let mut design = def::parse("DESIGN d ; END DESIGN").unwrap();
+    design.die_area = Some(def::DieArea {
+        points: vec![(0, 0), (1, 1)],
+    });
+    assert_eq!(def::write(&design), Err(WriteError::MissingUnits));
+}
+
+#[test]
+fn conversion_factor_is_validated_on_read_and_write() {
+    let valid = def::parse("DESIGN d ; UNITS DISTANCE MICRONS 20000 ; END DESIGN").unwrap();
+    assert_eq!(def::parse(&def::write(&valid).unwrap()).unwrap(), valid);
+    let error = def::parse("DESIGN d ; UNITS DISTANCE MICRONS 123 ; END DESIGN").unwrap_err();
+    assert!(error.message.contains("must be one of"), "{error}");
+    let mut design = valid;
+    design.scale = Some(ariadne_pnr::geometry::DbuScale::new(123).unwrap());
+    assert_eq!(def::write(&design), Err(WriteError::InvalidScale(123)));
 }

@@ -58,8 +58,18 @@ pub fn parse(source: &str) -> Result<Design> {
                 tracks.push(parser.tracks()?);
             }
             "COMPONENTS" => {
-                require_header(key, &name, &scale)?;
-                set_once(&mut components, key, parser.components()?)?;
+                if name.is_none() {
+                    return Err(key
+                        .span
+                        .error("COMPONENTS must follow the DESIGN statement"));
+                }
+                let parsed = parser.components()?;
+                if scale.is_none() && parsed.iter().any(|c| c.placement != Placement::Unplaced) {
+                    return Err(key
+                        .span
+                        .error("placed COMPONENTS must follow the UNITS statement"));
+                }
+                set_once(&mut components, key, parsed)?;
             }
             "END" => {
                 parser.tokens.expect("DESIGN")?;
@@ -68,7 +78,6 @@ pub fn parse(source: &str) -> Result<Design> {
                     return Err(trailing.span.error("unexpected input after END DESIGN"));
                 }
                 let name = name.ok_or_else(|| key.span.error("missing DESIGN statement"))?;
-                let scale = scale.ok_or_else(|| key.span.error("missing UNITS statement"))?;
                 return Ok(Design {
                     divider_char: divider_char.unwrap_or('/'),
                     busbit_chars: busbit_chars.unwrap_or(('[', ']')),
@@ -133,6 +142,11 @@ impl<'a> Parser<'a> {
                 .span
                 .error("expected a DEF database conversion factor")
         })?;
+        if !DEF_CONVERSION_FACTORS.contains(&factor) {
+            return Err(token.span.error(
+                "DEF database units per micron must be one of 100, 200, 400, 800, 1000, 2000, 4000, 8000, 10000 or 20000",
+            ));
+        }
         DbuScale::new(factor).map_err(|e| token.span.error(e))
     }
 

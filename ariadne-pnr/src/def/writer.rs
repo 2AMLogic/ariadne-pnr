@@ -15,6 +15,10 @@ pub enum WriteError {
     InvalidRowCounts,
     InvalidRowStep,
     InvalidTrackCount,
+    /// The scale is not a DEF conversion factor.
+    InvalidScale(i64),
+    /// Coordinates are present but there is no scale to declare.
+    MissingUnits,
 }
 
 impl fmt::Display for WriteError {
@@ -29,6 +33,10 @@ impl fmt::Display for WriteError {
             }
             Self::InvalidRowStep => f.write_str("ROW STEP requires DO and two spacings"),
             Self::InvalidTrackCount => f.write_str("TRACKS count must be positive"),
+            Self::InvalidScale(n) => {
+                write!(f, "{n} is not a DEF database units per micron factor")
+            }
+            Self::MissingUnits => f.write_str("coordinates require a UNITS statement"),
             Self::InvalidName(name) => write!(f, "invalid DEF identifier {name:?}"),
             Self::InvalidDividerChar(c) => {
                 write!(f, "{c:?} is not a quotable DEF divider character")
@@ -48,13 +56,26 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
     let divider = quoted(design.divider_char).map_err(WriteError::InvalidDividerChar)?;
     let open = quoted(design.busbit_chars.0).map_err(WriteError::InvalidBusBitChars)?;
     let close = quoted(design.busbit_chars.1).map_err(WriteError::InvalidBusBitChars)?;
+    if let Some(scale) = design.scale {
+        let factor = scale.dbu_per_micron();
+        if !DEF_CONVERSION_FACTORS.contains(&factor) {
+            return Err(WriteError::InvalidScale(factor));
+        }
+    } else if design.has_coordinates() {
+        return Err(WriteError::MissingUnits);
+    }
     let mut lines = vec![
         "VERSION 5.8 ;".to_owned(),
         format!("DIVIDERCHAR \"{divider}\" ;"),
         format!("BUSBITCHARS \"{open}{close}\" ;"),
         format!("DESIGN {} ;", checked_name(&design.name)?),
-        format!("UNITS DISTANCE MICRONS {} ;", design.scale.dbu_per_micron()),
     ];
+    if let Some(scale) = design.scale {
+        lines.push(format!(
+            "UNITS DISTANCE MICRONS {} ;",
+            scale.dbu_per_micron()
+        ));
+    }
     if let Some(area) = &design.die_area {
         area.validate()?;
         let points: Vec<_> = area
