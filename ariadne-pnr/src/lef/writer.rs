@@ -20,6 +20,8 @@ pub enum WriteError {
         layer: String,
         reason: &'static str,
     },
+    DuplicateViaName(String),
+    DuplicateViaRuleName(String),
     DuplicateDefaultViaRule(String),
 }
 
@@ -44,6 +46,8 @@ impl fmt::Display for WriteError {
                 layer,
                 reason,
             } => write!(f, "invalid layer {layer:?} in via rule {rule:?}: {reason}"),
+            Self::DuplicateViaName(name) => write!(f, "duplicate VIA {name:?}"),
+            Self::DuplicateViaRuleName(name) => write!(f, "duplicate VIARULE {name:?}"),
             Self::DuplicateDefaultViaRule(rule) => {
                 write!(
                     f,
@@ -64,7 +68,7 @@ impl From<CoordinateError> for WriteError {
 
 /// Emit canonical LEF 5.8 with explicit units. Layer order is physical stack
 /// order; via rules, vias and sites follow in the order of “Order of LEF
-/// Statements”.
+/// Statements”. Via and via rule names must each be unique within their kind.
 pub fn write(tech: &Technology) -> Result<String, WriteError> {
     let scale = tech.scale.dbu_per_micron();
     if !valid_lef_scale(scale) {
@@ -92,7 +96,11 @@ pub fn write(tech: &Technology) -> Result<String, WriteError> {
         lines.push(format!("END {name}"));
     }
     let mut default_stacks = HashSet::new();
+    let mut rule_names = HashSet::new();
     for rule in &tech.via_rules {
+        if !rule_names.insert(rule.name.as_str()) {
+            return Err(WriteError::DuplicateViaRuleName(rule.name.clone()));
+        }
         via_rule(
             &mut lines,
             rule,
@@ -101,7 +109,11 @@ pub fn write(tech: &Technology) -> Result<String, WriteError> {
             tech.scale,
         )?;
     }
+    let mut via_names = HashSet::new();
     for via in &tech.vias {
+        if !via_names.insert(via.name.as_str()) {
+            return Err(WriteError::DuplicateViaName(via.name.clone()));
+        }
         fixed_via(&mut lines, via, &tech.layers, tech.scale)?;
     }
     for site in &tech.sites {

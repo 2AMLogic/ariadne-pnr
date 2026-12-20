@@ -9,9 +9,8 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 ///
 /// The input must end with `END LIBRARY`. Input that runs out before it is a diagnostic, never
 /// a shorter library, so a truncated file cannot yield a [`Technology`] with missing layers or
-/// sites. `LAYER` and `SITE` names are compared case-sensitively and must be unique within
-/// their own kind. Reading a partial file is not a fallback of this function; it would be an
-/// explicit opt-in.
+/// sites. `LAYER`, `SITE`, `VIA` and `VIARULE` names are compared case-sensitively and
+/// must be unique within their own kind. Reading a partial file would require an explicit opt-in.
 pub fn parse(source: &str) -> Result<Technology> {
     let mut parser = Parser {
         tokens: Tokens::new(source),
@@ -19,8 +18,8 @@ pub fn parse(source: &str) -> Result<Technology> {
     };
     let mut layers: Vec<Layer> = Vec::new();
     let mut sites: Vec<CoreSite> = Vec::new();
-    let mut vias = Vec::new();
-    let mut via_rules = Vec::new();
+    let mut vias: Vec<Via> = Vec::new();
+    let mut via_rules: Vec<ViaRule> = Vec::new();
     let mut default_stacks = HashSet::new();
     let mut manufacturing_grid = None;
     let mut version_seen = false;
@@ -61,8 +60,16 @@ pub fn parse(source: &str) -> Result<Technology> {
                 reject_duplicate(sites.iter().map(|s| s.name.as_str()), name, "SITE")?;
                 sites.push(parser.site(name)?);
             }
-            "VIA" => vias.push(parser.via(&layers)?),
-            "VIARULE" => via_rules.push(parser.via_rule(&layers, &mut default_stacks)?),
+            "VIA" => {
+                let name = parser.tokens.name()?;
+                reject_duplicate(vias.iter().map(|v| v.name.as_str()), name, "VIA")?;
+                vias.push(parser.via(name, &layers)?);
+            }
+            "VIARULE" => {
+                let name = parser.tokens.name()?;
+                reject_duplicate(via_rules.iter().map(|r| r.name.as_str()), name, "VIARULE")?;
+                via_rules.push(parser.via_rule(name, &layers, &mut default_stacks)?);
+            }
             "END" => {
                 parser.tokens.expect("LIBRARY")?;
                 let trailing = parser.tokens.next();
@@ -316,8 +323,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn via(&mut self, declared_layers: &[Layer]) -> Result<Via> {
-        let name = self.tokens.name()?.text;
+    fn via(&mut self, name: Token<'a>, declared_layers: &[Layer]) -> Result<Via> {
         let default = self.tokens.eat("DEFAULT");
         let (mut resistance, mut layers) = (None, Vec::new());
         let mut layer_spans = Vec::new();
@@ -335,9 +341,9 @@ impl<'a> Parser<'a> {
                     layer_spans.push((name.span, shape_spans));
                 }
                 "END" => {
-                    self.tokens.end_name(name)?;
+                    self.tokens.end_name(name.text)?;
                     let via = Via {
-                        name: name.into(),
+                        name: name.text.into(),
                         default,
                         resistance,
                         layers,
@@ -442,10 +448,10 @@ impl<'a> Parser<'a> {
 
     fn via_rule(
         &mut self,
+        name: Token<'a>,
         layers: &[Layer],
         default_stacks: &mut HashSet<[usize; 3]>,
     ) -> Result<ViaRule> {
-        let name = self.tokens.name()?;
         if name.text == "DEFAULT" {
             return Err(name.span.error("DEFAULT is reserved for a via rule name"));
         }

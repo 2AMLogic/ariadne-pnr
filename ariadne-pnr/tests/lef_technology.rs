@@ -578,6 +578,92 @@ fn generated_via_defaults_are_unique_per_layer_combination() {
 }
 
 #[test]
+fn duplicate_via_and_rule_names_locate_the_repeated_declaration() {
+    let via = "VIA V DEFAULT LAYER Top ; RECT 0 0 1 1 ; LAYER Cut ; RECT 0 0 1 1 ;
+               LAYER Bottom ; RECT 0 0 1 1 ; END V";
+    let rule = "VIARULE R GENERATE DEFAULT LAYER Top ; ENCLOSURE 0.1 0.1 ;
+                LAYER Bottom ; ENCLOSURE 0.1 0.1 ;
+                LAYER Cut ; RECT 0 0 1 1 ; SPACING 2 BY 2 ; END R";
+    for (original, conflicting, declaration, name) in [
+        (
+            via,
+            via.replace(" DEFAULT", "")
+                .replace("RECT 0 0 1 1", "RECT 0 0 2 2"),
+            "VIA V",
+            "V",
+        ),
+        (
+            rule,
+            rule.replace(" DEFAULT", "")
+                .replace("SPACING 2 BY 2", "SPACING 4 BY 4"),
+            "VIARULE R",
+            "R",
+        ),
+    ] {
+        for repeated in [original, conflicting.as_str()] {
+            let source = format!("{VIA_LAYERS} {original} {repeated} END LIBRARY");
+            let start = source.rfind(declaration).unwrap() + declaration.len() - name.len();
+            let error = lef::parse(&source).unwrap_err();
+            assert_eq!(error.span.start..error.span.end, start..start + name.len());
+            assert_eq!(error.message, format!("duplicate {declaration}"));
+        }
+    }
+}
+
+#[test]
+fn writer_rejects_duplicate_via_and_rule_names() {
+    let tech = lef::parse(FIXTURE).unwrap();
+    let mut invalid = tech.clone();
+    let mut via = tech.vias[0].clone();
+    via.default = false;
+    via.layers[0].shapes[0] = ViaShape::Rect {
+        mask: None,
+        corners: [(-61, -29), (180, 180)],
+    };
+    invalid.vias.push(via);
+    assert_eq!(
+        lef::write(&invalid).unwrap_err(),
+        WriteError::DuplicateViaName("Stitch".into())
+    );
+    *invalid.vias.last_mut().unwrap() = tech.vias[0].clone();
+    assert_eq!(
+        lef::write(&invalid).unwrap_err(),
+        WriteError::DuplicateViaName("Stitch".into())
+    );
+
+    let mut invalid = tech.clone();
+    let mut rule = tech.via_rules[0].clone();
+    rule.default = false;
+    rule.cut.spacing = (400, 400);
+    invalid.via_rules.push(rule);
+    assert_eq!(
+        lef::write(&invalid).unwrap_err(),
+        WriteError::DuplicateViaRuleName("Wire_A_Wire_B".into())
+    );
+    *invalid.via_rules.last_mut().unwrap() = tech.via_rules[0].clone();
+    assert_eq!(
+        lef::write(&invalid).unwrap_err(),
+        WriteError::DuplicateViaRuleName("Wire_A_Wire_B".into())
+    );
+}
+
+#[test]
+fn via_and_rule_names_are_case_sensitive_and_independent() {
+    let via = "VIA Shared LAYER Top ; RECT 0 0 1 1 ; LAYER Cut ; RECT 0 0 1 1 ;
+               LAYER Bottom ; RECT 0 0 1 1 ; END Shared";
+    let rule = "VIARULE Shared GENERATE LAYER Top ; ENCLOSURE 0.1 0.1 ;
+                LAYER Bottom ; ENCLOSURE 0.1 0.1 ;
+                LAYER Cut ; RECT 0 0 1 1 ; SPACING 2 BY 2 ; END Shared";
+    let alternate_via = via.replace("Shared", "shared");
+    let alternate_rule = rule.replace("Shared", "shared");
+    let source = format!("{VIA_LAYERS} {rule} {alternate_rule} {via} {alternate_via} END LIBRARY");
+    let tech = lef::parse(&source).unwrap();
+    assert_eq!(tech.vias.len(), 2);
+    assert_eq!(tech.via_rules.len(), 2);
+    assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
+}
+
+#[test]
 fn fixed_via_polygons_validate_every_edge_in_exact_dbus() {
     let invalid = FIXTURE.replace("( -0.019 0.019 )", "( -0.018 0.019 )");
     assert_offending_span(&invalid, "POLYGON");
