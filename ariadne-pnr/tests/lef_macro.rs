@@ -51,7 +51,10 @@ fn macro_abstracts_round_trip_in_exact_dbus() {
     assert_eq!(inv.origin, (0, 0));
     assert_eq!(
         inv.foreign,
-        Some(foreign("Inv_Gate", Some((0, 0)), Some(Orientation::N)))
+        [
+            foreign("Inv_Gate", Some((0, 0)), Some(Orientation::N)),
+            foreign("Inv_Alternate", Some((-250, 500)), Some(Orientation::W))
+        ]
     );
     assert_eq!(inv.size, (1475, 2480));
     assert_eq!(inv.symmetry, [Symmetry::X, Symmetry::Y]);
@@ -119,11 +122,11 @@ fn macro_abstracts_round_trip_in_exact_dbus() {
     assert_eq!(block.origin, (500, 1000));
     assert_eq!(
         block.foreign,
-        Some(foreign(
+        [foreign(
             "Mem_Block_Gate",
             Some((-500, 0)),
             Some(Orientation::Fw)
-        ))
+        )]
     );
     assert_eq!(block.size, (7000, 5500));
     assert!(block.symmetry.is_empty());
@@ -182,7 +185,7 @@ fn macro_abstracts_round_trip_in_exact_dbus() {
     assert_eq!(filler.size, (590, 2480));
     assert_eq!(filler.symmetry, [Symmetry::Y]);
     assert_eq!(filler.origin, (0, 0));
-    assert_eq!(filler.foreign, None);
+    assert!(filler.foreign.is_empty());
     assert_eq!(filler.site, None);
     assert!(filler.pins.is_empty());
     assert!(filler.obstructions.is_empty());
@@ -209,6 +212,7 @@ END UnitRow
 MACRO Inv
   CLASS CORE ;
   FOREIGN Inv_Gate 0 0 N ;
+  FOREIGN Inv_Alternate -0.125 0.25 W ;
   ORIGIN 0 0 ;
   SIZE 0.7375 BY 1.24 ;
   SYMMETRY X Y ;
@@ -332,16 +336,16 @@ fn macro_defaults_and_foreign_forms() {
     assert_eq!(a.class, MacroClass::Ring);
     assert_eq!(a.size, (50, 150));
     assert_eq!(a.origin, (0, 0));
-    assert_eq!(a.foreign, Some(foreign("G", None, None)));
+    assert_eq!(a.foreign, [foreign("G", None, None)]);
     assert!(a.symmetry.is_empty());
     assert_eq!(a.site, None);
     assert!(a.pins.is_empty());
     assert!(a.obstructions.is_empty());
     assert_eq!(b.class, MacroClass::Pad);
-    assert_eq!(b.foreign, Some(foreign("H", Some((25, -50)), None)));
+    assert_eq!(b.foreign, [foreign("H", Some((25, -50)), None)]);
     assert_eq!(c.class, MacroClass::Core);
     assert_eq!(c.pins[0].direction, PinDirection::Input);
-    assert_eq!(c.foreign, None);
+    assert!(c.foreign.is_empty());
     assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
 
     let source = "MACRO a CLASS CORE ; SIZE 1 BY 1 ; \
@@ -432,7 +436,7 @@ fn every_supported_keyword_round_trips() {
         assert_eq!(
             macros[classes.len() + index]
                 .foreign
-                .as_ref()
+                .first()
                 .map(|f| f.orientation),
             Some(Some(orientation)),
             "{keyword}"
@@ -472,6 +476,51 @@ fn every_supported_keyword_round_trips() {
         }
     }
     assert_eq!(lef::parse(&emitted).unwrap(), tech);
+}
+
+#[test]
+fn macro_statement_order_is_checked() {
+    let site = "SITE UnitRow CLASS CORE ; SIZE 1 BY 1 ; END UnitRow ";
+    let source = format!(
+        "{site}MACRO Cell ORIGIN 0 1 ; SIZE 2 BY 2 ; SITE UnitRow ; END Cell END LIBRARY"
+    );
+    let tech = lef::parse(&source).unwrap();
+    assert_eq!(tech.macros[0].origin, (0, 100));
+    assert_eq!(tech.macros[0].size, (200, 200));
+    assert_eq!(tech.macros[0].site.as_deref(), Some("UnitRow"));
+    assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
+
+    let (source, span) = unmarked(&format!(
+        "{site}MACRO Cell SIZE 2 BY 2 ; SITE UnitRow ; ⟦ORIGIN⟧ 0 1 ; END Cell END LIBRARY"
+    ));
+    let error = lef::parse(&source).unwrap_err();
+    assert_eq!(error.message, "ORIGIN must occur before SITE");
+    assert_eq!(error.span.start..error.span.end, span);
+
+    // Every adjacent reversal in the supported macro grammar fails at the
+    // misplaced statement, including the repeating statements.
+    let statements = [
+        ("CLASS", "CORE ;"),
+        ("FOREIGN", "A 0 0 N ;"),
+        ("ORIGIN", "0 1 ;"),
+        ("SIZE", "2 BY 2 ;"),
+        ("SYMMETRY", "X Y ;"),
+        ("SITE", "UnitRow ;"),
+        ("PIN", "p END p"),
+        ("OBS", "LAYER m ; RECT 0 0 1 1 ; END"),
+    ];
+    for pair in statements.windows(2) {
+        let [(first, first_body), (second, second_body)] = pair else {
+            unreachable!()
+        };
+        let marked = format!(
+            "{site}MACRO Cell {second} {second_body} ⟦{first}⟧ {first_body} END Cell END LIBRARY"
+        );
+        let (source, span) = unmarked(&marked);
+        let error = lef::parse(&source).unwrap_err();
+        assert_eq!(error.message, format!("{first} must occur before {second}"));
+        assert_eq!(error.span.start..error.span.end, span);
+    }
 }
 
 #[test]
@@ -602,7 +651,7 @@ fn malformed_macros_report_a_source_span() {
             "distance exceeds the signed 64-bit DBU range",
         ),
         (
-            format!("{UNITS}{CELL}ORIGIN 0 ⟦9e400⟧ ; END Cell END LIBRARY"),
+            format!("{UNITS}MACRO Cell CLASS CORE ; ORIGIN 0 ⟦9e400⟧ ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
             "distance exceeds the signed 64-bit DBU range",
         ),
         (
@@ -682,8 +731,8 @@ fn malformed_macros_report_a_source_span() {
             "duplicate PIN p",
         ),
         (
-            format!("{UNITS}{CELL}OBS LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; END ⟦OBS⟧ END Cell END LIBRARY"),
-            "duplicate OBS",
+            format!("{UNITS}{CELL}OBS LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; END OBS LAYER ⟦;⟧ END END Cell END LIBRARY"),
+            "expected a LEF/DEF identifier",
         ),
         (
             format!("{UNITS}MACRO Cell CLASS CORE ; ⟦CLASS⟧ BLOCK ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
@@ -791,13 +840,13 @@ fn writer_refuses_models_the_reader_would_reject() {
         Err(WriteError::InvalidName("bad site".into()))
     );
     let mut broken = tech.clone();
-    broken.macros[0].foreign.as_mut().unwrap().name = "bad cell".into();
+    broken.macros[0].foreign[1].name = "bad cell".into();
     assert_eq!(
         lef::write(&broken),
         Err(WriteError::InvalidName("bad cell".into()))
     );
     let mut broken = tech.clone();
-    broken.macros[0].foreign.as_mut().unwrap().origin = None;
+    broken.macros[0].foreign[1].origin = None;
     assert_eq!(
         lef::write(&broken),
         Err(WriteError::OrientationWithoutOrigin)

@@ -394,7 +394,7 @@ fn macro_abstract(lines: &mut Vec<String>, mac: &Macro, scale: DbuScale) -> Resu
     };
     lines.push(format!("MACRO {name}"));
     lines.push(format!("  CLASS {class} ;"));
-    if let Some(foreign) = &mac.foreign {
+    for foreign in &mac.foreign {
         if foreign.origin.is_none() && foreign.orientation.is_some() {
             return Err(WriteError::OrientationWithoutOrigin);
         }

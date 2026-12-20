@@ -14,6 +14,7 @@ END UnitRow
 MACRO Inv
   CLASS CORE ;
   FOREIGN Inv_Gate 0 0 N ;
+  FOREIGN Inv_Alternate -0.125 0.25 W ;
   ORIGIN 0 0 ;
   SIZE 0.7375 BY 1.24 ;
   SYMMETRY X Y ;
@@ -58,6 +59,8 @@ MACRO Inv
   OBS
     LAYER Wire_A ;
       RECT 0.14 0.3 0.56 1.04 ;
+  END
+  OBS
     LAYER KeepOut ;
       RECT 0.1 0.1 0.2 0.2 ;
   END

@@ -215,21 +215,31 @@ impl<'a> Parser<'a> {
     }
 
     fn macro_abstract(&mut self, name: Token<'a>) -> Result<Macro> {
-        let (
-            mut class,
-            mut origin,
-            mut foreign,
-            mut size,
-            mut symmetry,
-            mut site,
-            mut obstructions,
-        ) = (None, None, None, None, None, None, None);
+        let (mut class, mut origin, mut size, mut symmetry, mut site) =
+            (None, None, None, None, None);
+        let mut foreign = Vec::new();
+        let mut obstructions = Vec::new();
         let mut pins: Vec<Pin> = Vec::new();
+        // LEF/DEF 5.8, “Macro”: supported statements appear in this order.
+        // FOREIGN, PIN and OBS can repeat at their respective positions.
+        let order = [
+            "CLASS", "FOREIGN", "ORIGIN", "SIZE", "SYMMETRY", "SITE", "PIN", "OBS",
+        ];
+        let mut last = 0;
         loop {
             let key = self.tokens.next();
+            if let Some(index) = order.iter().position(|&keyword| keyword == key.text) {
+                if index < last {
+                    return Err(key.span.error(format_args!(
+                        "{} must occur before {}",
+                        key.text, order[last]
+                    )));
+                }
+                last = index;
+            }
             match key.text {
                 "CLASS" => set_once(&mut class, key, self.macro_class()?)?,
-                "FOREIGN" => set_once(&mut foreign, key, self.foreign()?)?,
+                "FOREIGN" => foreign.push(self.foreign()?),
                 "ORIGIN" => set_once(&mut origin, key, self.point()?)?,
                 "SIZE" => {
                     let width = self.distance()?;
@@ -245,7 +255,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 "OBS" => {
-                    set_once(&mut obstructions, key, self.geometry_block()?)?;
+                    obstructions.extend(self.geometry_block()?);
                     continue;
                 }
                 "END" => {
@@ -260,7 +270,7 @@ impl<'a> Parser<'a> {
                         symmetry: symmetry.unwrap_or_default(),
                         site,
                         pins,
-                        obstructions: obstructions.unwrap_or_default(),
+                        obstructions,
                     });
                 }
                 _ => return Err(key.span.error("expected a macro property or END")),

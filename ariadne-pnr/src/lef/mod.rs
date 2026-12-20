@@ -21,9 +21,10 @@
 //! every semicolon. A via carrying VIARULE parameters, a via rule without
 //! GENERATE, and PROPERTY statements produce a diagnostic.
 //!
-//! A macro keeps its class, origin, foreign reference, size, symmetry and site.
-//! A pin keeps its direction and use. Each `PORT` and `OBS` keeps `RECT` and
-//! `POLYGON` geometry on explicit layers.
+//! A macro keeps its class, origin, foreign references, size, symmetry and site.
+//! A pin keeps its direction and use. Each `PORT` keeps `RECT` and `POLYGON`
+//! geometry on explicit layers. Geometry from all `OBS` blocks is kept in
+//! declaration order.
 
 use crate::geometry::{Dbu, DbuScale};
 use std::num::NonZeroU32;
@@ -356,11 +357,13 @@ pub struct Macro {
     pub name: String,
     pub class: MacroClass,
     pub origin: (Dbu, Dbu),
-    pub foreign: Option<Foreign>,
+    /// All FOREIGN references, in declaration order.
+    pub foreign: Vec<Foreign>,
     pub size: (Dbu, Dbu),
     pub symmetry: Vec<Symmetry>,
     pub site: Option<String>,
     pub pins: Vec<Pin>,
+    /// Layer geometry from every OBS block, in declaration order.
     pub obstructions: Vec<LayerGeometry>,
 }
 
