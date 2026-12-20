@@ -302,11 +302,10 @@ fn via_writer_rejects_what_it_cannot_emit() {
     tech.vias[0].resistance = Some(Ohms(f64::NAN));
     assert_eq!(write_error(&tech), WriteError::NonFiniteResistance);
     tech.vias[0].resistance = None;
-    tech.via_rules[0].name = "DEFAULT".into();
-    assert_eq!(
-        write_error(&tech),
-        WriteError::InvalidName("DEFAULT".into())
-    );
+    for name in ["DEFAULT", "default", "dEfAuLt"] {
+        tech.via_rules[0].name = name.into();
+        assert_eq!(write_error(&tech), WriteError::InvalidName(name.into()));
+    }
     tech.via_rules[0].name = "Wire_A_Wire_B".into();
     tech.via_rules[0].cut.resistance = Some(Ohms(f64::INFINITY));
     assert_eq!(write_error(&tech), WriteError::NonFiniteResistance);

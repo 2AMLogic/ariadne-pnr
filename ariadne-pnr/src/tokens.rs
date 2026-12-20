@@ -112,8 +112,7 @@ impl<'a> Tokens<'a> {
         }
     }
 
-    /// The word after `END` is a reference to the identifier `name`, not a
-    /// keyword, so it must repeat the declared spelling exactly.
+    /// In `END <name>`, the identifier must repeat the declared spelling exactly.
     pub fn end_name(&mut self, name: &str) -> Result<(), Diagnostic> {
         let end = self.name()?;
         if end.text == name {

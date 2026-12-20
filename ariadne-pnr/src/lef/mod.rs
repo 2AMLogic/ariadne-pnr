@@ -11,12 +11,11 @@
 //!
 //! Keywords and enumerated values are case-insensitive per “Typographic and
 //! Syntax Conventions” and match in any ASCII case; identifiers retain their
-//! spelling. `END LIBRARY` and `END UNITS` end a statement that has no name,
-//! so their second word is a keyword and matches in any case. Every other
-//! `END` refers back to the name its statement introduced, which the “LEF
-//! Syntax” grammars write as `END layerName`, `END siteName`, `END viaName`,
-//! `END viaRuleName`, `END macroName` and `END pinName`: an identifier
-//! reference must repeat the declared spelling exactly. The writer emits
+//! spelling. A bare `END` closes a `PORT` or `OBS` block. Both words in
+//! `END LIBRARY` and `END UNITS` are keywords. For named blocks, the “LEF
+//! Syntax” grammars use `END layerName`, `END siteName`, `END viaName`,
+//! `END viaRuleName`, `END macroName` and `END pinName`. In each case the
+//! identifier must repeat the declared spelling exactly. The writer emits
 //! uppercase keywords and each name as it was read.
 //!
 //! A fixed via keeps its RECT and POLYGON shapes per LAYER entry, in file
