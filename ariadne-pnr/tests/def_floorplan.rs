@@ -271,6 +271,10 @@ fn diagnostics_locate_the_offending_token_or_eof() {
         (format!("{HEADER}END DESIGN ;"), "END DESIGN "),
         (
             format!("{HEADER}PINS 1 ; END PINS END DESIGN"),
+            "UNITS DISTANCE MICRONS 1000 ; PINS ",
+        ),
+        (
+            format!("{HEADER}VIAS 0 ; END VIAS END DESIGN"),
             "UNITS DISTANCE MICRONS 1000 ; ",
         ),
         (HEADER.into(), HEADER),

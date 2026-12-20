@@ -19,6 +19,10 @@ pub enum WriteError {
     InvalidScale(i64),
     /// Coordinates are present but there is no scale to declare.
     MissingUnits,
+    /// A pin `POLYGON` has fewer than three points.
+    TooFewPolygonPoints,
+    /// A pin `PORT` has no shape.
+    EmptyPinPort,
 }
 
 impl fmt::Display for WriteError {
@@ -37,6 +41,8 @@ impl fmt::Display for WriteError {
                 write!(f, "{n} is not a DEF database units per micron factor")
             }
             Self::MissingUnits => f.write_str("coordinates require a UNITS statement"),
+            Self::TooFewPolygonPoints => f.write_str("a pin POLYGON needs at least three points"),
+            Self::EmptyPinPort => f.write_str("a pin PORT needs at least one shape"),
             Self::InvalidName(name) => write!(f, "invalid DEF identifier {name:?}"),
             Self::InvalidDividerChar(c) => {
                 write!(f, "{c:?} is not a quotable DEF divider character")
@@ -50,8 +56,9 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-/// Emit canonical DEF 5.8. Rows, tracks and components keep model order; an
-/// unplaced component is written without a status.
+/// Emit canonical DEF 5.8. Rows, tracks, components, pins, nets and special
+/// nets keep model order. An unplaced component or pin is written without a
+/// status, and a pin's ports each get a `+ PORT` when it has more than one.
 pub fn write(design: &Design) -> Result<String, WriteError> {
     let divider = quoted(design.divider_char).map_err(WriteError::InvalidDividerChar)?;
     let open = quoted(design.busbit_chars.0).map_err(WriteError::InvalidBusBitChars)?;
@@ -140,6 +147,61 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
         }
         lines.push("END COMPONENTS".to_owned());
     }
+    if !design.pins.is_empty() {
+        lines.push(format!("PINS {} ;", design.pins.len()));
+        for pin in &design.pins {
+            let mut line = format!("    - {}", checked_name(&pin.name)?);
+            line.push_str(&format!(" + NET {}", checked_name(&pin.net)?));
+            if pin.special {
+                line.push_str(" + SPECIAL");
+            }
+            if let Some(direction) = pin.direction {
+                line.push_str(&format!(" + DIRECTION {}", pin_direction(direction)));
+            }
+            if let Some(purpose) = pin.purpose {
+                line.push_str(&format!(" + USE {}", use_keyword(purpose)));
+            }
+            for port in &pin.ports {
+                if port.shapes.is_empty() {
+                    return Err(WriteError::EmptyPinPort);
+                }
+                if pin.ports.len() > 1 {
+                    line.push_str(" + PORT");
+                }
+                for shape in &port.shapes {
+                    shape.validate()?;
+                    line.push(' ');
+                    line.push_str(&pin_shape(shape)?);
+                }
+            }
+            line.push_str(&placement(pin.placement));
+            line.push_str(" ;");
+            lines.push(line);
+        }
+        lines.push("END PINS".to_owned());
+    }
+    for (section, nets) in [
+        ("NETS", &design.nets),
+        ("SPECIALNETS", &design.special_nets),
+    ] {
+        if nets.is_empty() {
+            continue;
+        }
+        lines.push(format!("{section} {} ;", nets.len()));
+        for net in nets {
+            let mut line = format!("    - {}", checked_name(&net.name)?);
+            for connection in &net.connections {
+                line.push(' ');
+                line.push_str(&connection_text(connection)?);
+            }
+            if let Some(purpose) = net.purpose {
+                line.push_str(&format!(" + USE {}", use_keyword(purpose)));
+            }
+            line.push_str(" ;");
+            lines.push(line);
+        }
+        lines.push(format!("END {section}"));
+    }
     lines.push("END DESIGN\n".to_owned());
     Ok(lines.join("\n"))
 }
@@ -184,4 +246,63 @@ fn placement(placement: Placement) -> String {
         " + {status} ( {x} {y} ) {}",
         orientation(position.orientation)
     )
+}
+
+fn pin_direction(direction: PinDirection) -> &'static str {
+    match direction {
+        PinDirection::Input => "INPUT",
+        PinDirection::Output => "OUTPUT",
+        PinDirection::Inout => "INOUT",
+        PinDirection::Feedthru => "FEEDTHRU",
+    }
+}
+
+fn use_keyword(purpose: Use) -> &'static str {
+    match purpose {
+        Use::Signal => "SIGNAL",
+        Use::Analog => "ANALOG",
+        Use::Power => "POWER",
+        Use::Ground => "GROUND",
+        Use::Clock => "CLOCK",
+        Use::Tieoff => "TIEOFF",
+        Use::Reset => "RESET",
+        Use::Scan => "SCAN",
+    }
+}
+
+fn pin_shape(shape: &PinShape) -> Result<String, WriteError> {
+    let (keyword, layer, rule, points) = match shape {
+        PinShape::Rect {
+            layer,
+            rule,
+            corners,
+        } => ("LAYER", layer, *rule, corners.iter().collect::<Vec<_>>()),
+        PinShape::Polygon {
+            layer,
+            rule,
+            points,
+        } => ("POLYGON", layer, *rule, points.iter().collect()),
+    };
+    let rule = match rule {
+        None => String::new(),
+        Some(PinRule::Spacing(spacing)) => format!(" SPACING {spacing}"),
+        Some(PinRule::DesignRuleWidth(width)) => format!(" DESIGNRULEWIDTH {width}"),
+    };
+    let points: Vec<_> = points.iter().map(|(x, y)| format!("( {x} {y} )")).collect();
+    Ok(format!(
+        "+ {keyword} {}{rule} {}",
+        checked_name(layer)?,
+        points.join(" ")
+    ))
+}
+
+fn connection_text(connection: &Connection) -> Result<String, WriteError> {
+    match connection {
+        Connection::Component { component, pin } => Ok(format!(
+            "( {} {} )",
+            checked_name(component)?,
+            checked_name(pin)?
+        )),
+        Connection::Pin(pin) => Ok(format!("( PIN {} )", checked_name(pin)?)),
+    }
 }
