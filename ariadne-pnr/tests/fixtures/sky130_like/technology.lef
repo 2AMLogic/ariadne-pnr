@@ -86,7 +86,7 @@ VIA S2_Cut2_S3
   LAYER Cut2 ;
     RECT ( -0.013 -0.013 ) ( 0.013 0.013 ) ;
   LAYER S3 ;
-    POLYGON ( -0.15 -0.15 ) ( 0.15 -0.15 ) ( 0.15 0.15 ) ( -0.15 0.15 ) ;
+    RECT ( -0.15 -0.15 ) ( 0.15 0.15 ) ;
 END S2_Cut2_S3
 SITE LokRow
   CLASS CORE ;
