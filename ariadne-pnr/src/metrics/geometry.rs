@@ -1,0 +1,451 @@
+//! Pin geometry: LEF to DEF units, the eight DEF orientations and the
+//! representative point of a logical pin.
+//!
+//! Sources: LEF/DEF 5.8 Language Reference, DEF syntax, "Orientation" and
+//! the `COMPONENTS` and `PINS` placement statements; LEF syntax, `MACRO`
+//! `ORIGIN`, `SIZE`, `PIN` and `PORT`. The conventions below are checked
+//! against OpenROAD as a black-box oracle in `tests/metrics.rs`.
+use super::{Code, Collector, HalfDbu, MetricDiagnostic, NetMetrics, Wirelength};
+use crate::def::{Connection, Design, Orientation, Pin, PinShape, Placement, Position};
+use crate::lef::{Macro, Shape, Technology};
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
+
+/// The linear map of a DEF orientation, applied about the placement origin:
+/// a rotation by 0, 90, 180 or 270 degrees, composed with an optional mirror.
+pub(crate) fn rotate(orientation: Orientation, x: i128, y: i128) -> (i128, i128) {
+    match orientation {
+        Orientation::N => (x, y),
+        Orientation::S => (-x, -y),
+        Orientation::W => (-y, x),
+        Orientation::E => (y, -x),
+        Orientation::FN => (-x, y),
+        Orientation::FW => (y, x),
+        Orientation::FS => (x, -y),
+        Orientation::FE => (-y, -x),
+    }
+}
+
+/// Whether the orientation swaps the width and the height of a macro.
+fn swaps_axes(orientation: Orientation) -> bool {
+    matches!(
+        orientation,
+        Orientation::W | Orientation::E | Orientation::FW | Orientation::FE
+    )
+}
+
+/// The oriented footprint of a macro of `size` (width, height) placed with
+/// its lower left corner at `location`: the oriented box starts there.
+pub(crate) fn footprint(
+    location: (i64, i64),
+    orientation: Orientation,
+    size: (i128, i128),
+) -> [(i128, i128); 2] {
+    let (x, y) = (i128::from(location.0), i128::from(location.1));
+    let (w, h) = if swaps_axes(orientation) {
+        (size.1, size.0)
+    } else {
+        size
+    };
+    [(x, y), (x + w, y + h)]
+}
+
+/// Where the origin of a macro's LEF coordinate system lies once the macro
+/// of `size` is oriented with its box's lower left corner at zero.
+fn anchor(orientation: Orientation, (w, h): (i128, i128)) -> (i128, i128) {
+    match orientation {
+        Orientation::N | Orientation::FW => (0, 0),
+        Orientation::S => (w, h),
+        Orientation::W => (h, 0),
+        Orientation::E => (0, w),
+        Orientation::FN => (w, 0),
+        Orientation::FS => (0, h),
+        Orientation::FE => (h, w),
+    }
+}
+
+/// An axis-aligned region in DEF DBU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Region {
+    low: (i128, i128),
+    high: (i128, i128),
+}
+
+impl Region {
+    fn include(&mut self, x: i128, y: i128) {
+        self.low = (self.low.0.min(x), self.low.1.min(y));
+        self.high = (self.high.0.max(x), self.high.1.max(y));
+    }
+
+    /// The region spanned by the points, if there are any.
+    fn of_points(mut points: impl Iterator<Item = (i128, i128)>) -> Option<Self> {
+        let (x, y) = points.next()?;
+        let mut this = Self {
+            low: (x, y),
+            high: (x, y),
+        };
+        for (x, y) in points {
+            this.include(x, y);
+        }
+        Some(this)
+    }
+
+    /// The same region after `orientation` about the origin.
+    fn rotated(self, orientation: Orientation) -> Self {
+        let (a, b) = rotate(orientation, self.low.0, self.low.1);
+        let (c, d) = rotate(orientation, self.high.0, self.high.1);
+        Self {
+            low: (a.min(c), b.min(d)),
+            high: (a.max(c), b.max(d)),
+        }
+    }
+
+    /// The region moved by `offset`.
+    fn moved(self, offset: (i128, i128)) -> Self {
+        Self {
+            low: (self.low.0 + offset.0, self.low.1 + offset.1),
+            high: (self.high.0 + offset.0, self.high.1 + offset.1),
+        }
+    }
+
+    /// Twice the center of the region.
+    fn twice_center(self) -> (i128, i128) {
+        (self.low.0 + self.high.0, self.low.1 + self.high.1)
+    }
+}
+
+/// A macro's geometry in DEF DBU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MacroGeometry<'a> {
+    pub size: (i128, i128),
+    /// `ORIGIN`: where the LEF coordinate origin lies within the `SIZE` box.
+    origin: (i128, i128),
+    /// Per pin that has shapes, the region of every shape of every port, in
+    /// DEF coordinates.
+    pins: HashMap<&'a str, Region>,
+}
+
+impl<'a> MacroGeometry<'a> {
+    /// Twice the representative point of pin `pin` on a component at `position`.
+    pub fn pin_center(&self, pin: &str, position: Position) -> Option<(i128, i128)> {
+        let region = self.pins.get(pin)?;
+        let (sum_x, sum_y) = (
+            region.low.0 + region.high.0 + 2 * self.origin.0,
+            region.low.1 + region.high.1 + 2 * self.origin.1,
+        );
+        let (rx, ry) = rotate(position.orientation, sum_x, sum_y);
+        let (ax, ay) = anchor(position.orientation, self.size);
+        Some((
+            2 * (i128::from(position.location.0) + ax) + rx,
+            2 * (i128::from(position.location.1) + ay) + ry,
+        ))
+    }
+}
+
+/// Converts LEF database units into DEF database units, exactly.
+pub(crate) struct Scale {
+    lef_per_micron: i128,
+    def_per_micron: i128,
+}
+
+impl Scale {
+    pub fn new(def_per_micron: i64, lef_per_micron: i64) -> Self {
+        Self {
+            lef_per_micron: i128::from(lef_per_micron),
+            def_per_micron: i128::from(def_per_micron),
+        }
+    }
+
+    fn convert(&self, value: i64, subject: &str) -> Result<i128, MetricDiagnostic> {
+        let scaled = i128::from(value) * self.def_per_micron;
+        if scaled % self.lef_per_micron != 0 {
+            return Err(MetricDiagnostic::new(
+                Code::InexactScaleConversion,
+                subject.to_owned(),
+                format!(
+                    "{value} LEF DBU has no exact value at {} LEF and {} DEF DBU per micron",
+                    self.lef_per_micron, self.def_per_micron
+                ),
+            ));
+        }
+        Ok(scaled / self.lef_per_micron)
+    }
+
+    /// The geometry of `macro_`, or the first value that does not convert.
+    fn macro_geometry<'a>(&self, macro_: &'a Macro) -> Result<MacroGeometry<'a>, MetricDiagnostic> {
+        let name = macro_.name.as_str();
+        let origin = (
+            self.convert(macro_.origin.0, name)?,
+            self.convert(macro_.origin.1, name)?,
+        );
+        let (width, height) = match macro_.size {
+            Some(size) => size,
+            None => {
+                return Err(MetricDiagnostic::new(
+                    Code::MacroWithoutSize,
+                    name.to_owned(),
+                    "the macro declares no SIZE",
+                ))
+            }
+        };
+        let size = (self.convert(width, name)?, self.convert(height, name)?);
+        let mut pins = HashMap::new();
+        for pin in &macro_.pins {
+            let subject = format!("{name}.{pin_name}", pin_name = pin.name);
+            let mut region: Option<Region> = None;
+            for (x, y) in pin
+                .ports
+                .iter()
+                .flat_map(|port| &port.geometry)
+                .flat_map(|layer| &layer.shapes)
+                .flat_map(vertices)
+            {
+                let (x, y) = (self.convert(x, &subject)?, self.convert(y, &subject)?);
+                region = Some(match region {
+                    None => Region {
+                        low: (x, y),
+                        high: (x, y),
+                    },
+                    Some(mut that) => {
+                        that.include(x, y);
+                        that
+                    }
+                });
+            }
+            if let Some(region) = region {
+                pins.insert(pin.name.as_str(), region);
+            }
+        }
+        Ok(MacroGeometry { size, origin, pins })
+    }
+}
+
+/// The vertices of a LEF shape, in LEF DBU.
+fn vertices(shape: &Shape) -> impl Iterator<Item = (i64, i64)> {
+    let corners: Vec<_> = match shape {
+        Shape::Rect(first, second) => vec![*first, *second],
+        Shape::Polygon(points) => points.clone(),
+    };
+    corners.into_iter()
+}
+
+/// The macros a design instantiates, converted to DEF DBU, and the models
+/// whose defect is already reported.
+#[derive(Debug, Default)]
+pub(crate) struct Library<'a> {
+    pub macros: HashMap<&'a str, MacroGeometry<'a>>,
+    reported: HashSet<&'a str>,
+}
+
+impl<'a> Library<'a> {
+    /// Converts every macro the design's components name, in name order.
+    pub fn build(
+        design: &'a Design,
+        technology: &'a Technology,
+        scale: &Scale,
+        collector: &mut Collector,
+    ) -> Self {
+        let mut source_macros = HashMap::with_capacity(technology.macros.len());
+        for macro_ in &technology.macros {
+            source_macros.entry(macro_.name.as_str()).or_insert(macro_);
+        }
+        let mut models: Vec<&'a str> = design
+            .components
+            .iter()
+            .map(|component| component.model.as_str())
+            .collect();
+        models.sort_unstable();
+        models.dedup();
+        let mut this = Self::default();
+        for model in models {
+            let geometry = source_macros
+                .get(model)
+                .ok_or_else(|| {
+                    MetricDiagnostic::new(
+                        Code::UnknownMacro,
+                        model.to_owned(),
+                        "the LEF library declares no macro of this name",
+                    )
+                })
+                .and_then(|macro_| scale.macro_geometry(macro_));
+            match geometry {
+                Ok(geometry) => {
+                    this.macros.insert(model, geometry);
+                }
+                Err(diagnostic) => {
+                    collector.record(diagnostic);
+                    this.reported.insert(model);
+                }
+            }
+        }
+        this
+    }
+}
+
+/// An index from name to the record of that name; a repeated name is reported.
+pub(crate) fn by_name<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    code: Code,
+    collector: &mut Collector,
+) -> HashMap<&'a str, usize> {
+    let mut index = HashMap::new();
+    for (position, name) in names.into_iter().enumerate() {
+        if index.insert(name, position).is_some() {
+            collector.push(
+                code,
+                name,
+                "two records share this name, so connections to it are ambiguous",
+            );
+        }
+    }
+    index
+}
+
+/// Twice the representative point of a top-level pin: the center of the
+/// region of its port shapes, each about its own placement.
+fn pin_center(pin: &Pin) -> Result<(i128, i128), &'static str> {
+    let mut union: Option<Region> = None;
+    for port in &pin.ports {
+        let position = match port.placement {
+            Placement::Unplaced => return Err("a port of this pin is not placed"),
+            Placement::Placed(position)
+            | Placement::Fixed(position)
+            | Placement::Cover(position) => position,
+        };
+        let points = port.shapes.iter().flat_map(|shape| {
+            let corners: Vec<_> = match shape {
+                PinShape::Rect { corners, .. } => corners.to_vec(),
+                PinShape::Polygon { points, .. } => points.clone(),
+            };
+            corners
+                .into_iter()
+                .map(|(x, y)| (i128::from(x), i128::from(y)))
+        });
+        let region = Region::of_points(points).ok_or("a port of this pin has no shape")?;
+        let region = region.rotated(position.orientation).moved((
+            i128::from(position.location.0),
+            i128::from(position.location.1),
+        ));
+        union = Some(match union {
+            None => region,
+            Some(mut that) => {
+                that.include(region.low.0, region.low.1);
+                that.include(region.high.0, region.high.1);
+                that
+            }
+        });
+    }
+    union
+        .map(Region::twice_center)
+        .ok_or("the pin has no port geometry")
+}
+
+/// Twice the representative point of one endpoint of a net, or a break.
+fn endpoint(
+    connection: &Connection,
+    design: &Design,
+    library: &Library<'_>,
+    components: &HashMap<&str, usize>,
+    pins: &HashMap<&str, usize>,
+    net: &str,
+    collector: &mut Collector,
+) -> ControlFlow<(), (i128, i128)> {
+    let mut fail = |code, message: String| {
+        collector.push(code, format!("net {net}"), message);
+        ControlFlow::Break(())
+    };
+    match connection {
+        Connection::Component { component, pin } => {
+            let Some(index) = components.get(component.as_str()) else {
+                return fail(
+                    Code::UnknownComponent,
+                    format!("({component} {pin}): no component of this name"),
+                );
+            };
+            let component = &design.components[*index];
+            let position = match component.placement {
+                Placement::Unplaced => {
+                    return fail(
+                        Code::UnplacedComponent,
+                        format!("({} {pin}): the component is not placed", component.name),
+                    )
+                }
+                Placement::Placed(position)
+                | Placement::Fixed(position)
+                | Placement::Cover(position) => position,
+            };
+            let Some(macro_) = library.macros.get(component.model.as_str()) else {
+                return ControlFlow::Break(()); // Already reported with the macro.
+            };
+            match macro_.pin_center(pin, position) {
+                Some(center) => ControlFlow::Continue(center),
+                None => fail(
+                    Code::UnknownPin,
+                    format!(
+                        "({} {pin}): the macro {} has no geometry for this pin",
+                        component.name, component.model
+                    ),
+                ),
+            }
+        }
+        Connection::Pin(name) => {
+            let Some(index) = pins.get(name.as_str()) else {
+                return fail(
+                    Code::UnknownTopLevelPin,
+                    format!("(PIN {name}): no top-level pin of this name"),
+                );
+            };
+            match pin_center(&design.pins[*index]) {
+                Ok(center) => ControlFlow::Continue(center),
+                Err(reason) => fail(Code::PinPortUnplaced, format!("(PIN {name}): {reason}")),
+            }
+        }
+    }
+}
+
+/// Per regular net, the bounding box and HPWL of its endpoints.
+pub(crate) fn wirelength(
+    design: &Design,
+    library: &Library<'_>,
+    components: &HashMap<&str, usize>,
+    pins: &HashMap<&str, usize>,
+    collector: &mut Collector,
+) -> Wirelength {
+    let mut nets = Vec::with_capacity(design.nets.len());
+    let mut total = 0_i128;
+    for net in &design.nets {
+        let mut low = (i128::MAX, i128::MAX);
+        let mut high = (i128::MIN, i128::MIN);
+        let mut resolved = 0_usize;
+        for connection in &net.connections {
+            if let ControlFlow::Continue((x, y)) = endpoint(
+                connection, design, library, components, pins, &net.name, collector,
+            ) {
+                low = (low.0.min(x), low.1.min(y));
+                high = (high.0.max(x), high.1.max(y));
+                resolved += 1;
+            }
+        }
+        let bbox = (resolved > 0).then_some([
+            HalfDbu(low.0),
+            HalfDbu(low.1),
+            HalfDbu(high.0),
+            HalfDbu(high.1),
+        ]);
+        let hpwl = match bbox {
+            Some([x0, y0, x1, y1]) => HalfDbu(x1.0 - x0.0 + y1.0 - y0.0),
+            None => HalfDbu(0),
+        };
+        total += hpwl.0;
+        nets.push(NetMetrics {
+            name: net.name.clone(),
+            pins: net.connections.len(),
+            hpwl,
+            bbox,
+        });
+    }
+    Wirelength {
+        total: HalfDbu(total),
+        nets,
+    }
+}

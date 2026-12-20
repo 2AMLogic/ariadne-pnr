@@ -10,3 +10,7 @@ authors.workspace = true
 readme = "README.md"
 keywords = ["place-and-route", "pnr", "lef", "def", "eda"]
 categories = ["science", "algorithms"]
+
+[[bin]]
+name = "ariadne-metrics"
+path = "src/bin/metrics.rs"
