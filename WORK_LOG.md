@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #28**: feat: read and write DEF pins and net connectivity
+- **PR #27**: docs: align crate description and doc with the LEF/DEF surface
+- **Issue #9** (closed): Preserve DEF 5.8 pins and net connectivity
+- **Issue #24** (closed): ariadne-pnr crate doc and description drift from the implemented surface (DEF 5.8, lib.rs:1)
 - **PR #23**: docs: describe the implemented LEF surface in the crate description
 - **PR #21**: feat: read and write LEF vias and generated via rules
 - **PR #19**: feat: read and write DEF floorplans in exact database units

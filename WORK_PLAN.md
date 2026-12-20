@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T06:58:23Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T08:43:44Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -25,13 +25,12 @@ _None._
 `loom:important`; taken before unlabelled work.
 
 - **#7**: Handle LEF 5.8 macro abstracts, pins, and obstructions
-- **#9**: Preserve DEF 5.8 pins and net connectivity
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#9**: Preserve DEF 5.8 pins and net connectivity
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -44,26 +43,27 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#7**: Handle LEF 5.8 macro abstracts, pins, and obstructions
+- **#29**: DEF reader refuses a pin-level placement that precedes or lacks its geometry
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#25**: feat: read and write LEF macro abstracts in exact database units
+_None._
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#25**: feat: read and write LEF macro abstracts in exact database units — closes #7
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
 - **#7**: Handle LEF 5.8 macro abstracts, pins, and obstructions *(curated)*
-- **#9**: Preserve DEF 5.8 pins and net connectivity *(curated)*
 - **#22**: LEF reader rejects lowercase and mixed-case LEF 5.8 keywords *(curated)*
+- **#29**: DEF reader refuses a pin-level placement that precedes or lacks its geometry *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -79,12 +79,12 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 2 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 1 |
+| Important | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 2 |
 | Held, no other bucket | 5 |
-| PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 0 |
+| PRs awaiting review | 0 |
+| Approved PRs awaiting merge | 1 |
 | Curated | 3 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
