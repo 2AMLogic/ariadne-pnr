@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #40**: feat: add JSON metrics evaluator for wirelength, density and RUDY
+- **PR #36**: test: fix SKY130-like fixture pins and vias so OpenROAD reads it
+- **Issue #39** (closed): Implement deterministic JSON physical metrics for HPWL, bin density, displacement and RUDY congestion
+- **Issue #34** (closed): Fixture sets round-trip in ariadne but an OpenROAD read rejects their topology
+- **Issue #1** (closed): Add licence gate and clean-room LEF 5.8 / DEF 5.8 physical design parser, data model, and round-trip writer
 - **PR #33**: feat: read, write and validate DEF 5.8 vias and routed wiring
 - **Issue #10** (closed): Round-trip DEF 5.8 routes and verify the combined LEF/DEF front end
 - **PR #32**: fix: match LEF keywords in any ASCII case

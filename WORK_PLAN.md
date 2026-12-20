@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T10:44:51Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T13:43:40Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -18,19 +18,19 @@ _None._
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#1**: Add licence gate and clean-room LEF 5.8 / DEF 5.8 physical design parser, data model, and round-trip writer
+- **#38**: Implement Abacus row/site standard-cell legalization and independent placement verifier
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-_None._
+- **#2**: Implement row/site Abacus standard-cell legalizer and deterministic JSON physical metrics (HPWL, density, RUDY congestion) *(held)*
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#38**: Implement Abacus row/site standard-cell legalization and independent placement verifier
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -42,7 +42,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#34**: Fixture sets round-trip in ariadne but an OpenROAD read rejects their topology
+_None._
 
 ## PRs Awaiting Review
 
@@ -60,8 +60,7 @@ _None._
 
 Issues carrying `loom:curated`.
 
-- **#1**: Add licence gate and clean-room LEF 5.8 / DEF 5.8 physical design parser, data model, and round-trip writer *(curated)*
-- **#34**: Fixture sets round-trip in ariadne but an OpenROAD read rejects their topology *(curated)*
+- **#38**: Implement Abacus row/site standard-cell legalization and independent placement verifier *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -77,13 +76,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 1 |
-| Important | 0 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 1 |
-| Held, no other bucket | 3 |
+| Important | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| In Progress (`loom:building`) | 0 |
+| Held, no other bucket | 2 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 2 |
+| Curated | 1 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

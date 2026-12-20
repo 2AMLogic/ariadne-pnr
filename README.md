@@ -2,11 +2,13 @@
 
 A from-scratch, MIT-licensed Rust physical implementation engine — LEF/DEF data model, analytical global placement, legalization, clock-tree synthesis, and detailed routing — exposing deterministic JSON cost and congestion surfaces to AI hardware agents.
 
-**Status: LEF/DEF 5.8 front end.** The Rust crate reads and writes LEF
+**Status: LEF/DEF 5.8 front end and physical metrics.** The Rust crate reads and writes LEF
 technology and macro abstracts, including pins and obstructions, and DEF
 floorplans, placement, connectivity, vias, and routed wiring. It uses exact
 database-unit geometry and validates DEF references against the LEF library.
-CI enforces the clean-room licence boundary.
+CI enforces the clean-room licence boundary. The metrics library and
+`ariadne-metrics` command report HPWL, bin density, displacement and
+directional RUDY congestion as bounded, deterministic JSON.
 
 ## Why build this
 
