@@ -1,0 +1,124 @@
+//! Integer geometry shared by LEF and DEF. See the LEF/DEF 5.8 Language
+//! Reference, “Units” and “Units (DEF)” for the micron-to-DBU convention.
+use std::fmt;
+
+/// A physical distance in database units, interpreted at its file's scale.
+pub type Dbu = i64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbuScale(i64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoordinateError {
+    InvalidScale,
+    InvalidDecimal,
+    Overflow,
+    OffGrid,
+    NonTerminatingDecimal,
+}
+
+impl fmt::Display for CoordinateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidScale => "the number of database units per micron must be positive",
+            Self::InvalidDecimal => "expected a decimal distance in microns",
+            Self::Overflow => "distance exceeds the signed 64-bit DBU range",
+            Self::OffGrid => "distance lies between database units",
+            Self::NonTerminatingDecimal => "distance has no finite decimal spelling at this scale",
+        })
+    }
+}
+
+impl std::error::Error for CoordinateError {}
+
+impl DbuScale {
+    pub fn new(dbu_per_micron: i64) -> Result<Self, CoordinateError> {
+        if dbu_per_micron <= 0 {
+            return Err(CoordinateError::InvalidScale);
+        }
+        Ok(Self(dbu_per_micron))
+    }
+
+    pub fn dbu_per_micron(self) -> i64 {
+        self.0
+    }
+
+    /// Convert a signed decimal, optionally with a base-ten exponent, without rounding.
+    pub fn parse_microns(self, input: &str) -> Result<Dbu, CoordinateError> {
+        use CoordinateError::{InvalidDecimal, OffGrid, Overflow};
+        let magnitude = input.strip_prefix(['-', '+']).unwrap_or(input);
+        let (mantissa, exponent) = match magnitude.split_once(['e', 'E']) {
+            Some((digits, exp)) => (digits, exp.parse::<i64>().map_err(|_| InvalidDecimal)?),
+            None => (magnitude, 0),
+        };
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits = [whole, fraction].concat();
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(InvalidDecimal);
+        }
+        let significant = digits.trim_start_matches('0');
+        let leading_zeros = digits.len() - significant.len();
+        let significant = significant.trim_end_matches('0');
+        if significant.is_empty() {
+            return Ok(0);
+        }
+
+        // Move the point in the significant digits, without expanding a large exponent.
+        let point = whole.len() as i128 - leading_zeros as i128 + i128::from(exponent);
+        if point > 19 {
+            return Err(Overflow);
+        }
+        if point <= -19 {
+            return Err(OffGrid); // A nonzero magnitude below one DBU at any i64 scale.
+        }
+        let split = point.clamp(0, significant.len() as i128) as usize;
+        let (integer, fractional) = significant.split_at(split);
+        let mut units: i128 = 0;
+        for digit in integer.bytes() {
+            units = units * 10 + i128::from(digit - b'0');
+        }
+        for _ in split as i128..point {
+            units *= 10;
+        }
+
+        // Multiply the fractional part from right to left. Each output digit
+        // after the point must be zero. The final carry is a whole DBU count.
+        let scale = i128::from(self.0);
+        let mut carry = 0;
+        for digit in fractional.bytes().rev().chain((point..0).map(|_| b'0')) {
+            let product = i128::from(digit - b'0') * scale + carry;
+            if product % 10 != 0 {
+                return Err(OffGrid);
+            }
+            carry = product / 10;
+        }
+        // At most 19 integer digits times a positive i64 fits in an i128.
+        let dbu = units * scale + carry;
+        let signed = if input.starts_with('-') { -dbu } else { dbu };
+        signed.try_into().map_err(|_| Overflow)
+    }
+
+    /// Emit an exact decimal, or report a repeating fraction for a non-decimal scale.
+    pub fn format_microns(self, dbu: Dbu) -> Result<String, CoordinateError> {
+        let magnitude = i128::from(dbu).abs();
+        let scale = i128::from(self.0);
+        let sign = if dbu < 0 { "-" } else { "" };
+        let mut out = format!("{sign}{}", magnitude / scale);
+        let mut remainder = magnitude % scale;
+        if remainder != 0 {
+            out.push('.');
+            // A terminating denominator divides 10^k with k <= 62, since
+            // the reduced denominator is at most i64::MAX and has only 2/5 factors.
+            for _ in 0..62 {
+                remainder *= 10;
+                out.push(char::from(b'0' + (remainder / scale) as u8));
+                remainder %= scale;
+                if remainder == 0 {
+                    return Ok(out);
+                }
+            }
+            return Err(CoordinateError::NonTerminatingDecimal);
+        }
+        Ok(out)
+    }
+}
