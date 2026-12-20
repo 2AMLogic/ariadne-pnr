@@ -319,7 +319,7 @@ fn macro_lookup_by_name_returns_the_exact_size() {
 }
 
 #[test]
-fn macro_defaults_foreign_forms_and_layer_terminators() {
+fn macro_defaults_and_foreign_forms() {
     let source = "MACRO a FOREIGN G ; CLASS RING ; SIZE 0.5 BY 1.5 ; END a \
                   MACRO b CLASS PAD ; FOREIGN H 0.25 -0.5 ; SIZE 1 BY 1 ; END b \
                   MACRO c CLASS ENDCAP ; SIZE 1 BY 1 ; END c \
@@ -343,22 +343,29 @@ fn macro_defaults_foreign_forms_and_layer_terminators() {
     assert_eq!(c.foreign, None);
     assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
 
-    let plain = "MACRO a CLASS CORE ; SIZE 1 BY 1 ; \
-                 PIN p DIRECTION INPUT ; PORT \
-                 LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; \
-                 LAYER n ; POLYGON ( 0 0 ) ( 1 0 ) ( 0 1 ) ; \
-                 END END p \
-                 OBS LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; LAYER n ; RECT ( 0 0 ) ( 1 1 ) ; END \
-                 END a END LIBRARY";
-    let terminated = "MACRO a CLASS CORE ; SIZE 1 BY 1 ; \
-                      PIN p DIRECTION INPUT ; PORT \
-                      LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; END m \
-                      LAYER n ; POLYGON ( 0 0 ) ( 1 0 ) ( 0 1 ) ; END n \
-                      END END p \
-                      OBS LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; END m \
-                      LAYER n ; RECT ( 0 0 ) ( 1 1 ) ; END n \
-                      END END a END LIBRARY";
-    assert_eq!(lef::parse(terminated).unwrap(), lef::parse(plain).unwrap());
+    let source = "MACRO a CLASS CORE ; SIZE 1 BY 1 ; \
+                  PIN p DIRECTION INPUT ; PORT \
+                  LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; \
+                  LAYER n ; POLYGON ( 0 0 ) ( 1 0 ) ( 0 1 ) ; \
+                  END END p \
+                  OBS LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; LAYER n ; RECT ( 0 0 ) ( 1 1 ) ; END \
+                  END a END LIBRARY";
+    let tech = lef::parse(source).unwrap();
+    assert_eq!(
+        tech.macros[0].pins[0].ports[0].geometry,
+        [
+            geometry("m", vec![rect(0, 0, 100, 100)]),
+            geometry("n", vec![Shape::Polygon(vec![(0, 0), (100, 0), (0, 100)])])
+        ]
+    );
+    assert_eq!(
+        tech.macros[0].obstructions,
+        [
+            geometry("m", vec![rect(0, 0, 100, 100)]),
+            geometry("n", vec![rect(0, 0, 100, 100)])
+        ]
+    );
+    assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
 }
 
 #[test]
@@ -512,8 +519,16 @@ fn malformed_macros_report_a_source_span() {
             "expected LAYER or END",
         ),
         (
-            format!("{UNITS}{CELL}OBS LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; END ⟦n⟧ END Cell END LIBRARY"),
+            format!(
+                "{UNITS}{CELL}OBS LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; END ⟦n⟧ END Cell END LIBRARY"
+            ),
             "expected a macro property or END",
+        ),
+        (
+            format!(
+                "{UNITS}{CELL}{PIN}PORT LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; END ⟦m⟧ END END p END Cell END LIBRARY"
+            ),
+            "expected a pin property or END",
         ),
         // Required statements.
         (
@@ -795,12 +810,11 @@ fn token_mutations_never_panic_and_preserve_round_trips() {
         lef::write(&lef::parse(FIXTURE).unwrap()).unwrap(),
         String::from(
             "MACRO a CLASS CORE ; SIZE 1 BY 1 ; PIN p DIRECTION INPUT ; PORT \
-             LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; END m \
-             LAYER n ; POLYGON ( 0 0 ) ( 1 0 ) ( 0 1 ) ; END n \
+             LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; \
+             LAYER n ; POLYGON ( 0 0 ) ( 1 0 ) ( 0 1 ) ; \
              END END p \
-             OBS LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; END m \
-             LAYER n ; RECT ( 0 0 ) ( 1 1 ) ; END n \
-             END END a END LIBRARY",
+             OBS LAYER m ; RECT ( 0 0 ) ( 1 1 ) ; LAYER n ; RECT ( 0 0 ) ( 1 1 ) ; END \
+             END a END LIBRARY",
         ),
         String::from(
             "UNITS DATABASE MICRONS 1000 ; END UNITS \

@@ -385,20 +385,10 @@ impl<'a> Parser<'a> {
             });
             self.tokens.expect(";")?;
         }
-        if self.tokens.peek().text == "END" && self.second().text == layer.text {
-            self.tokens.next();
-            self.tokens.end_name(layer.text)?;
-        }
         Ok(LayerGeometry {
             layer: layer.text.into(),
             shapes,
         })
-    }
-
-    fn second(&self) -> Token<'a> {
-        let mut look = self.tokens.clone();
-        look.next();
-        look.next()
     }
 
     fn paren_point(&mut self) -> Result<(Dbu, Dbu)> {
