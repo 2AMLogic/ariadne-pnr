@@ -55,19 +55,25 @@
 //!   `hotspots`: every bin and direction of positive demand, ranked by
 //!   `ratio` (`demand / supply`, `null` for a zero-supply bin, which ranks
 //!   first), ties by `x`, then `y`, then direction; `total`, `returned` and
-//!   `omitted` count them.
+//!   `omitted` count them. Supply counts distinct track coordinates per layer
+//!   and axis. A group of more than 12 distinct grids after clipping to the
+//!   envelope returns `unsupported_track_overlap`.
 //! - `operations`: the bin visits made for footprints and for net boxes.
 //!
 //! # Complexity
 //!
-//! With `E` net endpoints, `C` components, `B` bins and `V` the bin visits a
-//! footprint or net box makes, evaluation is `O(E + C + B + V)` time and
-//! `O(C + B)` space, plus the `O(B log B)` hotspot and `O(M log M)`
-//! displacement sorts for `M` movable components: components, macros and
-//! pins are found by name, and each footprint or box visits only the bins it
-//! meets. `V` is the sum of the bins each rectangle intersects, which stays
-//! small while boxes stay small. Track grids are counted in closed form, so
-//! a grid of any track count costs the same.
+//! Evaluation indexes the LEF macros and DEF components and pins once, then
+//! resolves `E` net endpoints by name, including the cost of reading their pin
+//! geometry. It retains one record per regular net (`N`) and visits only the
+//! `V` bins intersected by footprints and net boxes. With `C` components,
+//! `B` bins and `A` bins on the larger axis, binning takes
+//! `O(B + (C + N) log(1 + A) + V)` time. Deduplicating model names takes
+//! `O(C log C)` time, hotspots cost `O(B log B)`, and reporting per-net
+//! detail costs `O(N log N)` time. Reference lookups use binary search, and
+//! displacement sorts at most `C` values. Storage is linear in the indexed
+//! records, converted macro pins, track statements, `C`, `N` and `B`.
+//! Track supply uses at most `2^12 - 1` intersections per layer and axis per
+//! row or column, regardless of how many coordinates each grid defines.
 use crate::def::{self, Design};
 use crate::geometry::DbuScale;
 use crate::lef::Technology;
@@ -123,9 +129,13 @@ impl From<i128> for HalfDbu {
 
 impl fmt::Display for HalfDbu {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (whole, half) = (self.0 / 2, self.0 % 2 != 0);
+        let magnitude = self.0.unsigned_abs();
+        let whole = magnitude / 2;
+        if self.0 < 0 {
+            f.write_str("-")?;
+        }
         write!(f, "{whole}")?;
-        if half {
+        if !self.is_whole() {
             f.write_str(".5")?;
         }
         Ok(())
@@ -154,6 +164,7 @@ pub enum Code {
     PinPortUnplaced,
     MissingReference,
     ReferenceScaleMismatch,
+    UnsupportedTrackOverlap,
     Overflow,
     /// A file the command-line tool could not read or parse.
     InvalidInput,
@@ -182,6 +193,7 @@ impl Code {
             Self::PinPortUnplaced => "pin_port_unplaced",
             Self::MissingReference => "missing_reference",
             Self::ReferenceScaleMismatch => "reference_scale_mismatch",
+            Self::UnsupportedTrackOverlap => "unsupported_track_overlap",
             Self::Overflow => "overflow",
             Self::InvalidInput => "invalid_input",
         }
@@ -584,8 +596,8 @@ impl Report {
 
 /// Measures `design` against `library`.
 ///
-/// Every defect is collected and reported together as a [`MetricsError`];
-/// no report is produced for a design with any. The DEF `UNITS` scale is
+/// Geometry and reference defects are collected in a [`MetricsError`].
+/// An evaluation with any error produces no report. The DEF `UNITS` scale is
 /// required, as is a rectangular envelope: the option, or a `DIEAREA` that is
 /// a rectangle.
 pub fn evaluate(
@@ -632,7 +644,7 @@ pub fn evaluate(
     );
     let mut operations = Operations::default();
     let wirelength = geometry::wirelength(design, &index, &components, &pins, &mut collector);
-    let density = density::density(design, &index, &grid, &mut collector, &mut operations);
+    let density = density::density(design, &index, &grid, &mut operations);
     let displacement = reference.map(|r| density::displacement(design, r, &mut collector));
     let rudy = rudy::rudy(
         &rudy::RudyInput {
@@ -642,12 +654,13 @@ pub fn evaluate(
             wirelength: &wirelength,
             top_hotspots: options.top_hotspots,
         },
-        &mut collector,
         &mut operations,
     );
     if let Some(error) = collector.finish() {
         return Err(error);
     }
+    let density = density?;
+    let rudy = rudy?;
     let population = population(design);
     Ok(Report {
         design: design.name.clone(),
@@ -704,7 +717,8 @@ fn die_envelope(design: &Design) -> Result<Envelope, MetricsError> {
             let x1 = points.iter().map(|p| p.0).max().unwrap_or(0);
             let y0 = points.iter().map(|p| p.1).min().unwrap_or(0);
             let y1 = points.iter().map(|p| p.1).max().unwrap_or(0);
-            is_rectangle(points).then_some(Envelope::new(x0, y0, x1, y1))
+            let envelope = Envelope::new(x0, y0, x1, y1);
+            is_rectangle(points, envelope).then_some(envelope)
         }
     };
     rectangle.ok_or_else(|| {
@@ -716,26 +730,30 @@ fn die_envelope(design: &Design) -> Result<Envelope, MetricsError> {
     })
 }
 
-/// Twice the area a point ring bounds, by the shoelace formula.
-fn twice_area(points: &[(i64, i64)]) -> i128 {
-    points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .map(|(a, b)| i128::from(a.0) * i128::from(b.1) - i128::from(b.0) * i128::from(a.1))
-        .sum::<i128>()
-        .abs()
-}
-
-/// Whether a rectilinear point ring bounds exactly its bounding box.
-fn is_rectangle(points: &[(i64, i64)]) -> bool {
-    let x0 = points.iter().map(|p| p.0).min().unwrap_or(0);
-    let x1 = points.iter().map(|p| p.0).max().unwrap_or(0);
-    let y0 = points.iter().map(|p| p.1).min().unwrap_or(0);
-    let y1 = points.iter().map(|p| p.1).max().unwrap_or(0);
-    let axis_aligned = points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .all(|(a, b)| a.0 == b.0 || a.1 == b.1);
-    let twice_box = 2 * i128::from(x1 - x0) * i128::from(y1 - y0);
-    axis_aligned && twice_area(points) == twice_box
+/// A rectangular ring follows the box's perimeter once in either direction.
+fn is_rectangle(points: &[(i64, i64)], envelope: Envelope) -> bool {
+    let (width, height) = envelope.size();
+    if width == 0 || height == 0 {
+        return true; // Grid validation reports the zero-area envelope.
+    }
+    let mut traveled = 0_i128;
+    for ((ax, ay), (bx, by)) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let (dx, dy) = (
+            i128::from(*bx) - i128::from(*ax),
+            i128::from(*by) - i128::from(*ay),
+        );
+        let edge = match (dx, dy) {
+            (0, 0) => continue,
+            (_, 0) if *ay == envelope.y0 => dx,
+            (0, _) if *ax == envelope.x1 => dy,
+            (_, 0) if *ay == envelope.y1 => -dx,
+            (0, _) if *ax == envelope.x0 => -dy,
+            _ => return false,
+        };
+        if traveled != 0 && traveled.signum() != edge.signum() {
+            return false;
+        }
+        traveled += edge;
+    }
+    traveled.abs() == 2 * (width + height)
 }

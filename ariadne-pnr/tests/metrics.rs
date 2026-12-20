@@ -382,6 +382,28 @@ fn half_dbu_centers_stay_exact() {
 }
 
 #[test]
+fn a_negative_half_dbu_center_keeps_its_sign_in_json() {
+    let library = technology(1000, LIBRARY);
+    let design = parse_design(
+        1000,
+        "DIEAREA ( -10 0 ) ( 10 10 ) ;
+         PINS 1 ;
+         - p + NET n + LAYER m1 ( -1 0 ) ( 0 2 ) + FIXED ( 0 0 ) N ;
+         END PINS
+         NETS 1 ;
+         - n ( PIN p ) ;
+         END NETS",
+    );
+    let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
+    assert_eq!(
+        report.wirelength.nets[0].bbox,
+        Some([-1, 2, -1, 2].map(metrics::HalfDbu))
+    );
+    let json = report.to_json();
+    assert!(json.contains("\"bbox\":[-0.5,1,-0.5,1]"), "{json}");
+}
+
+#[test]
 fn empty_singleton_and_invalid_endpoints() {
     let library = technology(1000, LIBRARY);
     let body = format!(
@@ -575,6 +597,67 @@ fn two_equal_bins_report_half_and_full_utilization() {
 }
 
 #[test]
+fn large_area_histogram_keeps_exact_decile_boundaries() {
+    let mut library = technology(
+        1000,
+        "MACRO wide SIZE 5000000000000000 BY 500000000000000 ; END wide",
+    );
+    let width = 5_000_000_000_000_000_000;
+    let body = die(width, width);
+    let empty = parse_design(1000, &body);
+    let report = evaluate(&library, &empty, &grid(1, 1), None).unwrap();
+    assert_eq!(report.density.bins[0].area, i128::from(width).pow(2));
+    assert_eq!(report.density.histogram[0], 1);
+
+    let design = parse_design(
+        1000,
+        &format!(
+            "{body}\n{}",
+            components_section(1, "- a wide + PLACED ( 0 0 ) N ;")
+        ),
+    );
+    let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
+    assert_eq!(report.density.histogram[1], 1);
+    // A single DBU off the footprint height puts it just below 10%.
+    library.macros[0].size = Some((width, width / 10 - 1));
+    let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
+    assert_eq!(report.density.histogram[0], 1);
+    assert_eq!(report.density.histogram[1], 0);
+}
+
+#[test]
+fn density_reports_footprint_and_combined_area_overflow() {
+    let library = technology(
+        1000,
+        "MACRO huge SIZE 9223372036854775.807 BY 9223372036854775.807 ; END huge",
+    );
+    let design = parse_design(
+        20_000,
+        &format!(
+            "{}\n{}",
+            die(10, 10),
+            components_section(1, "- a huge + PLACED ( 0 0 ) N ;")
+        ),
+    );
+    let error = evaluate(&library, &design, &grid(1, 1), None).unwrap_err();
+    assert_eq!(code_of(&error), vec![Code::Overflow]);
+
+    // The bins and each population's total fit individually. Their combined
+    // occupied area over both bins cannot be written as an i128.
+    let design = parse_design(
+        1000,
+        "DIEAREA ( -9223372036854775807 0 ) ( 9223372036854775807 9223372036854775807 ) ;
+         COMPONENTS 3 ;
+         - a huge + PLACED ( -9223372036854775807 0 ) N ;
+         - b huge + FIXED ( 0 0 ) N ;
+         - c huge + FIXED ( 0 0 ) N ;
+         END COMPONENTS",
+    );
+    let error = evaluate(&library, &design, &grid(2, 1), None).unwrap_err();
+    assert_eq!(code_of(&error), vec![Code::Overflow]);
+}
+
+#[test]
 fn density_counts_overlaps_clips_edges_and_separates_fixed() {
     let library = technology(1000, LIBRARY);
     let extra = "- x cross + PLACED ( 7 6 ) N ;\n- f big + FIXED ( 0 0 ) N ;\n- o small + PLACED ( 0 0 ) N ;\n- e big + PLACED ( 15 5 ) N ;\n- out small + PLACED ( 30 0 ) N ;\n- u small + UNPLACED ;";
@@ -686,6 +769,35 @@ fn the_envelope_is_the_die_or_an_option_and_never_a_polygon() {
     options.envelope = Some(Envelope::new(5, 0, 5, 5));
     let error = evaluate(&library, &design, &options, None).unwrap_err();
     assert_eq!(code_of(&error), vec![Code::InvalidEnvelope]);
+}
+
+#[test]
+fn wide_rectangular_die_and_rudy_use_the_full_coordinate_range() {
+    let library = technology(1000, LIBRARY);
+    let die = "DIEAREA ( -5000000000000000000 0 ) ( -5000000000000000000 10 )
+                       ( 0 10 ) ( 5000000000000000000 10 ) ( 5000000000000000000 0 ) ;";
+    let design = parse_design(1000, die);
+    let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
+    assert_eq!(report.density.bins[0].area, 100_000_000_000_000_000_000);
+
+    let (lo, hi) = (i64::MIN, i64::MAX);
+    let die = format!("DIEAREA ( {lo} {lo} ) ( {hi} {lo} ) ( {hi} {hi} ) ( {lo} {hi} ) ;");
+    let pins = [point_pin("a", "n", lo, lo), point_pin("b", "n", hi, hi)].join("\n");
+    let body = format!(
+        "{die}\n{}\n{}",
+        pins_section(2, &pins),
+        nets_section(1, "- n ( PIN a ) ( PIN b ) ;")
+    );
+    let design = parse_design(1000, &body);
+    let error = evaluate(&library, &design, &grid(1, 1), None).unwrap_err();
+    assert_eq!(code_of(&error), vec![Code::Overflow]);
+    // Individual areas fit with two rows. The RUDY intersection area in
+    // half-DBU units still exceeds i128, but both wire lengths are finite.
+    let report = evaluate(&library, &design, &grid(1, 2), None).unwrap();
+    let span = i128::from(hi) - i128::from(lo);
+    assert_eq!(report.total_hpwl().0, 4 * span);
+    assert!(close(report.rudy.horizontal_demand_total, span as f64));
+    assert!(close(report.rudy.vertical_demand_total, span as f64));
 }
 
 /// `current` and `reference` share the component names; each line of a
@@ -969,6 +1081,54 @@ fn track_supply_counts_coordinates_once_and_owns_boundaries() {
         "diagonal layer directions are not supported"
     );
     assert_eq!(unsupported[3].reason, "the layer is not a routing layer");
+}
+
+#[test]
+fn track_supply_keeps_single_point_intersections() {
+    let library = technology(1000, LIBRARY);
+    let steps = [
+        10007, 10009, 10037, 10039, 10061, 10067, 10069, 10079, 10091, 10093,
+    ];
+    let mut body = die(10, 20_000);
+    for step in steps {
+        body.push_str(&format!("\nTRACKS Y 0 DO 2 STEP {step} LAYER m1 ;"));
+    }
+    let design = parse_design(1000, &body);
+    let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
+    assert_eq!(report.rudy.horizontal_supply, vec![110]);
+    assert_eq!(report.rudy.deduplication, metrics::Deduplication::Exact);
+}
+
+#[test]
+fn too_many_overlapping_track_grids_return_an_unsupported_diagnostic() {
+    let library = technology(1000, LIBRARY);
+    let mut body = die(10, 20_000);
+    for step in 1..=13 {
+        body.push_str(&format!("\nTRACKS Y 0 DO 2 STEP {step} LAYER m1 ;"));
+    }
+    let design = parse_design(1000, &body);
+    let error = evaluate(&library, &design, &grid(1, 1), None).unwrap_err();
+    assert_eq!(
+        error.diagnostics[0].code.as_str(),
+        "unsupported_track_overlap"
+    );
+    assert_eq!(error.diagnostics[0].subject, "m1");
+    assert_eq!(error.diagnostics.len(), 1);
+}
+
+#[test]
+fn total_track_length_overflow_is_reported() {
+    let library = technology(1000, LIBRARY);
+    let design = parse_design(
+        1000,
+        "DIEAREA ( -9223372036854775808 -9223372036854775808 )
+                  ( 9223372036854775807 9223372036854775807 ) ;
+         TRACKS Y -9223372036854775808 DO 9223372036854775807 STEP 1 LAYER m1 ;
+         TRACKS Y 0 DO 9223372036854775807 STEP 1 LAYER m1 ;",
+    );
+    let error = evaluate(&library, &design, &grid(1, 2), None).unwrap_err();
+    assert_eq!(code_of(&error), vec![Code::Overflow]);
+    assert_eq!(error.diagnostics[0].subject, "horizontal track supply");
 }
 
 #[test]

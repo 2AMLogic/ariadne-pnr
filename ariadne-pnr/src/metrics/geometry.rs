@@ -245,6 +245,10 @@ impl<'a> Library<'a> {
         scale: &Scale,
         collector: &mut Collector,
     ) -> Self {
+        let mut source_macros = HashMap::with_capacity(technology.macros.len());
+        for macro_ in &technology.macros {
+            source_macros.entry(macro_.name.as_str()).or_insert(macro_);
+        }
         let mut models: Vec<&'a str> = design
             .components
             .iter()
@@ -254,8 +258,8 @@ impl<'a> Library<'a> {
         models.dedup();
         let mut this = Self::default();
         for model in models {
-            let geometry = technology
-                .macro_by_name(model)
+            let geometry = source_macros
+                .get(model)
                 .ok_or_else(|| {
                     MetricDiagnostic::new(
                         Code::UnknownMacro,

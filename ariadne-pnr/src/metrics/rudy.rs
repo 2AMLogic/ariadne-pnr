@@ -16,12 +16,14 @@
 //! one; every track is taken to span the whole envelope. On one layer and
 //! axis, a coordinate that several grids define counts once: the distinct
 //! grids are combined by inclusion and exclusion of their intersections,
-//! each itself an arithmetic progression. An unknown layer, a non-routing
-//! layer, a diagonal direction, an axis that contradicts the layer's
-//! direction or a nonpositive step supplies nothing and is reported.
+//! each itself an arithmetic progression. A layer with more than 12 distinct
+//! grids after clipping returns an unsupported diagnostic. An unknown layer,
+//! a non-routing layer, a diagonal direction, an axis that contradicts the
+//! layer's direction or a nonpositive step supplies nothing and is reported.
 use super::grid::Grid;
 use super::{
-    Collector, Deduplication, Direction, Hotspot, Operations, Rudy, UnsupportedTracks, Wirelength,
+    Code, Deduplication, Direction, Hotspot, MetricsError, Operations, Rudy, UnsupportedTracks,
+    Wirelength,
 };
 use crate::def::{Axis, Design, Tracks};
 use crate::lef::{Direction as LayerDirection, LayerKind, Technology};
@@ -58,36 +60,65 @@ impl Progression {
         (last - first + 1).max(0)
     }
 
-    /// The coordinates this progression shares with `other`, itself a
-    /// progression whose step is the least common multiple of both steps.
-    /// `None` when they share none, or when the result overflows.
+    /// Restrict the progression to the closed coordinate range, giving any
+    /// singleton a canonical step so equal point sets deduplicate.
+    fn clip(self, low: i128, high: i128) -> Option<Self> {
+        let count = self.count_in(low, high);
+        if count == 0 {
+            return None;
+        }
+        let first = ceil_div(low - self.start, self.step).max(0);
+        Some(Self {
+            start: self.start + first * self.step,
+            step: if count == 1 { 1 } else { self.step },
+            count,
+        })
+    }
+
+    fn end(self) -> i128 {
+        self.start + (self.count - 1) * self.step
+    }
+
+    /// The coordinates shared by two progressions already clipped to i64
+    /// coordinates. Search within their finite spans before forming a period.
     fn intersect(self, other: Self) -> Option<Self> {
+        let low = self.start.max(other.start);
+        let high = self.end().min(other.end());
+        if low > high {
+            return None;
+        }
         let g = gcd(self.step, other.step);
         let difference = other.start - self.start;
         if difference % g != 0 {
             return None;
         }
         // Solve `i * (self.step / g) = difference / g (mod other.step / g)`
-        // for the smallest `i`, which names the first common coordinate.
+        // for the residue class of indices into self. Both factors are
+        // residues bounded by the i64 coordinate span, so their product
+        // fits in u128 even for steps whose product exceeds i128.
         let (self_ratio, other_ratio) = (self.step / g, other.step / g);
         let (_, inverse, _) = extended_gcd(self_ratio, other_ratio);
-        let i = ((difference / g).rem_euclid(other_ratio) * inverse.rem_euclid(other_ratio))
-            .rem_euclid(other_ratio);
-        let first = self.start.checked_add(i.checked_mul(self.step)?)?;
-        let j = (first - other.start) / other.step;
-        let step = self.step.checked_mul(other_ratio)?;
-        // Common coordinates are `first + t * step`; the index ranges of both
-        // progressions bound `t` from below and from above.
-        let lowest = ceil_div(-i, other_ratio).max(ceil_div(-j, self_ratio));
-        let highest = floor_div(self.count - 1 - i, other_ratio)
-            .min(floor_div(other.count - 1 - j, self_ratio));
-        if lowest > highest {
+        let modulus = other_ratio as u128;
+        let offset = (difference / g).rem_euclid(other_ratio) as u128;
+        let inverse = inverse.rem_euclid(other_ratio) as u128;
+        let residue = (offset * inverse % modulus) as i128;
+        let lowest = ceil_div(low - self.start, self.step);
+        let highest = floor_div(high - self.start, self.step);
+        let first = lowest + (residue - lowest).rem_euclid(other_ratio);
+        if first > highest {
             return None;
         }
+        let count = (highest - first) / other_ratio + 1;
+        // A period is needed only if two coordinates fit within the span.
+        let step = if count == 1 {
+            1
+        } else {
+            self.step * other_ratio
+        };
         Some(Self {
-            start: first.checked_add(lowest.checked_mul(step)?)?,
+            start: self.start + first * self.step,
             step,
-            count: highest - lowest + 1,
+            count,
         })
     }
 }
@@ -153,9 +184,8 @@ fn ceil_div(a: i128, b: i128) -> i128 {
 /// RUDY demand, track supply and hotspots for every bin of `grid`.
 pub(crate) fn rudy(
     input: &RudyInput<'_>,
-    collector: &mut Collector,
     operations: &mut Operations,
-) -> Rudy {
+) -> Result<Rudy, MetricsError> {
     let grid = input.grid;
     let bins = grid.len();
     let mut horizontal = vec![0.0_f64; bins];
@@ -215,19 +245,21 @@ pub(crate) fn rudy(
             }
             continue;
         }
-        // A box of half-DBU width `w` and height `h` has area `w h / 4` and
-        // densities `2 / h` horizontally and `2 / w` vertically, so a piece of
-        // half-DBU area `a` takes `a / (2 h)` and `a / (2 w)` of wire.
+        // The clipped area is in squared half-DBU units. If it exceeds
+        // i128, both lengths are still bounded by twice the i64 coordinate
+        // span, so their product is finite as an f64.
         for iy in grid.rows_meeting_in_half_dbu(y0, y1) {
             let (y_low, y_high) = grid.y_bounds(iy);
             let dy = y1.min(2 * y_high) - y0.max(2 * y_low);
             for ix in grid.columns_meeting_in_half_dbu(x0, x1) {
                 let (x_low, x_high) = grid.x_bounds(ix);
                 let dx = x1.min(2 * x_high) - x0.max(2 * x_low);
-                let area = dx * dy;
+                let area = dx
+                    .checked_mul(dy)
+                    .map_or_else(|| dx as f64 * dy as f64, |area| area as f64);
                 let bin = grid.index(ix, iy);
-                horizontal[bin] += area as f64 / (2.0 * height as f64);
-                vertical[bin] += area as f64 / (2.0 * width as f64);
+                horizontal[bin] += area / (2.0 * height as f64);
+                vertical[bin] += area / (2.0 * width as f64);
                 operations.net_box_bin_visits += 1;
             }
         }
@@ -236,17 +268,18 @@ pub(crate) fn rudy(
         horizontal_demand_total += horizontal[bin];
         vertical_demand_total += vertical[bin];
     }
-    let supply = supply(input, grid, collector);
+    let supply = supply(input, grid)?;
+    let (width, height) = grid.envelope().size();
+    // Every bin's supply is a nonnegative part of one of these totals.
+    let horizontal_supply_total = track_length(&supply.rows, width, "horizontal track supply")?;
+    let vertical_supply_total = track_length(&supply.columns, height, "vertical track supply")?;
     let mut horizontal_supply = vec![0_i128; bins];
     let mut vertical_supply = vec![0_i128; bins];
-    let (mut horizontal_supply_total, mut vertical_supply_total) = (0_i128, 0_i128);
     for iy in 0..grid.rows() {
         for ix in 0..grid.columns() {
             let bin = grid.index(ix, iy);
             horizontal_supply[bin] = supply.rows[iy] * grid.width(ix);
             vertical_supply[bin] = supply.columns[ix] * grid.height(iy);
-            horizontal_supply_total += horizontal_supply[bin];
-            vertical_supply_total += vertical_supply[bin];
         }
     }
     let mut candidates = Vec::new();
@@ -285,7 +318,7 @@ pub(crate) fn rudy(
     });
     let hotspot_total = candidates.len();
     candidates.truncate(input.top_hotspots);
-    Rudy {
+    Ok(Rudy {
         horizontal_demand: horizontal,
         vertical_demand: vertical,
         horizontal_demand_total,
@@ -298,14 +331,24 @@ pub(crate) fn rudy(
         layer_entries: supply.layer_entries,
         unsupported: supply.unsupported,
         unsupported_omitted: supply.unsupported_omitted,
-        deduplication: if supply.exact {
-            Deduplication::Exact
-        } else {
-            Deduplication::Partial
-        },
+        deduplication: Deduplication::Exact,
         hotspot_total,
         hotspots: candidates,
-    }
+    })
+}
+
+fn track_length(counts: &[i128], length: i128, subject: &str) -> Result<i128, MetricsError> {
+    counts
+        .iter()
+        .try_fold(0_i128, |sum, &count| sum.checked_add(count))
+        .and_then(|count| count.checked_mul(length))
+        .ok_or_else(|| {
+            MetricsError::single(
+                Code::Overflow,
+                subject,
+                "total track length exceeds the signed 128-bit range",
+            )
+        })
 }
 
 fn design_tracks(design: &Design) -> usize {
@@ -319,11 +362,10 @@ struct Supply {
     layer_entries: usize,
     unsupported: Vec<UnsupportedTracks>,
     unsupported_omitted: usize,
-    exact: bool,
 }
 
 /// The track-length supply implied by the `TRACKS` statements.
-fn supply(input: &RudyInput<'_>, grid: &Grid, _collector: &mut Collector) -> Supply {
+fn supply(input: &RudyInput<'_>, grid: &Grid) -> Result<Supply, MetricsError> {
     // Per layer and axis, with `true` for the Y axis, the progressions.
     let mut groups: BTreeMap<(usize, bool), Vec<Progression>> = BTreeMap::new();
     let mut unsupported = Vec::new();
@@ -348,43 +390,52 @@ fn supply(input: &RudyInput<'_>, grid: &Grid, _collector: &mut Collector) -> Sup
             }
         }
     }
-    let mut exact = true;
     let mut rows = vec![0_i128; grid.rows()];
     let mut columns = vec![0_i128; grid.columns()];
-    for ((_, along_y), progressions) in &groups {
-        let mut distinct: Vec<Progression> = progressions.clone();
+    for ((layer, along_y), progressions) in groups {
+        let envelope = grid.envelope();
+        let (low, high) = if along_y {
+            (envelope.y0, envelope.y1)
+        } else {
+            (envelope.x0, envelope.x1)
+        };
+        let mut distinct: Vec<Progression> = progressions
+            .into_iter()
+            .filter_map(|p| p.clip(i128::from(low), i128::from(high)))
+            .collect();
         distinct.sort_unstable();
         distinct.dedup();
-        let mut count = |low: i128, high: i128| {
-            if distinct.len() <= MAX_EXACT_GRIDS {
-                union_count(&distinct, low, high)
-            } else {
-                exact = false;
-                distinct.iter().map(|p| p.count_in(low, high)).sum()
-            }
-        };
+        if distinct.len() > MAX_EXACT_GRIDS {
+            let axis = if along_y { "Y" } else { "X" };
+            return Err(MetricsError::single(
+                Code::UnsupportedTrackOverlap,
+                &input.technology.layers[layer].name,
+                format!("{} distinct TRACKS grids on axis {axis} intersect the envelope. Exact overlap counting supports up to {MAX_EXACT_GRIDS}", distinct.len()),
+            ));
+        }
         // A row or column owns `[low, high)`, except the last, which keeps
         // the envelope's upper boundary; coordinates are whole DBU.
-        if *along_y {
-            for iy in 0..grid.rows() {
+        // Each layer contributes at most 2^64 coordinates, and the number of
+        // layers is bounded by the maximum allocation size (isize::MAX).
+        if along_y {
+            for (iy, row) in rows.iter_mut().enumerate() {
                 let (low, high) = grid.y_bounds(iy);
-                rows[iy] += count(low, high - i128::from(iy + 1 < grid.rows()));
+                *row += union_count(&distinct, low, high - i128::from(iy + 1 < grid.rows()));
             }
         } else {
-            for ix in 0..grid.columns() {
+            for (ix, column) in columns.iter_mut().enumerate() {
                 let (low, high) = grid.x_bounds(ix);
-                columns[ix] += count(low, high - i128::from(ix + 1 < grid.columns()));
+                *column += union_count(&distinct, low, high - i128::from(ix + 1 < grid.columns()));
             }
         }
     }
-    Supply {
+    Ok(Supply {
         rows,
         columns,
         layer_entries,
         unsupported,
         unsupported_omitted,
-        exact,
-    }
+    })
 }
 
 /// The most unsupported track layer entries kept in a report.

@@ -2,27 +2,14 @@
 //! placement.
 use super::geometry::{footprint, Library};
 use super::grid::Grid;
-use super::{BinDensity, Code, Collector, Density, Displacement, Operations, Reference};
+use super::{
+    BinDensity, Code, Collector, Density, Displacement, MetricsError, Operations, Reference,
+};
 use crate::def::{Design, Placement, Position};
 
 /// Utilization histogram buckets: ten half-open deciles from 0.0 to 1.0, then
 /// one bucket for 1.0 and above.
 pub const HISTOGRAM_BUCKETS: usize = 11;
-
-/// Adds `term` to `sum`; on overflow, saturates and reports the `subject`.
-fn accumulate(sum: &mut i128, term: i128, subject: &str, collector: &mut Collector) {
-    match sum.checked_add(term) {
-        Some(value) => *sum = value,
-        None => {
-            *sum = i128::MAX;
-            collector.push(
-                Code::Overflow,
-                subject,
-                "an accumulated area exceeds the 128-bit range",
-            );
-        }
-    }
-}
 
 /// The footprint area of every placed component, binned and split by
 /// movability. Geometry outside the envelope is clipped away and only counted
@@ -31,9 +18,8 @@ pub(crate) fn density(
     design: &Design,
     library: &Library<'_>,
     grid: &Grid,
-    collector: &mut Collector,
     operations: &mut Operations,
-) -> Density {
+) -> Result<Density, MetricsError> {
     let envelope = grid.envelope();
     let (ex0, ey0, ex1, ey1) = (
         i128::from(envelope.x0),
@@ -44,7 +30,13 @@ pub(crate) fn density(
     let mut bins = Vec::with_capacity(grid.len());
     for iy in 0..grid.rows() {
         for ix in 0..grid.columns() {
-            let area = grid.width(ix) * grid.height(iy);
+            let area = grid.width(ix).checked_mul(grid.height(iy)).ok_or_else(|| {
+                MetricsError::single(
+                    Code::Overflow,
+                    format!("bin ({ix}, {iy})"),
+                    "the bin area exceeds the signed 128-bit range",
+                )
+            })?;
             bins.push(BinDensity {
                 area,
                 movable: 0,
@@ -52,7 +44,8 @@ pub(crate) fn density(
             });
         }
     }
-    let (mut outside_movable, mut outside_immutable) = (0, 0);
+    let (mut outside_movable, mut outside_immutable) = (0_i128, 0_i128);
+    let mut total_occupied = 0_i128;
     for component in &design.components {
         let (position, movable) = match component.placement {
             Placement::Unplaced => continue,
@@ -65,16 +58,31 @@ pub(crate) fn density(
         let [low, high] = footprint(position.location, position.orientation, macro_.size);
         let inside =
             |low: i128, high: i128, lo: i128, hi: i128| (high.min(hi) - low.max(lo)).max(0);
-        let area = (high.0 - low.0)
-            .checked_mul(high.1 - low.1)
-            .expect("a footprint fits the 128-bit range");
-        let outside = area - inside(low.0, high.0, ex0, ex1) * inside(low.1, high.1, ey0, ey1);
+        let overflow = |message| MetricsError::single(Code::Overflow, &component.name, message);
+        // The whole footprint may exceed i128 even when both reported
+        // parts fit. Validate the clipped and outside areas separately.
+        let area = ((high.0 - low.0) as u128)
+            .checked_mul((high.1 - low.1) as u128)
+            .ok_or_else(|| overflow("the footprint area exceeds the unsigned 128-bit range"))?;
+        let clipped =
+            inside(low.0, high.0, ex0, ex1) as u128 * inside(low.1, high.1, ey0, ey1) as u128;
+        let outside = i128::try_from(area - clipped)
+            .map_err(|_| overflow("the outside area exceeds the signed 128-bit range"))?;
+        let clipped = i128::try_from(clipped)
+            .map_err(|_| overflow("the in-envelope area exceeds the signed 128-bit range"))?;
+        // Each bin contribution is part of this nonnegative sum. Checking it
+        // also bounds the per-bin and population sums used in the JSON report.
+        total_occupied = total_occupied
+            .checked_add(clipped)
+            .ok_or_else(|| overflow("total occupied area exceeds the signed 128-bit range"))?;
         let outside_sum = if movable {
             &mut outside_movable
         } else {
             &mut outside_immutable
         };
-        accumulate(outside_sum, outside, &component.name, collector);
+        *outside_sum = outside_sum
+            .checked_add(outside)
+            .ok_or_else(|| overflow("total outside area exceeds the signed 128-bit range"))?;
         for iy in grid.rows_meeting(low.1, high.1) {
             let (y_low, y_high) = grid.y_bounds(iy);
             let dy = inside(low.1, high.1, y_low, y_high);
@@ -84,9 +92,9 @@ pub(crate) fn density(
                 let bin = &mut bins[grid.index(ix, iy)];
                 let occupied = dx * dy;
                 if movable {
-                    accumulate(&mut bin.movable, occupied, &component.name, collector);
+                    bin.movable += occupied;
                 } else {
-                    accumulate(&mut bin.immutable, occupied, &component.name, collector);
+                    bin.immutable += occupied;
                 }
                 operations.footprint_bin_visits += 1;
             }
@@ -94,20 +102,27 @@ pub(crate) fn density(
     }
     let mut histogram = vec![0; HISTOGRAM_BUCKETS];
     for bin in &bins {
-        let scaled = (bin.movable + bin.immutable) * 10;
-        let bucket = if scaled >= bin.area * 10 {
-            HISTOGRAM_BUCKETS - 1
-        } else {
-            (scaled / bin.area) as usize
-        };
-        histogram[bucket] += 1;
+        histogram[histogram_bucket(bin.occupied(), bin.area)] += 1;
     }
-    Density {
+    Ok(Density {
         bins,
         outside_movable,
         outside_immutable,
         histogram,
-    }
+    })
+}
+
+/// The bucket for `occupied / area`. The threshold for decile `k` is
+/// `ceil(k * area / 10)`. Split the area before multiplying to keep it exact.
+fn histogram_bucket(occupied: i128, area: i128) -> usize {
+    let (whole, remainder) = (area / 10, area % 10);
+    (1..HISTOGRAM_BUCKETS)
+        .rev()
+        .find(|&bucket| {
+            let k = bucket as i128;
+            occupied >= k * whole + (k * remainder + 9) / 10
+        })
+        .unwrap_or(0)
 }
 
 /// The L1 displacement of every movable component from `reference`: mean,
