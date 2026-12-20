@@ -1,0 +1,96 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MANUFACTURINGGRID 0.005 ;
+
+# An original thin-metal stack shaped like a 130 nm process: a local
+# interconnect, two thin signal levels, a thick signal level and an overlap.
+LAYER Lok
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.17 ;
+  WIDTH 0.17 ;
+  SPACING 0.06 ;
+END Lok
+LAYER Kontakt
+  TYPE CUT ;
+  WIDTH 0.022 ;
+  SPACING 0.028 ;
+END Kontakt
+LAYER S1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.14 ;
+  WIDTH 0.14 ;
+  SPACING 0.07 ;
+END S1
+LAYER Cut1
+  TYPE CUT ;
+  WIDTH 0.026 ;
+  SPACING 0.04 ;
+  ENCLOSURE 0.005 0.008 ;
+END Cut1
+LAYER S2
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.28 ;
+  WIDTH 0.14 ;
+  SPACING 0.07 ;
+END S2
+LAYER Cut2
+  TYPE CUT ;
+  WIDTH 0.026 ;
+  SPACING 0.04 ;
+END Cut2
+LAYER S3
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.28 ;
+  WIDTH 0.30 ;
+  SPACING 0.14 ;
+END S3
+LAYER PadOverlap
+  TYPE OVERLAP ;
+END PadOverlap
+
+VIARULE S1_Cut1_S2 GENERATE DEFAULT
+  LAYER S1 ;
+    ENCLOSURE 0.005 0.005 ;
+    WIDTH 0.14 TO 1.2 ;
+  LAYER S2 ;
+    ENCLOSURE 0.008 0.008 ;
+  LAYER Cut1 ;
+    RECT ( -0.013 -0.013 ) ( 0.013 0.013 ) ;
+    SPACING 0.04 BY 0.04 ;
+END S1_Cut1_S2
+VIA Lok_Kontakt_S1 DEFAULT
+  LAYER Lok ;
+    RECT ( -0.085 -0.085 ) ( 0.085 0.085 ) ;
+  LAYER Kontakt ;
+    RECT ( -0.011 -0.011 ) ( 0.011 0.011 ) ;
+  LAYER S1 ;
+    RECT ( -0.085 -0.085 ) ( 0.085 0.085 ) ;
+END Lok_Kontakt_S1
+VIA S1_Cut1_S2 DEFAULT
+  LAYER S1 ;
+    RECT ( -0.085 -0.085 ) ( 0.085 0.085 ) ;
+  LAYER Cut1 ;
+    RECT ( -0.013 -0.013 ) ( 0.013 0.013 ) ;
+  LAYER S2 ;
+    RECT ( -0.085 -0.085 ) ( 0.085 0.085 ) ;
+END S1_Cut1_S2
+VIA S2_Cut2_S3
+  LAYER S2 ;
+    RECT ( -0.085 -0.085 ) ( 0.085 0.085 ) ;
+  LAYER Cut2 ;
+    RECT ( -0.013 -0.013 ) ( 0.013 0.013 ) ;
+  LAYER S3 ;
+    POLYGON ( -0.15 -0.15 ) ( 0.15 -0.15 ) ( 0.15 0.15 ) ( -0.15 0.15 ) ;
+END S2_Cut2_S3
+SITE LokRow
+  CLASS CORE ;
+  SYMMETRY X Y ;
+  SIZE 0.42 BY 2.8 ;
+END LokRow
+END LIBRARY

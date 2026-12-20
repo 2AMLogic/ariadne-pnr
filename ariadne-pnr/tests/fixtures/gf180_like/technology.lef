@@ -1,0 +1,110 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 2000 ;
+END UNITS
+MANUFACTURINGGRID 0.0005 ;
+
+# An original wide-metal stack shaped like a 180 nm process: five routing
+# levels with alternating directions, a cut between each pair, and an overlap.
+LAYER Mtl1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.46 ;
+  WIDTH 0.23 ;
+  SPACING 0.23 ;
+END Mtl1
+LAYER Cut1
+  TYPE CUT ;
+  WIDTH 0.26 ;
+  SPACING 0.26 ;
+END Cut1
+LAYER Mtl2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.46 ;
+  WIDTH 0.28 ;
+  SPACING 0.23 ;
+END Mtl2
+LAYER Cut2
+  TYPE CUT ;
+  WIDTH 0.26 ;
+  SPACING 0.26 ;
+  SPACING 0.32 CENTERTOCENTER ;
+END Cut2
+LAYER Mtl3
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.68 ;
+  WIDTH 0.28 ;
+  SPACING 0.28 ;
+END Mtl3
+LAYER Cut3
+  TYPE CUT ;
+  WIDTH 0.26 ;
+  SPACING 0.26 ;
+  ENCLOSURE 0.01 0.01 ;
+END Cut3
+LAYER Mtl4
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.68 ;
+  WIDTH 0.46 ;
+  SPACING 0.46 ;
+END Mtl4
+LAYER Cut4
+  TYPE CUT ;
+  WIDTH 0.26 ;
+  SPACING 0.26 ;
+END Cut4
+LAYER Mtl5
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 1.04 ;
+  WIDTH 0.46 ;
+  SPACING 0.56 ;
+END Mtl5
+LAYER CapOverlap
+  TYPE OVERLAP ;
+END CapOverlap
+
+VIARULE Mtl3_Cut3_Mtl4 GENERATE DEFAULT
+  LAYER Mtl3 ;
+    ENCLOSURE 0.02 0.02 ;
+    WIDTH 0.28 TO 2.0 ;
+  LAYER Mtl4 ;
+    ENCLOSURE 0.03 0.03 ;
+  LAYER Cut3 ;
+    RECT ( -0.13 -0.13 ) ( 0.13 0.13 ) ;
+    SPACING 0.26 BY 0.26 ;
+END Mtl3_Cut3_Mtl4
+VIA Mtl1_Cut1_Mtl2 DEFAULT
+  LAYER Mtl1 ;
+    RECT ( -0.17 -0.17 ) ( 0.17 0.17 ) ;
+  LAYER Cut1 ;
+    RECT ( -0.13 -0.13 ) ( 0.13 0.13 ) ;
+  LAYER Mtl2 ;
+    RECT ( -0.17 -0.17 ) ( 0.17 0.17 ) ;
+END Mtl1_Cut1_Mtl2
+VIA Mtl2_Cut2_Mtl3
+  LAYER Mtl2 ;
+    RECT ( -0.19 -0.19 ) ( 0.19 0.19 ) ;
+  LAYER Cut2 ;
+    RECT ( -0.13 -0.13 ) ( 0.13 0.13 ) ;
+    RECT ( -0.13 0.17 ) ( 0.13 0.43 ) ;
+  LAYER Mtl3 ;
+    POLYGON ( -0.30 -0.30 ) ( 0.30 -0.30 ) ( 0.30 0.30 ) ( -0.30 0.30 ) ;
+END Mtl2_Cut2_Mtl3
+VIA Mtl4_Cut4_Mtl5 DEFAULT
+  LAYER Mtl4 ;
+    RECT ( -0.30 -0.30 ) ( 0.30 0.30 ) ;
+  LAYER Cut4 ;
+    RECT ( -0.13 -0.13 ) ( 0.13 0.13 ) ;
+  LAYER Mtl5 ;
+    RECT ( -0.30 -0.30 ) ( 0.30 0.30 ) ;
+END Mtl4_Cut4_Mtl5
+SITE CoreRow
+  CLASS CORE ;
+  SYMMETRY X Y ;
+  SIZE 0.6 BY 3.2 ;
+END CoreRow
+END LIBRARY

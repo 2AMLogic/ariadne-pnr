@@ -274,7 +274,7 @@ fn diagnostics_locate_the_offending_token_or_eof() {
             "UNITS DISTANCE MICRONS 1000 ; PINS ",
         ),
         (
-            format!("{HEADER}VIAS 0 ; END VIAS END DESIGN"),
+            format!("{HEADER}BLOCKAGES 0 ; END BLOCKAGES END DESIGN"),
             "UNITS DISTANCE MICRONS 1000 ; ",
         ),
         (HEADER.into(), HEADER),

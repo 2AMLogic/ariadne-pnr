@@ -1,0 +1,140 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+
+# Original abstracts on the 0.42 x 2.8 site: an inverter, a block with a
+# local-interconnect pin, a decap and a filler.
+SITE LokRow
+  CLASS CORE ;
+  SYMMETRY X Y ;
+  SIZE 0.42 BY 2.8 ;
+END LokRow
+
+MACRO InvA
+  CLASS CORE ;
+  FOREIGN InvA_G 0 0 N ;
+  ORIGIN 0 0 ;
+  SIZE 0.42 BY 2.8 ;
+  SYMMETRY X Y ;
+  SITE LokRow ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER S1 ;
+        RECT 0.04 1.26 0.18 1.4 ;
+    END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER S1 ;
+        RECT 0.24 1.26 0.38 1.4 ;
+      LAYER S2 ;
+        RECT 0.21 1.19 0.31 1.33 ;
+    END
+  END Y
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER S2 ;
+        RECT 0 2.66 0.42 2.8 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER S2 ;
+        RECT 0 0 0.42 0.14 ;
+    END
+  END VGND
+  OBS
+    LAYER S1 ;
+      RECT 0.04 0.28 0.38 1.12 ;
+  END
+END InvA
+
+MACRO BankA
+  CLASS BLOCK ;
+  FOREIGN BankA_G -0.14 0.28 W ;
+  ORIGIN 0.14 0 ;
+  SIZE 3.36 BY 5.6 ;
+  PIN CLK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT
+      LAYER S2 ;
+        RECT 1.54 5.46 1.68 5.6 ;
+    END
+  END CLK
+  PIN D
+    DIRECTION INPUT ;
+    PORT
+      LAYER S1 ;
+        RECT 0.14 0.14 0.28 0.42 ;
+        RECT 0.14 0.7 0.28 0.98 ;
+    END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER Lok ;
+        RECT 3.08 2.52 3.36 2.69 ;
+    END
+  END Q
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER S2 ;
+        RECT 0 5.46 3.36 5.6 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER S2 ;
+        RECT 0 0 3.36 0.14 ;
+    END
+  END VGND
+  OBS
+    LAYER S1 ;
+      POLYGON 0.42 0.42 2.94 0.42 2.94 5.04 0.42 5.04 ;
+    LAYER PadOverlap ;
+      RECT 0 0 3.36 5.6 ;
+  END
+END BankA
+
+MACRO CapA
+  CLASS CORE ;
+  SIZE 0.42 BY 2.8 ;
+  SYMMETRY Y ;
+  SITE LokRow ;
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER S2 ;
+        RECT 0 2.66 0.42 2.8 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER S2 ;
+        RECT 0 0 0.42 0.14 ;
+    END
+  END VGND
+END CapA
+
+MACRO FillA
+  CLASS COVER ;
+  SIZE 0.42 BY 2.8 ;
+  SYMMETRY Y ;
+END FillA
+END LIBRARY

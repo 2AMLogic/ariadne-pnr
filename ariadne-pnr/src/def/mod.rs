@@ -17,18 +17,25 @@
 //! a shape, alone or ahead of a `+ PORT`, is refused with `pin placement
 //! requires port geometry` rather than dropped, as the OpenROAD reader drops
 //! it. A regular or special net keeps its connections to component pins and
-//! top-level pins, and its `USE`. Other pin and net options, including routed
-//! wiring, produce a diagnostic.
+//! top-level pins, its `USE`, and its `+ ROUTED`, `+ FIXED` and `+ COVER`
+//! wiring: wires of exact points joined by `NEW`, with the vias stacked at
+//! the end of each wire. A `*` coordinate takes the previous point's value.
+//! The `VIAS` section keeps each via's layers, shapes and generated-via
+//! parameters. Other pin and net options, including wiring masks, patch
+//! rectangles and `+ SHAPE`, produce a diagnostic. `validate` reads a design
+//! and checks it against its LEF library.
 
 use crate::geometry::{Dbu, DbuScale};
 
 mod parser;
+mod validate;
 mod writer;
 pub use parser::parse;
+pub use validate::validate;
 pub use writer::{write, WriteError};
 
-/// One DEF file: its header, floorplan records, component placements and
-/// connectivity.
+/// One DEF file: its header, floorplan records, component placements, pins,
+/// via definitions and connectivity with wiring.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Design {
     pub divider_char: char,
@@ -42,6 +49,8 @@ pub struct Design {
     pub tracks: Vec<Tracks>,
     pub components: Vec<Component>,
     pub pins: Vec<Pin>,
+    /// The `VIAS` section, in declaration order. Empty when absent.
+    pub vias: Vec<Via>,
     pub nets: Vec<Net>,
     pub special_nets: Vec<Net>,
     /// Record order when special-first output would change the last declared
@@ -66,6 +75,12 @@ impl Design {
                 .iter()
                 .any(|c| !matches!(c.placement, Placement::Unplaced))
             || self.pins.iter().any(Pin::has_coordinates)
+            || !self.vias.is_empty()
+            || self
+                .nets
+                .iter()
+                .chain(&self.special_nets)
+                .any(|net| !net.routes.is_empty())
     }
 }
 
@@ -255,12 +270,92 @@ pub enum NetKind {
     Special,
 }
 
-/// A `NETS` or `SPECIALNETS` entry and what it connects.
+/// A `NETS` or `SPECIALNETS` entry: what it connects and how it is wired.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Net {
     pub name: String,
     pub connections: Vec<Connection>,
     pub purpose: Option<Use>,
+    /// The `+ ROUTED`, `+ FIXED` and `+ COVER` wiring groups, in file order.
+    pub routes: Vec<Route>,
+}
+
+/// One `+ ROUTED`, `+ FIXED` or `+ COVER` wiring group of a net.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    pub status: RouteStatus,
+    /// The wires joined by `NEW`, in file order.
+    pub segments: Vec<RouteSegment>,
+}
+
+/// How the wiring of a route group is held in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteStatus {
+    Routed,
+    Fixed,
+    Cover,
+}
+
+/// One wire of a route: its layer and points, with the vias stacked at the
+/// last point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteSegment {
+    pub layer: String,
+    /// The explicit width of a special-net wire. `None` on a regular net.
+    pub width: Option<Dbu>,
+    /// At least one point, in path order.
+    pub points: Vec<(Dbu, Dbu)>,
+    /// The vias at the last point, in declaration order.
+    pub vias: Vec<ViaReference>,
+}
+
+/// A via named in a route at the end of a wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViaReference {
+    pub name: String,
+    pub orientation: Option<Orientation>,
+}
+
+/// A `VIAS` entry: explicit geometry per layer about the via center, and
+/// optionally the parameters that generate its cuts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Via {
+    pub name: String,
+    pub pattern: Option<String>,
+    pub layers: Vec<ViaLayer>,
+    pub rule: Option<GeneratedVia>,
+}
+
+/// One layer of a DEF via's geometry, in file order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViaLayer {
+    pub layer: String,
+    /// At least one shape, in file order.
+    pub shapes: Vec<ViaShape>,
+}
+
+/// A `RECT` or `POLYGON` of a DEF via, by opposite corners or in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViaShape {
+    Rect([(Dbu, Dbu); 2]),
+    Polygon(Vec<(Dbu, Dbu)>),
+}
+
+/// The `+ VIARULE` parameters of a DEF via that a LEF via rule generates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedVia {
+    pub rule: String,
+    pub cut_size: Option<(Dbu, Dbu)>,
+    /// The bottom routing layer, the cut layer and the top routing layer.
+    pub layers: Option<[String; 3]>,
+    pub cut_spacing: Option<(Dbu, Dbu)>,
+    /// The bottom x and y overhangs, then the top x and y overhangs.
+    pub enclosure: Option<[(Dbu, Dbu); 2]>,
+    /// The number of cut columns and rows.
+    pub row_col: Option<(i64, i64)>,
+    pub orientation: bool,
+    pub pattern: Option<String>,
+    pub paste: bool,
 }
 
 /// Where a component or a pin sits. An unplaced one has no location.
