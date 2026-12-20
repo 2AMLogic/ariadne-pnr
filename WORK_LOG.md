@@ -12,6 +12,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #33**: feat: read, write and validate DEF 5.8 vias and routed wiring
+- **Issue #10** (closed): Round-trip DEF 5.8 routes and verify the combined LEF/DEF front end
+- **PR #32**: fix: match LEF keywords in any ASCII case
+- **Issue #22** (closed): LEF reader rejects lowercase and mixed-case LEF 5.8 keywords
+- **PR #31**: fix: read a DEF pin status written ahead of its pin-level geometry
+- **Issue #29** (closed): DEF reader refuses a pin-level placement that precedes or lacks its geometry
+- **PR #25**: feat: read and write LEF macro abstracts in exact database units
+- **Issue #7** (closed): Handle LEF 5.8 macro abstracts, pins, and obstructions
 - **PR #28**: feat: read and write DEF pins and net connectivity
 - **PR #27**: docs: align crate description and doc with the LEF/DEF surface
 - **Issue #9** (closed): Preserve DEF 5.8 pins and net connectivity
