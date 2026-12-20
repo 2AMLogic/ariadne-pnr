@@ -7,6 +7,8 @@ use std::fmt;
 pub enum WriteError {
     InvalidName(String),
     InvalidLefScale(i64),
+    DegeneratePolygon,
+    OrientationWithoutOrigin,
     Coordinate(CoordinateError),
 }
 
@@ -16,6 +18,10 @@ impl fmt::Display for WriteError {
             Self::InvalidName(name) => write!(f, "invalid LEF identifier {name:?}"),
             Self::InvalidLefScale(scale) => {
                 write!(f, "{scale} is not a LEF 5.8 database conversion factor")
+            }
+            Self::DegeneratePolygon => write!(f, "a LEF POLYGON needs at least three points"),
+            Self::OrientationWithoutOrigin => {
+                write!(f, "a LEF FOREIGN orientation needs an origin")
             }
             Self::Coordinate(error) => error.fmt(f),
         }
@@ -30,7 +36,8 @@ impl From<CoordinateError> for WriteError {
     }
 }
 
-/// Emit canonical LEF 5.8 with explicit units. Layer order is physical stack order.
+/// Emit canonical LEF 5.8 with explicit units. Layer order is physical stack order;
+/// macros follow in declaration order.
 pub fn write(tech: &Technology) -> Result<String, WriteError> {
     let scale = tech.scale.dbu_per_micron();
     if !valid_lef_scale(scale) {
@@ -62,23 +69,31 @@ pub fn write(tech: &Technology) -> Result<String, WriteError> {
         lines.push(format!("SITE {name}"));
         lines.push("  CLASS CORE ;".into());
         if !site.symmetry.is_empty() {
-            let axes: Vec<_> = site
-                .symmetry
-                .iter()
-                .map(|axis| match axis {
-                    Symmetry::X => "X",
-                    Symmetry::Y => "Y",
-                    Symmetry::R90 => "R90",
-                })
-                .collect();
-            lines.push(format!("  SYMMETRY {} ;", axes.join(" ")));
+            lines.push(format!(
+                "  SYMMETRY {} ;",
+                symmetry_keywords(&site.symmetry)
+            ));
         }
         let (x, y) = site.size;
         lines.push(format!("  SIZE {} BY {} ;", decimal(x)?, decimal(y)?));
         lines.push(format!("END {name}"));
     }
+    for mac in &tech.macros {
+        macro_abstract(&mut lines, mac, tech.scale)?;
+    }
     lines.push("END LIBRARY\n".into());
     Ok(lines.join("\n"))
+}
+
+fn symmetry_keywords(axes: &[Symmetry]) -> String {
+    axes.iter()
+        .map(|axis| match axis {
+            Symmetry::X => "X",
+            Symmetry::Y => "Y",
+            Symmetry::R90 => "R90",
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn checked_name(name: &str) -> Result<&str, WriteError> {
@@ -165,6 +180,135 @@ fn cut_layer(lines: &mut Vec<String>, cut: &CutLayer, scale: DbuScale) -> Result
         }
         line.push_str(" ;");
         lines.push(line);
+    }
+    Ok(())
+}
+
+fn macro_abstract(lines: &mut Vec<String>, mac: &Macro, scale: DbuScale) -> Result<(), WriteError> {
+    let decimal = |n| scale.format_microns(n);
+    let name = checked_name(&mac.name)?;
+    let class = match mac.class {
+        MacroClass::Cover => "COVER",
+        MacroClass::Ring => "RING",
+        MacroClass::Block => "BLOCK",
+        MacroClass::Core => "CORE",
+        MacroClass::Pad => "PAD",
+        MacroClass::Endcap => "ENDCAP",
+    };
+    let (x, y) = mac.origin;
+    lines.push(format!("MACRO {name}"));
+    lines.push(format!("  CLASS {class} ;"));
+    lines.push(format!("  ORIGIN {} {} ;", decimal(x)?, decimal(y)?));
+    if let Some(foreign) = &mac.foreign {
+        if foreign.origin.is_none() && foreign.orientation.is_some() {
+            return Err(WriteError::OrientationWithoutOrigin);
+        }
+        let mut line = format!("  FOREIGN {}", checked_name(&foreign.name)?);
+        if let Some((x, y)) = foreign.origin {
+            line.push_str(&format!(" {} {}", decimal(x)?, decimal(y)?));
+            if let Some(orientation) = foreign.orientation {
+                let keyword = match orientation {
+                    Orientation::N => "N",
+                    Orientation::W => "W",
+                    Orientation::S => "S",
+                    Orientation::E => "E",
+                    Orientation::Fn => "FN",
+                    Orientation::Fw => "FW",
+                    Orientation::Fs => "FS",
+                    Orientation::Fe => "FE",
+                };
+                line.push_str(&format!(" {keyword}"));
+            }
+        }
+        line.push_str(" ;");
+        lines.push(line);
+    }
+    let (x, y) = mac.size;
+    lines.push(format!("  SIZE {} BY {} ;", decimal(x)?, decimal(y)?));
+    if !mac.symmetry.is_empty() {
+        lines.push(format!("  SYMMETRY {} ;", symmetry_keywords(&mac.symmetry)));
+    }
+    if let Some(site) = &mac.site {
+        lines.push(format!("  SITE {} ;", checked_name(site)?));
+    }
+    for pin in &mac.pins {
+        write_pin(lines, pin, scale)?;
+    }
+    if !mac.obstructions.is_empty() {
+        lines.push("  OBS".into());
+        geometry(lines, &mac.obstructions, scale, "    ")?;
+        lines.push("  END".into());
+    }
+    lines.push(format!("END {name}"));
+    Ok(())
+}
+
+fn write_pin(lines: &mut Vec<String>, pin: &Pin, scale: DbuScale) -> Result<(), WriteError> {
+    let direction = match pin.direction {
+        PinDirection::Input => "INPUT",
+        PinDirection::Output => "OUTPUT",
+        PinDirection::Inout => "INOUT",
+        PinDirection::Feedthru => "FEEDTHRU",
+    };
+    let purpose = match pin.purpose {
+        PinUse::Signal => "SIGNAL",
+        PinUse::Analog => "ANALOG",
+        PinUse::Power => "POWER",
+        PinUse::Ground => "GROUND",
+        PinUse::Clock => "CLOCK",
+        PinUse::Tieoff => "TIEOFF",
+        PinUse::Reset => "RESET",
+        PinUse::Scan => "SCAN",
+    };
+    lines.push(format!("  PIN {}", checked_name(&pin.name)?));
+    lines.push(format!("    DIRECTION {direction} ;"));
+    lines.push(format!("    USE {purpose} ;"));
+    for port in &pin.ports {
+        lines.push("    PORT".into());
+        geometry(lines, &port.geometry, scale, "      ")?;
+        lines.push("    END".into());
+    }
+    lines.push(format!("  END {}", pin.name));
+    Ok(())
+}
+
+fn geometry(
+    lines: &mut Vec<String>,
+    layers: &[LayerGeometry],
+    scale: DbuScale,
+    indent: &str,
+) -> Result<(), WriteError> {
+    let point = |(x, y)| -> Result<String, CoordinateError> {
+        Ok(format!(
+            "( {} {} )",
+            scale.format_microns(x)?,
+            scale.format_microns(y)?
+        ))
+    };
+    for geometry in layers {
+        lines.push(format!(
+            "{indent}LAYER {} ;",
+            checked_name(&geometry.layer)?
+        ));
+        for shape in &geometry.shapes {
+            let text = match shape {
+                Shape::Rect(first, second) => {
+                    format!("RECT {} {}", point(*first)?, point(*second)?)
+                }
+                Shape::Polygon(points) => {
+                    if points.len() < 3 {
+                        return Err(WriteError::DegeneratePolygon);
+                    }
+                    let mut text = String::from("POLYGON");
+                    for &vertex in points {
+                        text.push(' ');
+                        text.push_str(&point(vertex)?);
+                    }
+                    text
+                }
+            };
+            lines.push(format!("{indent}  {text} ;"));
+        }
     }
     Ok(())
 }
