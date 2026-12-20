@@ -47,7 +47,7 @@ fn floorplan_round_trip() {
     assert_eq!(row.orientation, Orientation::N);
     assert_eq!(row.count, Some((40, 1)));
     assert_eq!(row.step, Some((295, Some(0))));
-    assert_eq!(design.rows[1].step, Some((295, None)));
+    assert_eq!(design.rows[1].step, Some((295, Some(0))));
     assert_eq!(design.rows[1].orientation, Orientation::FS);
     let row = &design.rows[2];
     assert_eq!(row.origin, (-5900, -4960));
@@ -55,7 +55,7 @@ fn floorplan_round_trip() {
     assert_eq!(row.step, Some((0, Some(2480))));
     let row = &design.rows[3];
     assert_eq!(row.orientation, Orientation::FW);
-    assert_eq!(row.count, Some((2, 1)));
+    assert_eq!(row.count, Some((1, 2)));
     assert_eq!(row.step, None);
 
     assert_eq!(design.tracks.len(), 2);
@@ -95,11 +95,12 @@ fn floorplan_round_trip() {
 #[test]
 fn placement_statuses_and_separators() {
     let source = format!(
-        "{HEADER}COMPONENTS 4 ; \
-         - a M COVER ( 1 2 ) N ; \
+        "{HEADER}COMPONENTS 5 ; \
+         - a M + COVER ( 1 2 ) N ; \
          - b M + PLACED ( 3 4 ) S ; \
-         - c M UNPLACED ; \
+         - c M + UNPLACED ; \
          - d M ; \
+         - e M + FIXED ( 5 6 ) FE ; \
          END COMPONENTS END DESIGN"
     );
     let design = def::parse(&source).unwrap();
@@ -116,11 +117,26 @@ fn placement_statuses_and_separators() {
                 orientation: Orientation::S
             }),
             Placement::Unplaced,
-            Placement::Unplaced
+            Placement::Unplaced,
+            Placement::Fixed(Position {
+                location: (5, 6),
+                orientation: Orientation::FE
+            }),
         ]
     );
     let emitted = def::write(&design).unwrap();
-    assert!(!emitted.contains("UNPLACED"));
+    for line in [
+        "- a M + COVER ( 1 2 ) N ;",
+        "- b M + PLACED ( 3 4 ) S ;",
+        "- c M ;",
+        "- d M ;",
+        "- e M + FIXED ( 5 6 ) FE ;",
+    ] {
+        assert!(
+            emitted.lines().any(|actual| actual.trim() == line),
+            "{line}"
+        );
+    }
     assert_eq!(def::parse(&emitted).unwrap(), design);
 }
 
@@ -147,7 +163,7 @@ fn optional_records_and_punctuation() {
     assert_eq!(def::parse(&def::write(&design).unwrap()).unwrap(), design);
 
     let source = format!(
-        "{HEADER}COMPONENTS 2 ; - data[3] inv#1 PLACED ( 1 2 ) N ; - a/b c\\d PLACED ( 3 4 ) FS ; \
+        "{HEADER}COMPONENTS 2 ; - data[3] inv#1 + PLACED ( 1 2 ) N ; - a/b c\\d + PLACED ( 3 4 ) FS ; \
          END COMPONENTS END DESIGN"
     );
     let design = def::parse(&source).unwrap();
@@ -178,23 +194,23 @@ fn optional_records_and_punctuation() {
 fn signed_dbu_extrema_round_trip_exactly() {
     let (min, max) = (i64::MIN, i64::MAX);
     let source = format!(
-        "{HEADER}DIEAREA ( {min} {max} ) ( 0 -1 ) ( {max} 0 ) ; \
-         ROW r s {min} {max} N DO {max} BY 1 STEP {min} ; \
+        "{HEADER}DIEAREA ( {min} {min} ) ( {max} {max} ) ; \
+         ROW r s {min} {max} N DO {max} BY 1 STEP {min} {max} ; \
          TRACKS Y {min} DO {max} STEP {max} LAYER m ; \
          COMPONENTS 3 ; \
-         - a M PLACED ( {min} {max} ) N ; \
-         - b M FIXED ( {min} {min} ) S ; \
-         - c M COVER ( {max} {max} ) FW ; \
+         - a M + PLACED ( {min} {max} ) N ; \
+         - b M + FIXED ( {min} {min} ) S ; \
+         - c M + COVER ( {max} {max} ) FW ; \
          END COMPONENTS END DESIGN"
     );
     let design = def::parse(&source).unwrap();
     assert_eq!(
         design.die_area.as_ref().unwrap().points,
-        [(min, max), (0, -1), (max, 0)]
+        [(min, min), (max, max)]
     );
     assert_eq!(design.rows[0].origin, (min, max));
     assert_eq!(design.rows[0].count, Some((max, 1)));
-    assert_eq!(design.rows[0].step, Some((min, None)));
+    assert_eq!(design.rows[0].step, Some((min, Some(max))));
     assert_eq!(
         (
             design.tracks[0].start,
@@ -287,7 +303,7 @@ fn diagnostics_locate_the_offending_token_or_eof() {
         ),
         (
             format!("{HEADER}ROW r s 0 0 N STEP 1 2 DO 4 BY 1 ;"),
-            "ROW r s 0 0 N STEP 1 2 ",
+            "ROW r s 0 0 N ",
         ),
         (
             format!("{HEADER}ROW r s 0 0 N DO 4 BY 1 ; ROW t"),
@@ -298,20 +314,50 @@ fn diagnostics_locate_the_offending_token_or_eof() {
             "TRACKS ",
         ),
         (
-            format!("{HEADER}TRACKS X 0 DO 1 STEP 1 ;"),
-            "TRACKS X 0 DO 1 STEP 1 ",
+            format!("{HEADER}TRACKS X 0 DO 1 STEP 1 LAYER ;"),
+            "TRACKS X 0 DO 1 STEP 1 LAYER ",
         ),
         (
-            format!("{HEADER}TRACKS X 0 DO 1 STEP 1 LAYER m MASK 1 ;"),
-            "TRACKS X 0 DO 1 STEP 1 LAYER m ",
+            format!("{HEADER}TRACKS X 0 DO 1 STEP 1 MASK 1 LAYER m ;"),
+            "TRACKS X 0 DO 1 STEP 1 ",
         ),
         (
             format!("{HEADER}TRACKS X 0 DO 1 STEP 1 LAYER m"),
             "TRACKS X 0 DO 1 STEP 1 LAYER m",
         ),
+        (
+            format!("{HEADER}ROW r s 0 0 N DO 3 BY 1 STEP 5 ;"),
+            "STEP 5 ",
+        ),
+        (format!("{HEADER}ROW r s 0 0 N DO 2 BY 2 ;"), "BY "),
+        (format!("{HEADER}ROW r s 0 0 N DO 0 BY 1 ;"), "DO "),
+        (format!("{HEADER}ROW r s 0 0 N DO 1 BY -2 ;"), "BY "),
+        (format!("{HEADER}TRACKS Y -10 DO 0 STEP 10 ;"), "DO "),
+        (format!("{HEADER}TRACKS Y -10 DO -1 STEP 10 ;"), "DO "),
+        (
+            format!("{HEADER}COMPONENTS 1 ; - a M + ; END COMPONENTS END DESIGN"),
+            "M + ",
+        ),
+        (format!("{HEADER}COMPONENTS 1 ; - a M +"), "M +"),
+        (
+            format!("{HEADER}COMPONENTS 1 ; - a M PLACED ( 0 0 ) N ;"),
+            "M ",
+        ),
+        (
+            format!("{HEADER}DIEAREA ( 0 0 ) ( 1 1 ) ( 1 0 ) ;"),
+            "( 0 0 ) ",
+        ),
+        (
+            format!("{HEADER}DIEAREA ( 0 0 ) ( 1 0 ) ( 2 1 ) ;"),
+            "( 1 0 ) ",
+        ),
+        (
+            format!("{HEADER}DIEAREA ( 0 0 ) ( 0 1 ) ( 1 1 ) ;"),
+            "( 1 1 ) ",
+        ),
         (format!("{HEADER}COMPONENTS x ;"), "COMPONENTS "),
         (
-            format!("{HEADER}COMPONENTS 7 ; - a M PLACED ( 1 2 ) N ; END COMPONENTS"),
+            format!("{HEADER}COMPONENTS 7 ; - a M + PLACED ( 1 2 ) N ; END COMPONENTS"),
             "COMPONENTS ",
         ),
         (
@@ -319,42 +365,42 @@ fn diagnostics_locate_the_offending_token_or_eof() {
             "COMPONENTS 1 ; ",
         ),
         (
-            format!("{HEADER}COMPONENTS 1 ; - a M PLACED ( 1 2 )"),
-            "COMPONENTS 1 ; - a M PLACED ( 1 2 )",
+            format!("{HEADER}COMPONENTS 1 ; - a M + PLACED ( 1 2 )"),
+            "COMPONENTS 1 ; - a M + PLACED ( 1 2 )",
         ),
         (
-            format!("{HEADER}COMPONENTS 1 ; - a M PLACED ( 1 2 ) NORTH ;"),
-            "COMPONENTS 1 ; - a M PLACED ( 1 2 ) ",
+            format!("{HEADER}COMPONENTS 1 ; - a M + PLACED ( 1 2 ) NORTH ;"),
+            "COMPONENTS 1 ; - a M + PLACED ( 1 2 ) ",
         ),
         (
-            format!("{HEADER}COMPONENTS 1 ; - a M PLACED ( 1 2 N ;"),
-            "COMPONENTS 1 ; - a M PLACED ( 1 2 ",
+            format!("{HEADER}COMPONENTS 1 ; - a M + PLACED ( 1 2 N ;"),
+            "COMPONENTS 1 ; - a M + PLACED ( 1 2 ",
         ),
         (
-            format!("{HEADER}COMPONENTS 1 ; - a M PLACED ( 1 2 ) N ; END PINS"),
-            "COMPONENTS 1 ; - a M PLACED ( 1 2 ) N ; END ",
+            format!("{HEADER}COMPONENTS 1 ; - a M + PLACED ( 1 2 ) N ; END PINS"),
+            "COMPONENTS 1 ; - a M + PLACED ( 1 2 ) N ; END ",
         ),
         (
-            format!("{HEADER}COMPONENTS 1 ; - a M PLACED ( 1 2 ) N ;"),
-            "COMPONENTS 1 ; - a M PLACED ( 1 2 ) N ;",
+            format!("{HEADER}COMPONENTS 1 ; - a M + PLACED ( 1 2 ) N ;"),
+            "COMPONENTS 1 ; - a M + PLACED ( 1 2 ) N ;",
         ),
         (
-            format!("{HEADER}COMPONENTS 1 ; - a M SOURCE NETLIST ;"),
-            "COMPONENTS 1 ; - a M ",
+            format!("{HEADER}COMPONENTS 1 ; - a M + SOURCE NETLIST ;"),
+            "COMPONENTS 1 ; - a M + ",
         ),
         (
-            format!("{HEADER}COMPONENTS 1 ; - a M PLACED ( 1 2 ) N"),
-            "COMPONENTS 1 ; - a M PLACED ( 1 2 ) N",
+            format!("{HEADER}COMPONENTS 1 ; - a M + PLACED ( 1 2 ) N"),
+            "COMPONENTS 1 ; - a M + PLACED ( 1 2 ) N",
         ),
         (
-            format!("{HEADER}COMPONENTS 1 ; - a M PLACED ( 1.5 2 ) N ; END COMPONENTS"),
-            "COMPONENTS 1 ; - a M PLACED ( ",
+            format!("{HEADER}COMPONENTS 1 ; - a M + PLACED ( 1.5 2 ) N ; END COMPONENTS"),
+            "COMPONENTS 1 ; - a M + PLACED ( ",
         ),
         (
             format!(
-                "{HEADER}COMPONENTS 1 ; - a M PLACED ( 9223372036854775808 2 ) N ; END COMPONENTS"
+                "{HEADER}COMPONENTS 1 ; - a M + PLACED ( 9223372036854775808 2 ) N ; END COMPONENTS"
             ),
-            "COMPONENTS 1 ; - a M PLACED ( ",
+            "COMPONENTS 1 ; - a M + PLACED ( ",
         ),
     ];
     for (source, context) in &cases {
@@ -380,7 +426,7 @@ fn diagnostics_locate_the_offending_token_or_eof() {
         "the number of database units per micron must be positive"
     );
     let count = def::parse(&format!(
-        "{HEADER}COMPONENTS 7 ; - a M PLACED ( 1 2 ) N ; END COMPONENTS"
+        "{HEADER}COMPONENTS 7 ; - a M + PLACED ( 1 2 ) N ; END COMPONENTS"
     ))
     .unwrap_err();
     assert_eq!(count.message, "declared 7 components, found 1");
@@ -407,6 +453,69 @@ fn writer_rejects_unrepresentable_output() {
         def::write(&broken),
         Err(WriteError::InvalidName("two words".into()))
     );
+}
+
+#[test]
+fn mixed_case_keywords_and_track_layers() {
+    let source = r#"vErSion 5.8 ; dividerchar "/" ; busbitchars "[]" ;
+        design MixedDesign ; UnIts Distance microns 1000 ;
+        diearea (0 0)(10 10) ;
+        row Row_1 MySite 0 -2 fN dO 1 bY 4 sTeP 0 3 ;
+        row Solo MySite 0 0 s ;
+        tracks y -5 do 4 step 10 ;
+        tRacks x 0 do 3 Step 9 laYer Metal2 mEtAl1 ;
+        components 4 ;
+        - U1 MyCell + pLaCeD (0 0) fW ;
+        - U2 MyCell + cOvEr (0 0) Fs ;
+        - U3 MyCell + FiXeD (0 0) fe ;
+        - U4 MyCell + unplaced ;
+        eNd cOmPoNeNtS end Design"#;
+    let design = def::parse(source).unwrap();
+    assert_eq!(design.name, "MixedDesign");
+    assert!(design.tracks[0].layers.is_empty());
+    assert_eq!(design.tracks[1].layers, ["Metal2", "mEtAl1"]);
+    let output = def::write(&design).unwrap();
+    for line in [
+        "ROW Row_1 MySite 0 -2 FN DO 1 BY 4 STEP 0 3 ;",
+        "ROW Solo MySite 0 0 S ;",
+        "TRACKS Y -5 DO 4 STEP 10 ;",
+        "TRACKS X 0 DO 3 STEP 9 LAYER Metal2 mEtAl1 ;",
+        "- U1 MyCell + PLACED ( 0 0 ) FW ;",
+    ] {
+        assert!(output.lines().any(|actual| actual.trim() == line), "{line}");
+    }
+    assert_eq!(def::parse(&output).unwrap(), design);
+}
+
+#[test]
+fn writer_checks_public_floorplan_records() {
+    let mut design = def::parse(FIXTURE).unwrap();
+    for count in [0, -1] {
+        design.tracks[0].count = count;
+        assert_eq!(def::write(&design), Err(WriteError::InvalidTrackCount));
+    }
+    design.tracks[0].count = 1;
+    for (count, step, error) in [
+        (None, Some((5, Some(0))), WriteError::InvalidRowStep),
+        (Some((4, 1)), Some((5, None)), WriteError::InvalidRowStep),
+        (Some((2, 2)), None, WriteError::InvalidRowCounts),
+        (Some((0, 1)), None, WriteError::InvalidRowCounts),
+    ] {
+        design.rows[0].count = count;
+        design.rows[0].step = step;
+        assert_eq!(def::write(&design), Err(error));
+    }
+    design.rows.clear();
+    for points in [
+        vec![],
+        vec![(0, 0)],
+        vec![(0, 0), (1, 1), (1, 0)],
+        vec![(0, 0), (1, 0), (2, 1)],
+        vec![(0, 0), (0, 1), (1, 1)],
+    ] {
+        design.die_area = Some(def::DieArea { points });
+        assert!(def::write(&design).is_err(), "{:?}", design.die_area);
+    }
 }
 
 #[test]

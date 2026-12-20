@@ -8,23 +8,23 @@ DIEAREA ( -5900 -4960 ) ( 5900 4960 ) ;
 # An original floorplan: forty-site core rows of 295 x 2480 DBU sites,
 # two single-column side rows, and one routing grid per signal axis.
 ROW ROW_core_0 UnitRow -5900 -2480 N DO 40 BY 1 STEP 295 0 ;
-ROW ROW_core_1 UnitRow -5900 0 FS DO 40 BY 1 STEP 295 ;
-ROW ROW_left_0 UnitRow -5900 -4960 W DO 2 BY 1 STEP 0 2480 ;
-ROW ROW_right_0 UnitRow 5605 -4960 FW DO 2 BY 1 ;
+ROW ROW_core_1 UnitRow -5900 0 FS DO 40 BY 1 STEP 295 0 ;
+ROW ROW_left_0 UnitRow -5900 -4960 W DO 1 BY 2 STEP 0 2480 ;
+ROW ROW_right_0 UnitRow 5605 -4960 FW DO 1 BY 2 ;
 TRACKS Y -2400 DO 17 STEP 300 LAYER Wire_A ;
-TRACKS X -5700 DO 20 STEP 600 LAYER Wire_B LAYER Wire_C ;
+TRACKS X -5700 DO 20 STEP 600 LAYER Wire_B Wire_C ;
 
-# Every orientation and placement status appears once; the last two are unplaced.
+# The positioned instances cover all eight orientations. The last two are unplaced.
 COMPONENTS 10 ;
-    - u_inv1 InvX1 PLACED ( -5900 -2480 ) N ;
-    - u_nand2 NandX2 FIXED ( -4900 -2480 ) S ;
-    - u_ff1 DffX1 PLACED ( -2950 0 ) E ;
-    - u_ff2 DffX1 PLACED ( -1475 0 ) W ;
-    - u_tie0 TieCell FIXED ( 0 0 ) FN ;
-    - u_cap1 CapX1 PLACED ( 1475 0 ) FS ;
-    - u_inv2 InvX1 PLACED ( 2950 0 ) FE ;
-    - u_nand3 NandX2 FIXED ( 4425 0 ) FW ;
-    - u_buf1 BufX1 UNPLACED ;
+    - u_inv1 InvX1 + PLACED ( -5900 -2480 ) N ;
+    - u_nand2 NandX2 + FIXED ( -4900 -2480 ) S ;
+    - u_ff1 DffX1 + PLACED ( -2950 0 ) E ;
+    - u_ff2 DffX1 + PLACED ( -1475 0 ) W ;
+    - u_tie0 TieCell + FIXED ( 0 0 ) FN ;
+    - u_cap1 CapX1 + PLACED ( 1475 0 ) FS ;
+    - u_inv2 InvX1 + PLACED ( 2950 0 ) FE ;
+    - u_nand3 NandX2 + FIXED ( 4425 0 ) FW ;
+    - u_buf1 BufX1 + UNPLACED ;
     - u_buf2 BufX1 ;
 END COMPONENTS
 END DESIGN

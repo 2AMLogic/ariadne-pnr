@@ -9,7 +9,7 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 /// floorplan records.
 pub fn parse(source: &str) -> Result<Design> {
     let mut parser = Parser {
-        tokens: Tokens::with_def_punctuation(source),
+        tokens: Tokens::for_def(source),
     };
     let (mut version, mut divider_char, mut busbit_chars) = (None, None, None);
     let (mut name, mut scale) = (None, None);
@@ -19,7 +19,7 @@ pub fn parse(source: &str) -> Result<Design> {
     let mut components = None;
     loop {
         let key = parser.tokens.next();
-        match key.text {
+        match key.text.to_ascii_uppercase().as_str() {
             "" => return Err(key.span.error("expected END DESIGN")),
             "VERSION" => {
                 set_once(&mut version, key, ())?;
@@ -177,7 +177,7 @@ impl<'a> Parser<'a> {
 
     fn orientation(&mut self) -> Result<Orientation> {
         let token = self.tokens.next();
-        match token.text {
+        match token.text.to_ascii_uppercase().as_str() {
             "N" => Ok(Orientation::N),
             "S" => Ok(Orientation::S),
             "W" => Ok(Orientation::W),
@@ -199,17 +199,29 @@ impl<'a> Parser<'a> {
 
     fn die_area(&mut self) -> Result<DieArea> {
         let mut points = Vec::new();
-        while self.tokens.peek().text == "(" {
-            points.push(self.point()?);
-        }
-        let end = self.tokens.next();
-        if end.text != ";" {
-            return Err(end.span.error("expected ( or ; in DIEAREA"));
-        }
-        if points.len() < 2 {
-            return Err(end.span.error("DIEAREA needs at least two points"));
-        }
-        Ok(DieArea { points })
+        let mut point_starts = Vec::new();
+        let end = loop {
+            let token = self.tokens.peek();
+            match token.text {
+                "(" => {
+                    point_starts.push(token.span);
+                    points.push(self.point()?);
+                }
+                ";" => break self.tokens.next(),
+                _ => return Err(token.span.error("expected ( or ; in DIEAREA")),
+            }
+        };
+        let area = DieArea { points };
+        area.validate().map_err(|error| {
+            let span = match error {
+                WriteError::DiagonalDieEdge { point } => {
+                    point_starts.get(point).unwrap_or(&end.span)
+                }
+                _ => &end.span,
+            };
+            span.error(error)
+        })?;
+        Ok(area)
     }
 
     fn row(&mut self) -> Result<Row> {
@@ -220,18 +232,19 @@ impl<'a> Parser<'a> {
         let mut count = None;
         let mut step = None;
         if self.tokens.eat("DO") {
-            let sites_x = self.integer()?;
+            let x = self.tokens.next();
+            let sites_x = integer(x)?;
+            if sites_x <= 0 {
+                return Err(x.span.error(WriteError::InvalidRowCounts));
+            }
             self.tokens.expect("BY")?;
-            count = Some((sites_x, self.integer()?));
-        }
-        if self.tokens.eat("STEP") {
-            let step_x = self.integer()?;
-            let step_y = if self.tokens.peek().text == ";" {
-                None
-            } else {
-                Some(self.integer()?)
-            };
-            step = Some((step_x, step_y));
+            let y = self.tokens.next();
+            let sites_y = integer(y)?;
+            check_row_counts(sites_x, sites_y).map_err(|e| y.span.error(e))?;
+            count = Some((sites_x, sites_y));
+            if self.tokens.eat("STEP") {
+                step = Some((self.integer()?, Some(self.integer()?)));
+            }
         }
         self.tokens.expect(";")?;
         Ok(Row {
@@ -246,27 +259,30 @@ impl<'a> Parser<'a> {
 
     fn tracks(&mut self) -> Result<Tracks> {
         let token = self.tokens.next();
-        let axis = match token.text {
+        let axis = match token.text.to_ascii_uppercase().as_str() {
             "X" => Axis::X,
             "Y" => Axis::Y,
             _ => return Err(token.span.error("expected X or Y")),
         };
         let start = self.integer()?;
         self.tokens.expect("DO")?;
-        let count = self.integer()?;
+        let count_token = self.tokens.next();
+        let count = integer(count_token)?;
+        if count <= 0 {
+            return Err(count_token.span.error(WriteError::InvalidTrackCount));
+        }
         self.tokens.expect("STEP")?;
         let step = self.integer()?;
         let mut layers = Vec::new();
-        while self.tokens.eat("LAYER") {
-            layers.push(self.tokens.name()?.text.into());
+        if self.tokens.eat("LAYER") {
+            loop {
+                layers.push(self.tokens.name()?.text.into());
+                if self.tokens.at_name_list_end() {
+                    break;
+                }
+            }
         }
-        let end = self.tokens.next();
-        if end.text != ";" {
-            return Err(end.span.error("expected LAYER or ; in TRACKS"));
-        }
-        if layers.is_empty() {
-            return Err(end.span.error("TRACKS needs a LAYER"));
-        }
+        self.tokens.expect(";")?;
         Ok(Tracks {
             axis,
             start,
@@ -282,14 +298,13 @@ impl<'a> Parser<'a> {
         self.tokens.expect(";")?;
         let mut components = Vec::new();
         loop {
-            let key = self.tokens.peek();
+            let key = self.tokens.next();
             match key.text {
                 "-" => components.push(self.component()?),
-                "END" => break,
+                word if word.eq_ignore_ascii_case("END") => break,
                 _ => return Err(key.span.error("expected - or END COMPONENTS")),
             }
         }
-        self.tokens.expect("END")?;
         self.tokens.expect("COMPONENTS")?;
         if declared != components.len() as i64 {
             return Err(token.span.error(format_args!(
@@ -301,25 +316,21 @@ impl<'a> Parser<'a> {
     }
 
     fn component(&mut self) -> Result<Component> {
-        self.tokens.expect("-")?;
         let name = self.tokens.name()?.text;
         let model = self.tokens.name()?.text;
-        self.tokens.eat("+");
-        let key = self.tokens.next();
-        let placement = match key.text {
-            "PLACED" => Placement::Placed(self.position()?),
-            "FIXED" => Placement::Fixed(self.position()?),
-            "COVER" => Placement::Cover(self.position()?),
-            "UNPLACED" | ";" => Placement::Unplaced,
-            _ => {
-                return Err(key
-                    .span
-                    .error("expected PLACED, FIXED, COVER, UNPLACED or ;"))
+        let placement = if self.tokens.eat("+") {
+            let key = self.tokens.next();
+            match key.text.to_ascii_uppercase().as_str() {
+                "PLACED" => Placement::Placed(self.position()?),
+                "FIXED" => Placement::Fixed(self.position()?),
+                "COVER" => Placement::Cover(self.position()?),
+                "UNPLACED" => Placement::Unplaced,
+                _ => return Err(key.span.error("expected PLACED, FIXED, COVER or UNPLACED")),
             }
+        } else {
+            Placement::Unplaced
         };
-        if key.text != ";" {
-            self.tokens.expect(";")?;
-        }
+        self.tokens.expect(";")?;
         Ok(Component {
             name: name.into(),
             model: model.into(),

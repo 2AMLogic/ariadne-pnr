@@ -11,7 +11,7 @@ pub(crate) struct Token<'a> {
 pub(crate) struct Tokens<'a> {
     source: &'a str,
     pos: usize,
-    def_punctuation: bool,
+    def_syntax: bool,
 }
 
 impl<'a> Tokens<'a> {
@@ -19,15 +19,15 @@ impl<'a> Tokens<'a> {
         Self {
             source,
             pos: 0,
-            def_punctuation: false,
+            def_syntax: false,
         }
     }
 
-    pub fn with_def_punctuation(source: &'a str) -> Self {
+    pub fn for_def(source: &'a str) -> Self {
         Self {
             source,
             pos: 0,
-            def_punctuation: true,
+            def_syntax: true,
         }
     }
 
@@ -41,7 +41,7 @@ impl<'a> Tokens<'a> {
             rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
         }
         let start = self.source.len() - rest.len();
-        let punctuation = self.def_punctuation && !name;
+        let punctuation = self.def_syntax && !name;
         let len =
             if (!name && rest.starts_with(';')) || (punctuation && rest.starts_with(['(', ')'])) {
                 1
@@ -72,8 +72,16 @@ impl<'a> Tokens<'a> {
         self.clone().next()
     }
 
+    fn matches_keyword(&self, token: Token<'_>, keyword: &str) -> bool {
+        if self.def_syntax {
+            token.text.eq_ignore_ascii_case(keyword)
+        } else {
+            token.text == keyword
+        }
+    }
+
     pub fn eat(&mut self, keyword: &str) -> bool {
-        if self.peek().text == keyword {
+        if self.matches_keyword(self.peek(), keyword) {
             self.next();
             true
         } else {
@@ -83,11 +91,15 @@ impl<'a> Tokens<'a> {
 
     pub fn expect(&mut self, keyword: &str) -> Result<(), Diagnostic> {
         let token = self.next();
-        if token.text == keyword {
+        if self.matches_keyword(token, keyword) {
             Ok(())
         } else {
             Err(token.span.error(format_args!("expected {keyword}")))
         }
+    }
+
+    pub fn at_name_list_end(&self) -> bool {
+        self.clone().scan(true).text == ";"
     }
 
     pub fn name(&mut self) -> Result<Token<'a>, Diagnostic> {

@@ -7,11 +7,28 @@ pub enum WriteError {
     InvalidName(String),
     InvalidDividerChar(char),
     InvalidBusBitChars(char),
+    TooFewDiePoints,
+    /// The edge starting at the given one-based point number is diagonal.
+    DiagonalDieEdge {
+        point: usize,
+    },
+    InvalidRowCounts,
+    InvalidRowStep,
+    InvalidTrackCount,
 }
 
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::TooFewDiePoints => f.write_str("DIEAREA needs at least two points"),
+            Self::DiagonalDieEdge { point } => {
+                write!(f, "DIEAREA edge following point {point} is diagonal")
+            }
+            Self::InvalidRowCounts => {
+                f.write_str("ROW counts must be positive and at least one must be 1")
+            }
+            Self::InvalidRowStep => f.write_str("ROW STEP requires DO and two spacings"),
+            Self::InvalidTrackCount => f.write_str("TRACKS count must be positive"),
             Self::InvalidName(name) => write!(f, "invalid DEF identifier {name:?}"),
             Self::InvalidDividerChar(c) => {
                 write!(f, "{c:?} is not a quotable DEF divider character")
@@ -39,6 +56,7 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
         format!("UNITS DISTANCE MICRONS {} ;", design.scale.dbu_per_micron()),
     ];
     if let Some(area) = &design.die_area {
+        area.validate()?;
         let points: Vec<_> = area
             .points
             .iter()
@@ -55,32 +73,38 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
             orientation(row.orientation)
         );
         if let Some((sites_x, sites_y)) = row.count {
+            check_row_counts(sites_x, sites_y)?;
             line.push_str(&format!(" DO {sites_x} BY {sites_y}"));
-        }
-        if let Some((step_x, step_y)) = row.step {
-            line.push_str(&format!(" STEP {step_x}"));
-            if let Some(step_y) = step_y {
-                line.push_str(&format!(" {step_y}"));
+            if let Some((step_x, step_y)) = row.step {
+                let step_y = step_y.ok_or(WriteError::InvalidRowStep)?;
+                line.push_str(&format!(" STEP {step_x} {step_y}"));
             }
+        } else if row.step.is_some() {
+            return Err(WriteError::InvalidRowStep);
         }
         line.push_str(" ;");
         lines.push(line);
     }
     for tracks in &design.tracks {
+        if tracks.count <= 0 {
+            return Err(WriteError::InvalidTrackCount);
+        }
         let axis = match tracks.axis {
             Axis::X => "X",
             Axis::Y => "Y",
         };
         let mut line = format!(
-            "TRACKS {axis} {} DO {} STEP {} ",
+            "TRACKS {axis} {} DO {} STEP {}",
             tracks.start, tracks.count, tracks.step
         );
-        for layer in &tracks.layers {
-            line.push_str("LAYER ");
-            line.push_str(checked_name(layer)?);
-            line.push(' ');
+        if !tracks.layers.is_empty() {
+            line.push_str(" LAYER");
+            for layer in &tracks.layers {
+                line.push(' ');
+                line.push_str(checked_name(layer)?);
+            }
         }
-        line.push(';');
+        line.push_str(" ;");
         lines.push(line);
     }
     if !design.components.is_empty() {
@@ -136,7 +160,7 @@ fn placement(placement: Placement) -> String {
     };
     let (x, y) = position.location;
     format!(
-        " {status} ( {x} {y} ) {}",
+        " + {status} ( {x} {y} ) {}",
         orientation(position.orientation)
     )
 }

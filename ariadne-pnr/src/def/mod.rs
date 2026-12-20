@@ -2,12 +2,11 @@
 //!
 //! Grammar follows the *LEF/DEF 5.8 Language Reference*, “DEF Syntax”: the
 //! header statements “Version”, “Divider Character”, “Bus Bit Characters”,
-//! “Design” and “Units”, then “Die Area”, “Row”, “Tracks” and the
-//! “COMPONENTS” section. Distances are signed DBUs at the file's scale and
-//! are never rescaled. A component carries a name, a model and a placement
-//! status; an explicit UNPLACED and a `+` separator are read but not written,
-//! and other sections and component properties produce a diagnostic. Keywords
-//! are matched as written, in the uppercase every DEF writer uses.
+//! “Design” and “Units”, then “Die Area”, “Rows”, “Tracks” and the
+//! “Components” section. Coordinates are signed DBUs at the file's scale.
+//! Keywords are case-insensitive per “Typographic and Syntax Conventions”.
+//! Identifiers retain their spelling. The writer emits uppercase keywords
+//! and uses the bare component entry for unplaced instances.
 
 use crate::geometry::{Dbu, DbuScale};
 
@@ -36,6 +35,23 @@ pub struct DieArea {
     pub points: Vec<(Dbu, Dbu)>,
 }
 
+impl DieArea {
+    fn validate(&self) -> Result<(), WriteError> {
+        match self.points.len() {
+            0 | 1 => return Err(WriteError::TooFewDiePoints),
+            2 => return Ok(()), // Opposite corners of a rectangle.
+            _ => {}
+        }
+        let next_points = self.points.iter().cycle().skip(1);
+        for (index, (a, b)) in self.points.iter().zip(next_points).enumerate() {
+            if a.0 != b.0 && a.1 != b.1 {
+                return Err(WriteError::DiagonalDieEdge { point: index + 1 });
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A `ROW` statement: a stripe of one site, repeated by `DO` and `STEP`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
@@ -43,10 +59,18 @@ pub struct Row {
     pub site: String,
     pub origin: (Dbu, Dbu),
     pub orientation: Orientation,
-    /// Site counts along x and y.
+    /// Positive site counts along x and y. At least one must be 1.
     pub count: Option<(i64, i64)>,
-    /// Site steps along x, and along y when written.
+    /// An explicit STEP requires a DO count and both x and y spacings.
     pub step: Option<(Dbu, Option<Dbu>)>,
+}
+
+fn check_row_counts(x: i64, y: i64) -> Result<(), WriteError> {
+    if x > 0 && y > 0 && (x == 1 || y == 1) {
+        Ok(())
+    } else {
+        Err(WriteError::InvalidRowCounts)
+    }
 }
 
 /// A `TRACKS` statement: a regular routing grid on one axis, shared by its
