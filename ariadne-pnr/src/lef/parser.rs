@@ -8,9 +8,9 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 /// Read one complete library file. An omitted DATABASE MICRONS uses the LEF default of 100.
 ///
 /// The input must end with `END LIBRARY`. Input that runs out before it is a diagnostic, never
-/// a shorter library. Layer, site, via, via rule and macro names are case-sensitive
-/// and unique within their own kind. Pin names are unique within their macro.
-/// Reading a partial file would require an explicit opt-in.
+/// a shorter library. Keywords match in any ASCII case. Layer, site, via, via rule and macro
+/// names are case-sensitive and unique within their own kind. Pin names are unique within their
+/// macro. Reading a partial file would require an explicit opt-in.
 pub fn parse(source: &str) -> Result<Technology> {
     let mut parser = Parser {
         tokens: Tokens::new(source),
@@ -27,7 +27,7 @@ pub fn parse(source: &str) -> Result<Technology> {
     let mut units_seen = false;
     loop {
         let key = parser.tokens.next();
-        match key.text {
+        match key.text.to_ascii_uppercase().as_str() {
             "" => return Err(key.span.error("expected END LIBRARY")),
             "VERSION" if !version_seen => {
                 version_seen = true;
@@ -176,7 +176,7 @@ impl<'a> Parser<'a> {
         let mut axes = Vec::new();
         loop {
             let axis = self.tokens.next();
-            axes.push(match axis.text {
+            axes.push(match axis.text.to_ascii_uppercase().as_str() {
                 "X" => Symmetry::X,
                 "Y" => Symmetry::Y,
                 "R90" => Symmetry::R90,
@@ -192,7 +192,7 @@ impl<'a> Parser<'a> {
         let (mut class, mut size, mut symmetry) = (None, None, None);
         loop {
             let key = self.tokens.next();
-            match key.text {
+            match key.text.to_ascii_uppercase().as_str() {
                 "CLASS" => {
                     self.tokens.expect("CORE")?;
                     set_once(&mut class, key, ())?;
@@ -233,16 +233,17 @@ impl<'a> Parser<'a> {
         let mut last = 0;
         loop {
             let key = self.tokens.next();
-            if let Some(index) = order.iter().position(|&keyword| keyword == key.text) {
+            let keyword = key.text.to_ascii_uppercase();
+            if let Some(index) = order.iter().position(|candidate| *candidate == keyword) {
                 if index < last {
                     return Err(key.span.error(format_args!(
                         "{} must occur before {}",
-                        key.text, order[last]
+                        order[index], order[last]
                     )));
                 }
                 last = index;
             }
-            match key.text {
+            match keyword.as_str() {
                 "CLASS" => set_once(&mut class, key, self.macro_class()?)?,
                 "FOREIGN" => foreign.push(self.foreign()?),
                 "ORIGIN" => set_once(&mut origin, key, self.point()?)?,
@@ -286,7 +287,7 @@ impl<'a> Parser<'a> {
 
     fn macro_class(&mut self) -> Result<MacroClass> {
         let token = self.tokens.next();
-        match token.text {
+        match token.text.to_ascii_uppercase().as_str() {
             "COVER" => Ok(MacroClass::Cover),
             "RING" => Ok(MacroClass::Ring),
             "BLOCK" => Ok(MacroClass::Block),
@@ -317,7 +318,7 @@ impl<'a> Parser<'a> {
 
     fn orientation(&mut self) -> Result<Orientation> {
         let token = self.tokens.next();
-        match token.text {
+        match token.text.to_ascii_uppercase().as_str() {
             "N" => Ok(Orientation::N),
             "W" => Ok(Orientation::W),
             "S" => Ok(Orientation::S),
@@ -335,10 +336,10 @@ impl<'a> Parser<'a> {
         let mut ports = Vec::new();
         loop {
             let key = self.tokens.next();
-            match key.text {
+            match key.text.to_ascii_uppercase().as_str() {
                 "DIRECTION" => {
                     let token = self.tokens.next();
-                    let value = match token.text {
+                    let value = match token.text.to_ascii_uppercase().as_str() {
                         "INPUT" => PinDirection::Input,
                         "OUTPUT" if self.tokens.eat("TRISTATE") => PinDirection::OutputTristate,
                         "OUTPUT" => PinDirection::Output,
@@ -350,7 +351,7 @@ impl<'a> Parser<'a> {
                 }
                 "USE" => {
                     let token = self.tokens.next();
-                    let value = match token.text {
+                    let value = match token.text.to_ascii_uppercase().as_str() {
                         "SIGNAL" => PinUse::Signal,
                         "ANALOG" => PinUse::Analog,
                         "POWER" => PinUse::Power,
@@ -388,7 +389,7 @@ impl<'a> Parser<'a> {
         let mut geometry = Vec::new();
         loop {
             let key = self.tokens.next();
-            match key.text {
+            match key.text.to_ascii_uppercase().as_str() {
                 "LAYER" => geometry.push(self.layer_geometry()?),
                 "END" if geometry.is_empty() => {
                     return Err(key.span.error("expected LAYER before END"));
@@ -403,12 +404,18 @@ impl<'a> Parser<'a> {
         let layer = self.tokens.name()?;
         self.tokens.expect(";")?;
         let mut shapes = Vec::new();
-        while let "RECT" | "POLYGON" = self.tokens.peek().text {
-            let keyword = self.tokens.next();
-            let shape = if keyword.text == "POLYGON" {
-                self.macro_polygon()?
-            } else {
-                self.rect()?
+        loop {
+            let keyword = self.tokens.peek();
+            let shape = match keyword.text.to_ascii_uppercase().as_str() {
+                "RECT" => {
+                    self.tokens.next();
+                    self.rect()?
+                }
+                "POLYGON" => {
+                    self.tokens.next();
+                    self.macro_polygon()?
+                }
+                _ => break,
             };
             self.tokens.expect(";")?;
             shape
@@ -464,7 +471,7 @@ impl<'a> Parser<'a> {
     fn layer(&mut self, name: Token<'a>) -> Result<Layer> {
         self.tokens.expect("TYPE")?;
         let layer_type = self.tokens.next();
-        let kind = match layer_type.text {
+        let kind = match layer_type.text.to_ascii_uppercase().as_str() {
             "ROUTING" => {
                 self.tokens.expect(";")?;
                 LayerKind::Routing(self.routing()?)
@@ -475,7 +482,7 @@ impl<'a> Parser<'a> {
             }
             "MASTERSLICE" | "OVERLAP" => {
                 self.tokens.expect(";")?;
-                if layer_type.text == "MASTERSLICE" {
+                if layer_type.is_keyword("MASTERSLICE") {
                     LayerKind::Masterslice
                 } else {
                     LayerKind::Overlap
@@ -496,7 +503,7 @@ impl<'a> Parser<'a> {
         let mut spacing = Vec::new();
         loop {
             let key = self.tokens.peek();
-            if key.text == "END" {
+            if key.is_keyword("END") {
                 return Ok(RoutingLayer {
                     direction: required(direction, "DIRECTION", key)?,
                     pitch: required(pitch, "PITCH", key)?,
@@ -506,10 +513,10 @@ impl<'a> Parser<'a> {
                 });
             }
             self.tokens.next();
-            match key.text {
+            match key.text.to_ascii_uppercase().as_str() {
                 "DIRECTION" => {
                     let token = self.tokens.next();
-                    let value = match token.text {
+                    let value = match token.text.to_ascii_uppercase().as_str() {
                         "HORIZONTAL" => Direction::Horizontal,
                         "VERTICAL" => Direction::Vertical,
                         "DIAG45" => Direction::Diag45,
@@ -530,9 +537,9 @@ impl<'a> Parser<'a> {
 
     fn cut(&mut self) -> Result<CutLayer> {
         let mut cut = CutLayer::default();
-        while self.tokens.peek().text != "END" {
+        while !self.tokens.peek().is_keyword("END") {
             let key = self.tokens.next();
-            match key.text {
+            match key.text.to_ascii_uppercase().as_str() {
                 "WIDTH" => set_once(&mut cut.width, key, self.distance()?)?,
                 "SPACING" => cut.spacing.push(CutSpacing {
                     distance: self.distance()?,
@@ -585,7 +592,7 @@ impl<'a> Parser<'a> {
         let mut layer_spans = Vec::new();
         loop {
             let key = self.tokens.next();
-            match key.text {
+            match key.text.to_ascii_uppercase().as_str() {
                 "RESISTANCE" => {
                     set_once(&mut resistance, key, self.ohms()?)?;
                     self.tokens.expect(";")?;
@@ -628,7 +635,7 @@ impl<'a> Parser<'a> {
         let mut shape_spans = Vec::new();
         loop {
             let key = self.tokens.peek();
-            let shape = match key.text {
+            let shape = match key.text.to_ascii_uppercase().as_str() {
                 "RECT" => {
                     self.tokens.next();
                     let mask = self.mask()?;
@@ -708,7 +715,7 @@ impl<'a> Parser<'a> {
         layers: &[Layer],
         default_stacks: &mut HashSet<[usize; 3]>,
     ) -> Result<ViaRule> {
-        if name.text == "DEFAULT" {
+        if name.is_keyword("DEFAULT") {
             return Err(name.span.error("DEFAULT is reserved for a via rule name"));
         }
         self.tokens.expect("GENERATE")?;
@@ -765,7 +772,7 @@ impl<'a> Parser<'a> {
         self.tokens.expect("LAYER")?;
         let name = self.tokens.name()?;
         // Example 1-45 puts RECT directly after the cut layer name.
-        if self.tokens.peek().text != "RECT" {
+        if !self.tokens.peek().is_keyword("RECT") {
             self.tokens.expect(";")?;
         }
         self.tokens.expect("RECT")?;

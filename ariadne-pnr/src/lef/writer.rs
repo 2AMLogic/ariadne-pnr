@@ -277,7 +277,7 @@ fn via_rule(
     scale: DbuScale,
 ) -> Result<(), WriteError> {
     let name = checked_name(&rule.name)?;
-    if name == "DEFAULT" {
+    if name.eq_ignore_ascii_case("DEFAULT") {
         return Err(WriteError::InvalidName(name.to_owned()));
     }
     let names = rule.layer_names();
