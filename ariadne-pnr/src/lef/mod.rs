@@ -1,8 +1,10 @@
-//! Reader and writer for the LEF 5.8 technology subset.
+//! Reader and writer for the LEF 5.8 library subset: technology and macro
+//! abstracts.
 //!
 //! Grammar and units follow the *LEF/DEF 5.8 Language Reference*, “LEF
 //! Syntax”, sections “Units”, “Manufacturing Grid”, “Site”, “Layer (Routing)”,
-//! “Layer (Nonrouting)”, “Via” and “Via Rule Generate”. Distances in this
+//! “Layer (Nonrouting)”, “Via”, “Via Rule Generate”, “Macro”, “Macro Pin”, “Obs”
+//! and “Layer Geometries”. Distances in this
 //! model are signed DBUs. Routing spacing supports plain SPACING records; cut
 //! spacing additionally supports CENTERTOCENTER and SAMENET. Other rules
 //! produce a diagnostic.
@@ -18,6 +20,11 @@
 //! the cut layer header may be followed directly by RECT. The writer includes
 //! every semicolon. A via carrying VIARULE parameters, a via rule without
 //! GENERATE, and PROPERTY statements produce a diagnostic.
+//!
+//! A macro keeps its class, origin, foreign references, size, symmetry and site.
+//! A pin keeps its direction and use. Each `PORT` keeps `RECT` and `POLYGON`
+//! geometry on explicit layers. Geometry from all `OBS` blocks is kept in
+//! declaration order.
 
 use crate::geometry::{Dbu, DbuScale};
 use std::num::NonZeroU32;
@@ -35,6 +42,14 @@ pub struct Technology {
     pub sites: Vec<CoreSite>,
     pub vias: Vec<Via>,
     pub via_rules: Vec<ViaRule>,
+    pub macros: Vec<Macro>,
+}
+
+impl Technology {
+    /// The macro declared with this name, compared case-sensitively.
+    pub fn macro_by_name(&self, name: &str) -> Option<&Macro> {
+        self.macros.iter().find(|mac| mac.name == name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,10 +255,8 @@ fn validate_polygon(points: &[(Dbu, Dbu)]) -> Result<(), &'static str> {
     if points.len() < 3 {
         return Err("via polygon must have at least three points");
     }
-    for (&(x1, y1), &(x2, y2)) in points.iter().zip(points.iter().cycle().skip(1)) {
-        let dx = x1.abs_diff(x2);
-        let dy = y1.abs_diff(y2);
-        if dx != 0 && dy != 0 && dx != dy {
+    for (&start, &end) in points.iter().zip(points.iter().cycle().skip(1)) {
+        if !valid_polygon_edge(start, end) {
             return Err("via polygon edges must be horizontal, vertical, or 45 degrees");
         }
     }
@@ -337,6 +350,138 @@ pub struct ViaRuleCut {
     /// `RESISTANCE resistancePerCut`: ohms per cut, the cut layer's
     /// resistance when `None`.
     pub resistance: Option<Ohms>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Macro {
+    pub name: String,
+    pub class: MacroClass,
+    pub origin: (Dbu, Dbu),
+    /// All FOREIGN references, in declaration order.
+    pub foreign: Vec<Foreign>,
+    /// Nonnegative width and height in DBUs, if the macro declares SIZE.
+    pub size: Option<(Dbu, Dbu)>,
+    pub symmetry: Vec<Symmetry>,
+    pub site: Option<String>,
+    pub pins: Vec<Pin>,
+    /// Layer geometry from every OBS block, in declaration order.
+    pub obstructions: Vec<LayerGeometry>,
+}
+
+fn check_macro_dimension(value: Dbu, dimension: &'static str) -> Result<Dbu, WriteError> {
+    if value < 0 {
+        Err(WriteError::NegativeMacroDimension(dimension))
+    } else {
+        Ok(value)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroClass {
+    Cover,
+    Ring,
+    Block,
+    Core,
+    Pad,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Foreign {
+    pub name: String,
+    pub origin: Option<(Dbu, Dbu)>,
+    pub orientation: Option<Orientation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Orientation {
+    N,
+    W,
+    S,
+    E,
+    Fn,
+    Fw,
+    Fs,
+    Fe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pin {
+    pub name: String,
+    pub direction: PinDirection,
+    pub purpose: PinUse,
+    pub ports: Vec<Port>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinDirection {
+    Input,
+    Output,
+    OutputTristate,
+    Inout,
+    Feedthru,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PinUse {
+    #[default]
+    Signal,
+    Analog,
+    Power,
+    Ground,
+    Clock,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Port {
+    pub geometry: Vec<LayerGeometry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerGeometry {
+    pub layer: String,
+    pub shapes: Vec<Shape>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shape {
+    Rect((Dbu, Dbu), (Dbu, Dbu)),
+    Polygon(Vec<(Dbu, Dbu)>),
+}
+
+impl Shape {
+    fn validate_area(&self) -> Result<(), WriteError> {
+        match self {
+            Self::Rect((x1, y1), (x2, y2)) if x1 == x2 || y1 == y2 => {
+                Err(WriteError::ZeroAreaShape("RECT"))
+            }
+            Self::Polygon(points) if points.len() < 3 => Err(WriteError::DegeneratePolygon),
+            Self::Polygon(points) if !polygon_has_area(points) => {
+                Err(WriteError::ZeroAreaShape("POLYGON"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn polygon_has_area(points: &[(Dbu, Dbu)]) -> bool {
+    // The shoelace sum is twice the signed area. Each determinant of two
+    // i64 points fits in i128, but their sum can exceed it in either direction.
+    // Each signed overflow contributes ±2^128; there is at most one per edge.
+    let mut sum = 0_i128;
+    let mut wraps = 0_i128;
+    for (&(x1, y1), &(x2, y2)) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let cross = i128::from(x1) * i128::from(y2) - i128::from(x2) * i128::from(y1);
+        let (next, overflow) = sum.overflowing_add(cross);
+        if overflow {
+            wraps += cross.signum();
+        }
+        sum = next;
+    }
+    sum != 0 || wraps != 0
+}
+
+fn valid_polygon_edge((x1, y1): (Dbu, Dbu), (x2, y2): (Dbu, Dbu)) -> bool {
+    x1 == x2 || y1 == y2 || x1.abs_diff(x2) == y1.abs_diff(y2)
 }
 
 // LEF/DEF 5.8, “Units”, table of LEF convert factors. DEF and the shared

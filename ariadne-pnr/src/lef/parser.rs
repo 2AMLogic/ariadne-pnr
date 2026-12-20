@@ -5,12 +5,12 @@ use std::collections::HashSet;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
-/// Read one complete technology file. An omitted DATABASE MICRONS uses the LEF default of 100.
+/// Read one complete library file. An omitted DATABASE MICRONS uses the LEF default of 100.
 ///
 /// The input must end with `END LIBRARY`. Input that runs out before it is a diagnostic, never
-/// a shorter library, so a truncated file cannot yield a [`Technology`] with missing layers or
-/// sites. `LAYER`, `SITE`, `VIA` and `VIARULE` names are compared case-sensitively and
-/// must be unique within their own kind. Reading a partial file would require an explicit opt-in.
+/// a shorter library. Layer, site, via, via rule and macro names are case-sensitive
+/// and unique within their own kind. Pin names are unique within their macro.
+/// Reading a partial file would require an explicit opt-in.
 pub fn parse(source: &str) -> Result<Technology> {
     let mut parser = Parser {
         tokens: Tokens::new(source),
@@ -21,6 +21,7 @@ pub fn parse(source: &str) -> Result<Technology> {
     let mut vias: Vec<Via> = Vec::new();
     let mut via_rules: Vec<ViaRule> = Vec::new();
     let mut default_stacks = HashSet::new();
+    let mut macros: Vec<Macro> = Vec::new();
     let mut manufacturing_grid = None;
     let mut version_seen = false;
     let mut units_seen = false;
@@ -40,6 +41,7 @@ pub fn parse(source: &str) -> Result<Technology> {
                     || !sites.is_empty()
                     || !vias.is_empty()
                     || !via_rules.is_empty()
+                    || !macros.is_empty()
                 {
                     return Err(key.span.error("UNITS must occur once, before geometry"));
                 }
@@ -70,6 +72,11 @@ pub fn parse(source: &str) -> Result<Technology> {
                 reject_duplicate(via_rules.iter().map(|r| r.name.as_str()), name, "VIARULE")?;
                 via_rules.push(parser.via_rule(name, &layers, &mut default_stacks)?);
             }
+            "MACRO" => {
+                let name = parser.tokens.name()?;
+                reject_duplicate(macros.iter().map(|m| m.name.as_str()), name, "MACRO")?;
+                macros.push(parser.macro_abstract(name)?);
+            }
             "END" => {
                 parser.tokens.expect("LIBRARY")?;
                 let trailing = parser.tokens.next();
@@ -88,6 +95,7 @@ pub fn parse(source: &str) -> Result<Technology> {
         sites,
         vias,
         via_rules,
+        macros,
     })
 }
 
@@ -150,12 +158,33 @@ impl<'a> Parser<'a> {
             .map_err(|e| token.span.error(e))
     }
 
+    fn macro_dimension(&mut self, dimension: &'static str) -> Result<Dbu> {
+        let span = self.tokens.peek().span;
+        check_macro_dimension(self.distance()?, dimension).map_err(|error| span.error(error))
+    }
+
     fn axes(&mut self) -> Result<AxisValues> {
         let x = self.distance()?;
         if self.tokens.peek().text == ";" {
             Ok(AxisValues::One(x))
         } else {
             Ok(AxisValues::Two(x, self.distance()?))
+        }
+    }
+
+    fn symmetry(&mut self) -> Result<Vec<Symmetry>> {
+        let mut axes = Vec::new();
+        loop {
+            let axis = self.tokens.next();
+            axes.push(match axis.text {
+                "X" => Symmetry::X,
+                "Y" => Symmetry::Y,
+                "R90" => Symmetry::R90,
+                _ => return Err(axis.span.error("expected X, Y or R90")),
+            });
+            if self.tokens.peek().text == ";" {
+                return Ok(axes);
+            }
         }
     }
 
@@ -173,22 +202,7 @@ impl<'a> Parser<'a> {
                     self.tokens.expect("BY")?;
                     set_once(&mut size, key, (x, self.distance()?))?;
                 }
-                "SYMMETRY" => {
-                    let mut axes = Vec::new();
-                    loop {
-                        let axis = self.tokens.next();
-                        axes.push(match axis.text {
-                            "X" => Symmetry::X,
-                            "Y" => Symmetry::Y,
-                            "R90" => Symmetry::R90,
-                            _ => return Err(axis.span.error("expected X, Y or R90")),
-                        });
-                        if self.tokens.peek().text == ";" {
-                            break;
-                        }
-                    }
-                    set_once(&mut symmetry, key, axes)?;
-                }
+                "SYMMETRY" => set_once(&mut symmetry, key, self.symmetry()?)?,
                 "END" => {
                     required(class, "CLASS", key)?;
                     let size = required(size, "SIZE", key)?;
@@ -203,6 +217,248 @@ impl<'a> Parser<'a> {
             }
             self.tokens.expect(";")?;
         }
+    }
+
+    fn macro_abstract(&mut self, name: Token<'a>) -> Result<Macro> {
+        let (mut class, mut origin, mut size, mut symmetry, mut site) =
+            (None, None, None, None, None);
+        let mut foreign = Vec::new();
+        let mut obstructions = Vec::new();
+        let mut pins: Vec<Pin> = Vec::new();
+        // LEF/DEF 5.8, “Macro”: supported statements appear in this order.
+        // FOREIGN, PIN and OBS can repeat at their respective positions.
+        let order = [
+            "CLASS", "FOREIGN", "ORIGIN", "SIZE", "SYMMETRY", "SITE", "PIN", "OBS",
+        ];
+        let mut last = 0;
+        loop {
+            let key = self.tokens.next();
+            if let Some(index) = order.iter().position(|&keyword| keyword == key.text) {
+                if index < last {
+                    return Err(key.span.error(format_args!(
+                        "{} must occur before {}",
+                        key.text, order[last]
+                    )));
+                }
+                last = index;
+            }
+            match key.text {
+                "CLASS" => set_once(&mut class, key, self.macro_class()?)?,
+                "FOREIGN" => foreign.push(self.foreign()?),
+                "ORIGIN" => set_once(&mut origin, key, self.point()?)?,
+                "SIZE" => {
+                    let width = self.macro_dimension("width")?;
+                    self.tokens.expect("BY")?;
+                    let height = self.macro_dimension("height")?;
+                    set_once(&mut size, key, (width, height))?;
+                }
+                "SYMMETRY" => set_once(&mut symmetry, key, self.symmetry()?)?,
+                "SITE" => set_once(&mut site, key, self.tokens.name()?.text.into())?,
+                "PIN" => {
+                    let pin = self.tokens.name()?;
+                    reject_duplicate(pins.iter().map(|p| p.name.as_str()), pin, "PIN")?;
+                    pins.push(self.pin(pin)?);
+                    continue;
+                }
+                "OBS" => {
+                    obstructions.extend(self.geometry_block()?);
+                    continue;
+                }
+                "END" => {
+                    self.tokens.end_name(name.text)?;
+                    return Ok(Macro {
+                        name: name.text.into(),
+                        class: class.unwrap_or(MacroClass::Core),
+                        origin: origin.unwrap_or((0, 0)),
+                        foreign,
+                        size,
+                        symmetry: symmetry.unwrap_or_default(),
+                        site,
+                        pins,
+                        obstructions,
+                    });
+                }
+                _ => return Err(key.span.error("expected a macro property or END")),
+            }
+            self.tokens.expect(";")?;
+        }
+    }
+
+    fn macro_class(&mut self) -> Result<MacroClass> {
+        let token = self.tokens.next();
+        match token.text {
+            "COVER" => Ok(MacroClass::Cover),
+            "RING" => Ok(MacroClass::Ring),
+            "BLOCK" => Ok(MacroClass::Block),
+            "CORE" => Ok(MacroClass::Core),
+            "PAD" => Ok(MacroClass::Pad),
+            _ => Err(token.span.error("unsupported macro class")),
+        }
+    }
+
+    fn foreign(&mut self) -> Result<Foreign> {
+        let name = self.tokens.name()?;
+        let origin = if self.tokens.peek().text == ";" {
+            None
+        } else {
+            Some(self.point()?)
+        };
+        let orientation = if origin.is_some() && self.tokens.peek().text != ";" {
+            Some(self.orientation()?)
+        } else {
+            None
+        };
+        Ok(Foreign {
+            name: name.text.into(),
+            origin,
+            orientation,
+        })
+    }
+
+    fn orientation(&mut self) -> Result<Orientation> {
+        let token = self.tokens.next();
+        match token.text {
+            "N" => Ok(Orientation::N),
+            "W" => Ok(Orientation::W),
+            "S" => Ok(Orientation::S),
+            "E" => Ok(Orientation::E),
+            "FN" => Ok(Orientation::Fn),
+            "FW" => Ok(Orientation::Fw),
+            "FS" => Ok(Orientation::Fs),
+            "FE" => Ok(Orientation::Fe),
+            _ => Err(token.span.error("unsupported orientation")),
+        }
+    }
+
+    fn pin(&mut self, name: Token<'a>) -> Result<Pin> {
+        let (mut direction, mut purpose) = (None, None);
+        let mut ports = Vec::new();
+        loop {
+            let key = self.tokens.next();
+            match key.text {
+                "DIRECTION" => {
+                    let token = self.tokens.next();
+                    let value = match token.text {
+                        "INPUT" => PinDirection::Input,
+                        "OUTPUT" if self.tokens.eat("TRISTATE") => PinDirection::OutputTristate,
+                        "OUTPUT" => PinDirection::Output,
+                        "INOUT" => PinDirection::Inout,
+                        "FEEDTHRU" => PinDirection::Feedthru,
+                        _ => return Err(token.span.error("unsupported pin direction")),
+                    };
+                    set_once(&mut direction, key, value)?;
+                }
+                "USE" => {
+                    let token = self.tokens.next();
+                    let value = match token.text {
+                        "SIGNAL" => PinUse::Signal,
+                        "ANALOG" => PinUse::Analog,
+                        "POWER" => PinUse::Power,
+                        "GROUND" => PinUse::Ground,
+                        "CLOCK" => PinUse::Clock,
+                        _ => return Err(token.span.error("unsupported pin use")),
+                    };
+                    set_once(&mut purpose, key, value)?;
+                }
+                "PORT" => {
+                    ports.push(Port {
+                        geometry: self.geometry_block()?,
+                    });
+                    continue;
+                }
+                "END" => {
+                    if ports.is_empty() {
+                        return Err(key.span.error("missing PORT before END"));
+                    }
+                    self.tokens.end_name(name.text)?;
+                    return Ok(Pin {
+                        name: name.text.into(),
+                        direction: direction.unwrap_or(PinDirection::Input),
+                        purpose: purpose.unwrap_or_default(),
+                        ports,
+                    });
+                }
+                _ => return Err(key.span.error("expected a pin property or END")),
+            }
+            self.tokens.expect(";")?;
+        }
+    }
+
+    fn geometry_block(&mut self) -> Result<Vec<LayerGeometry>> {
+        let mut geometry = Vec::new();
+        loop {
+            let key = self.tokens.next();
+            match key.text {
+                "LAYER" => geometry.push(self.layer_geometry()?),
+                "END" if geometry.is_empty() => {
+                    return Err(key.span.error("expected LAYER before END"));
+                }
+                "END" => return Ok(geometry),
+                _ => return Err(key.span.error("expected LAYER or END")),
+            }
+        }
+    }
+
+    fn layer_geometry(&mut self) -> Result<LayerGeometry> {
+        let layer = self.tokens.name()?;
+        self.tokens.expect(";")?;
+        let mut shapes = Vec::new();
+        while let "RECT" | "POLYGON" = self.tokens.peek().text {
+            let keyword = self.tokens.next();
+            let shape = if keyword.text == "POLYGON" {
+                self.macro_polygon()?
+            } else {
+                self.rect()?
+            };
+            self.tokens.expect(";")?;
+            shape
+                .validate_area()
+                .map_err(|error| keyword.span.error(error))?;
+            shapes.push(shape);
+        }
+        if shapes.is_empty() {
+            return Err(self.tokens.peek().span.error("expected RECT or POLYGON"));
+        }
+        Ok(LayerGeometry {
+            layer: layer.text.into(),
+            shapes,
+        })
+    }
+
+    fn rect(&mut self) -> Result<Shape> {
+        let first = self.point()?;
+        Ok(Shape::Rect(first, self.point()?))
+    }
+
+    fn macro_polygon(&mut self) -> Result<Shape> {
+        let mut points = Vec::new();
+        while self.tokens.peek().text != ";" {
+            let start = self.tokens.peek().span;
+            let vertex = self.point()?;
+            if let Some(&prev) = points.last() {
+                if !valid_polygon_edge(prev, vertex) {
+                    return Err(
+                        start.error("POLYGON edge must be horizontal, vertical, or 45 degrees")
+                    );
+                }
+            }
+            points.push(vertex);
+        }
+        if points.len() < 3 {
+            return Err(self
+                .tokens
+                .peek()
+                .span
+                .error("expected at least three points in a POLYGON"));
+        }
+        if !valid_polygon_edge(points[points.len() - 1], points[0]) {
+            return Err(self
+                .tokens
+                .peek()
+                .span
+                .error("POLYGON closing edge must be horizontal, vertical, or 45 degrees"));
+        }
+        Ok(Shape::Polygon(points))
     }
 
     fn layer(&mut self, name: Token<'a>) -> Result<Layer> {
