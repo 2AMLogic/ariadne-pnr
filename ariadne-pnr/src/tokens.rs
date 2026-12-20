@@ -1,5 +1,7 @@
 //! A borrowing cursor for whitespace-delimited LEF/DEF records. `;`, `(` and
-//! `)` stand alone as tokens outside of names.
+//! `)` stand alone as tokens outside of names. Keywords are case-insensitive
+//! per “Typographic and Syntax Conventions” and match in any ASCII case; an
+//! identifier keeps its spelling.
 use crate::diagnostic::{Diagnostic, Span};
 
 #[derive(Clone, Copy)]
@@ -8,10 +10,19 @@ pub(crate) struct Token<'a> {
     pub span: Span,
 }
 
+impl Token<'_> {
+    /// Whether the token spells `keyword` in any ASCII case.
+    pub fn is_keyword(&self, keyword: &str) -> bool {
+        self.text.eq_ignore_ascii_case(keyword)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Tokens<'a> {
     source: &'a str,
     pos: usize,
+    /// DEF scans a double-quoted string as one token; LEF treats a quote like
+    /// any other character.
     def_syntax: bool,
 }
 
@@ -68,16 +79,8 @@ impl<'a> Tokens<'a> {
         self.clone().next()
     }
 
-    fn matches_keyword(&self, token: Token<'_>, keyword: &str) -> bool {
-        if self.def_syntax {
-            token.text.eq_ignore_ascii_case(keyword)
-        } else {
-            token.text == keyword
-        }
-    }
-
     pub fn eat(&mut self, keyword: &str) -> bool {
-        if self.matches_keyword(self.peek(), keyword) {
+        if self.peek().is_keyword(keyword) {
             self.next();
             true
         } else {
@@ -87,7 +90,7 @@ impl<'a> Tokens<'a> {
 
     pub fn expect(&mut self, keyword: &str) -> Result<(), Diagnostic> {
         let token = self.next();
-        if self.matches_keyword(token, keyword) {
+        if token.is_keyword(keyword) {
             Ok(())
         } else {
             Err(token.span.error(format_args!("expected {keyword}")))
@@ -109,6 +112,8 @@ impl<'a> Tokens<'a> {
         }
     }
 
+    /// The word after `END` is a reference to the identifier `name`, not a
+    /// keyword, so it must repeat the declared spelling exactly.
     pub fn end_name(&mut self, name: &str) -> Result<(), Diagnostic> {
         let end = self.name()?;
         if end.text == name {
