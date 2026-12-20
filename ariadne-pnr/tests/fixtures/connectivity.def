@@ -39,9 +39,10 @@ PINS 8 ;
     - pad + NET pad_net + DIRECTION FEEDTHRU + USE SIGNAL
       + PORT
         + LAYER Wire_A ( -100 -50 ) ( 100 50 )
+        + FIXED ( 10 20 ) N
       + PORT
         + LAYER Wire_B ( -50 -100 ) ( 50 100 )
-      + FIXED ( 5600 0 ) N ;
+        + PLACED ( 30 40 ) S ;
     - probe + NET probe_net + DIRECTION INPUT ;
 END PINS
 

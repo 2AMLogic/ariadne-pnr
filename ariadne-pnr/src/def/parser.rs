@@ -1,6 +1,7 @@
 use super::*;
 use crate::diagnostic::Diagnostic;
 use crate::tokens::{Token, Tokens};
+use std::collections::HashMap;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
@@ -18,8 +19,9 @@ pub fn parse(source: &str) -> Result<Design> {
     let mut tracks = Vec::new();
     let mut components = None;
     let mut pins = None;
-    let mut nets = None;
-    let mut special_nets = None;
+    let mut nets = Vec::new();
+    let mut special_nets = Vec::new();
+    let mut net_order = Vec::new();
     loop {
         let key = parser.tokens.next();
         match key.text.to_ascii_uppercase().as_str() {
@@ -99,9 +101,11 @@ pub fn parse(source: &str) -> Result<Design> {
                 };
                 let parsed = parser.entries(section, noun, |parser| parser.net(section))?;
                 if section == "NETS" {
-                    set_once(&mut nets, key, parsed)?;
+                    net_order.resize(net_order.len() + parsed.len(), NetKind::Regular);
+                    nets.extend(parsed);
                 } else {
-                    set_once(&mut special_nets, key, parsed)?;
+                    net_order.resize(net_order.len() + parsed.len(), NetKind::Special);
+                    special_nets.extend(parsed);
                 }
             }
             "END" => {
@@ -111,6 +115,18 @@ pub fn parse(source: &str) -> Result<Design> {
                     return Err(trailing.span.error("unexpected input after END DESIGN"));
                 }
                 let name = name.ok_or_else(|| key.span.error("missing DESIGN statement"))?;
+                // Prefer the recommended special-first order when it keeps the
+                // last explicit USE of every net. Otherwise keep source order.
+                let mut regular = nets.iter();
+                let mut special = special_nets.iter();
+                let source_order = net_order.iter().filter_map(|kind| match kind {
+                    NetKind::Regular => regular.next(),
+                    NetKind::Special => special.next(),
+                });
+                if effective_uses(source_order) == effective_uses(special_nets.iter().chain(&nets))
+                {
+                    net_order.clear();
+                }
                 return Ok(Design {
                     divider_char: divider_char.unwrap_or('/'),
                     busbit_chars: busbit_chars.unwrap_or(('[', ']')),
@@ -121,13 +137,19 @@ pub fn parse(source: &str) -> Result<Design> {
                     tracks,
                     components: components.unwrap_or_default(),
                     pins: pins.unwrap_or_default(),
-                    nets: nets.unwrap_or_default(),
-                    special_nets: special_nets.unwrap_or_default(),
+                    nets,
+                    special_nets,
+                    net_order,
                 });
             }
             _ => return Err(key.span.error("unsupported DEF statement")),
         }
     }
+}
+
+fn effective_uses<'a>(nets: impl Iterator<Item = &'a Net>) -> HashMap<&'a str, Use> {
+    nets.filter_map(|net| net.purpose.map(|purpose| (net.name.as_str(), purpose)))
+        .collect()
 }
 
 struct Parser<'a> {
@@ -419,26 +441,53 @@ impl<'a> Parser<'a> {
         self.tokens.expect("NET")?;
         let net = self.identifier("a net name")?.text;
         let (mut special, mut direction, mut purpose) = (None, None, None);
-        let mut ports = Vec::new();
-        let mut placement = None;
-        while self.tokens.eat("+") {
-            let key = self.tokens.next();
+        let mut ports: Vec<Port> = Vec::new();
+        let mut placement_seen = false;
+        loop {
+            let key = if self.tokens.eat("+") {
+                self.tokens.next()
+            } else if matches!(
+                self.tokens.peek().text.to_ascii_uppercase().as_str(),
+                "PLACED" | "COVER" | "FIXED" | "UNPLACED"
+            ) {
+                // Also accept a status without a leading "+".
+                self.tokens.next()
+            } else {
+                break;
+            };
             match key.text.to_ascii_uppercase().as_str() {
                 "SPECIAL" => set_once(&mut special, key, true)?,
                 "DIRECTION" => set_once(&mut direction, key, self.pin_direction()?)?,
                 "USE" => set_once(&mut purpose, key, self.use_value()?)?,
-                "PORT" => ports.push(Port { shapes: Vec::new() }),
+                "PORT" => {
+                    ports.push(Port {
+                        shapes: Vec::new(),
+                        placement: Placement::Unplaced,
+                    });
+                    placement_seen = false;
+                }
                 "LAYER" | "POLYGON" => {
                     let shape = self.pin_shape(key)?;
-                    if ports.is_empty() {
-                        ports.push(Port { shapes: Vec::new() });
-                    }
-                    if let [.., port] = ports.as_mut_slice() {
+                    if let Some(port) = ports.last_mut() {
                         port.shapes.push(shape);
+                    } else {
+                        ports.push(Port {
+                            shapes: vec![shape],
+                            placement: Placement::Unplaced,
+                        });
                     }
                 }
                 "PLACED" | "COVER" | "FIXED" | "UNPLACED" => {
-                    set_once(&mut placement, key, self.status(key)?)?
+                    let placement = self.status(key)?;
+                    if placement_seen {
+                        return Err(key.span.error(format_args!("duplicate {}", key.text)));
+                    }
+                    if let Some(port) = ports.last_mut().filter(|port| !port.shapes.is_empty()) {
+                        port.placement = placement;
+                    } else if placement != Placement::Unplaced {
+                        return Err(key.span.error("pin placement requires port geometry"));
+                    }
+                    placement_seen = true;
                 }
                 _ => {
                     return Err(key
@@ -446,15 +495,6 @@ impl<'a> Parser<'a> {
                         .error(format_args!("unsupported PINS option {:?}", key.text)))
                 }
             }
-        }
-        // The status is also read without a leading "+".
-        let key = self.tokens.peek();
-        if matches!(
-            key.text.to_ascii_uppercase().as_str(),
-            "PLACED" | "COVER" | "FIXED" | "UNPLACED"
-        ) {
-            self.tokens.next();
-            set_once(&mut placement, key, self.status(key)?)?;
         }
         self.tokens.expect(";")?;
         ports.retain(|port| !port.shapes.is_empty());
@@ -465,7 +505,6 @@ impl<'a> Parser<'a> {
             direction,
             purpose,
             ports,
-            placement: placement.unwrap_or(Placement::Unplaced),
         })
     }
 
@@ -514,10 +553,19 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         if keyword.text.eq_ignore_ascii_case("POLYGON") {
-            let mut points = vec![self.point()?, self.point()?, self.point()?];
-            while self.tokens.peek().text == "(" {
-                points.push(self.point()?);
+            let mut points = Vec::new();
+            let mut point_starts = Vec::new();
+            while points.len() < 3 || self.tokens.peek().text == "(" {
+                point_starts.push(self.tokens.peek().span);
+                points.push(self.polygon_point(points.last().copied())?);
             }
+            validate_pin_polygon(&points).map_err(|error| {
+                let span = match error {
+                    WriteError::InvalidPolygonEdge { point } => point_starts[point % points.len()],
+                    _ => keyword.span,
+                };
+                span.error(error)
+            })?;
             Ok(PinShape::Polygon {
                 layer: layer.into(),
                 rule,
@@ -530,6 +578,14 @@ impl<'a> Parser<'a> {
                 corners: [self.point()?, self.point()?],
             })
         }
+    }
+
+    fn polygon_point(&mut self, previous: Option<(Dbu, Dbu)>) -> Result<(Dbu, Dbu)> {
+        self.tokens.expect("(")?;
+        let x = polygon_coordinate(self.tokens.next(), previous.map(|p| p.0))?;
+        let y = polygon_coordinate(self.tokens.next(), previous.map(|p| p.1))?;
+        self.tokens.expect(")")?;
+        Ok((x, y))
     }
 
     fn net(&mut self, section: &str) -> Result<Net> {
@@ -575,5 +631,17 @@ impl<'a> Parser<'a> {
         };
         self.tokens.expect(")")?;
         Ok(connection)
+    }
+}
+
+fn polygon_coordinate(token: Token<'_>, previous: Option<Dbu>) -> Result<Dbu> {
+    if token.text == "*" {
+        previous.ok_or_else(|| {
+            token
+                .span
+                .error("a repeated coordinate needs a previous point")
+        })
+    } else {
+        integer(token)
     }
 }

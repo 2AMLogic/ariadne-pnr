@@ -1,6 +1,6 @@
 use ariadne_pnr::def::{
-    self, Connection, Net, Orientation, PinDirection, PinRule, PinShape, Placement, Port, Position,
-    Use, WriteError,
+    self, Connection, Net, NetKind, Orientation, PinDirection, PinRule, PinShape, Placement, Port,
+    Position, Use, WriteError,
 };
 use ariadne_pnr::geometry::Dbu;
 use std::collections::BTreeSet;
@@ -43,12 +43,9 @@ fn check_records(design: &def::Design) {
                 layer: "Wire_A".into(),
                 rule: Some(PinRule::Spacing(20)),
                 corners: [(-5900, -4960), (-5700, -4760)]
-            }]
+            }],
+            placement: Placement::Placed(at((-5800, -4860), Orientation::N))
         }]
-    );
-    assert_eq!(
-        pin.placement,
-        Placement::Placed(at((-5800, -4860), Orientation::N))
     );
 
     let pin = &design.pins[1];
@@ -68,12 +65,9 @@ fn check_records(design: &def::Design) {
                     rule: None,
                     corners: [(-100, 4760), (100, 4960)]
                 }
-            ]
+            ],
+            placement: Placement::Cover(at((5800, 4860), Orientation::FW))
         }]
-    );
-    assert_eq!(
-        pin.placement,
-        Placement::Cover(at((5800, 4860), Orientation::FW))
     );
 
     let pin = &design.pins[2];
@@ -86,12 +80,9 @@ fn check_records(design: &def::Design) {
                 layer: "Wire_A".into(),
                 rule: None,
                 points: vec![(-300, -100), (300, -100), (300, 100), (-300, 100)]
-            }]
+            }],
+            placement: Placement::Fixed(at((0, 5000), Orientation::FS))
         }]
-    );
-    assert_eq!(
-        pin.placement,
-        Placement::Fixed(at((0, 5000), Orientation::FS))
     );
 
     let pin = &design.pins[3];
@@ -107,12 +98,9 @@ fn check_records(design: &def::Design) {
                 layer: "Wire_C".into(),
                 rule: None,
                 corners: [(0, 0), (200, 400)]
-            }]
+            }],
+            placement: Placement::Fixed(at((-100, 200), Orientation::N))
         }]
-    );
-    assert_eq!(
-        pin.placement,
-        Placement::Fixed(at((-100, 200), Orientation::N))
     );
 
     let pin = &design.pins[4];
@@ -125,26 +113,22 @@ fn check_records(design: &def::Design) {
                 layer: "Wire_C".into(),
                 rule: None,
                 corners: [(0, -400), (200, 0)]
-            }]
+            }],
+            placement: Placement::Unplaced
         }]
     );
-    assert_eq!(pin.placement, Placement::Unplaced);
 
     let pin = &design.pins[5];
     assert_eq!(pin.direction, Some(PinDirection::Inout));
     assert_eq!(pin.purpose, None);
     assert_eq!(
-        pin.placement,
+        pin.ports[0].placement,
         Placement::Placed(at((-950, -950), Orientation::W))
     );
 
     let pin = &design.pins[6];
     assert_eq!((pin.name.as_str(), pin.net.as_str()), ("pad", "pad_net"));
     assert_eq!(pin.direction, Some(PinDirection::Feedthru));
-    assert_eq!(
-        pin.placement,
-        Placement::Fixed(at((5600, 0), Orientation::N))
-    );
     assert_eq!(
         pin.ports,
         [
@@ -153,14 +137,16 @@ fn check_records(design: &def::Design) {
                     layer: "Wire_A".into(),
                     rule: None,
                     corners: [(-100, -50), (100, 50)]
-                }]
+                }],
+                placement: Placement::Fixed(at((10, 20), Orientation::N)),
             },
             Port {
                 shapes: vec![PinShape::Rect {
                     layer: "Wire_B".into(),
                     rule: None,
                     corners: [(-50, -100), (50, 100)]
-                }]
+                }],
+                placement: Placement::Placed(at((30, 40), Orientation::S)),
             }
         ]
     );
@@ -171,8 +157,8 @@ fn check_records(design: &def::Design) {
         ("probe", "probe_net")
     );
     assert_eq!(
-        (pin.direction, pin.purpose, pin.placement),
-        (Some(PinDirection::Input), None, Placement::Unplaced)
+        (pin.direction, pin.purpose),
+        (Some(PinDirection::Input), None)
     );
     assert!(pin.ports.is_empty());
 
@@ -279,7 +265,7 @@ fn connectivity_round_trip() {
         "- out_y + NET n2 + DIRECTION OUTPUT + USE SIGNAL + LAYER Wire_B DESIGNRULEWIDTH 30 ( 5700 4760 ) ( 5900 4960 ) + LAYER Wire_B ( -100 4760 ) ( 100 4960 ) + COVER ( 5800 4860 ) FW ;",
         "- clk + NET clk + DIRECTION INPUT + USE CLOCK + POLYGON Wire_A ( -300 -100 ) ( 300 -100 ) ( 300 100 ) ( -300 100 ) + FIXED ( 0 5000 ) FS ;",
         "- vss + NET vss + SPECIAL + USE GROUND + LAYER Wire_C ( 0 -400 ) ( 200 0 ) ;",
-        "- pad + NET pad_net + DIRECTION FEEDTHRU + USE SIGNAL + PORT + LAYER Wire_A ( -100 -50 ) ( 100 50 ) + PORT + LAYER Wire_B ( -50 -100 ) ( 50 100 ) + FIXED ( 5600 0 ) N ;",
+        "- pad + NET pad_net + DIRECTION FEEDTHRU + USE SIGNAL + PORT + LAYER Wire_A ( -100 -50 ) ( 100 50 ) + FIXED ( 10 20 ) N + PORT + LAYER Wire_B ( -50 -100 ) ( 50 100 ) + PLACED ( 30 40 ) S ;",
         "- probe + NET probe_net + DIRECTION INPUT ;",
         "- n2 ( u_inv1 Y ) ( u_nand2 A ) ( u_ff1 D ) ( PIN out_y ) ( PIN io_bare ) ;",
         "- clk ( PIN clk ) ( u_ff1 CK ) + USE CLOCK ;",
@@ -300,7 +286,7 @@ fn connectivity_round_trip() {
                 || line.starts_with("NETS ")
                 || line.starts_with("SPECIALNETS "))
             .collect::<Vec<_>>(),
-        ["PINS 8 ;", "NETS 6 ;", "SPECIALNETS 2 ;"]
+        ["PINS 8 ;", "SPECIALNETS 2 ;", "NETS 6 ;"]
     );
 
     let reparsed = def::parse(&emitted).unwrap();
@@ -314,8 +300,8 @@ fn pin_status_forms_and_keyword_case() {
         pins 6 ; \
         - p + net n/p + uSe signal + direction InPuT + layer m#1 spacing 5 (0 0)(10 10) placed (1 2) fN ; \
         - q + net N + POLYGON M DESIGNRULEWIDTH 7 ( 0 0 ) ( 1 0 ) ( 1 1 ) + unplaced ; \
-        - r + NET R + fixed ( -1 -2 ) FE ; \
-        - s + NET S + COVER ( 3 4 ) s ; \
+        - r + NET R + LAYER m ( 0 0 ) ( 1 1 ) + fixed ( -1 -2 ) FE ; \
+        - s + NET S + LAYER m ( 0 0 ) ( 1 1 ) + COVER ( 3 4 ) s ; \
         - t + NET T unplaced ; \
         - u + NET U + LAYER m ( 0 0 ) ( 1 1 ) + PORT + LAYER m ( 2 2 ) ( 3 3 ) ; \
         eNd pInS \
@@ -326,7 +312,7 @@ fn pin_status_forms_and_keyword_case() {
     assert_eq!(design.pins[0].purpose, Some(Use::Signal));
     assert_eq!(design.pins[0].direction, Some(PinDirection::Input));
     assert_eq!(
-        design.pins[0].placement,
+        design.pins[0].ports[0].placement,
         Placement::Placed(at((1, 2), Orientation::FN))
     );
     assert_eq!(
@@ -338,19 +324,21 @@ fn pin_status_forms_and_keyword_case() {
         }]
     );
     assert_eq!(design.pins[1].net, "N");
-    assert_eq!(design.pins[1].placement, Placement::Unplaced);
+    assert_eq!(design.pins[1].ports[0].placement, Placement::Unplaced);
     assert_eq!(
-        design.pins[2].placement,
+        design.pins[2].ports[0].placement,
         Placement::Fixed(at((-1, -2), Orientation::FE))
     );
     assert_eq!(
-        design.pins[3].placement,
+        design.pins[3].ports[0].placement,
         Placement::Cover(at((3, 4), Orientation::S))
     );
     assert_eq!(design.pins[3].purpose, None);
-    assert_eq!(design.pins[4].placement, Placement::Unplaced);
     assert!(design.pins[4].ports.is_empty());
-    assert_eq!(design.pins[5].placement, Placement::Unplaced);
+    assert!(design.pins[5]
+        .ports
+        .iter()
+        .all(|port| port.placement == Placement::Unplaced));
     assert_eq!(design.pins[5].ports.len(), 2);
     assert_eq!(design.nets[0].purpose, Some(Use::Clock));
     assert_eq!(
@@ -369,8 +357,8 @@ fn pin_status_forms_and_keyword_case() {
     for line in [
         "- p + NET n/p + DIRECTION INPUT + USE SIGNAL + LAYER m#1 SPACING 5 ( 0 0 ) ( 10 10 ) + PLACED ( 1 2 ) FN ;",
         "- q + NET N + POLYGON M DESIGNRULEWIDTH 7 ( 0 0 ) ( 1 0 ) ( 1 1 ) ;",
-        "- r + NET R + FIXED ( -1 -2 ) FE ;",
-        "- s + NET S + COVER ( 3 4 ) S ;",
+        "- r + NET R + LAYER m ( 0 0 ) ( 1 1 ) + FIXED ( -1 -2 ) FE ;",
+        "- s + NET S + LAYER m ( 0 0 ) ( 1 1 ) + COVER ( 3 4 ) S ;",
         "- t + NET T ;",
         "- u + NET U + PORT + LAYER m ( 0 0 ) ( 1 1 ) + PORT + LAYER m ( 2 2 ) ( 3 3 ) ;",
         "- N ( PIN P ) ( u1 a ) + USE CLOCK ;",
@@ -385,12 +373,45 @@ fn pin_status_forms_and_keyword_case() {
 }
 
 #[test]
+fn placement_stays_with_its_own_port() {
+    let source = format!(
+        "{HEADER}PINS 1 ; - p + NET n \
+         + PORT + LAYER m ( 0 0 ) ( 1 1 ) + FIXED ( 10 20 ) N \
+         + PORT + LAYER m ( 2 2 ) ( 3 3 ) ; END PINS END DESIGN"
+    );
+    let design = def::parse(&source).unwrap();
+    let written = def::write(&design).unwrap();
+    assert!(written.contains("+ FIXED ( 10 20 ) N + PORT + LAYER m"));
+    for parsed in [design.clone(), def::parse(&written).unwrap()] {
+        let ports = &parsed.pins[0].ports;
+        assert_eq!(ports.len(), 2);
+        assert_eq!(
+            ports[0].placement,
+            Placement::Fixed(at((10, 20), Orientation::N))
+        );
+        assert_eq!(ports[1].placement, Placement::Unplaced);
+        assert_eq!(parsed, design);
+    }
+
+    for record in [
+        "- p + NET n + FIXED ( 0 0 ) N ;",
+        "- p + NET n + PORT + FIXED ( 0 0 ) N ;",
+        "- p + NET n + LAYER m ( 0 0 ) ( 1 1 ) + PORT + FIXED ( 0 0 ) N ;",
+    ] {
+        let source = format!("{HEADER}PINS 1 ; {record} END PINS END DESIGN");
+        let error = def::parse(&source).unwrap_err();
+        assert_eq!(error.message, "pin placement requires port geometry");
+        assert_eq!(&source[error.span.start..error.span.end], "FIXED");
+    }
+}
+
+#[test]
 fn signed_dbu_extrema_round_trip_in_pin_geometry_exactly() {
     let (min, max) = (i64::MIN, i64::MAX);
     let source = format!(
         "{HEADER}PINS 2 ; \
          - p + NET n + LAYER m SPACING {min} ( {min} {max} ) ( {max} {min} ) + FIXED ( {min} {max} ) FW ; \
-         - q + NET n + POLYGON M DESIGNRULEWIDTH {max} ( {min} {min} ) ( {max} {min} ) ( {max} {max} ) ; \
+         - q + NET n + POLYGON M DESIGNRULEWIDTH {max} ( {min} {min} ) ( {max} * ) ( * {max} ) ; \
          END PINS END DESIGN"
     );
     let design = def::parse(&source).unwrap();
@@ -403,7 +424,7 @@ fn signed_dbu_extrema_round_trip_in_pin_geometry_exactly() {
         }]
     );
     assert_eq!(
-        design.pins[0].placement,
+        design.pins[0].ports[0].placement,
         Placement::Fixed(at((min, max), Orientation::FW))
     );
     assert_eq!(
@@ -415,6 +436,70 @@ fn signed_dbu_extrema_round_trip_in_pin_geometry_exactly() {
         }]
     );
     assert_eq!(def::parse(&def::write(&design).unwrap()).unwrap(), design);
+}
+
+#[test]
+fn pin_polygons_resolve_stars_and_validate_all_edges() {
+    let source = format!(
+        "{HEADER}PINS 1 ; - p + NET n + POLYGON M1 ( 0 0 ) ( 10 * ) ( * 10 ) ; END PINS END DESIGN"
+    );
+    let design = def::parse(&source).unwrap();
+    assert_eq!(
+        design.pins[0].ports[0].shapes,
+        [PinShape::Polygon {
+            layer: "M1".into(),
+            rule: None,
+            points: vec![(0, 0), (10, 0), (10, 10)],
+        }]
+    );
+    let output = def::write(&design).unwrap();
+    assert!(output.contains("( 0 0 ) ( 10 0 ) ( 10 10 )"));
+    assert_eq!(def::parse(&output).unwrap(), design);
+
+    for coordinates in ["( * 0 ) ( 10 0 ) ( 10 10 )", "( 0 * ) ( 10 0 ) ( 10 10 )"] {
+        let source = format!(
+            "{HEADER}PINS 1 ; - p + NET n + POLYGON M1 {coordinates} ; END PINS END DESIGN"
+        );
+        let error = def::parse(&source).unwrap_err();
+        assert_eq!(
+            error.message,
+            "a repeated coordinate needs a previous point"
+        );
+        assert_eq!(&source[error.span.start..error.span.end], "*");
+    }
+
+    let (min, max) = (i64::MIN, i64::MAX);
+    for (points, edge) in [
+        (vec![(0, 0), (10, 0), (10, 3)], 3),
+        (vec![(min, min), (max, min), (max, max - 1)], 3),
+        (vec![(min, min), (max, max - 1), (max, min)], 1),
+    ] {
+        let coordinates = points
+            .iter()
+            .map(|(x, y)| format!("( {x} {y} )"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let source = format!(
+            "{HEADER}PINS 1 ; - p + NET n + POLYGON M1 {coordinates} ; END PINS END DESIGN"
+        );
+        let error = def::parse(&source).unwrap_err();
+        let expected = WriteError::InvalidPolygonEdge { point: edge };
+        assert_eq!(error.message, expected.to_string());
+        let start = source.find(&coordinates).unwrap()
+            + coordinates
+                .match_indices('(')
+                .nth(edge % points.len())
+                .unwrap()
+                .0;
+        assert_eq!(error.span.start..error.span.end, start..start + 1);
+        let mut broken = design.clone();
+        broken.pins[0].ports[0].shapes[0] = PinShape::Polygon {
+            layer: "M1".into(),
+            rule: None,
+            points,
+        };
+        assert_eq!(def::write(&broken), Err(expected));
+    }
 }
 
 #[test]
@@ -433,7 +518,7 @@ fn pins_need_units_only_for_geometry_or_placement() {
     for pin in [
         "- p + NET n + LAYER m ( 0 0 ) ( 1 1 ) ;",
         "- p + NET n + POLYGON m ( 0 0 ) ( 1 0 ) ( 1 1 ) ;",
-        "- p + NET n + FIXED ( 0 0 ) N ;",
+        "- p + NET n + LAYER m ( 0 0 ) ( 1 1 ) + FIXED ( 0 0 ) N ;",
     ] {
         let error =
             def::parse(&format!("DESIGN d ; PINS 1 ; {pin} END PINS END DESIGN")).unwrap_err();
@@ -443,16 +528,16 @@ fn pins_need_units_only_for_geometry_or_placement() {
         );
     }
     let mut design = def::parse("DESIGN d ; PINS 1 ; - p + NET n ; END PINS END DESIGN").unwrap();
-    design.pins[0].placement = Placement::Fixed(at((0, 0), Orientation::N));
-    assert_eq!(def::write(&design), Err(WriteError::MissingUnits));
-    design.pins[0].placement = Placement::Unplaced;
     design.pins[0].ports.push(Port {
         shapes: vec![PinShape::Rect {
             layer: "m".into(),
             rule: None,
             corners: [(0, 0), (1, 1)],
         }],
+        placement: Placement::Unplaced,
     });
+    assert_eq!(def::write(&design), Err(WriteError::MissingUnits));
+    design.pins[0].ports[0].placement = Placement::Fixed(at((0, 0), Orientation::N));
     assert_eq!(def::write(&design), Err(WriteError::MissingUnits));
 }
 
@@ -485,6 +570,91 @@ fn nets_may_lack_connections_and_options() {
         assert_eq!(design.special_nets[0].purpose, Some(expected));
         assert_eq!(def::parse(&def::write(&design).unwrap()).unwrap(), design);
     }
+}
+
+#[test]
+fn repeated_net_sections_preserve_connections_and_effective_use() {
+    let source = format!(
+        "{HEADER}SPECIALNETS 1 ; - n ( s A ) + USE POWER ; END SPECIALNETS \
+         NETS 1 ; - n ( r A ) + USE SIGNAL ; END NETS \
+         SPECIALNETS 1 ; - s ( PIN S ) ; END SPECIALNETS \
+         NETS 1 ; - r ( PIN R ) ; END NETS END DESIGN"
+    );
+    let design = def::parse(&source).unwrap();
+    assert_eq!(
+        design
+            .special_nets
+            .iter()
+            .map(|net| net.name.as_str())
+            .collect::<Vec<_>>(),
+        ["n", "s"]
+    );
+    assert_eq!(
+        design
+            .nets
+            .iter()
+            .map(|net| net.name.as_str())
+            .collect::<Vec<_>>(),
+        ["n", "r"]
+    );
+    assert_eq!(
+        endpoints(&design.special_nets[0]),
+        [(Some("s"), "A")].into_iter().collect()
+    );
+    assert_eq!(
+        endpoints(&design.special_nets[1]),
+        [(None, "S")].into_iter().collect()
+    );
+    assert_eq!(
+        endpoints(&design.nets[0]),
+        [(Some("r"), "A")].into_iter().collect()
+    );
+    assert_eq!(
+        endpoints(&design.nets[1]),
+        [(None, "R")].into_iter().collect()
+    );
+    assert_eq!(design.special_nets[0].purpose, Some(Use::Power));
+    assert_eq!(design.nets[0].purpose, Some(Use::Signal));
+    let written = def::write(&design).unwrap();
+    assert_eq!(
+        written
+            .lines()
+            .filter(|line| line.starts_with("NETS ") || line.starts_with("SPECIALNETS "))
+            .collect::<Vec<_>>(),
+        ["SPECIALNETS 2 ;", "NETS 2 ;"]
+    );
+    assert!(written.find("USE POWER").unwrap() < written.find("USE SIGNAL").unwrap());
+    assert_eq!(def::parse(&written).unwrap(), design);
+
+    // A later special declaration can override the regular one. Keep the
+    // interleaving in that case, including another mix with regular precedence.
+    let source = format!(
+        "{HEADER}NETS 1 ; - n + USE SIGNAL ; END NETS \
+         SPECIALNETS 2 ; - n + USE POWER ; - m + USE POWER ; END SPECIALNETS \
+         NETS 1 ; - m + USE CLOCK ; END NETS END DESIGN"
+    );
+    let design = def::parse(&source).unwrap();
+    assert_eq!(
+        design.net_order,
+        [
+            NetKind::Regular,
+            NetKind::Special,
+            NetKind::Special,
+            NetKind::Regular
+        ]
+    );
+    let written = def::write(&design).unwrap();
+    assert!(written.find("- n + USE SIGNAL").unwrap() < written.find("- n + USE POWER").unwrap());
+    assert!(written.find("- m + USE POWER").unwrap() < written.find("- m + USE CLOCK").unwrap());
+    assert_eq!(def::parse(&written).unwrap(), design);
+
+    let mut broken = design;
+    broken.net_order.pop();
+    assert_eq!(def::write(&broken), Err(WriteError::InvalidNetOrder));
+    broken
+        .net_order
+        .extend([NetKind::Special, NetKind::Regular]);
+    assert_eq!(def::write(&broken), Err(WriteError::InvalidNetOrder));
 }
 
 #[test]
@@ -622,15 +792,15 @@ fn malformed_pin_and_connection_records_locate_the_offending_token_or_eof() {
             "+ PLACED ( 1 2 ) ",
         ),
         (
-            format!("{HEADER}PINS 1 ; - p + NET n + FIXED ( 1 2 ) N + COVER ( 3 4 ) S ; END PINS END DESIGN"),
+            format!("{HEADER}PINS 1 ; - p + NET n + LAYER m ( 0 0 ) ( 1 1 ) + FIXED ( 1 2 ) N + COVER ( 3 4 ) S ; END PINS END DESIGN"),
             "( 1 2 ) N + ",
         ),
         (
-            format!("{HEADER}PINS 1 ; - p + NET n + FIXED ( 1 2 ) N PLACED ( 3 4 ) N ; END PINS END DESIGN"),
+            format!("{HEADER}PINS 1 ; - p + NET n + LAYER m ( 0 0 ) ( 1 1 ) + FIXED ( 1 2 ) N PLACED ( 3 4 ) N ; END PINS END DESIGN"),
             "( 1 2 ) N ",
         ),
         (
-            format!("{HEADER}PINS 1 ; - p + NET n PLACED ( 1 2 ) N PLACED ( 3 4 ) N ; END PINS END DESIGN"),
+            format!("{HEADER}PINS 1 ; - p + NET n + LAYER m ( 0 0 ) ( 1 1 ) PLACED ( 1 2 ) N PLACED ( 3 4 ) N ; END PINS END DESIGN"),
             "( 1 2 ) N ",
         ),
         (
@@ -660,16 +830,16 @@ fn malformed_pin_and_connection_records_locate_the_offending_token_or_eof() {
             "MICRONS 1000 ; ",
         ),
         (
-            format!("{HEADER}NETS 0 ; END NETS NETS 0 ; END NETS END DESIGN"),
-            "NETS 0 ; END NETS ",
+            format!("{HEADER}NETS 0 ; END NETS NETS 1 ; END NETS END DESIGN"),
+            "NETS 0 ; END NETS NETS ",
         ),
         (
-            format!("{HEADER}SPECIALNETS 0 ; END SPECIALNETS SPECIALNETS 0 ; END SPECIALNETS END DESIGN"),
-            "SPECIALNETS 0 ; END SPECIALNETS ",
+            format!("{HEADER}SPECIALNETS 0 ; END SPECIALNETS SPECIALNETS 1 ; END SPECIALNETS END DESIGN"),
+            "SPECIALNETS 0 ; END SPECIALNETS SPECIALNETS ",
         ),
         (
-            format!("{HEADER}NETS 1 ; - n ( u p ) ; END NETS NETS 0 ; END NETS END DESIGN"),
-            "NETS 1 ; - n ( u p ) ; END NETS ",
+            format!("{HEADER}NETS 1 ; - n ( u p ) ; END NETS NETS 1 ; END NETS END DESIGN"),
+            "NETS 1 ; - n ( u p ) ; END NETS NETS ",
         ),
         (
             format!("{HEADER}NETS 1 ; - n ( u p ) ; END SPECIALNETS END DESIGN"),
@@ -775,7 +945,7 @@ fn malformed_pin_and_connection_records_locate_the_offending_token_or_eof() {
     );
     assert_eq!(
         message("DESIGN d ; PINS 1 ; - p + NET n + FIXED ( 0 0 ) N ; END PINS END DESIGN"),
-        "PINS geometry or placement must follow the UNITS statement"
+        "pin placement requires port geometry"
     );
     assert_eq!(
         message("UNITS DISTANCE MICRONS 1000 ; NETS 0 ; END NETS END DESIGN"),
@@ -832,7 +1002,10 @@ fn writer_rejects_unrepresentable_connectivity() {
     };
     assert_eq!(def::write(&broken), Err(WriteError::TooFewPolygonPoints));
     let mut broken = design.clone();
-    broken.pins[6].ports.push(Port { shapes: Vec::new() });
+    broken.pins[6].ports.push(Port {
+        shapes: Vec::new(),
+        placement: Placement::Fixed(at((0, 0), Orientation::N)),
+    });
     assert_eq!(def::write(&broken), Err(WriteError::EmptyPinPort));
     let mut broken = design.clone();
     broken.nets[0].connections[0] = Connection::Component {
@@ -860,6 +1033,64 @@ fn writer_rejects_unrepresentable_connectivity() {
         def::write(&broken),
         Err(WriteError::InvalidName("v dd".into()))
     );
+}
+
+#[test]
+fn writer_preserves_connection_identity_or_rejects_ambiguous_names() {
+    let mut design = def::parse(FIXTURE).unwrap();
+    for component in ["PIN", "pin", "pIn", "(", ")"] {
+        design.nets[0].connections[0] = Connection::Component {
+            component: component.into(),
+            pin: "A".into(),
+        };
+        assert_eq!(
+            def::write(&design),
+            Err(WriteError::InvalidName(component.into()))
+        );
+    }
+    design.nets[0].connections[0] = Connection::Component {
+        component: "pin(1)".into(),
+        pin: "PIN".into(),
+    };
+    design.nets[0].connections[1] = Connection::Pin("PIN".into());
+    assert_eq!(def::parse(&def::write(&design).unwrap()).unwrap(), design);
+
+    for name in ["(", ")"] {
+        let mut broken = design.clone();
+        broken.pins[0].name = name.into();
+        assert_eq!(
+            def::write(&broken),
+            Err(WriteError::InvalidName(name.into()))
+        );
+        let mut broken = design.clone();
+        broken.pins[0].net = name.into();
+        assert_eq!(
+            def::write(&broken),
+            Err(WriteError::InvalidName(name.into()))
+        );
+        let mut broken = design.clone();
+        broken.nets[0].connections[0] = Connection::Pin(name.into());
+        assert_eq!(
+            def::write(&broken),
+            Err(WriteError::InvalidName(name.into()))
+        );
+        let mut broken = design.clone();
+        broken.special_nets[0].name = name.into();
+        assert_eq!(
+            def::write(&broken),
+            Err(WriteError::InvalidName(name.into()))
+        );
+        let mut broken = design.clone();
+        broken.pins[0].ports[0].shapes[0] = PinShape::Rect {
+            layer: name.into(),
+            rule: None,
+            corners: [(0, 0), (1, 1)],
+        };
+        assert_eq!(
+            def::write(&broken),
+            Err(WriteError::InvalidName(name.into()))
+        );
+    }
 }
 
 #[test]

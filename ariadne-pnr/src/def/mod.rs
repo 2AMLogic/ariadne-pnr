@@ -10,7 +10,7 @@
 //! unplaced instances.
 //!
 //! A pin keeps its net, `SPECIAL` flag, direction, use, `LAYER` rectangles
-//! and `POLYGON` points per `PORT`, and placement status. A regular or
+//! and `POLYGON` points with placement status per `PORT`. A regular or
 //! special net keeps its connections to component pins and top-level pins,
 //! and its `USE`. Other pin and net options, including routed wiring, produce
 //! a diagnostic.
@@ -39,6 +39,11 @@ pub struct Design {
     pub pins: Vec<Pin>,
     pub nets: Vec<Net>,
     pub special_nets: Vec<Net>,
+    /// Record order when special-first output would change the last declared
+    /// USE of a mixed net. An empty vector means special nets followed by
+    /// regular nets. Otherwise each entry consumes one record from the
+    /// corresponding vector, in order.
+    pub net_order: Vec<NetKind>,
 }
 
 /// Database units per micron that DEF 5.8 allows (“Units” table).
@@ -139,16 +144,14 @@ pub struct Pin {
     pub direction: Option<PinDirection>,
     pub purpose: Option<Use>,
     /// The shapes written before any `+ PORT`, then one per `+ PORT`, each
-    /// with at least one shape.
+    /// with at least one shape and its own placement.
     pub ports: Vec<Port>,
-    /// `Unplaced` when the pin has no status.
-    pub placement: Placement,
 }
 
 impl Pin {
     /// Whether the pin carries a coordinate, which needs UNITS.
     fn has_coordinates(&self) -> bool {
-        !self.ports.is_empty() || self.placement != Placement::Unplaced
+        !self.ports.is_empty()
     }
 }
 
@@ -178,6 +181,8 @@ pub enum Use {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Port {
     pub shapes: Vec<PinShape>,
+    /// `Unplaced` when the port has no status.
+    pub placement: Placement,
 }
 
 /// One `+ LAYER` or `+ POLYGON` statement of a pin.
@@ -189,7 +194,7 @@ pub enum PinShape {
         rule: Option<PinRule>,
         corners: [(Dbu, Dbu); 2],
     },
-    /// At least three points.
+    /// At least three points, with horizontal, vertical or 45-degree edges.
     Polygon {
         layer: String,
         rule: Option<PinRule>,
@@ -199,13 +204,25 @@ pub enum PinShape {
 
 impl PinShape {
     fn validate(&self) -> Result<(), WriteError> {
-        match self {
-            Self::Polygon { points, .. } if points.len() < 3 => {
-                Err(WriteError::TooFewPolygonPoints)
-            }
-            _ => Ok(()),
+        if let Self::Polygon { points, .. } = self {
+            validate_pin_polygon(points)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_pin_polygon(points: &[(Dbu, Dbu)]) -> Result<(), WriteError> {
+    if points.len() < 3 {
+        return Err(WriteError::TooFewPolygonPoints);
+    }
+    for (index, (a, b)) in points.iter().zip(points.iter().cycle().skip(1)).enumerate() {
+        let dx = a.0.abs_diff(b.0);
+        let dy = a.1.abs_diff(b.1);
+        if dx != 0 && dy != 0 && dx != dy {
+            return Err(WriteError::InvalidPolygonEdge { point: index + 1 });
         }
     }
+    Ok(())
 }
 
 /// The rule that precedes the points of a pin shape.
@@ -224,6 +241,13 @@ pub enum Connection {
     Component { component: String, pin: String },
     /// `( PIN pinName )`: a top-level pin from `PINS`.
     Pin(String),
+}
+
+/// Which of the two connectivity sections a net record belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetKind {
+    Regular,
+    Special,
 }
 
 /// A `NETS` or `SPECIALNETS` entry and what it connects.
