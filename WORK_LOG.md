@@ -12,6 +12,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #23**: docs: describe the implemented LEF surface in the crate description
+- **PR #21**: feat: read and write LEF vias and generated via rules
+- **PR #19**: feat: read and write DEF floorplans in exact database units
+- **PR #20**: fix: require END LIBRARY and unique names in the LEF reader
+- **Issue #16** (closed): ariadne-pnr crate description still says "no functionality yet"
+- **Issue #6** (closed): Handle LEF 5.8 VIA and VIARULE GENERATE definitions
+- **Issue #8** (closed): Read and write DEF 5.8 headers, floorplan geometry, and components
+- **Issue #15** (closed): Reject missing END LIBRARY and duplicate layer or site names in the LEF reader
 - **PR #14**: feat: read and write LEF technology in exact database units
 - **PR #13**: chore: gate CI on dependency licences and spec-route isolation
 - **Issue #5** (closed): Add exact DBU geometry and LEF 5.8 units, sites, and layers
