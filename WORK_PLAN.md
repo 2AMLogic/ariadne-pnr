@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T08:43:44Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T10:44:51Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -18,13 +18,13 @@ _None._
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-_None._
+- **#1**: Add licence gate and clean-room LEF 5.8 / DEF 5.8 physical design parser, data model, and round-trip writer
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#7**: Handle LEF 5.8 macro abstracts, pins, and obstructions
+_None._
 
 ## Ready
 
@@ -42,8 +42,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#7**: Handle LEF 5.8 macro abstracts, pins, and obstructions
-- **#29**: DEF reader refuses a pin-level placement that precedes or lacks its geometry
+- **#34**: Fixture sets round-trip in ariadne but an OpenROAD read rejects their topology
 
 ## PRs Awaiting Review
 
@@ -55,15 +54,14 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#25**: feat: read and write LEF macro abstracts in exact database units — closes #7
+_None._
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#7**: Handle LEF 5.8 macro abstracts, pins, and obstructions *(curated)*
-- **#22**: LEF reader rejects lowercase and mixed-case LEF 5.8 keywords *(curated)*
-- **#29**: DEF reader refuses a pin-level placement that precedes or lacks its geometry *(curated)*
+- **#1**: Add licence gate and clean-room LEF 5.8 / DEF 5.8 physical design parser, data model, and round-trip writer *(curated)*
+- **#34**: Fixture sets round-trip in ariadne but an OpenROAD read rejects their topology *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -78,14 +76,14 @@ _None._
 | Bucket | Count |
 |------|-------|
 | Operator merge-risk holds | 0 |
-| Very important | 0 |
-| Important | 1 |
+| Very important | 1 |
+| Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 2 |
-| Held, no other bucket | 5 |
+| In Progress (`loom:building`) | 1 |
+| Held, no other bucket | 3 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 1 |
-| Curated | 3 |
+| Approved PRs awaiting merge | 0 |
+| Curated | 2 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
