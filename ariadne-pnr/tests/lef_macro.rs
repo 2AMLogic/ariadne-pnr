@@ -37,6 +37,84 @@ fn unmarked(source: &str) -> (String, std::ops::Range<usize>) {
     (source, span)
 }
 
+const CELL_TECHNOLOGY: &str = "\
+    UNITS DATABASE MICRONS 1000 ; END UNITS
+    MANUFACTURINGGRID 0.005 ;
+    SITE Row CLASS CORE ; SIZE 0.5 BY 1 ; END Row
+    LAYER Metal TYPE MASTERSLICE ; END Metal
+    MACRO Existing SIZE 2 BY 1 ; END Existing
+    END LIBRARY";
+
+#[test]
+fn cell_loads_use_the_technology_scale_and_append_in_order() {
+    let original = lef::parse(CELL_TECHNOLOGY).unwrap();
+    let mut library = original.clone();
+    let cells = "VERSION 5.8 ; MACRO Small SIZE 0.005 BY 1 ; SITE Row ;
+                 PIN A PORT LAYER Metal ; RECT 0 0 0.005 0.01 ; END END A
+                 OBS LAYER Metal ; RECT -0.005 0 0 0.01 ; END END Small END LIBRARY";
+    lef::load_cells(cells, &mut library).unwrap();
+    lef::load_cells(
+        "UNITS DATABASE MICRONS 1000 ; END UNITS MACRO Last END Last END LIBRARY",
+        &mut library,
+    )
+    .unwrap();
+
+    let added = library.macros.split_off(original.macros.len());
+    assert_eq!(library, original);
+    let [small, last] = added.as_slice() else {
+        panic!("expected two new macros");
+    };
+    assert_eq!(small.name, "Small");
+    assert_eq!(last.name, "Last");
+    assert_eq!(small.size, Some((5, 1000)));
+    assert_eq!(small.site.as_deref(), Some("Row"));
+    assert_eq!(
+        small.pins[0].ports[0].geometry,
+        [geometry("Metal", vec![rect(0, 0, 5, 10)])]
+    );
+    assert_eq!(
+        small.obstructions,
+        [geometry("Metal", vec![rect(-5, 0, 0, 10)])]
+    );
+}
+
+#[test]
+fn rejected_cell_loads_point_into_the_cell_file_and_preserve_the_library() {
+    let mut library = lef::parse(CELL_TECHNOLOGY).unwrap();
+    lef::load_cells("MACRO Prior END Prior END LIBRARY", &mut library).unwrap();
+    let original = library.clone();
+    for (input, message) in [
+        ("UNITS DATABASE MICRONS ⟦200⟧ ; END UNITS", "scale"),
+        ("MACRO ⟦Prior⟧ END Prior", "duplicate MACRO"),
+        ("MACRO New END New MACRO ⟦New⟧ END New", "duplicate MACRO"),
+        ("MACRO New SITE ⟦row⟧ ; END New", "site"),
+        (
+            "MACRO New PIN A PORT LAYER ⟦metal⟧ ; RECT 0 0 1 1 ; END END A END New",
+            "layer",
+        ),
+        (
+            "MACRO Good END Good MACRO Bad OBS LAYER ⟦M2⟧ ; RECT 0 0 1 1 ; END END Bad",
+            "layer",
+        ),
+        (
+            "MACRO Good END Good ⟦LAYER⟧ Other TYPE CUT ; END Other",
+            "cell LEF statement",
+        ),
+        (
+            "MACRO Good END Good END LIBRARY ⟦extra⟧",
+            "unexpected input",
+        ),
+    ] {
+        let (source, span) = unmarked(&format!("{input} END LIBRARY"));
+        let error = lef::load_cells(&source, &mut library).unwrap_err();
+        assert!(error.message.contains(message), "{error}");
+        assert_eq!(error.span.start..error.span.end, span, "{error}");
+        assert_eq!(library, original);
+    }
+    lef::load_cells("MACRO Good END Good END LIBRARY", &mut library).unwrap();
+    assert!(library.macro_by_name("Good").is_some());
+}
+
 #[test]
 fn macro_abstracts_round_trip_in_exact_dbus() {
     let tech = lef::parse(FIXTURE).unwrap();

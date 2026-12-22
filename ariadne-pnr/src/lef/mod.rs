@@ -33,14 +33,15 @@
 //! A macro keeps its class, origin, foreign references, size, symmetry and site.
 //! A pin keeps its direction and use. Each `PORT` keeps `RECT` and `POLYGON`
 //! geometry on explicit layers. Geometry from all `OBS` blocks is kept in
-//! declaration order.
+//! declaration order. To read a split library, use [`parse`] for the technology
+//! file, then [`load_cells`] for each cell file.
 
 use crate::geometry::{Dbu, DbuScale};
 use std::num::NonZeroU32;
 
 mod parser;
 mod writer;
-pub use parser::parse;
+pub use parser::{load_cells, parse};
 pub use writer::{write, WriteError};
 
 #[derive(Debug, Clone, PartialEq)]

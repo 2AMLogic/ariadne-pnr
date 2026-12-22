@@ -12,9 +12,30 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 /// names are case-sensitive and unique within their own kind. Pin names are unique within their
 /// macro. Reading a partial file would require an explicit opt-in.
 pub fn parse(source: &str) -> Result<Technology> {
+    parse_library(source, None)
+}
+
+/// Append macros from a cell LEF to an existing technology, in declaration order.
+///
+/// The cell file may contain VERSION, UNITS and MACRO statements and must end
+/// with `END LIBRARY`. Distances use the technology's database scale. An explicit
+/// DATABASE MICRONS must match it. SITE and geometry LAYER names must refer to
+/// declarations in the technology. Macro names must be unique across loads.
+/// On error the library is unchanged and the diagnostic span is in `source`.
+pub fn load_cells(source: &str, technology: &mut Technology) -> Result<()> {
+    let cells = parse_library(source, Some(technology))?;
+    technology.macros.extend(cells.macros);
+    Ok(())
+}
+
+fn parse_library(source: &str, cell_technology: Option<&Technology>) -> Result<Technology> {
     let mut parser = Parser {
         tokens: Tokens::new(source),
-        scale: DbuScale::new(100).expect("positive LEF default scale"),
+        scale: cell_technology.map_or_else(
+            || DbuScale::new(100).expect("positive LEF default scale"),
+            |tech| tech.scale,
+        ),
+        cell_technology,
     };
     let mut layers: Vec<Layer> = Vec::new();
     let mut sites: Vec<CoreSite> = Vec::new();
@@ -22,6 +43,10 @@ pub fn parse(source: &str) -> Result<Technology> {
     let mut via_rules: Vec<ViaRule> = Vec::new();
     let mut default_stacks = HashSet::new();
     let mut macros: Vec<Macro> = Vec::new();
+    let mut macro_names = HashSet::new();
+    if let Some(tech) = cell_technology {
+        macro_names.extend(tech.macros.iter().map(|mac| mac.name.as_str()));
+    }
     let mut manufacturing_grid = None;
     let mut version_seen = false;
     let mut units_seen = false;
@@ -48,6 +73,26 @@ pub fn parse(source: &str) -> Result<Technology> {
                 units_seen = true;
                 parser.units()?;
             }
+            "MACRO" => {
+                let name = parser.tokens.name()?;
+                if !macro_names.insert(name.text) {
+                    return Err(name
+                        .span
+                        .error(format_args!("duplicate MACRO {}", name.text)));
+                }
+                macros.push(parser.macro_abstract(name)?);
+            }
+            "END" => {
+                parser.tokens.expect("LIBRARY")?;
+                let trailing = parser.tokens.next();
+                if !trailing.text.is_empty() {
+                    return Err(trailing.span.error("unexpected input after END LIBRARY"));
+                }
+                break;
+            }
+            _ if cell_technology.is_some() => {
+                return Err(key.span.error("unsupported cell LEF statement"));
+            }
             "MANUFACTURINGGRID" => {
                 set_once(&mut manufacturing_grid, key, parser.distance()?)?;
                 parser.tokens.expect(";")?;
@@ -72,19 +117,6 @@ pub fn parse(source: &str) -> Result<Technology> {
                 reject_duplicate(via_rules.iter().map(|r| r.name.as_str()), name, "VIARULE")?;
                 via_rules.push(parser.via_rule(name, &layers, &mut default_stacks)?);
             }
-            "MACRO" => {
-                let name = parser.tokens.name()?;
-                reject_duplicate(macros.iter().map(|m| m.name.as_str()), name, "MACRO")?;
-                macros.push(parser.macro_abstract(name)?);
-            }
-            "END" => {
-                parser.tokens.expect("LIBRARY")?;
-                let trailing = parser.tokens.next();
-                if !trailing.text.is_empty() {
-                    return Err(trailing.span.error("unexpected input after END LIBRARY"));
-                }
-                break;
-            }
             _ => return Err(key.span.error("unsupported technology statement")),
         }
     }
@@ -102,6 +134,7 @@ pub fn parse(source: &str) -> Result<Technology> {
 struct Parser<'a> {
     tokens: Tokens<'a>,
     scale: DbuScale,
+    cell_technology: Option<&'a Technology>,
 }
 
 fn set_once<T>(field: &mut Option<T>, key: Token<'_>, value: T) -> Result<()> {
@@ -144,7 +177,15 @@ impl<'a> Parser<'a> {
                         .span
                         .error("expected a LEF database conversion factor")
                 })?;
-            self.scale = DbuScale::new(scale).map_err(|e| token.span.error(e))?;
+            let scale = DbuScale::new(scale).map_err(|e| token.span.error(e))?;
+            if self.cell_technology.is_some_and(|tech| tech.scale != scale) {
+                return Err(token.span.error(format_args!(
+                    "cell database scale {} conflicts with technology scale {}",
+                    scale.dbu_per_micron(),
+                    self.scale.dbu_per_micron()
+                )));
+            }
+            self.scale = scale;
             self.tokens.expect(";")?;
         }
         self.tokens.expect("END")?;
@@ -254,7 +295,18 @@ impl<'a> Parser<'a> {
                     set_once(&mut size, key, (width, height))?;
                 }
                 "SYMMETRY" => set_once(&mut symmetry, key, self.symmetry()?)?,
-                "SITE" => set_once(&mut site, key, self.tokens.name()?.text.into())?,
+                "SITE" => {
+                    let name = self.tokens.name()?;
+                    if self
+                        .cell_technology
+                        .is_some_and(|tech| !tech.sites.iter().any(|site| site.name == name.text))
+                    {
+                        return Err(name
+                            .span
+                            .error(format_args!("undeclared site {}", name.text)));
+                    }
+                    set_once(&mut site, key, name.text.into())?;
+                }
                 "PIN" => {
                     let pin = self.tokens.name()?;
                     reject_duplicate(pins.iter().map(|p| p.name.as_str()), pin, "PIN")?;
@@ -402,6 +454,14 @@ impl<'a> Parser<'a> {
 
     fn layer_geometry(&mut self) -> Result<LayerGeometry> {
         let layer = self.tokens.name()?;
+        if self
+            .cell_technology
+            .is_some_and(|tech| declared_layer(&tech.layers, layer.text).is_none())
+        {
+            return Err(layer
+                .span
+                .error(format_args!("undeclared layer {}", layer.text)));
+        }
         self.tokens.expect(";")?;
         let mut shapes = Vec::new();
         loop {
