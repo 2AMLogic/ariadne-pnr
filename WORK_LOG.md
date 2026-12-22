@@ -12,6 +12,20 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #64**: fix: reject non-integer cut counts in routing-layer LEF MINIMUMCUT
+- **Issue #63** (closed): Reject fractional cut counts in routing-layer LEF MINIMUMCUT statements
+- **PR #61**: docs: clarify which density evaluation errors carry slice and index
+- **Issue #60** (closed): Document unindexed numerical range errors from placement density evaluation
+- **PR #62**: feat: read open-PDK technology LEF rules and report omissions
+- **Issue #56** (closed): Read open-PDK technology LEF rules and report omitted statements
+- **PR #59**: feat: add electrostatic placement density and its energy gradients
+- **Issue #54** (closed): Add an electrostatic density kernel with a self-contained DCT Poisson solve and exact gradients
+- **PR #58**: feat: load cell LEF macros against a parsed technology
+- **Issue #55** (closed): Load cell LEF macros at the technology database scale
+- **PR #52**: docs: give Steiner preprocessing cost in total input points
+- **Issue #51** (closed): Document Steiner preprocessing cost for nets with coincident pins
+- **PR #50**: feat: report exact and heuristic Steiner wirelength per net
+- **Issue #48** (closed): Add rectilinear Steiner wirelength estimates to the metrics report
 - **PR #46**: feat: add weighted-average wirelength kernel with exact gradients
 - **Issue #45** (closed): Add a weighted-average wirelength kernel with exact gradients
 - **PR #42**: Bump Repo Skills 0.29.27 -> 0.29.29
