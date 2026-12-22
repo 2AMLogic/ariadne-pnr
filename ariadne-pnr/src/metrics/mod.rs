@@ -90,9 +90,12 @@
 //! Track supply compares pairs of grids whose clipped spans overlap. For each
 //! grid and row or column, it counts at most `2^11 - 1` subsets of earlier
 //! intersections, regardless of how many coordinates each grid defines.
-//! The Steiner estimate of a net with `n` distinct endpoint positions costs
-//! what [`steiner`] documents: at most `81 (3^8 / 2 + 4 * 2^8)` cell visits
-//! up to 9 positions, `O(n^4)` time up to 64 and `O(n log n)` time beyond.
+//! The Steiner estimate of a net with `m` resolved endpoints first copies,
+//! sorts and deduplicates their positions, in `O(m log m)` time and `O(m)`
+//! storage, none of which `steiner_steps` counts. Its `n` distinct positions
+//! then cost what [`steiner`] documents: at most `81 (3^8 / 2 + 4 * 2^8)`
+//! cell visits up to 9 positions, `O(n^4)` time up to 64 and `O(n log n)`
+//! time beyond.
 use crate::def::{self, Design};
 use crate::geometry::DbuScale;
 use crate::lef::Technology;

@@ -69,15 +69,28 @@
 //!
 //! # Complexity
 //!
-//! Sorting the points takes `O(n log n)` time. With `k` points on a grid of
-//! `g <= k^2` cells, the exact method visits each cell once per split of a
-//! subset of `k - 1` points into two parts and four times per subset:
-//! `O(3^k g)` time and `O(2^k g)` storage. A round of the heuristic prices
-//! at most `n^2` grid points twice, in `O(n)` time each, and rebuilds a
-//! spanning tree in `O(n^2)` time once per point it adds or drops, of which
-//! there are `O(n)`. So `2 n` rounds take `O(n^4)` time, in `O(n^2)`
+//! [`tree_with`] first prepares its input, at a cost in the number `m` of
+//! points given, however few of them are distinct. It checks the range of
+//! every coordinate, copies the points, sorts the copy and drops the
+//! repeats: `O(m log m)` time in the worst case, the bound the standard
+//! library documents for [`slice::sort_unstable`], and `O(m)` storage for
+//! the copy, which that sort orders in place.
+//!
+//! The methods then run on the `n <= m` distinct points. With `k` points on
+//! a grid of `g <= k^2` cells, the exact method visits each cell once per
+//! split of a subset of `k - 1` points into two parts and four times per
+//! subset: `O(3^k g)` time and `O(2^k g)` storage. A round of the heuristic
+//! prices at most `n^2` grid points twice, in `O(n)` time each, and rebuilds
+//! a spanning tree in `O(n^2)` time once per point it adds or drops, of
+//! which there are `O(n)`. So `2 n` rounds take `O(n^4)` time, in `O(n^2)`
 //! storage. The fallback takes `O(n log n)` time and `O(n)` storage.
-//! [`Tree::steps`] counts these visits.
+//!
+//! [`Tree::steps`] is `n` plus the visits the method made: the cells the
+//! exact method visits, the nodes the heuristic visits to build a spanning
+//! tree and to price a grid point, and the slots and candidate edges the
+//! fallback visits. It counts none of the preparation, so repeating a point
+//! leaves it unchanged, and none of the sorting done afterwards: of the
+//! canonical image, inside a method or of the finished tree.
 use std::cmp::Reverse;
 use std::fmt;
 
@@ -176,8 +189,10 @@ pub struct Tree {
     /// The sum of the edges' lengths.
     pub length: i128,
     pub method: Method,
-    /// The distinct points, plus the cell, node and slot visits the method
-    /// made; see the module's complexity.
+    /// The number of distinct points, plus the cell, node, slot and candidate
+    /// edge visits the method made. It counts neither the preparation of the
+    /// points given, which costs in their number, nor any sorting; see the
+    /// module's complexity.
     pub steps: u64,
 }
 
