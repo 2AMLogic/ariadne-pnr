@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #65**: feat: read open-PDK cell LEF headers, pin statements and classes
+- **Issue #57** (closed): Read complete open-PDK cell libraries and verify three installed LEF pairs
+- **Issue #53** (closed): Read the LEF files the open PDKs ship: separate cell LEF scale and standard statements outside the modelled subset
 - **PR #64**: fix: reject non-integer cut counts in routing-layer LEF MINIMUMCUT
 - **Issue #63** (closed): Reject fractional cut counts in routing-layer LEF MINIMUMCUT statements
 - **PR #61**: docs: clarify which density evaluation errors carry slice and index
