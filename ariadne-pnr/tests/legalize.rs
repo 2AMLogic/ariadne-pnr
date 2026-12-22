@@ -569,6 +569,91 @@ fn blockers_and_the_die_split_rows_at_whole_sites() {
 }
 
 #[test]
+fn a_die_ring_must_follow_the_perimeter_of_its_rectangle_once() {
+    let library = library();
+    // One row of four sites with a cell on the first, in a die given by two
+    // opposite corners.
+    let cell = vec![placed("c", "W1", 0, 0, N)];
+    let opposite = design((800, 2000), rows(1, 4), cell);
+    let none = Targets::new();
+    let intervals = site_intervals(&opposite, &library).unwrap();
+    assert_eq!(intervals.iter().map(|run| run.sites).sum::<i64>(), 4);
+    let legal = legalize(&opposite, &library, &none).unwrap();
+    let report = verify(&opposite, &library).unwrap();
+    assert!(report.is_legal());
+
+    let ring = |points: &[(i64, i64)]| {
+        let mut design = opposite.clone();
+        design.die_area.as_mut().unwrap().points = points.to_vec();
+        design
+    };
+    let same = |points: &[(i64, i64)]| {
+        let design = ring(points);
+        assert_eq!(
+            site_intervals(&design, &library).as_ref(),
+            Ok(&intervals),
+            "{points:?}"
+        );
+        let moved = legalize(&design, &library, &none).unwrap();
+        assert_eq!(
+            moved.design.components, legal.design.components,
+            "{points:?}"
+        );
+        assert_eq!(moved.stats, legal.stats, "{points:?}");
+        assert_eq!(
+            verify(&design, &library).as_ref(),
+            Ok(&report),
+            "{points:?}"
+        );
+    };
+    let refused = |points: &[(i64, i64)]| {
+        let design = ring(points);
+        let error = LegalizeError::UnsupportedDieArea;
+        assert_eq!(
+            site_intervals(&design, &library).unwrap_err(),
+            error,
+            "{points:?}"
+        );
+        assert_eq!(
+            legalize(&design, &library, &none).unwrap_err(),
+            error,
+            "{points:?}"
+        );
+        assert_eq!(verify(&design, &library).unwrap_err(), error, "{points:?}");
+    };
+
+    // Every order of the four corners, which are numbered around the die. An
+    // order is the perimeter unless one of its steps joins opposite corners.
+    let corners = [(0, 0), (800, 0), (800, 2000), (0, 2000)];
+    let mut perimeters = 0;
+    for code in 0..256_usize {
+        let order = [0, 1, 2, 3].map(|place| (code >> (2 * place)) & 3);
+        let mut distinct = order;
+        distinct.sort_unstable();
+        if distinct != [0, 1, 2, 3] {
+            continue;
+        }
+        let points = order.map(|corner| corners[corner]);
+        if (0..4).all(|step| order[step].abs_diff(order[(step + 1) % 4]) != 2) {
+            perimeters += 1;
+            same(&points);
+        } else {
+            refused(&points);
+        }
+    }
+    // Four first corners and two directions.
+    assert_eq!(perimeters, 8);
+
+    // A repeated first corner or a point on an edge leaves the outline as it
+    // is. Going around twice, or back along an edge, does not.
+    let [a, b, c, d] = corners;
+    same(&[a, b, c, d, a]);
+    same(&[a, (400, 0), b, c, d]);
+    refused(&[a, b, c, d, a, b, c, d]);
+    refused(&[a, b, (400, 0), b, c, d]);
+}
+
+#[test]
 fn cells_take_the_orientation_their_row_and_macro_allow() {
     let cells = ["plain0", "plain1", "plain2", "plain3", "only_n", "turned"];
     let models = ["W2", "W2", "W2", "W2", "ONLYN", "TURN"];

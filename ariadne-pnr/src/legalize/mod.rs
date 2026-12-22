@@ -104,7 +104,8 @@
 //!   [`LegalizeError::UnsupportedMultiHeight`]. Tall `FIXED` and `COVER`
 //!   components are obstacles.
 //! - A die outline that is not a rectangle is
-//!   [`LegalizeError::UnsupportedDieArea`].
+//!   [`LegalizeError::UnsupportedDieArea`]. A rectangle is two opposite
+//!   corners, or a ring that follows its perimeter once in either direction.
 //! - `COVER` components block sites like `FIXED` ones.
 //!
 //! # Complexity
@@ -139,6 +140,7 @@ use crate::def::{Design, DieArea, Orientation, Position, Row};
 use crate::geometry::Dbu;
 use crate::lef::{Macro, Symmetry, Technology};
 use crate::metrics::geometry::footprint;
+use crate::metrics::{is_rectangle, Envelope};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -669,7 +671,14 @@ impl<'a> Model<'a> {
     }
 }
 
-/// The die as a rectangle: two opposite corners, or the four corners of one.
+/// The die as a rectangle: two opposite corners, or a ring that follows the
+/// perimeter of its bounding box once in either direction.
+///
+/// The order of a ring matters. The four corners of a box taken across a
+/// diagonal are a crossed outline, not that box. The ring is judged by the
+/// check the metrics use, so both read the same outlines as rectangles: a
+/// repeated point or a point inside an edge is allowed, and a ring without
+/// area is an empty rectangle, which contains no site.
 fn die_rect(die: &DieArea) -> Result<Rect, LegalizeError> {
     let xs = die.points.iter().map(|point| point.0);
     let ys = die.points.iter().map(|point| point.1);
@@ -678,11 +687,10 @@ fn die_rect(die: &DieArea) -> Result<Rect, LegalizeError> {
     else {
         return Err(LegalizeError::UnsupportedDieArea);
     };
-    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
     let rectangular = match die.points.len() {
+        0 | 1 => false,
         2 => true,
-        4 => corners.iter().all(|corner| die.points.contains(corner)),
-        _ => false,
+        _ => is_rectangle(&die.points, Envelope::new(x0, y0, x1, y1)),
     };
     if !rectangular {
         return Err(LegalizeError::UnsupportedDieArea);
