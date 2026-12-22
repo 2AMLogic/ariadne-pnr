@@ -10,16 +10,19 @@
 //! consumes a statement through its own terminator, checking each keyword,
 //! value position and separator against that body, and counts it in
 //! [`Omissions`]. A value is checked to be a number, a name or a quoted
-//! string. It is not scaled to database units, compared with its neighbours
-//! or kept. A keyword with no row for the block it stands in is a diagnostic:
-//! nothing is matched by prefix or skipped to the next semicolon.
+//! string, and the cut count of `MINIMUMCUT` to be an integer. It is not
+//! scaled to database units, compared with its neighbours or kept. A keyword
+//! with no row for the block it stands in is a diagnostic: nothing is matched
+//! by prefix or skipped to the next semicolon.
 
 use crate::diagnostic::{Diagnostic, Span};
 use crate::tokens::{Token, Tokens};
 use OmissionContext::{
     CutLayer, Library, MacroPin, MastersliceLayer, OverlapLayer, RoutingLayer, Units, Via,
 };
-use Part::{Delimiters, Either, Maybe, Name, Number, OneOf, Oxide, Quoted, Repeat, Sequence, Word};
+use Part::{
+    Delimiters, Either, Integer, Maybe, Name, Number, OneOf, Oxide, Quoted, Repeat, Sequence, Word,
+};
 
 /// The block an omitted statement was written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -175,6 +178,9 @@ enum Part {
     OneOf(&'static [&'static str]),
     /// A finite number, with or without a fraction and an exponent.
     Number,
+    /// An integer: decimal digits after an optional sign, with no fraction
+    /// and no exponent.
+    Integer,
     /// An identifier.
     Name,
     /// A double-quoted string.
@@ -379,11 +385,12 @@ static STATEMENTS: &[Statement] = &[
         "MINENCLOSEDAREA",
         &[Number, Maybe(&[Word("WIDTH"), Number])],
     ),
+    // numCuts is an integer. The width, distances and length are numbers.
     statement(
         IN_ROUTING,
         "MINIMUMCUT",
         &[
-            Number,
+            Integer,
             Word("WIDTH"),
             Number,
             Maybe(&[Word("WITHIN"), Number]),
@@ -614,7 +621,7 @@ fn consume(tokens: &mut Tokens<'_>, parts: &[Part]) -> Result<(), Diagnostic> {
             Delimiters(count) => {
                 tokens.quoted(Some(*count))?;
             }
-            Word(_) | OneOf(_) | Number | Oxide => {
+            Word(_) | OneOf(_) | Number | Integer | Oxide => {
                 if !comes_next(tokens, part) {
                     return Err(expected(tokens, part));
                 }
@@ -633,6 +640,7 @@ fn comes_next(tokens: &Tokens<'_>, part: &Part) -> bool {
         Word(word) => next.is_keyword(word),
         OneOf(words) => words.iter().any(|word| next.is_keyword(word)),
         Number => is_number(next.text),
+        Integer => is_integer(next.text),
         Name => !next.text.is_empty() && next.text != ";",
         Quoted | Delimiters(_) => next.text.starts_with('"'),
         Oxide => is_oxide(next.text),
@@ -655,6 +663,7 @@ fn describe(part: &Part) -> String {
         Word(word) => (*word).into(),
         OneOf(words) => words.join(" or "),
         Number => "a number".into(),
+        Integer => "an integer".into(),
         Name => "a name".into(),
         Quoted => "a quoted string".into(),
         Delimiters(count) => format!("{count} quoted delimiter characters"),
@@ -670,6 +679,11 @@ fn describe(part: &Part) -> String {
 
 fn is_number(text: &str) -> bool {
     text.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn is_integer(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit())
 }
 
 fn is_oxide(text: &str) -> bool {
@@ -863,6 +877,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_integer_is_decimal_digits_after_an_optional_sign() {
+        // The last is past the 64-bit range: the value is not kept.
+        for text in ["0", "2", "+2", "-2", "007", "99999999999999999999"] {
+            assert!(is_integer(text), "{text:?}");
+            assert!(is_number(text), "{text:?}");
+        }
+        for text in [
+            "", "+", "-", "+-2", "1.5", "2.0", "2.", ".5", "2e0", "0x2", "two",
+        ] {
+            assert!(!is_integer(text), "{text:?}");
+        }
+    }
+
     /// `comes_next` judges a sequence by its first part alone.
     #[test]
     fn no_sequence_opens_with_an_optional_part() {
@@ -879,7 +907,8 @@ mod tests {
                             check(inner, keyword);
                         }
                     }
-                    Word(_) | OneOf(_) | Number | Name | Quoted | Delimiters(_) | Oxide => {}
+                    Word(_) | OneOf(_) | Number | Integer | Name | Quoted | Delimiters(_)
+                    | Oxide => {}
                 }
             }
         }

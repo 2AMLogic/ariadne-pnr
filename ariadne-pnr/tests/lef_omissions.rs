@@ -741,6 +741,7 @@ fn a_statement_outside_its_block_and_an_unknown_keyword_are_diagnostics() {
         (RoutingLayer, "THICKNESS inf ;", "inf"),
         (RoutingLayer, "DENSITYCHECKWINDOW 100 ;", "; WIDTH 0.2"),
         (RoutingLayer, "MINIMUMCUT 2 WITHIN 0.3 ;", "WITHIN"),
+        (RoutingLayer, "MINIMUMCUT 1.5 WIDTH 2 ;", "1.5"),
         (RoutingLayer, "BUSBITCHARS \"[]\" ;", "BUSBITCHARS"),
         (RoutingLayer, "PROPERTY Weight ;", "; WIDTH 0.2"),
         (RoutingLayer, "PROPERTY Weight heavy ;", "heavy"),
@@ -1540,6 +1541,35 @@ fn omitted_values_are_read_as_numbers_and_not_scaled_to_database_units() {
         let tech = lef::parse(&layer(statement)).unwrap();
         assert_eq!(tech.omitted.statements(), 1, "{statement}");
     }
+}
+
+#[test]
+fn a_minimum_cut_count_is_an_integer_beside_a_width_of_any_number() {
+    let layer = |statement: &str| {
+        format!(
+            "VERSION 5.8 ;
+             LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 1 ; WIDTH 1 ; {statement} END M1
+             END LIBRARY"
+        )
+    };
+    for count in ["1.5", "2.0", "2e0"] {
+        let source = layer(&format!("MINIMUMCUT {count} WIDTH 2 ;"));
+        assert_eq!(
+            assert_error_at(&source, count),
+            "expected an integer",
+            "{count}"
+        );
+    }
+    let source = layer("MINIMUMCUT 2 WIDTH 0.9 ;");
+    let tech = lef::parse(&source).unwrap();
+    assert_eq!(
+        tech.omitted.kinds(),
+        [omission(
+            &source,
+            (RoutingLayer, "MINIMUMCUT", 1, "MINIMUMCUT")
+        )]
+    );
+    assert_eq!(lef::write(&tech), Err(WriteError::OmittedStatements(1)));
 }
 
 #[test]
