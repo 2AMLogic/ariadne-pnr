@@ -992,6 +992,55 @@ fn a_fixed_via_keeps_its_resistance_before_between_or_after_its_layers() {
 }
 
 #[test]
+fn a_cell_load_reads_both_versions_omits_nothing_and_keeps_the_record() {
+    let technology = lef::parse(RULES).unwrap();
+    assert!(!technology.omitted.is_empty());
+    let mut library = technology.clone();
+    for (version, name) in [("5.7", "Early"), ("5.8", "Late")] {
+        let cells = format!("VERSION {version} ; MACRO {name} END {name} END LIBRARY");
+        lef::load_cells(&cells, &mut library).unwrap();
+    }
+    let names: Vec<_> = library.macros.iter().map(|mac| &mac.name).collect();
+    assert_eq!(names, ["Early", "Late"]);
+    // The record still describes the technology file alone.
+    assert_eq!(library.omitted, technology.omitted);
+    let loaded = library.clone();
+
+    for (cells, offending, message) in [
+        (
+            "VERSION 5.6 ; MACRO New END New END LIBRARY",
+            "5.6",
+            "unsupported LEF version: expected 5.7 or 5.8",
+        ),
+        (
+            "BUSBITCHARS \"[]\" ; MACRO New END New END LIBRARY",
+            "BUSBITCHARS",
+            "unsupported cell LEF statement",
+        ),
+        (
+            "UNITS TIME NANOSECONDS 1 ; END UNITS MACRO New END New END LIBRARY",
+            "TIME",
+            "unsupported cell LEF statement",
+        ),
+        (
+            "UNITS DATABASE MICRONS 2000 ; CURRENT MILLIAMPS 1 ; END UNITS END LIBRARY",
+            "CURRENT",
+            "unsupported cell LEF statement",
+        ),
+    ] {
+        let error = lef::load_cells(cells, &mut library).unwrap_err();
+        let start = cells.find(offending).unwrap();
+        assert_eq!(
+            error.span.start..error.span.end,
+            start..start + offending.len(),
+            "{cells}: {error}"
+        );
+        assert_eq!(error.message, message, "{cells}");
+        assert_eq!(library, loaded);
+    }
+}
+
+#[test]
 fn omitted_values_are_read_as_numbers_and_not_scaled_to_database_units() {
     // 0.0001 microns is off the 100 DBU grid: a diagnostic where the model
     // holds the distance, and accepted where it does not.

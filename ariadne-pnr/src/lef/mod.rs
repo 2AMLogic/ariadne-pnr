@@ -12,9 +12,10 @@
 //!
 //! # Versions
 //!
-//! [`parse`] reads a file that declares `VERSION 5.7` or `VERSION 5.8`, or no
-//! version at all. It applies the one grammar described here to each of them
-//! and does not reject a 5.7 file for using a 5.8 addition such as `MASK`.
+//! [`parse`] and [`load_cells`] read a file that declares `VERSION 5.7` or
+//! `VERSION 5.8`, or no version at all. They apply the one grammar described
+//! here to each of them and do not reject a 5.7 file for using a 5.8 addition
+//! such as `MASK`.
 //! Any other version is a diagnostic at the number: reading one needs
 //! fixtures for the grammar that version accepts. [`write`](fn@write) always
 //! emits `VERSION 5.8`.
@@ -58,6 +59,10 @@
 //! [`WriteError::OmittedStatements`]. A library whose record is empty
 //! round-trips without loss.
 //!
+//! The record belongs to the file [`parse`] read, and its spans are byte
+//! ranges of that file. [`load_cells`] omits nothing: in a cell file these
+//! statements are a diagnostic, and the record is left as it was.
+//!
 //! Keywords and enumerated values are case-insensitive per “Typographic and
 //! Syntax Conventions” and match in any ASCII case; identifiers retain their
 //! spelling. A bare `END` closes a `PORT` or `OBS` block. Both words in
@@ -85,7 +90,8 @@
 //! A macro keeps its class, origin, foreign references, size, symmetry and site.
 //! A pin keeps its direction and use. Each `PORT` keeps `RECT` and `POLYGON`
 //! geometry on explicit layers. Geometry from all `OBS` blocks is kept in
-//! declaration order.
+//! declaration order. To read a split library, use [`parse`] for the technology
+//! file, then [`load_cells`] for each cell file.
 
 use crate::geometry::{Dbu, DbuScale};
 use std::num::NonZeroU32;
@@ -94,7 +100,7 @@ mod omitted;
 mod parser;
 mod writer;
 pub use omitted::{Omission, OmissionContext, Omissions};
-pub use parser::parse;
+pub use parser::{load_cells, parse};
 pub use writer::{write, WriteError};
 
 #[derive(Debug, Clone, PartialEq)]
