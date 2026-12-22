@@ -102,39 +102,53 @@ impl<'a> Tokens<'a> {
         }
     }
 
-    /// A property string value per “Character Information”: a pair of double
-    /// quotes around any characters. White space, new lines, `;` and `#`
-    /// between the quotes belong to the string, and a backslash escapes the
-    /// character after it. The token includes both quotes. A string with no
-    /// closing quote is a diagnostic at the opening one.
-    pub fn quoted(&mut self) -> Result<Token<'a>, Diagnostic> {
+    /// A LEF quoted string, including both quotes. In a header, each
+    /// delimiter must be a graphic ASCII character. Property strings can
+    /// also contain whitespace and span lines. An escape denotes one character.
+    pub fn quoted(&mut self, delimiter_count: Option<usize>) -> Result<Token<'a>, Diagnostic> {
         let rest = self.rest();
         let start = self.source.len() - rest.len();
         if !rest.starts_with('"') {
             return Err(self.next().span.error("expected a quoted string"));
         }
+        let opening = Span {
+            start,
+            end: start + 1,
+        };
         let mut escaped = false;
+        let mut length = 0;
         for (offset, c) in rest.char_indices().skip(1) {
+            if delimiter_count.is_some() && !c.is_ascii_graphic() {
+                return Err(opening.error("expected graphic ASCII delimiter characters"));
+            }
             match c {
                 _ if escaped => escaped = false,
-                '\\' => escaped = true,
+                '\\' => {
+                    escaped = true;
+                    continue;
+                }
                 '"' => {
                     self.pos = start + offset + 1;
-                    return Ok(Token {
+                    let token = Token {
                         text: &rest[..=offset],
                         span: Span {
                             start,
                             end: self.pos,
                         },
-                    });
+                    };
+                    if let Some(count) = delimiter_count {
+                        if length != count {
+                            return Err(token.span.error(format_args!(
+                                "invalid delimiter count: expected {count}, found {length}"
+                            )));
+                        }
+                    }
+                    return Ok(token);
                 }
                 _ => {}
             }
+            length += 1;
         }
-        let opening = Span {
-            start,
-            end: start + 1,
-        };
         Err(opening.error("unterminated quoted string"))
     }
 

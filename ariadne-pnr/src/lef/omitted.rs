@@ -19,7 +19,7 @@ use crate::tokens::{Token, Tokens};
 use OmissionContext::{
     CutLayer, Library, MastersliceLayer, OverlapLayer, RoutingLayer, Units, Via,
 };
-use Part::{Either, Maybe, Name, Number, OneOf, Oxide, Quoted, Repeat, Word};
+use Part::{Delimiters, Either, Maybe, Name, Number, OneOf, Oxide, Quoted, Repeat, Sequence, Word};
 
 /// The block an omitted statement was written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -130,8 +130,12 @@ enum Part {
     Name,
     /// A double-quoted string.
     Quoted,
+    /// This many delimiter characters in double quotes.
+    Delimiters(usize),
     /// `OXIDE1` to `OXIDE32`.
     Oxide,
+    /// All of these parts in order.
+    Sequence(&'static [Part]),
     /// These parts, when the first of them comes next.
     Maybe(&'static [Part]),
     /// These parts once, then again for as long as the first of them comes
@@ -182,29 +186,18 @@ const WITH_PROPERTIES: &[OmissionContext] =
 
 const ONE_NUMBER: &[Part] = &[Number];
 const RANGE: &[Part] = &[Word("RANGE"), Number, Number];
+const POINT: &[Part] = &[Word("("), Number, Number, Word(")")];
 /// `( ( x1 y1 ) ( x2 y2 ) ... )`
-const POINT_LIST: &[Part] = &[
-    Word("("),
-    Repeat(&[Word("("), Number, Number, Word(")")]),
-    Word(")"),
-];
+const POINT_LIST: &[Part] = &[Word("("), Sequence(POINT), Repeat(POINT), Word(")")];
 /// `{value | PWL ( ( d1 r1 ) ( d2 r2 ) ... )}`
-const RATIO: &[Part] = &[Either(&[
-    ONE_NUMBER,
-    &[
-        Word("PWL"),
-        Word("("),
-        Repeat(&[Word("("), Number, Number, Word(")")]),
-        Word(")"),
-    ],
-])];
+const RATIO: &[Part] = &[Either(&[ONE_NUMBER, &[Word("PWL"), Sequence(POINT_LIST)]])];
 /// `value [DIFFUSEONLY]`
 const FACTOR: &[Part] = &[Number, Maybe(&[Word("DIFFUSEONLY")])];
 const LIMIT: &[&str] = &["PEAK", "AVERAGE", "RMS"];
 
 static STATEMENTS: &[Statement] = &[
-    statement(IN_LIBRARY, "BUSBITCHARS", &[Quoted]),
-    statement(IN_LIBRARY, "DIVIDERCHAR", &[Quoted]),
+    statement(IN_LIBRARY, "BUSBITCHARS", &[Delimiters(2)]),
+    statement(IN_LIBRARY, "DIVIDERCHAR", &[Delimiters(1)]),
     statement(
         IN_LIBRARY,
         "CLEARANCEMEASURE",
@@ -529,6 +522,7 @@ impl Statement {
 fn consume(tokens: &mut Tokens<'_>, parts: &[Part]) -> Result<(), Diagnostic> {
     for part in parts {
         match part {
+            Sequence(inner) => consume(tokens, inner)?,
             Maybe(inner) => {
                 if comes_next(tokens, &inner[0]) {
                     consume(tokens, inner)?;
@@ -551,7 +545,10 @@ fn consume(tokens: &mut Tokens<'_>, parts: &[Part]) -> Result<(), Diagnostic> {
                 tokens.name()?;
             }
             Quoted => {
-                tokens.quoted()?;
+                tokens.quoted(None)?;
+            }
+            Delimiters(count) => {
+                tokens.quoted(Some(*count))?;
             }
             Word(_) | OneOf(_) | Number | Oxide => {
                 if !comes_next(tokens, part) {
@@ -573,9 +570,9 @@ fn comes_next(tokens: &Tokens<'_>, part: &Part) -> bool {
         OneOf(words) => words.iter().any(|word| next.is_keyword(word)),
         Number => is_number(next.text),
         Name => !next.text.is_empty() && next.text != ";",
-        Quoted => next.text.starts_with('"'),
+        Quoted | Delimiters(_) => next.text.starts_with('"'),
         Oxide => is_oxide(next.text),
-        Maybe(parts) | Repeat(parts) => comes_next(tokens, &parts[0]),
+        Sequence(parts) | Maybe(parts) | Repeat(parts) => comes_next(tokens, &parts[0]),
         Either(alternatives) => alternatives
             .iter()
             .any(|parts| comes_next(tokens, &parts[0])),
@@ -596,8 +593,9 @@ fn describe(part: &Part) -> String {
         Number => "a number".into(),
         Name => "a name".into(),
         Quoted => "a quoted string".into(),
+        Delimiters(count) => format!("{count} quoted delimiter characters"),
         Oxide => "OXIDE1 to OXIDE32".into(),
-        Maybe(parts) | Repeat(parts) => describe(&parts[0]),
+        Sequence(parts) | Maybe(parts) | Repeat(parts) => describe(&parts[0]),
         Either(alternatives) => alternatives
             .iter()
             .map(|parts| describe(&parts[0]))
@@ -724,7 +722,7 @@ mod tests {
         fn check(parts: &[Part], keyword: &str) {
             for part in parts {
                 match part {
-                    Maybe(inner) | Repeat(inner) => {
+                    Sequence(inner) | Maybe(inner) | Repeat(inner) => {
                         assert!(!matches!(inner[0], Maybe(_)), "{keyword}");
                         check(inner, keyword);
                     }
@@ -734,7 +732,7 @@ mod tests {
                             check(inner, keyword);
                         }
                     }
-                    Word(_) | OneOf(_) | Number | Name | Quoted | Oxide => {}
+                    Word(_) | OneOf(_) | Number | Name | Quoted | Delimiters(_) | Oxide => {}
                 }
             }
         }

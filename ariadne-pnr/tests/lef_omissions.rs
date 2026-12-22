@@ -155,7 +155,7 @@ const ROUTING_STATEMENTS: &[&str] = &[
     "ANTENNADIFFAREARATIO PWL ( ( 0 300 ) ( 0.1 900 ) ) ;",
     "ANTENNACUMAREARATIO 600 ;",
     "ANTENNACUMDIFFAREARATIO 1800 ;",
-    "ANTENNACUMDIFFAREARATIO PWL ( ( 0 600 ) ) ;",
+    "ANTENNACUMDIFFAREARATIO PWL ( ( 0 600 ) ( 0.2 800 ) ) ;",
     "ANTENNAAREAFACTOR 1.5 ;",
     "ANTENNAAREAFACTOR 1.5 DIFFUSEONLY ;",
     "ANTENNASIDEAREARATIO 400 ;",
@@ -255,6 +255,64 @@ fn the_open_pdk_header_statements_that_stopped_the_reader_are_read() {
         tech.omitted.kinds(),
         [omission(source, (Library, "BUSBITCHARS", 1, "BUSBITCHARS"))]
     );
+}
+
+#[test]
+fn header_delimiters_have_a_fixed_width_on_one_line() {
+    let grid = "MANUFACTURINGGRID 0.01 ;";
+    for (keyword, value) in [
+        ("BUSBITCHARS", "\"()\""),
+        ("DIVIDERCHAR", "\"#\""),
+        ("DIVIDERCHAR", r#""\\""#),
+    ] {
+        let source = format!("{keyword} {value} ; {grid} END LIBRARY");
+        let tech = lef::parse(&source).unwrap();
+        assert_eq!(tech.manufacturing_grid, Some(1));
+        assert_eq!(tech.omitted.statements(), 1);
+    }
+
+    for (keyword, value) in [
+        ("BUSBITCHARS", "\"[\""),
+        ("BUSBITCHARS", "\"[x]\""),
+        ("DIVIDERCHAR", "\"\""),
+        ("DIVIDERCHAR", "\"::\""),
+    ] {
+        let source = format!("{keyword} {value} ; {grid} END LIBRARY");
+        assert_error_at(&source, value);
+    }
+    for (keyword, value) in [
+        ("BUSBITCHARS", "\"[\nMANUFACTURINGGRID 0.01 ;\n]\""),
+        ("BUSBITCHARS", "\"[\n\""),
+        ("DIVIDERCHAR", "\"\n\""),
+    ] {
+        let source = format!("{keyword} {value} ; END LIBRARY");
+        let error = lef::parse(&source).unwrap_err();
+        let quote = source.find('"').unwrap();
+        assert_eq!(error.span.start..error.span.end, quote..quote + 1);
+    }
+}
+
+#[test]
+fn antenna_tables_require_at_least_two_points() {
+    for context in [CutLayer, RoutingLayer] {
+        let mut forms = vec![
+            "ANTENNADIFFAREARATIO PWL",
+            "ANTENNACUMDIFFAREARATIO PWL",
+            "ANTENNAAREADIFFREDUCEPWL",
+        ];
+        if context == RoutingLayer {
+            forms.extend([
+                "ANTENNADIFFSIDEAREARATIO PWL",
+                "ANTENNACUMDIFFSIDEAREARATIO PWL",
+            ]);
+        }
+        for form in forms {
+            let one = library(context, &format!("{form} ( ( 0 1 ) ) ;"));
+            assert_eq!(assert_error_at(&one, ") ;"), "expected (");
+            let two = library(context, &format!("{form} ( ( 0 1 ) ( 2 3 ) ) ;"));
+            assert_eq!(lef::parse(&two).unwrap().omitted.statements(), 1);
+        }
+    }
 }
 
 #[test]
