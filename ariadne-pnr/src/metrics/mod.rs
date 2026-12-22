@@ -1,6 +1,7 @@
 //! Deterministic physical metrics for a placed DEF design: half-perimeter
-//! wirelength, bin density, displacement from a reference placement and
-//! directional RUDY congestion, reported as bounded JSON.
+//! and rectilinear Steiner wirelength, bin density, displacement from a
+//! reference placement and directional RUDY congestion, reported as bounded
+//! JSON.
 //!
 //! [`evaluate`] reads a [`Design`], its LEF [`Technology`] and
 //! [`MetricsOptions`], and returns a [`Report`] whose integers are exact.
@@ -12,11 +13,13 @@
 //! operation order, never NaN or infinite. [`Report::total_hpwl`] needs no
 //! serialization.
 //!
-//! # Report schema, version `ariadne-pnr/metrics/1`
+//! # Report schema, version `ariadne-pnr/metrics/2`
 //!
-//! Every object lists its keys in the order below.
+//! Every object lists its keys in the order below. Version 2 adds the keys
+//! `total_steiner`, `steiner_methods`, `steiner`, `steiner_method` and
+//! `steiner_steps` to version 1 and changes no other key or value.
 //!
-//! - `schema`: `"ariadne-pnr/metrics/1"`.
+//! - `schema`: `"ariadne-pnr/metrics/2"`.
 //! - `design`: the `DESIGN` name.
 //! - `units`: `distance` `"DEF DBU"`, `area` `"DEF DBU^2"`, and the DEF and
 //!   LEF `*_dbu_per_micron`. LEF geometry is converted to DEF DBU first.
@@ -35,11 +38,20 @@
 //!   `cover` and `unplaced`; the `regular_nets` evaluated; the
 //!   `special_nets` count, which enter no wirelength or congestion value; and
 //!   the top-level `pins`.
-//! - `wirelength`: `total_hpwl`, the sum over regular nets; `nets` with the
-//!   `total`, `returned` and `omitted` counts of its `items`, the `top_nets`
-//!   nets of highest HPWL, ties by ascending name, each with `name`, `pins`,
-//!   `hpwl` and `bbox` (`[x_low, y_low, x_high, y_high]`, `null` for a net
-//!   without endpoints).
+//! - `wirelength`: `total_hpwl` and `total_steiner`, the sums over regular
+//!   nets of the half perimeter and of the rectilinear Steiner tree estimate
+//!   ([`steiner`]); `steiner_methods`, which gives for `exact`,
+//!   `iterated_1_steiner` and `spanning_tree` the `point_limit`, the most
+//!   distinct endpoint positions the method takes (`null` for the spanning
+//!   tree, which takes every larger net), and the `nets` it estimated; and
+//!   `nets` with the `total`, `returned` and `omitted` counts of its
+//!   `items`, the `top_nets` nets of highest HPWL, ties by ascending name,
+//!   each with `name`, `pins`, `hpwl`, `steiner`, `steiner_method` and `bbox`
+//!   (`[x_low, y_low, x_high, y_high]`, `null` for a net without endpoints).
+//!   A net's `steiner` is at least its `hpwl`, equal to it up to three
+//!   distinct endpoint positions, a minimum under the `exact` method and at
+//!   most the net's minimum spanning tree length under every method. A net
+//!   without endpoints or with one position has a `steiner` of 0.
 //! - `density`: the `movable_area`, `immutable_area` and `occupied_area`
 //!   summed over bins, where overlapping footprints each count in full; the
 //!   per-bin arrays `bin_area`, `movable`, `immutable`, `occupied` and
@@ -59,7 +71,9 @@
 //!   and axis. After clipping, distinct grids are visited in order of start,
 //!   step and count. A grid sharing coordinates with 12 or more earlier grids
 //!   returns `unsupported_track_overlap`.
-//! - `operations`: the bin visits made for footprints and for net boxes.
+//! - `operations`: the bin visits made for footprints and for net boxes, and
+//!   `steiner_steps`, the steps the Steiner estimates took
+//!   ([`steiner::Tree::steps`]).
 //!
 //! # Complexity
 //!
@@ -76,6 +90,9 @@
 //! Track supply compares pairs of grids whose clipped spans overlap. For each
 //! grid and row or column, it counts at most `2^11 - 1` subsets of earlier
 //! intersections, regardless of how many coordinates each grid defines.
+//! The Steiner estimate of a net with `n` distinct endpoint positions costs
+//! what [`steiner`] documents: at most `81 (3^8 / 2 + 4 * 2^8)` cell visits
+//! up to 9 positions, `O(n^4)` time up to 64 and `O(n log n)` time beyond.
 use crate::def::{self, Design};
 use crate::geometry::DbuScale;
 use crate::lef::Technology;
@@ -86,6 +103,7 @@ mod geometry;
 pub mod grid;
 mod json;
 mod rudy;
+pub mod steiner;
 
 pub use density::HISTOGRAM_BUCKETS;
 
@@ -94,7 +112,7 @@ pub use grid::{Envelope, Grid};
 use geometry::{by_name, Library, Scale};
 
 /// The schema spelling of every report.
-pub const SCHEMA: &str = "ariadne-pnr/metrics/1";
+pub const SCHEMA: &str = "ariadne-pnr/metrics/2";
 
 /// The default `top_hotspots` and `top_nets`.
 pub const DEFAULT_DETAIL_LIMIT: usize = 100;
@@ -420,6 +438,10 @@ pub struct NetMetrics {
     /// The connections the net declares.
     pub pins: usize,
     pub hpwl: HalfDbu,
+    /// The length of the rectilinear Steiner tree estimate of the endpoints.
+    pub steiner: HalfDbu,
+    /// How [`steiner`] built that tree.
+    pub steiner_method: steiner::Method,
     /// `[x_low, y_low, x_high, y_high]` of the endpoints; `None` without any.
     pub bbox: Option<[HalfDbu; 4]>,
 }
@@ -427,7 +449,10 @@ pub struct NetMetrics {
 /// Wirelength over the regular nets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wirelength {
+    /// The HPWL summed over the nets.
     pub total: HalfDbu,
+    /// The Steiner estimates summed over the nets.
+    pub total_steiner: HalfDbu,
     /// Every regular net, in `NETS` order.
     pub nets: Vec<NetMetrics>,
 }
@@ -569,6 +594,8 @@ pub struct Operations {
     pub footprint_bin_visits: u128,
     /// Bins entered by net boxes.
     pub net_box_bin_visits: u128,
+    /// Steps taken by the Steiner estimates; see [`steiner::Tree::steps`].
+    pub steiner_steps: u128,
 }
 
 /// The result of an evaluation; see the schema in the module documentation.
@@ -594,6 +621,11 @@ impl Report {
     /// The HPWL summed over the regular nets.
     pub fn total_hpwl(&self) -> HalfDbu {
         self.wirelength.total
+    }
+
+    /// The rectilinear Steiner estimate summed over the regular nets.
+    pub fn total_steiner(&self) -> HalfDbu {
+        self.wirelength.total_steiner
     }
 
     /// The report as JSON, in the schema of the module documentation.
@@ -653,7 +685,14 @@ pub fn evaluate(
         &mut collector,
     );
     let mut operations = Operations::default();
-    let wirelength = geometry::wirelength(design, &index, &components, &pins, &mut collector);
+    let wirelength = geometry::wirelength(
+        design,
+        &index,
+        &components,
+        &pins,
+        &mut collector,
+        &mut operations,
+    );
     let density = density::density(design, &index, &grid, &mut operations);
     let displacement = reference.map(|r| density::displacement(design, r, &mut collector));
     let rudy = rudy::rudy(

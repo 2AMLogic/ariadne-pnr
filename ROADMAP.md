@@ -34,9 +34,13 @@ have no code.
   (header, die area, rows, tracks, components, pins, via definitions,
   connectivity, routed wiring) in exact database units, and validates a DEF
   design against its LEF library (#5 to #10).
-- **Step 2, metrics half** (#39, closed by #40). The `metrics` module and the
-  `ariadne-metrics` command report HPWL, bin density, displacement and
-  directional RUDY congestion as bounded, deterministic JSON.
+- **Step 2, metrics half** (#39, closed by #40; #48). The `metrics` module
+  and the `ariadne-metrics` command report HPWL, rectilinear Steiner
+  wirelength estimates, bin density, displacement and directional RUDY
+  congestion as bounded, deterministic JSON. The Steiner estimate is exact up
+  to 9 distinct pin positions, a heuristic up to 64 and a minimum spanning
+  tree beyond; it is written from the published algorithms and uses no FLUTE
+  lookup table.
 - **One external import reference.** OpenROAD reads the SKY130-like fixture
   set end to end; the check runs in `cargo test` when an `openroad` binary is
   on `PATH` and is skipped otherwise
@@ -47,8 +51,6 @@ have no code.
 - No legalizer, placer, clock-tree synthesizer or router exists:
   [`ariadne-pnr/src/lib.rs`](ariadne-pnr/src/lib.rs) exposes only `def`,
   `diagnostic`, `geometry`, `lef` and `metrics`.
-- The FLUTE/Steiner wirelength estimate named in step 2 of the plan is not
-  implemented, and no open issue covers it.
 - The GF180-like and ASAP7-like fixture sets are not import references yet:
   OpenROAD stops in their `PINS` section on DEF pin polygons
   ([`ariadne-pnr/README.md`](ariadne-pnr/README.md)). There is no
@@ -126,7 +128,7 @@ Named in [`README.md` §The plan](README.md#the-plan), with no issue filed yet:
 
 ## Open direction questions
 
-1. Step 2 of the plan names FLUTE/Steiner wirelength estimates, but neither #39 nor #38 delivers them. Are they part of step 2 and due before the placer (#3), or deferred until the router needs them?
+1. Answered on 2026-12-22 (#48): the Steiner wirelength estimates named in step 2 of the plan are part of step 2 and due before the placer (#3). The metrics module now reports them.
 2. Steps 4 and 5 (clock-tree synthesis, global and detailed routing) have no issues. Should they be filed and scoped now, or only after the placer in #3 lands?
 3. Step 3 is titled timing-driven and step 4 buffers against Liberty limits, but the repository has no timing input. Does this crate get its own Liberty reader, or does it take timing data from `chronos` through a shared interchange format, and which step introduces it?
 4. The end-to-end target names four open PDKs, while the fixtures cover SKY130-like, GF180-like and ASAP7-like sets and only the SKY130-like set is an OpenROAD import reference. Which PDK is the first end-to-end target, and should the other fixture sets be made import references before placement work depends on them?
