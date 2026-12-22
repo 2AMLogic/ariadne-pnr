@@ -3,6 +3,7 @@
 //! an exponent and so is always a JSON number. A non-finite float, which the
 //! evaluation never produces, prints as `null` rather than as an invalid
 //! token.
+use super::steiner::{Method, EXACT_POINTS, HEURISTIC_POINTS};
 use super::{BinDensity, Displacement, NetMetrics, UnsupportedTracks, SCHEMA};
 use std::fmt::Write as _;
 
@@ -237,6 +238,8 @@ impl super::Report {
         w.int(i128::try_from(self.operations.footprint_bin_visits).expect("a count fits 128 bits"));
         w.key("net_box_bin_visits");
         w.int(i128::try_from(self.operations.net_box_bin_visits).expect("a count fits 128 bits"));
+        w.key("steiner_steps");
+        w.int(i128::try_from(self.operations.steiner_steps).expect("a count fits 128 bits"));
         w.end_object();
         w.end_object();
     }
@@ -246,6 +249,28 @@ impl super::Report {
         w.begin_object();
         w.key("total_hpwl");
         w.half(wirelength.total);
+        w.key("total_steiner");
+        w.half(wirelength.total_steiner);
+        w.key("steiner_methods");
+        w.begin_object();
+        for (method, limit) in [
+            (Method::Exact, Some(EXACT_POINTS)),
+            (Method::IteratedOneSteiner, Some(HEURISTIC_POINTS)),
+            (Method::SpanningTree, None),
+        ] {
+            w.key(method.as_str());
+            w.begin_object();
+            w.key("point_limit");
+            match limit {
+                Some(limit) => w.usize(limit),
+                None => w.null(),
+            }
+            w.key("nets");
+            let estimated = |net: &&NetMetrics| net.steiner_method == method;
+            w.usize(wirelength.nets.iter().filter(estimated).count());
+            w.end_object();
+        }
+        w.end_object();
         w.key("nets");
         w.begin_object();
         let mut ranked: Vec<&NetMetrics> = wirelength.nets.iter().collect();
@@ -268,6 +293,10 @@ impl super::Report {
             w.usize(net.pins);
             w.key("hpwl");
             w.half(net.hpwl);
+            w.key("steiner");
+            w.half(net.steiner);
+            w.key("steiner_method");
+            w.string(net.steiner_method.as_str());
             w.key("bbox");
             match net.bbox {
                 Some(bbox) => {

@@ -7,6 +7,7 @@
 //! the same conventions as a black-box oracle below.
 use ariadne_pnr::def::{self, Orientation, Placement};
 use ariadne_pnr::lef::{self, Technology};
+use ariadne_pnr::metrics::steiner::Method;
 use ariadne_pnr::metrics::{
     self, Code, Direction, Envelope, MetricsError, MetricsOptions, Reference, HISTOGRAM_BUCKETS,
     MAX_DETAIL_LIMIT,
@@ -377,8 +378,16 @@ fn half_dbu_centers_stay_exact() {
     assert_eq!(net.hpwl.0, 6000 - 2101);
     assert_eq!(net.hpwl.to_string(), "1949.5");
     assert_eq!(report.total_hpwl().0, 2049 + 3899);
+    // Two points are joined by one edge, so the Steiner length is the HPWL.
+    for net in &report.wirelength.nets {
+        assert_eq!((net.steiner, net.steiner_method), (net.hpwl, Method::Exact));
+    }
+    assert_eq!(report.total_steiner(), report.total_hpwl());
     let json = report.to_json();
-    assert!(json.contains("\"total_hpwl\":2974"), "{json}");
+    assert!(
+        json.contains("\"total_hpwl\":2974,\"total_steiner\":2974,"),
+        "{json}"
+    );
 }
 
 #[test]
@@ -460,13 +469,19 @@ fn empty_singleton_and_invalid_endpoints() {
         3899,
         "empty and singleton nets add nothing"
     );
+    assert_eq!(
+        nets.iter().map(|net| net.steiner.0).collect::<Vec<_>>(),
+        [0, 3899, 0],
+        "no point or one point is a tree of length zero"
+    );
+    assert_eq!(report.total_steiner().0, 3899);
     assert_eq!(report.population.regular_nets, 3);
     assert_eq!(report.population.unplaced, 1);
     let mut options = grid(1, 1);
     options.top_nets = 2;
     let report = evaluate(&library, &design, &options, None).unwrap();
     let json = report.to_json();
-    assert!(json.contains("\"items\":[{\"name\":\"n_out\",\"pins\":2,\"hpwl\":1949.5,\"bbox\":[1050.5,2025,3000,2025]},{\"name\":\"n_empty\",\"pins\":0,\"hpwl\":0,\"bbox\":null}]"), "{json}");
+    assert!(json.contains("\"items\":[{\"name\":\"n_out\",\"pins\":2,\"hpwl\":1949.5,\"steiner\":1949.5,\"steiner_method\":\"exact\",\"bbox\":[1050.5,2025,3000,2025]},{\"name\":\"n_empty\",\"pins\":0,\"hpwl\":0,\"steiner\":0,\"steiner_method\":\"exact\",\"bbox\":null}]"), "{json}");
 
     // An unresolved endpoint is an error, never a point at zero.
     design.nets.push(def::Net {
@@ -1303,7 +1318,7 @@ fn top_nets_are_ranked_by_wirelength_then_name() {
     let report = evaluate(&library, &design, &options, None).unwrap();
     let json = report.to_json();
     assert!(
-        json.contains("\"items\":[{\"name\":\"mid\",\"pins\":2,\"hpwl\":3,\"bbox\":[0,9,3,9]},{\"name\":\"alpha\""),
+        json.contains("\"items\":[{\"name\":\"mid\",\"pins\":2,\"hpwl\":3,\"steiner\":3,\"steiner_method\":\"exact\",\"bbox\":[0,9,3,9]},{\"name\":\"alpha\""),
         "{json}"
     );
     assert!(
@@ -1315,6 +1330,159 @@ fn top_nets_are_ranked_by_wirelength_then_name() {
     assert!(report
         .to_json()
         .contains("\"total\":3,\"returned\":0,\"omitted\":3,\"items\":[]"));
+}
+
+/// The pin positions of a net of five: two half-DBU cell pins on the left,
+/// two pins on the right and one between. Its minimum tree is both sides of
+/// that box and a bar between them through the fifth pin.
+#[test]
+fn steiner_lengths_keep_half_dbu_and_join_the_report() {
+    let library = technology(1000, LIBRARY);
+    let ports = [
+        point_pin("c", "n_h", 3000, 1025),
+        point_pin("d", "n_h", 3000, 2025),
+        point_pin("e", "n_h", 2000, 1525),
+        point_pin("f", "n_pair", 3000, 3000),
+        point_pin("g", "n_three", 2000, 1500),
+    ]
+    .join("\n");
+    let body = format!(
+        "{}\n{}\n{}\n{}",
+        die(4000, 4000),
+        components_section(
+            2,
+            "- u1 odd + PLACED ( 1000 1000 ) N ;\n- u2 odd + PLACED ( 1000 2000 ) N ;"
+        ),
+        pins_section(5, &ports),
+        nets_section(
+            4,
+            "- n_h ( u1 A ) ( u2 A ) ( PIN c ) ( PIN d ) ( PIN e ) ;\n\
+             - n_pair ( u1 A ) ( PIN f ) ;\n\
+             - n_three ( u1 A ) ( u2 A ) ( PIN g ) ;\n\
+             - n_twice ( u2 A ) ( u2 A ) ;"
+        )
+    );
+    let design = parse_design(1000, &body);
+    let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
+    // u1's pin is at (1050.5, 1025) and u2's at (1050.5, 2025).
+    let lengths: Vec<(&str, usize, String, String)> = report
+        .wirelength
+        .nets
+        .iter()
+        .map(|net| {
+            assert_eq!(net.steiner_method, Method::Exact);
+            (
+                net.name.as_str(),
+                net.pins,
+                net.hpwl.to_string(),
+                net.steiner.to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lengths,
+        [
+            // 1000 + 1000 + 1949.5 against a box of 1949.5 by 1000.
+            ("n_h", 5, "2949.5".to_owned(), "3949.5".to_owned()),
+            ("n_pair", 2, "3924.5".to_owned(), "3924.5".to_owned()),
+            // Up to three distinct points meet at their median.
+            ("n_three", 3, "1949.5".to_owned(), "1949.5".to_owned()),
+            // A repeated connection is one point.
+            ("n_twice", 2, "0".to_owned(), "0".to_owned()),
+        ]
+    );
+    assert_eq!(report.total_hpwl().to_string(), "8823.5");
+    assert_eq!(report.total_steiner().to_string(), "9823.5");
+    let mut options = grid(1, 1);
+    options.top_nets = 2;
+    let json = evaluate(&library, &design, &options, None)
+        .unwrap()
+        .to_json();
+    check_json(&json);
+    // The list stays ranked by HPWL, and the totals cover the omitted nets.
+    assert!(
+        json.contains(
+            "\"wirelength\":{\"total_hpwl\":8823.5,\"total_steiner\":9823.5,\
+             \"steiner_methods\":{\"exact\":{\"point_limit\":9,\"nets\":4},\
+             \"iterated_1_steiner\":{\"point_limit\":64,\"nets\":0},\
+             \"spanning_tree\":{\"point_limit\":null,\"nets\":0}},\
+             \"nets\":{\"total\":4,\"returned\":2,\"omitted\":2,\"items\":[\
+             {\"name\":\"n_pair\",\"pins\":2,\"hpwl\":3924.5,\"steiner\":3924.5,\
+             \"steiner_method\":\"exact\",\"bbox\":[1050.5,1025,3000,3000]},\
+             {\"name\":\"n_h\",\"pins\":5,\"hpwl\":2949.5,\"steiner\":3949.5,\
+             \"steiner_method\":\"exact\",\"bbox\":[1050.5,1025,3000,2025]}]}}"
+        ),
+        "{json}"
+    );
+}
+
+/// Nets of 9, 12 and 70 distinct pins take the exact method, the heuristic
+/// and the spanning tree fallback.
+#[test]
+fn larger_nets_report_their_method_and_omitted_nets_still_count() {
+    let library = technology(1000, LIBRARY);
+    let sizes = [("n_exact", 9), ("n_heuristic", 12), ("n_spanning", 70)];
+    let (mut ports, mut nets) = (Vec::new(), String::new());
+    for (name, count) in sizes {
+        nets.push_str(&format!("- {name}"));
+        for index in 0..count {
+            // Distinct points, each net's a prefix of the next one's.
+            let (x, y) = ((index * 37 % 101) * 10, (index * 53 % 103) * 10);
+            ports.push(point_pin(&format!("{name}_{index}"), name, x, y));
+            nets.push_str(&format!(" ( PIN {name}_{index} )"));
+        }
+        nets.push_str(" ;\n");
+    }
+    let body = format!(
+        "{}\n{}\n{}",
+        die(1100, 1100),
+        pins_section(ports.len(), &ports.join("\n")),
+        nets_section(3, &nets)
+    );
+    let design = parse_design(1000, &body);
+    let mut options = grid(1, 1);
+    options.top_nets = 1;
+    let report = evaluate(&library, &design, &options, None).unwrap();
+    let found = &report.wirelength.nets;
+    assert_eq!(
+        found
+            .iter()
+            .map(|net| (net.pins, net.steiner_method))
+            .collect::<Vec<_>>(),
+        [
+            (9, Method::Exact),
+            (12, Method::IteratedOneSteiner),
+            (70, Method::SpanningTree)
+        ]
+    );
+    for net in found {
+        assert!(net.hpwl < net.steiner, "{net:?}");
+    }
+    assert!(found[0].steiner < found[1].steiner && found[1].steiner < found[2].steiner);
+    let total: i128 = found.iter().map(|net| net.steiner.0).sum();
+    assert_eq!(report.total_steiner().0, total);
+    let steps = report.operations.steiner_steps;
+    assert!(steps > 0);
+    let json = report.to_json();
+    check_json(&json);
+    assert!(
+        json.contains(&format!(
+            "\"total_steiner\":{},\"steiner_methods\":{{\"exact\":{{\"point_limit\":9,\"nets\":1}},\
+             \"iterated_1_steiner\":{{\"point_limit\":64,\"nets\":1}},\
+             \"spanning_tree\":{{\"point_limit\":null,\"nets\":1}}}},\
+             \"nets\":{{\"total\":3,\"returned\":1,\"omitted\":2,\"items\":[{{\"name\":\"n_spanning\",\"pins\":70,",
+            report.total_steiner()
+        )),
+        "{json}"
+    );
+    assert!(json.contains("\"steiner_method\":\"spanning_tree\",\"bbox\":["));
+    assert!(!json.contains("\"steiner_method\":\"exact\""), "{json}");
+    assert!(
+        json.ends_with(&format!(
+            "\"operations\":{{\"footprint_bin_visits\":0,\"net_box_bin_visits\":3,\"steiner_steps\":{steps}}}}}"
+        )),
+        "{json}"
+    );
 }
 
 /// A minimal JSON reader, to prove a report is one finite JSON value.
@@ -1438,7 +1606,7 @@ fn json_is_stable_valid_and_bounded() {
         assert_eq!(first, again, "repeated input, byte for byte");
     }
     check_json(&first);
-    assert!(first.starts_with("{\"schema\":\"ariadne-pnr/metrics/1\",\"design\":\"test\""));
+    assert!(first.starts_with("{\"schema\":\"ariadne-pnr/metrics/2\",\"design\":\"test\""));
     assert!(first.contains("\"units\":{\"distance\":\"DEF DBU\",\"area\":\"DEF DBU^2\""));
     assert!(first.contains("\"bin_width\":[4,3,3],\"bin_height\":[10,10]"));
     assert!(first.contains("\"population\":{\"components\":{\"total\":0,\"movable\":0,\"fixed\":0,\"cover\":0,\"unplaced\":0}"));
@@ -1881,6 +2049,7 @@ fn five_thousand_components_and_nets_evaluate_in_bounded_output() {
     assert_eq!(report.population.components, COUNT);
     assert_eq!(report.population.regular_nets, COUNT);
     assert!(report.total_hpwl().0 > 0);
+    assert_eq!(report.total_steiner(), report.total_hpwl(), "two-pin nets");
     assert_eq!(report.wirelength.nets.len(), COUNT);
     assert!(report.rudy.hotspots.len() <= 100);
     assert!(report.rudy.horizontal_supply_total > 0);
@@ -1909,6 +2078,83 @@ fn five_thousand_components_and_nets_evaluate_in_bounded_output() {
     eprintln!(
         "ariadne metrics: {COUNT} components, {COUNT} nets, 16x16 bins: evaluate {evaluation:?}, serialize {serialization:?}, {} bytes of JSON, {visits} bin visits",
         json.len()
+    );
+}
+
+/// The components of `synthetic`, joined by nets of two to nine pins and by
+/// a few of 30 and of 150, each over components a fixed stride apart.
+fn mixed_fanout(count: usize) -> (Technology, def::Design) {
+    let (library, mut design) = synthetic(count);
+    for (index, net) in design.nets.iter_mut().enumerate() {
+        let pins = match index % 10 {
+            0..=4 => 2,
+            5 | 6 => 3,
+            7 => 4,
+            8 => 5 + index / 10 % 5,
+            _ if index % 500 == 499 => 150,
+            _ if index % 100 == 99 => 30,
+            _ => 2,
+        };
+        net.connections = (0..pins)
+            .map(|pin| def::Connection::Component {
+                component: format!("u{}", (index + pin * 17) % count),
+                pin: if pin % 2 == 0 { "A" } else { "B" }.to_owned(),
+            })
+            .collect();
+    }
+    (library, design)
+}
+
+#[test]
+fn five_thousand_mixed_nets_record_their_steiner_steps() {
+    const COUNT: usize = 5000;
+    let (library, design) = mixed_fanout(COUNT);
+    let started = Instant::now();
+    let report = evaluate(&library, &design, &grid(16, 16), None).unwrap();
+    let evaluation = started.elapsed();
+    let nets = &report.wirelength.nets;
+    assert_eq!(nets.len(), COUNT);
+    let by_method = |method| {
+        nets.iter()
+            .filter(|net| net.steiner_method == method)
+            .count()
+    };
+    assert_eq!(
+        [
+            by_method(Method::Exact),
+            by_method(Method::IteratedOneSteiner),
+            by_method(Method::SpanningTree)
+        ],
+        [4950, 40, 10]
+    );
+    for net in nets {
+        assert!(net.hpwl <= net.steiner, "{net:?}");
+        if net.pins <= 3 {
+            assert_eq!(net.hpwl, net.steiner, "{net:?}");
+        }
+    }
+    let total: i128 = nets.iter().map(|net| net.steiner.0).sum();
+    assert_eq!(report.total_steiner().0, total);
+    assert!(report.total_steiner() > report.total_hpwl());
+    let steps = report.operations.steiner_steps;
+    assert!(steps > 0);
+    let json = report.to_json();
+    check_json(&json);
+    assert!(json.contains("\"nets\":{\"total\":5000,\"returned\":100,\"omitted\":4900"));
+    assert!(json.contains(
+        "\"steiner_methods\":{\"exact\":{\"point_limit\":9,\"nets\":4950},\
+         \"iterated_1_steiner\":{\"point_limit\":64,\"nets\":40},\
+         \"spanning_tree\":{\"point_limit\":null,\"nets\":10}}"
+    ));
+    assert!(json.contains(&format!("\"steiner_steps\":{steps}}}")));
+    let again = evaluate(&library, &design, &grid(16, 16), None)
+        .unwrap()
+        .to_json();
+    assert_eq!(json, again, "repeated input, byte for byte");
+    eprintln!(
+        "ariadne metrics: {COUNT} components, {COUNT} nets of 2 to 150 pins, 16x16 bins: evaluate {evaluation:?}, {steps} Steiner steps, total Steiner {} against HPWL {}",
+        report.total_steiner(),
+        report.total_hpwl()
     );
 }
 

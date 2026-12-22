@@ -8,7 +8,7 @@
 //!
 //! The report goes to standard output, or to `--output`. A failure goes to
 //! standard error as JSON, [`MetricsError::to_json`]: `{"schema":
-//! "ariadne-pnr/metrics/1", "error": {"diagnostics": [{"code", "subject",
+//! "ariadne-pnr/metrics/2", "error": {"diagnostics": [{"code", "subject",
 //! "message"}], "omitted": n}}`. The exit status is 0 for a report, 1 for a
 //! failure and 2 for a usage error.
 

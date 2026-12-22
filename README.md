@@ -7,8 +7,9 @@ technology and macro abstracts, including pins and obstructions, and DEF
 floorplans, placement, connectivity, vias, and routed wiring. It uses exact
 database-unit geometry and validates DEF references against the LEF library.
 CI enforces the clean-room licence boundary. The metrics library and
-`ariadne-metrics` command report HPWL, bin density, displacement and
-directional RUDY congestion as bounded, deterministic JSON. The placement
+`ariadne-metrics` command report HPWL, rectilinear Steiner wirelength
+estimates, bin density, displacement and directional RUDY congestion as
+bounded, deterministic JSON. The placement
 library also provides a weighted-average wirelength objective and analytical
 gradients for continuous cell coordinates.
 

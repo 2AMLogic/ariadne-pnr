@@ -5,7 +5,8 @@
 //! the `COMPONENTS` and `PINS` placement statements; LEF syntax, `MACRO`
 //! `ORIGIN`, `SIZE`, `PIN` and `PORT`. The conventions below are checked
 //! against OpenROAD as a black-box oracle in `tests/metrics.rs`.
-use super::{Code, Collector, HalfDbu, MetricDiagnostic, NetMetrics, Wirelength};
+use super::steiner;
+use super::{Code, Collector, HalfDbu, MetricDiagnostic, NetMetrics, Operations, Wirelength};
 use crate::def::{Connection, Design, Orientation, Pin, PinShape, Placement, Position};
 use crate::lef::{Macro, Shape, Technology};
 use std::collections::{HashMap, HashSet};
@@ -403,30 +404,34 @@ fn endpoint(
     }
 }
 
-/// Per regular net, the bounding box and HPWL of its endpoints.
+/// Per regular net, the bounding box, HPWL and Steiner estimate of its
+/// endpoints, which are held as twice their coordinates throughout.
 pub(crate) fn wirelength(
     design: &Design,
     library: &Library<'_>,
     components: &HashMap<&str, usize>,
     pins: &HashMap<&str, usize>,
     collector: &mut Collector,
+    operations: &mut Operations,
 ) -> Wirelength {
     let mut nets = Vec::with_capacity(design.nets.len());
     let mut total = 0_i128;
+    let mut total_steiner = 0_i128;
+    let mut points = Vec::new();
     for net in &design.nets {
         let mut low = (i128::MAX, i128::MAX);
         let mut high = (i128::MIN, i128::MIN);
-        let mut resolved = 0_usize;
+        points.clear();
         for connection in &net.connections {
             if let ControlFlow::Continue((x, y)) = endpoint(
                 connection, design, library, components, pins, &net.name, collector,
             ) {
                 low = (low.0.min(x), low.1.min(y));
                 high = (high.0.max(x), high.1.max(y));
-                resolved += 1;
+                points.push((x, y));
             }
         }
-        let bbox = (resolved > 0).then_some([
+        let bbox = (!points.is_empty()).then_some([
             HalfDbu(low.0),
             HalfDbu(low.1),
             HalfDbu(high.0),
@@ -437,15 +442,33 @@ pub(crate) fn wirelength(
             None => HalfDbu(0),
         };
         total += hpwl.0;
+        let (steiner, steiner_method) = match steiner::tree(&points) {
+            Ok(tree) => {
+                operations.steiner_steps += u128::from(tree.steps);
+                (HalfDbu(tree.length), tree.method)
+            }
+            Err(error) => {
+                collector.push(
+                    Code::Overflow,
+                    format!("net {}", net.name),
+                    error.to_string(),
+                );
+                (HalfDbu(0), steiner::Method::Exact)
+            }
+        };
+        total_steiner += steiner.0;
         nets.push(NetMetrics {
             name: net.name.clone(),
             pins: net.connections.len(),
             hpwl,
+            steiner,
+            steiner_method,
             bbox,
         });
     }
     Wirelength {
         total: HalfDbu(total),
+        total_steiner: HalfDbu(total_steiner),
         nets,
     }
 }
