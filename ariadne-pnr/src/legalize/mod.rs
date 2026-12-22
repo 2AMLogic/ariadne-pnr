@@ -29,12 +29,16 @@
 //! then placed with the lower left corner of the turned box at the DEF
 //! location. `ORIGIN` therefore moves the pins inside the box and not the
 //! box. The footprint comes from the one orientation transform that the
-//! metrics use, so a blocker and a density footprint cannot disagree.
+//! metrics use, so a blocker and a density footprint cannot disagree. A
+//! `SIZE` with a negative width or height is [`LegalizeError::NegativeSize`]
+//! for every component of that macro, movable or immutable.
 //!
 //! A row is supported when it is horizontal (`DO n BY 1`), its x `STEP`
 //! equals the site width, its orientation is `N`, `FN`, `FS` or `S`, and it
-//! shares no area with another row. Its legal sites are those that lie
-//! inside the rectangular die and meet no `FIXED` or `COVER` footprint. An
+//! shares no area with another row. A row may leave out `STEP`, and without
+//! `DO` it is one site. A `STEP` needs its `DO` count and both spacings, as
+//! in the DEF syntax. The legal sites of a row are those that lie inside
+//! the rectangular die and meet no `FIXED` or `COVER` footprint. An
 //! obstacle blocks every site it shares area with, so an off-grid obstacle
 //! blocks the sites it cuts into, and a tall one blocks every row it
 //! crosses. [`site_intervals`] returns the maximal runs of free sites.
@@ -175,6 +179,8 @@ impl Rect {
 pub enum RowDefect {
     /// A `DO` count is not positive.
     InvalidCount,
+    /// A `STEP` without a `DO` count, or without both of its spacings.
+    IncompleteStep,
     /// `DO 1 BY n`: the sites are stacked along y.
     Vertical,
     /// The x `STEP` differs from the site width.
@@ -227,6 +233,10 @@ pub enum LegalizeError {
     MissingSize {
         model: String,
     },
+    /// The width or the height of the macro's `SIZE` is negative.
+    NegativeSize {
+        model: String,
+    },
     /// The macro of a movable component names no `SITE` of the library.
     MissingSite {
         component: String,
@@ -262,7 +272,8 @@ pub enum LegalizeError {
     MissingTarget {
         component: String,
     },
-    /// A target is not a finite coordinate in the signed 64-bit range.
+    /// A target is not a finite coordinate in the signed 64-bit range, from
+    /// `-2^63` up to but not including `2^63`.
     InvalidTarget {
         component: String,
     },
@@ -296,6 +307,7 @@ impl fmt::Display for LegalizeError {
             Self::UnsupportedRow { row, defect } => {
                 let reason = match defect {
                     RowDefect::InvalidCount => "has a DO count that is not positive",
+                    RowDefect::IncompleteStep => "has a STEP without DO and two spacings",
                     RowDefect::Vertical => "is vertical",
                     RowDefect::StepNotSiteWidth => "has a STEP other than its site width",
                     RowDefect::Rotated => "turns its site by a quarter",
@@ -310,6 +322,7 @@ impl fmt::Display for LegalizeError {
                 write!(f, "component {component} uses unknown macro {model}")
             }
             Self::MissingSize { model } => write!(f, "macro {model} declares no SIZE"),
+            Self::NegativeSize { model } => write!(f, "macro {model} has a negative SIZE"),
             Self::MissingSite { component, model } => write!(
                 f,
                 "macro {model} of movable component {component} names no SITE of the library"
@@ -559,6 +572,14 @@ impl<'a> Model<'a> {
         if count < 1 || stacked < 1 {
             return Err(unsupported(RowDefect::InvalidCount));
         }
+        // DEF "Rows" gives `STEP stepX stepY` only inside `DO`. A record
+        // with part of it does not say where its sites are.
+        if matches!(
+            (row.count, row.step),
+            (None, Some(_)) | (_, Some((_, None)))
+        ) {
+            return Err(unsupported(RowDefect::IncompleteStep));
+        }
         if stacked != 1 {
             return Err(unsupported(RowDefect::Vertical));
         }
@@ -597,6 +618,14 @@ impl<'a> Model<'a> {
         let (width, height) = macro_.size.ok_or_else(|| LegalizeError::MissingSize {
             model: macro_.name.clone(),
         })?;
+        // A box turned inside out is an empty footprint, which would block
+        // no site and overlap nothing. The scales are positive, so the sign
+        // is the same in DEF database units.
+        if width < 0 || height < 0 {
+            return Err(LegalizeError::NegativeSize {
+                model: macro_.name.clone(),
+            });
+        }
         let site = match &macro_.site {
             Some(name) => self.site(name, technology, scale)?,
             None => None,

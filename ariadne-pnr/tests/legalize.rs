@@ -5,7 +5,7 @@
 //! tries every placement of a row, and the first-fit baseline is written
 //! out in its test.
 
-use ariadne_pnr::def::{Component, Design, DieArea, Orientation, Placement, Position, Row};
+use ariadne_pnr::def::{self, Component, Design, DieArea, Orientation, Placement, Position, Row};
 use ariadne_pnr::geometry::DbuScale;
 use ariadne_pnr::lef::{self, Technology};
 use ariadne_pnr::legalize::{
@@ -651,6 +651,136 @@ fn a_die_ring_must_follow_the_perimeter_of_its_rectangle_once() {
     same(&[a, (400, 0), b, c, d]);
     refused(&[a, b, c, d, a, b, c, d]);
     refused(&[a, b, (400, 0), b, c, d]);
+}
+
+/// What `site_intervals`, `legalize` and `verify` each answer for a design
+/// that all three must refuse.
+fn refusals(design: &Design, technology: &Technology) -> [LegalizeError; 3] {
+    [
+        site_intervals(design, technology).unwrap_err(),
+        legalize(design, technology, &Targets::new()).unwrap_err(),
+        verify(design, technology).unwrap_err(),
+    ]
+}
+
+#[test]
+fn a_macro_with_a_negative_size_is_a_typed_error() {
+    let library = library();
+    // Three sites. `held` is two sites wide and lies on the first two, under
+    // the movable cell `u`.
+    let over = |held: Placement| {
+        let cells = vec![placed("u", "W1", 0, 0, N), component("held", "W2", held)];
+        design((3 * SITE, ROW), rows(1, 3), cells)
+    };
+    let blockers = [Placement::Fixed(at(0, 0, N)), Placement::Cover(at(0, 0, N))];
+
+    // At its true size a blocker takes its sites, and `u` has to leave them.
+    for held in blockers {
+        let input = over(held);
+        let runs = site_intervals(&input, &library).unwrap();
+        let free: Vec<(i64, i64)> = runs.iter().map(|run| (run.x, run.sites)).collect();
+        assert_eq!(free, [(2 * SITE, 1)]);
+        let legal = legalize(&input, &library, &Targets::new()).unwrap();
+        assert_eq!(location(&legal.design, "u"), at(2 * SITE, 0, N));
+        let overlap = (ViolationKind::Overlap, "u".to_owned(), Some("held".into()));
+        assert_eq!(violations(&input), [overlap]);
+    }
+
+    // Turned inside out along either axis, the same macro has no footprint
+    // to take a site or to overlap with. The LEF writer refuses it, and so
+    // does every placement API, whether the component is a blocker or movable.
+    let error = LegalizeError::NegativeSize { model: "W2".into() };
+    for (size, dimension) in [((-1, ROW), "width"), ((2 * SITE, -1), "height")] {
+        let mut inverted = library.clone();
+        let wide = inverted.macros.iter_mut().find(|m| m.name == "W2");
+        wide.unwrap().size = Some(size);
+        assert_eq!(
+            lef::write(&inverted),
+            Err(lef::WriteError::NegativeMacroDimension(dimension))
+        );
+        let movable = [Placement::Placed(at(0, 0, N)), Placement::Unplaced];
+        for held in blockers.into_iter().chain(movable) {
+            assert_eq!(
+                refusals(&over(held), &inverted),
+                [error.clone(), error.clone(), error.clone()],
+                "{dimension} of {held:?}"
+            );
+        }
+    }
+    assert!(!error.to_string().is_empty());
+}
+
+#[test]
+fn a_row_step_needs_a_count_and_both_spacings() {
+    let library = library();
+    let stepped = |count, step| {
+        let cell = vec![placed("c", "W1", 0, 0, N)];
+        let mut design = design((2 * SITE, ROW), rows(1, 2), cell);
+        (design.rows[0].count, design.rows[0].step) = (count, step);
+        design
+    };
+
+    // `STEP` may be left out, with `DO` or without it. A row without `DO`
+    // is one site.
+    for (count, sites) in [(Some((2, 1)), 2), (None, 1)] {
+        let design = stepped(count, None);
+        assert!(def::write(&design).is_ok());
+        let runs = site_intervals(&design, &library).unwrap();
+        assert_eq!(runs.iter().map(|run| run.sites).sum::<i64>(), sites);
+        let legal = legalize(&design, &library, &Targets::new()).unwrap();
+        assert_eq!(legal.design, design);
+        assert!(verify(&design, &library).unwrap().is_legal());
+    }
+
+    // A `STEP` without its y spacing, without `DO`, and without either. The
+    // DEF writer refuses each record, and so does every placement API.
+    let error = LegalizeError::UnsupportedRow {
+        row: "row0".into(),
+        defect: RowDefect::IncompleteStep,
+    };
+    for (count, step) in [
+        (Some((2, 1)), Some((SITE, None))),
+        (None, Some((SITE, Some(0)))),
+        (None, Some((SITE, None))),
+    ] {
+        let design = stepped(count, step);
+        assert_eq!(def::write(&design), Err(def::WriteError::InvalidRowStep));
+        assert_eq!(
+            refusals(&design, &library),
+            [error.clone(), error.clone(), error.clone()],
+            "DO {count:?} STEP {step:?}"
+        );
+    }
+    assert!(!error.to_string().is_empty());
+}
+
+#[test]
+fn targets_cover_the_signed_range_and_stop_before_its_end() {
+    let library = library();
+    let cell = vec![component("u", "W1", Placement::Unplaced)];
+    let design = design((2000, 4000), rows(2, 10), cell);
+    let wanted = |x: f64, y: f64| legalize(&design, &library, &targets(&[("u", x, y)]));
+    // -2^63 is the least DBU coordinate. 2^63 is one past the greatest, which
+    // has no `f64` of its own: `i64::MAX as f64` rounds up to 2^63.
+    let least = i64::MIN as f64;
+    let past = -least;
+    assert_eq!(past, i64::MAX as f64);
+
+    // The ends of the range are targets like any other: the nearest site is
+    // the first of the bottom row, or the last of the top row.
+    let low = wanted(least, least).unwrap();
+    assert_eq!(location(&low.design, "u"), at(0, 0, N));
+    let high = wanted(past.next_down(), past.next_down()).unwrap();
+    assert_eq!(location(&high.design, "u"), at(1800, 2000, FS));
+
+    // The first coordinate outside the range on each side, on each axis.
+    let error = LegalizeError::InvalidTarget {
+        component: "u".into(),
+    };
+    for outside in [past, least.next_down()] {
+        assert_eq!(wanted(outside, 0.0), Err(error.clone()), "x {outside}");
+        assert_eq!(wanted(0.0, outside), Err(error.clone()), "y {outside}");
+    }
 }
 
 #[test]

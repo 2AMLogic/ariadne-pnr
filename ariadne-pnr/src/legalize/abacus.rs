@@ -74,8 +74,9 @@ pub fn site_intervals(
 /// target and returns the result as a new design.
 ///
 /// `targets` maps a movable component to the wanted lower left corner of
-/// its footprint, in DEF database units. A `PLACED` component without a
-/// target keeps its location as the target. An unplaced one needs a target.
+/// its footprint, in DEF database units. Each coordinate is a finite number
+/// from `-2^63` up to but not including `2^63`. A `PLACED` component without
+/// a target keeps its location as the target. An unplaced one needs a target.
 pub fn legalize(
     design: &Design,
     technology: &Technology,
@@ -109,8 +110,12 @@ pub fn legalize(
             (Some(&target), _) => {
                 matched += 1;
                 let (x, y) = target;
-                let limit = Dbu::MAX as f64;
-                if !(x.abs() <= limit && y.abs() <= limit) {
+                // DBUs span -2^63 up to but not including 2^63. The upper
+                // end is the negated lower one, because `Dbu::MAX as f64`
+                // rounds up to 2^63 itself. NaN lies in no range.
+                let least = Dbu::MIN as f64;
+                let range = least..-least;
+                if !(range.contains(&x) && range.contains(&y)) {
                     return Err(LegalizeError::InvalidTarget {
                         component: name(index),
                     });
