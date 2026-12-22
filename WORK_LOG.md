@@ -10,6 +10,16 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #46**: feat: add weighted-average wirelength kernel with exact gradients
+- **Issue #45** (closed): Add a weighted-average wirelength kernel with exact gradients
+- **PR #42**: Bump Repo Skills 0.29.27 -> 0.29.29
+
+### 2026-12-21
+
+- **PR #44**: docs: write the roadmap
+
 ### 2026-12-20
 
 - **PR #40**: feat: add JSON metrics evaluator for wirelength, density and RUDY
