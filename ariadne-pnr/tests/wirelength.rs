@@ -726,3 +726,57 @@ fn repeated_and_concurrent_evaluations_are_bit_identical() {
         assert_same_bits(&first, &worker.join().unwrap());
     }
 }
+
+fn two_cells(weight: f64) -> Net {
+    net(weight, vec![movable(0, (0.0, 0.0)), movable(1, (0.0, 0.0))])
+}
+
+#[test]
+fn representable_weighted_results_survive_unweighted_overflow() {
+    // Each extent is representable and their sum is not.
+    let cells = [(0.0, 0.0), (1e308, 1e308)];
+    let objective = evaluate(&cells, &[two_cells(0.25)], 1.0).unwrap();
+    assert_relative(objective.value, 5e307, 1e-12);
+    assert_eq!(objective.gradient, vec![(-0.25, -0.25), (0.25, 0.25)]);
+    // A disabled net of that geometry leaves the rest of the objective alone.
+    let disabled = evaluate(&cells, &[two_cells(0.0)], 1.0).unwrap();
+    assert_eq!(disabled.value, 0.0);
+    assert_eq!(disabled.gradient, vec![(0.0, 0.0); 2]);
+
+    // One extent is itself beyond the floating-point range.
+    let cells = [(-1e308, 0.0), (1e308, 0.0)];
+    let objective = evaluate(&cells, &[two_cells(0.5)], 1e308).unwrap();
+    let u = 1.0f64;
+    assert_relative(objective.value, 1e308 * u.tanh(), 1e-12);
+    let slope = 0.5 * (u.tanh() + u * (1.0 - u.tanh() * u.tanh()));
+    assert_relative(objective.gradient[0].0, -slope, 1e-12);
+    assert_relative(objective.gradient[1].0, slope, 1e-12);
+}
+
+#[test]
+fn a_pin_position_that_overflows_is_an_error() {
+    let cells = [(1e308, 0.0)];
+    let nets = [net(1.0, vec![movable(0, (1e308, 0.0))])];
+    assert_eq!(
+        evaluate(&cells, &nets, 1.0),
+        Err(WirelengthError::NonFinitePin { net: 0, pin: 0 })
+    );
+}
+
+#[test]
+fn a_gamma_far_larger_than_the_span_keeps_value_and_gradient() {
+    let cells = [(1.0, 0.0)];
+    for scale in [1e9, 1e17, 1e200, 1e308] {
+        let nets = [net(scale, vec![fixed((0.0, 0.0)), movable(0, (0.0, 0.0))])];
+        let objective = evaluate(&cells, &nets, scale).unwrap();
+        // weight * L * tanh(L / (2 gamma)) is L^2 / 2 here, with slope L.
+        assert_relative(objective.value, 0.5, 1e-9);
+        assert_relative(objective.gradient[0].0, 1.0, 1e-9);
+    }
+}
+
+#[test]
+fn gradients_match_central_differences_when_gamma_exceeds_every_span() {
+    let problem = random_problem(0x1A26_E6A3, 20, 30, 7, 200.0, true);
+    check_gradients(&problem, 500.0, 1e-2, &all_cells(&problem));
+}
