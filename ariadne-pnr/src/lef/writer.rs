@@ -429,8 +429,8 @@ fn macro_abstract(lines: &mut Vec<String>, mac: &Macro, scale: DbuScale) -> Resu
         MacroClass::Endcap(EndcapSubclass::Post) => "ENDCAP POST",
         MacroClass::Endcap(EndcapSubclass::Topleft) => "ENDCAP TOPLEFT",
         MacroClass::Endcap(EndcapSubclass::Topright) => "ENDCAP TOPRIGHT",
-        MacroClass::Endcap(EndcapSubclass::Botleft) => "ENDCAP BOTLEFT",
-        MacroClass::Endcap(EndcapSubclass::Botright) => "ENDCAP BOTRIGHT",
+        MacroClass::Endcap(EndcapSubclass::Bottomleft) => "ENDCAP BOTTOMLEFT",
+        MacroClass::Endcap(EndcapSubclass::Bottomright) => "ENDCAP BOTTOMRIGHT",
     };
     lines.push(format!("MACRO {name}"));
     lines.push(format!("  CLASS {class} ;"));

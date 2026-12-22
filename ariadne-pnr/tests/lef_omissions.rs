@@ -155,12 +155,14 @@ const PIN_STATEMENTS: &[&str] = &[
     "ANTENNADIFFAREA 0.4 ;",
     "ANTENNADIFFAREA 0.4 LAYER Wire ;",
     "ANTENNAMODEL OXIDE1 ;",
+    "ANTENNAMODEL OXIDE2 ;",
+    "ANTENNAMODEL OXIDE3 ;",
     "ANTENNAMODEL OXIDE4 ;",
     "SHAPE ABUTMENT ;",
     "SHAPE RING ;",
     "SHAPE FEEDTHRU ;",
-    "NETEXPR \"VDD\" ;",
-    "NETEXPR \"VDD VSS\" PINITNAME ;",
+    "NETEXPR \"rail VDD\" ;",
+    "NETEXPR \"Rail2 core/VDD[3]\" ;",
 ];
 
 const ROUTING_STATEMENTS: &[&str] = &[
@@ -788,13 +790,17 @@ fn a_statement_outside_its_block_and_an_unknown_keyword_are_diagnostics() {
             "ANTENNACUMROUTINGPLUSCUT",
         ),
         (MacroPin, "ANTENNAGATEPLUSDIFF 1 ;", "ANTENNAGATEPLUSDIFF"),
+        (MacroPin, "ANTENNAMODEL OXIDE5 ;", "OXIDE5"),
+        (MacroPin, "ANTENNAMODEL OXIDE32 ;", "OXIDE32"),
         (MacroPin, "ANTENNAMODEL OXIDE33 ;", "OXIDE33"),
         (MacroPin, "ANTENNAMODEL OXIDE0 ;", "OXIDE0"),
+        (MacroPin, "ANTENNAMODEL OXIDE04 ;", "OXIDE04"),
         (MacroPin, "ANTENNAGATEAREA wide ;", "wide"),
         (MacroPin, "ANTENNAGATEAREA 0.1 Ghost ;", "Ghost"),
         (MacroPin, "SHAPE ROUNDED ;", "ROUNDED"),
         (MacroPin, "NETEXPR VDD ;", "VDD"),
-        (MacroPin, "NETEXPR \"VDD\" PINNAME ;", "PINNAME"),
+        (MacroPin, "NETEXPR \"VDD\" ;", "\"VDD\""),
+        (MacroPin, "NETEXPR \"rail VDD\" PINITNAME ;", "PINITNAME"),
     ] {
         assert_error_at(&library(slot, statement), offending);
     }
@@ -806,6 +812,107 @@ fn a_statement_outside_its_block_and_an_unknown_keyword_are_diagnostics() {
     assert_eq!(
         assert_error_at(&library(Library, "FIXEDMASK ;"), "FIXEDMASK"),
         "unsupported technology statement"
+    );
+}
+
+/// “Macro Pin” lists `OXIDE1` to `OXIDE4` for a pin's `ANTENNAMODEL`.
+#[test]
+fn a_pin_names_one_of_four_oxide_models() {
+    for model in 1..=4 {
+        let source = library(MacroPin, &format!("ANTENNAMODEL OXIDE{model} ;"));
+        let tech = lef::parse(&source).unwrap_or_else(|error| panic!("OXIDE{model}: {error}"));
+        assert_eq!(
+            tech.omitted.kinds(),
+            [omission(
+                &source,
+                (MacroPin, "ANTENNAMODEL", 1, "ANTENNAMODEL")
+            )],
+            "OXIDE{model}"
+        );
+    }
+    for model in [
+        "OXIDE0", "OXIDE5", "OXIDE6", "OXIDE31", "OXIDE32", "OXIDE33",
+    ] {
+        let source = library(MacroPin, &format!("ANTENNAMODEL {model} ;"));
+        assert_eq!(
+            assert_error_at(&source, model),
+            "expected OXIDE1 to OXIDE4",
+            "{model}"
+        );
+    }
+    // The layer statement has a row of its own, with its own range.
+    for model in ["OXIDE4", "OXIDE5", "OXIDE32"] {
+        let source = library(RoutingLayer, &format!("ANTENNAMODEL {model} ;"));
+        let tech = lef::parse(&source).unwrap_or_else(|error| panic!("{model}: {error}"));
+        assert_eq!(tech.omitted.statements(), 1, "{model}");
+    }
+    assert_eq!(
+        assert_error_at(&library(CutLayer, "ANTENNAMODEL OXIDE33 ;"), "OXIDE33"),
+        "expected OXIDE1 to OXIDE32"
+    );
+}
+
+/// “Macro Pin”: `NETEXPR "netExprPropName defaultNetName" ;`. Both names
+/// stand inside the quotes and the semicolon follows them.
+#[test]
+fn a_pin_net_expression_holds_a_property_name_and_a_default_net_name() {
+    for expression in [
+        "\"rail VDD\"",
+        "\"Rail2 core/VDD[3]\"",
+        "\" rail  VDD \"",
+        "\"rail\n             VDD\"",
+    ] {
+        let source = library(MacroPin, &format!("NETEXPR {expression} ;"));
+        let tech = lef::parse(&source).unwrap_or_else(|error| panic!("{expression}: {error}"));
+        assert_eq!(
+            tech.omitted.kinds(),
+            [omission(&source, (MacroPin, "NETEXPR", 1, "NETEXPR"))],
+            "{expression}"
+        );
+    }
+    // The diagnostic covers the whole quoted string.
+    for expression in [
+        // No default net name, or no name at all.
+        "\"VDD\"",
+        "\"rail \"",
+        "\"\"",
+        // A third name.
+        "\"rail VDD VSS\"",
+        "\"rail VDD PINITNAME\"",
+        // The property name is alphanumeric and does not open with a digit.
+        "\"2rail VDD\"",
+        "\"rail$ VDD\"",
+        "\"rail_1 VDD\"",
+    ] {
+        let source = library(MacroPin, &format!("NETEXPR {expression} ;"));
+        let error = lef::parse(&source).unwrap_err();
+        let start = source.find(expression).unwrap();
+        assert_eq!(
+            error.message,
+            "expected an alphanumeric property name and a default net name in the quotes",
+            "{expression}"
+        );
+        assert_eq!(
+            error.span.start..error.span.end,
+            start..start + expression.len(),
+            "{expression}"
+        );
+    }
+    // Nothing stands between the closing quote and the semicolon.
+    for (statement, offending) in [
+        ("NETEXPR \"rail VDD\" PINITNAME ;", "PINITNAME"),
+        ("NETEXPR \"rail VDD\" \"VSS\" ;", "\"VSS\""),
+        ("NETEXPR \"rail VDD\" VSS ;", "VSS ;"),
+    ] {
+        assert_eq!(
+            assert_error_at(&library(MacroPin, statement), offending),
+            "expected ;",
+            "{statement}"
+        );
+    }
+    assert_eq!(
+        assert_error_at(&library(MacroPin, "NETEXPR rail VDD ;"), "rail"),
+        "expected a quoted string"
     );
 }
 
@@ -1185,7 +1292,7 @@ const CELLS: &str = "\
       SIZE 0.42 BY 1.68 ;
       SITE Stripe ;
       PIN Z
-        DIRECTION OUTPUT ; USE SIGNAL ; NETEXPR \"VDD\" ;
+        DIRECTION OUTPUT ; USE SIGNAL ; NETEXPR \"rail VDD\" ;
         ANTENNAMODEL OXIDE2 ;
         ANTENNAGATEAREA 0.495 LAYER Rail_1 ;
         ANTENNADIFFAREA 0.891 LAYER Rail_1 ;
@@ -1211,7 +1318,7 @@ const CELL_KINDS: [Expected; 8] = [
     (MacroPin, "SHAPE", 3, "SHAPE ABUTMENT"),
     (MacroPin, "ANTENNAGATEAREA", 4, "ANTENNAGATEAREA 0.126"),
     (MacroPin, "ANTENNADIFFAREA", 2, "ANTENNADIFFAREA 0.429"),
-    (MacroPin, "NETEXPR", 1, "NETEXPR \"VDD\""),
+    (MacroPin, "NETEXPR", 1, "NETEXPR \"rail VDD\""),
     (MacroPin, "ANTENNAMODEL", 1, "ANTENNAMODEL OXIDE2"),
 ];
 
@@ -1399,6 +1506,18 @@ fn a_cell_load_reads_both_versions_and_a_rejected_load_changes_nothing() {
             "expected a quoted string",
         ),
         (
+            "MACRO New PIN p DIRECTION INPUT ; NETEXPR ⟦\"VDD\"⟧ ; {port}",
+            "expected an alphanumeric property name and a default net name in the quotes",
+        ),
+        (
+            "MACRO New PIN p DIRECTION INPUT ; NETEXPR \"rail VDD\" ⟦PINITNAME⟧ ; {port}",
+            "expected ;",
+        ),
+        (
+            "MACRO New PIN p DIRECTION INPUT ; ANTENNAMODEL ⟦OXIDE5⟧ ; {port}",
+            "expected OXIDE1 to OXIDE4",
+        ),
+        (
             "MACRO New PIN p DIRECTION INPUT ; ⟦THICKNESS⟧ 0.3 ; {port}",
             "expected a pin property or END",
         ),
@@ -1429,7 +1548,7 @@ fn a_cell_load_reads_both_versions_and_a_rejected_load_changes_nothing() {
 
     // A later load adds to the record of the earlier one.
     let second = String::from(
-        "MACRO Later PIN q DIRECTION INPUT ; SHAPE ABUTMENT ; NETEXPR \"Q\" ; \
+        "MACRO Later PIN q DIRECTION INPUT ; SHAPE ABUTMENT ; NETEXPR \"gate Q\" ; \
          PORT LAYER Rail_1 ; RECT 0 0 0.1 0.1 ; END END q END Later END LIBRARY",
     );
     let record = lef::load_cells(&second, &mut library).unwrap();
@@ -1444,7 +1563,7 @@ fn a_cell_load_reads_both_versions_and_a_rejected_load_changes_nothing() {
             omission_in(
                 OmissionInput::Cells,
                 &second,
-                (MacroPin, "NETEXPR", 1, "NETEXPR \"Q\"")
+                (MacroPin, "NETEXPR", 1, "NETEXPR \"gate Q\"")
             )
         ]
     );
@@ -1485,7 +1604,7 @@ fn the_modelled_cells_equal_a_twin_without_the_omitted_statements() {
         "ANTENNAGATEAREA 0.126 ;",
         "ANTENNAGATEAREA 0.2475 ;",
         "ANTENNADIFFAREA 0.429 ;",
-        "NETEXPR \"VDD\" ;",
+        "NETEXPR \"rail VDD\" ;",
         "ANTENNAMODEL OXIDE2 ;",
         "ANTENNAGATEAREA 0.495 LAYER Rail_1 ;",
         "ANTENNADIFFAREA 0.891 LAYER Rail_1 ;",

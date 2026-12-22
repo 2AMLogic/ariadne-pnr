@@ -509,12 +509,12 @@ fn every_supported_keyword_round_trips() {
             MacroClass::Endcap(EndcapSubclass::Topright),
         ),
         (
-            "ENDCAP BOTLEFT",
-            MacroClass::Endcap(EndcapSubclass::Botleft),
+            "ENDCAP BOTTOMLEFT",
+            MacroClass::Endcap(EndcapSubclass::Bottomleft),
         ),
         (
-            "ENDCAP BOTRIGHT",
-            MacroClass::Endcap(EndcapSubclass::Botright),
+            "ENDCAP BOTTOMRIGHT",
+            MacroClass::Endcap(EndcapSubclass::Bottomright),
         ),
     ];
     let orientations = [
@@ -643,12 +643,12 @@ fn macro_classes_keep_their_subclass_through_both_readers() {
             MacroClass::Endcap(EndcapSubclass::Topright),
         ),
         (
-            "ENDCAP BOTLEFT",
-            MacroClass::Endcap(EndcapSubclass::Botleft),
+            "ENDCAP BOTTOMLEFT",
+            MacroClass::Endcap(EndcapSubclass::Bottomleft),
         ),
         (
-            "ENDCAP BOTRIGHT",
-            MacroClass::Endcap(EndcapSubclass::Botright),
+            "ENDCAP BOTTOMRIGHT",
+            MacroClass::Endcap(EndcapSubclass::Bottomright),
         ),
     ];
     let mut body = String::new();
@@ -680,6 +680,30 @@ fn macro_classes_keep_their_subclass_through_both_readers() {
         );
     }
     assert_eq!(lef::parse(&emitted).unwrap(), single);
+}
+
+/// The spellings of “Macro”, written out here: the class tables above read
+/// and write one string, so they agree with any spelling the two share.
+#[test]
+fn the_writer_emits_the_standard_spelling_of_each_endcap_subclass() {
+    let mut tech = lef::parse(&format!("{UNITS}{CELL}END Cell END LIBRARY")).unwrap();
+    for (subclass, line) in [
+        (EndcapSubclass::Pre, "  CLASS ENDCAP PRE ;"),
+        (EndcapSubclass::Post, "  CLASS ENDCAP POST ;"),
+        (EndcapSubclass::Topleft, "  CLASS ENDCAP TOPLEFT ;"),
+        (EndcapSubclass::Topright, "  CLASS ENDCAP TOPRIGHT ;"),
+        (EndcapSubclass::Bottomleft, "  CLASS ENDCAP BOTTOMLEFT ;"),
+        (EndcapSubclass::Bottomright, "  CLASS ENDCAP BOTTOMRIGHT ;"),
+    ] {
+        tech.macros[0].class = MacroClass::Endcap(subclass);
+        let emitted = lef::write(&tech).unwrap();
+        let classes: Vec<_> = emitted
+            .lines()
+            .filter(|line| line.trim_start().starts_with("CLASS"))
+            .collect();
+        assert_eq!(classes, [line], "{subclass:?}");
+        assert_eq!(lef::parse(&emitted).unwrap(), tech, "{subclass:?}");
+    }
 }
 
 #[test]
@@ -922,11 +946,19 @@ fn malformed_macros_report_a_source_span() {
         ),
         (
             format!("{UNITS}MACRO Cell CLASS ENDCAP ⟦;⟧ SIZE 1 BY 1 ; END Cell END LIBRARY"),
-            "expected PRE, POST, TOPLEFT, TOPRIGHT, BOTLEFT or BOTRIGHT",
+            "expected PRE, POST, TOPLEFT, TOPRIGHT, BOTTOMLEFT or BOTTOMRIGHT",
         ),
         (
             format!("{UNITS}MACRO Cell CLASS ENDCAP ⟦MIDDLE⟧ ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
-            "expected PRE, POST, TOPLEFT, TOPRIGHT, BOTLEFT or BOTRIGHT",
+            "expected PRE, POST, TOPLEFT, TOPRIGHT, BOTTOMLEFT or BOTTOMRIGHT",
+        ),
+        (
+            format!("{UNITS}MACRO Cell CLASS ENDCAP ⟦BOTLEFT⟧ ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
+            "expected PRE, POST, TOPLEFT, TOPRIGHT, BOTTOMLEFT or BOTTOMRIGHT",
+        ),
+        (
+            format!("{UNITS}MACRO Cell CLASS ENDCAP ⟦BOTRIGHT⟧ ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
+            "expected PRE, POST, TOPLEFT, TOPRIGHT, BOTTOMLEFT or BOTTOMRIGHT",
         ),
         (
             format!("{UNITS}MACRO Cell CLASS CORE ⟦FOO⟧ ; SIZE 1 BY 1 ; END Cell END LIBRARY"),

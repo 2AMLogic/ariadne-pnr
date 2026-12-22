@@ -10,18 +10,21 @@
 //! consumes a statement through its own terminator, checking each keyword,
 //! value position and separator against that body, and counts it in
 //! [`Omissions`]. A value is checked to be a number, a name or a quoted
-//! string, and the cut count of `MINIMUMCUT` to be an integer. It is not
-//! scaled to database units, compared with its neighbours or kept. A keyword
+//! string, the cut count of `MINIMUMCUT` to be an integer, and the string of
+//! a pin's `NETEXPR` to hold its property name and its default net name. It
+//! is not scaled to database units, compared with its neighbours or kept. A
+//! keyword
 //! with no row for the block it stands in is a diagnostic: nothing is matched
 //! by prefix or skipped to the next semicolon.
 
 use crate::diagnostic::{Diagnostic, Span};
-use crate::tokens::{Token, Tokens};
+use crate::tokens::{valid_name, Token, Tokens};
 use OmissionContext::{
     CutLayer, Library, MacroPin, MastersliceLayer, OverlapLayer, RoutingLayer, Units, Via,
 };
 use Part::{
-    Delimiters, Either, Integer, Maybe, Name, Number, OneOf, Oxide, Quoted, Repeat, Sequence, Word,
+    Delimiters, Either, Integer, Maybe, Name, NetExpression, Number, OneOf, Oxide, Quoted, Repeat,
+    Sequence, Word,
 };
 
 /// The block an omitted statement was written in.
@@ -187,8 +190,11 @@ enum Part {
     Quoted,
     /// This many delimiter characters in double quotes.
     Delimiters(usize),
-    /// `OXIDE1` to `OXIDE32`.
-    Oxide,
+    /// An oxide model, from `OXIDE1` to the one this number names.
+    Oxide(u8),
+    /// A double-quoted string that holds a property name and a default net
+    /// name: `"netExprPropName defaultNetName"`.
+    NetExpression,
     /// All of these parts in order.
     Sequence(&'static [Part]),
     /// These parts, when the first of them comes next.
@@ -253,6 +259,11 @@ const FACTOR: &[Part] = &[Number, Maybe(&[Word("DIFFUSEONLY")])];
 /// `LAYER` is named.
 const PIN_AREA: &[Part] = &[Number, Maybe(&[Word("LAYER"), Name])];
 const LIMIT: &[&str] = &["PEAK", "AVERAGE", "RMS"];
+/// The last oxide model a layer's `ANTENNAMODEL` names.
+const LAYER_OXIDES: u8 = 32;
+/// The last oxide model a pin's `ANTENNAMODEL` names: “Macro Pin” lists
+/// `OXIDE1` to `OXIDE4`.
+const PIN_OXIDES: u8 = 4;
 
 static STATEMENTS: &[Statement] = &[
     statement(IN_LIBRARY, "BUSBITCHARS", &[Delimiters(2)]),
@@ -535,7 +546,7 @@ static STATEMENTS: &[Statement] = &[
     ),
     // The process antenna statements, each by its own keyword. The side
     // area ones belong to routing layers alone.
-    statement(IN_ROUTING_OR_CUT, "ANTENNAMODEL", &[Oxide]),
+    statement(IN_ROUTING_OR_CUT, "ANTENNAMODEL", &[Oxide(LAYER_OXIDES)]),
     statement(IN_ROUTING_OR_CUT, "ANTENNAAREARATIO", ONE_NUMBER),
     statement(IN_ROUTING_OR_CUT, "ANTENNADIFFAREARATIO", RATIO),
     statement(IN_ROUTING_OR_CUT, "ANTENNACUMAREARATIO", ONE_NUMBER),
@@ -558,14 +569,16 @@ static STATEMENTS: &[Statement] = &[
     ),
     // “Macro Pin”: the antenna areas of the pin, its oxide model, its shape
     // and the expression that names its net. The antenna rules themselves
-    // belong to the layers.
+    // belong to the layers. A pin names one of four oxide models, and
+    // NETEXPR "netExprPropName defaultNetName" holds both names inside its
+    // quotes, with the semicolon straight after them.
     statement(IN_PIN, "ANTENNAPARTIALMETALAREA", PIN_AREA),
     statement(IN_PIN, "ANTENNAPARTIALMETALSIDEAREA", PIN_AREA),
     statement(IN_PIN, "ANTENNAGATEAREA", PIN_AREA),
     statement(IN_PIN, "ANTENNADIFFAREA", PIN_AREA),
-    statement(IN_PIN, "ANTENNAMODEL", &[Oxide]),
+    statement(IN_PIN, "ANTENNAMODEL", &[Oxide(PIN_OXIDES)]),
     statement(IN_PIN, "SHAPE", &[OneOf(&["ABUTMENT", "RING", "FEEDTHRU"])]),
-    statement(IN_PIN, "NETEXPR", &[Quoted, Maybe(&[Word("PINITNAME")])]),
+    statement(IN_PIN, "NETEXPR", &[NetExpression]),
 ];
 
 /// The statement `key` opens when it stands in `context`, if it is one the
@@ -621,7 +634,15 @@ fn consume(tokens: &mut Tokens<'_>, parts: &[Part]) -> Result<(), Diagnostic> {
             Delimiters(count) => {
                 tokens.quoted(Some(*count))?;
             }
-            Word(_) | OneOf(_) | Number | Integer | Oxide => {
+            NetExpression => {
+                let expression = tokens.quoted(None)?;
+                if !is_net_expression(expression.text) {
+                    return Err(expression.span.error(
+                        "expected an alphanumeric property name and a default net name in the quotes",
+                    ));
+                }
+            }
+            Word(_) | OneOf(_) | Number | Integer | Oxide(_) => {
                 if !comes_next(tokens, part) {
                     return Err(expected(tokens, part));
                 }
@@ -642,8 +663,8 @@ fn comes_next(tokens: &Tokens<'_>, part: &Part) -> bool {
         Number => is_number(next.text),
         Integer => is_integer(next.text),
         Name => !next.text.is_empty() && next.text != ";",
-        Quoted | Delimiters(_) => next.text.starts_with('"'),
-        Oxide => is_oxide(next.text),
+        Quoted | Delimiters(_) | NetExpression => next.text.starts_with('"'),
+        Oxide(last) => is_oxide(next.text, *last),
         Sequence(parts) | Maybe(parts) | Repeat(parts) => comes_next(tokens, &parts[0]),
         Either(alternatives) => alternatives
             .iter()
@@ -665,9 +686,9 @@ fn describe(part: &Part) -> String {
         Number => "a number".into(),
         Integer => "an integer".into(),
         Name => "a name".into(),
-        Quoted => "a quoted string".into(),
+        Quoted | NetExpression => "a quoted string".into(),
         Delimiters(count) => format!("{count} quoted delimiter characters"),
-        Oxide => "OXIDE1 to OXIDE32".into(),
+        Oxide(last) => format!("OXIDE1 to OXIDE{last}"),
         Sequence(parts) | Maybe(parts) | Repeat(parts) => describe(&parts[0]),
         Either(alternatives) => alternatives
             .iter()
@@ -686,13 +707,31 @@ fn is_integer(text: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit())
 }
 
-fn is_oxide(text: &str) -> bool {
+/// Whether `text` names an oxide model from `OXIDE1` to `OXIDE` and `last`.
+fn is_oxide(text: &str, last: u8) -> bool {
     let Some((head, number)) = text.split_at_checked(5) else {
         return false;
     };
     head.eq_ignore_ascii_case("OXIDE")
         && !number.starts_with(['0', '+'])
-        && number.parse::<u8>().is_ok_and(|n| (1..=32).contains(&n))
+        && number.parse::<u8>().is_ok_and(|n| (1..=last).contains(&n))
+}
+
+/// Whether `quoted`, a string with both of its quotes, holds a property name
+/// and a default net name and nothing more. White space separates the two.
+/// “Macro Pin” makes the property name a simple identifier, alphanumeric
+/// characters of which the first is not a digit, and the default net name
+/// any legal net name.
+fn is_net_expression(quoted: &str) -> bool {
+    let mut names = quoted[1..quoted.len() - 1].split_ascii_whitespace();
+    let (Some(property), Some(net), None) = (names.next(), names.next(), names.next()) else {
+        return false;
+    };
+    property
+        .bytes()
+        .all(|letter| letter.is_ascii_alphanumeric())
+        && !property.starts_with(|first: char| first.is_ascii_digit())
+        && valid_name(net)
 }
 
 #[cfg(test)]
@@ -891,6 +930,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_oxide_model_is_numbered_from_one_to_the_last_of_its_block() {
+        for (last, inside, outside) in [
+            (
+                PIN_OXIDES,
+                ["OXIDE1", "oxide2", "Oxide3", "OXIDE4"],
+                "OXIDE5",
+            ),
+            (
+                LAYER_OXIDES,
+                ["OXIDE1", "OXIDE4", "OXIDE5", "OXIDE32"],
+                "OXIDE33",
+            ),
+        ] {
+            for text in inside {
+                assert!(is_oxide(text, last), "{text:?} of {last}");
+            }
+            for text in [
+                outside, "OXIDE0", "OXIDE01", "OXIDE+1", "OXIDE", "OXIDE1.0", "OXIDE256",
+                "NITRIDE1", "",
+            ] {
+                assert!(!is_oxide(text, last), "{text:?} of {last}");
+            }
+        }
+        assert!(!is_oxide("OXIDE32", PIN_OXIDES));
+    }
+
+    #[test]
+    fn a_net_expression_is_a_property_name_and_a_net_name_between_the_quotes() {
+        for text in [
+            "\"rail VDD\"",
+            "\"Rail2 VDD1\"",
+            "\"  rail\tVDD \"",
+            "\"rail\nVDD\"",
+            "\"rail core/VDD[3]\"",
+            "\"r 2\"",
+        ] {
+            assert!(is_net_expression(text), "{text:?}");
+        }
+        for text in [
+            // Not two names.
+            "\"\"",
+            "\" \"",
+            "\"VDD\"",
+            "\"rail \"",
+            "\"rail VDD VSS\"",
+            "\"rail VDD PINITNAME\"",
+            // A property name that is not a simple identifier.
+            "\"2rail VDD\"",
+            "\"rail$ VDD\"",
+            "\"rail! VDD\"",
+            "\"rail_1 VDD\"",
+            "\"r\u{e9}seau VDD\"",
+            // A net name that is not a name.
+            "\"rail VD\u{7f}\"",
+        ] {
+            assert!(!is_net_expression(text), "{text:?}");
+        }
+    }
+
     /// `comes_next` judges a sequence by its first part alone.
     #[test]
     fn no_sequence_opens_with_an_optional_part() {
@@ -908,7 +1007,7 @@ mod tests {
                         }
                     }
                     Word(_) | OneOf(_) | Number | Integer | Name | Quoted | Delimiters(_)
-                    | Oxide => {}
+                    | Oxide(_) | NetExpression => {}
                 }
             }
         }

@@ -452,12 +452,12 @@ impl<'a> Parser<'a> {
             "POST" => EndcapSubclass::Post,
             "TOPLEFT" => EndcapSubclass::Topleft,
             "TOPRIGHT" => EndcapSubclass::Topright,
-            "BOTLEFT" => EndcapSubclass::Botleft,
-            "BOTRIGHT" => EndcapSubclass::Botright,
+            "BOTTOMLEFT" => EndcapSubclass::Bottomleft,
+            "BOTTOMRIGHT" => EndcapSubclass::Bottomright,
             _ => {
                 return Err(subclass
                     .span
-                    .error("expected PRE, POST, TOPLEFT, TOPRIGHT, BOTLEFT or BOTRIGHT"))
+                    .error("expected PRE, POST, TOPLEFT, TOPRIGHT, BOTTOMLEFT or BOTTOMRIGHT"))
             }
         })
     }
