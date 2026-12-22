@@ -17,7 +17,7 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 /// of `source`. The module documentation lists those statements. Any other keyword is a
 /// diagnostic.
 pub fn parse(source: &str) -> Result<Technology> {
-    parse_library(source, None)
+    parse_library(source, None, OmissionInput::Technology)
 }
 
 /// Append macros from a cell LEF to an existing technology, in declaration order.
@@ -26,17 +26,26 @@ pub fn parse(source: &str) -> Result<Technology> {
 /// with `END LIBRARY`. Distances use the technology's database scale. An explicit
 /// DATABASE MICRONS must match it. SITE and geometry LAYER names must refer to
 /// declarations in the technology. Macro names must be unique across loads.
-/// VERSION must name 5.7 or 5.8, as for [`parse`]. A cell load omits nothing:
-/// any other statement, and any UNITS entry but DATABASE MICRONS, is a
-/// diagnostic, and [`Technology::omitted`] keeps the technology file's record.
-/// On error the library is unchanged and the diagnostic span is in `source`.
-pub fn load_cells(source: &str, technology: &mut Technology) -> Result<()> {
-    let cells = parse_library(source, Some(technology))?;
+/// VERSION must name 5.7 or 5.8, as for [`parse`]. The cell file's header may
+/// carry the library statements the module documentation lists, and its pins
+/// the pin statements there: the reader consumes them through their
+/// terminator, as in a technology file. Any other statement, and any UNITS
+/// entry but DATABASE MICRONS, is a diagnostic. The statements the cell file
+/// omitted are the return value; [`Technology::omitted`] gains them with
+/// [`OmissionInput::Cells`] and keeps the technology file's record. On error
+/// the library is unchanged and the diagnostic span is in `source`.
+pub fn load_cells(source: &str, technology: &mut Technology) -> Result<Omissions> {
+    let cells = parse_library(source, Some(technology), OmissionInput::Cells)?;
     technology.macros.extend(cells.macros);
-    Ok(())
+    technology.omitted.absorb(cells.omitted.clone());
+    Ok(cells.omitted)
 }
 
-fn parse_library(source: &str, cell_technology: Option<&Technology>) -> Result<Technology> {
+fn parse_library(
+    source: &str,
+    cell_technology: Option<&Technology>,
+    input: OmissionInput,
+) -> Result<Technology> {
     let mut parser = Parser {
         tokens: Tokens::new(source),
         scale: cell_technology.map_or_else(
@@ -44,6 +53,7 @@ fn parse_library(source: &str, cell_technology: Option<&Technology>) -> Result<T
             |tech| tech.scale,
         ),
         cell_technology,
+        input,
         omitted: Omissions::default(),
     };
     let mut layers: Vec<Layer> = Vec::new();
@@ -104,7 +114,9 @@ fn parse_library(source: &str, cell_technology: Option<&Technology>) -> Result<T
                 }
                 break;
             }
-            _ if cell_technology.is_some() => {
+            "MANUFACTURINGGRID" | "LAYER" | "SITE" | "VIA" | "VIARULE"
+                if cell_technology.is_some() =>
+            {
                 return Err(key.span.error("unsupported cell LEF statement"));
             }
             "MANUFACTURINGGRID" => {
@@ -131,11 +143,14 @@ fn parse_library(source: &str, cell_technology: Option<&Technology>) -> Result<T
                 reject_duplicate(via_rules.iter().map(|r| r.name.as_str()), name, "VIARULE")?;
                 via_rules.push(parser.via_rule(name, &layers, &mut default_stacks)?);
             }
-            _ => parser.omit(
-                OmissionContext::Library,
-                key,
-                "unsupported technology statement",
-            )?,
+            _ => {
+                let unknown = if cell_technology.is_some() {
+                    "unsupported cell LEF statement"
+                } else {
+                    "unsupported technology statement"
+                };
+                parser.omit(OmissionContext::Library, key, unknown)?
+            }
         }
     }
     Ok(Technology {
@@ -154,6 +169,7 @@ struct Parser<'a> {
     tokens: Tokens<'a>,
     scale: DbuScale,
     cell_technology: Option<&'a Technology>,
+    input: OmissionInput,
     omitted: Omissions,
 }
 
@@ -189,7 +205,8 @@ impl<'a> Parser<'a> {
     fn omit(&mut self, context: OmissionContext, key: Token<'a>, unknown: &str) -> Result<()> {
         let statement = omitted::find(context, key).ok_or_else(|| key.span.error(unknown))?;
         statement.consume(&mut self.tokens)?;
-        self.omitted.record(context, statement.keyword, key.span);
+        self.omitted
+            .record(self.input, context, statement.keyword, key.span);
         Ok(())
     }
 
@@ -214,7 +231,6 @@ impl<'a> Parser<'a> {
                 return self.tokens.expect("UNITS");
             }
             if !key.is_keyword("DATABASE") {
-                // A cell load returns no record, so it omits nothing.
                 if self.cell_technology.is_some() {
                     return Err(key.span.error("unsupported cell LEF statement"));
                 }
@@ -376,7 +392,7 @@ impl<'a> Parser<'a> {
                     self.tokens.end_name(name.text)?;
                     return Ok(Macro {
                         name: name.text.into(),
-                        class: class.unwrap_or(MacroClass::Core),
+                        class: class.unwrap_or(MacroClass::Core(None)),
                         origin: origin.unwrap_or((0, 0)),
                         foreign,
                         size,
@@ -392,16 +408,58 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // LEF/DEF 5.8, “Macro”: CLASS {COVER | RING | BLOCK | CORE [subclass] |
+    // PAD | ENDCAP subclass}. CORE takes its subclass or nothing; ENDCAP
+    // requires one.
     fn macro_class(&mut self) -> Result<MacroClass> {
         let token = self.tokens.next();
-        match token.text.to_ascii_uppercase().as_str() {
-            "COVER" => Ok(MacroClass::Cover),
-            "RING" => Ok(MacroClass::Ring),
-            "BLOCK" => Ok(MacroClass::Block),
-            "CORE" => Ok(MacroClass::Core),
-            "PAD" => Ok(MacroClass::Pad),
-            _ => Err(token.span.error("unsupported macro class")),
+        let class = match token.text.to_ascii_uppercase().as_str() {
+            "COVER" => MacroClass::Cover,
+            "RING" => MacroClass::Ring,
+            "BLOCK" => MacroClass::Block,
+            "PAD" => MacroClass::Pad,
+            "CORE" => MacroClass::Core(self.core_subclass()?),
+            "ENDCAP" => MacroClass::Endcap(self.endcap_subclass()?),
+            _ => return Err(token.span.error("unsupported macro class")),
+        };
+        Ok(class)
+    }
+
+    fn core_subclass(&mut self) -> Result<Option<CoreSubclass>> {
+        let subclass = self.tokens.peek();
+        if subclass.text == ";" {
+            return Ok(None);
         }
+        self.tokens.next();
+        Ok(Some(match subclass.text.to_ascii_uppercase().as_str() {
+            "SPACER" => CoreSubclass::Spacer,
+            "WELLTAP" => CoreSubclass::Welltap,
+            "ANTENNACELL" => CoreSubclass::Antennacell,
+            "TIEHIGH" => CoreSubclass::Tiehigh,
+            "TIELOW" => CoreSubclass::Tielow,
+            _ => {
+                return Err(subclass
+                    .span
+                    .error("expected SPACER, WELLTAP, ANTENNACELL, TIEHIGH or TIELOW"))
+            }
+        }))
+    }
+
+    fn endcap_subclass(&mut self) -> Result<EndcapSubclass> {
+        let subclass = self.tokens.next();
+        Ok(match subclass.text.to_ascii_uppercase().as_str() {
+            "PRE" => EndcapSubclass::Pre,
+            "POST" => EndcapSubclass::Post,
+            "TOPLEFT" => EndcapSubclass::Topleft,
+            "TOPRIGHT" => EndcapSubclass::Topright,
+            "BOTLEFT" => EndcapSubclass::Botleft,
+            "BOTRIGHT" => EndcapSubclass::Botright,
+            _ => {
+                return Err(subclass
+                    .span
+                    .error("expected PRE, POST, TOPLEFT, TOPRIGHT, BOTLEFT or BOTRIGHT"))
+            }
+        })
     }
 
     fn foreign(&mut self) -> Result<Foreign> {
@@ -486,7 +544,14 @@ impl<'a> Parser<'a> {
                         ports,
                     });
                 }
-                _ => return Err(key.span.error("expected a pin property or END")),
+                _ => {
+                    self.omit(
+                        OmissionContext::MacroPin,
+                        key,
+                        "expected a pin property or END",
+                    )?;
+                    continue;
+                }
             }
             self.tokens.expect(";")?;
         }

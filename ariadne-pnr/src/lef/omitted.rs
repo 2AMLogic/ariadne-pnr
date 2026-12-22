@@ -4,20 +4,20 @@
 //! [`STATEMENTS`] gives each such statement its keyword, the blocks it is
 //! legal in and its body, transcribed from the grammar of the *LEF/DEF 5.8
 //! Language Reference*, “LEF Syntax”: “Bus Bit Characters”, “Clearance
-//! Measure”, “Divider Character”, “Property Definitions”, “Units”, “Use Min
-//! Spacing”, “Via”, “Layer (Cut)”, “Layer (Masterslice or Overlap)” and
-//! “Layer (Routing)”. The reader consumes a statement through its own
-//! terminator, checking each keyword, value position and separator against
-//! that body, and counts it in [`Omissions`]. A value is checked to be a
-//! number, a name or a quoted string. It is not scaled to database units,
-//! compared with its neighbours or kept. A keyword with no row for the block
-//! it stands in is a diagnostic: nothing is matched by prefix or skipped to
-//! the next semicolon.
+//! Measure”, “Divider Character”, “No Wire Extension At Pin”, “Property
+//! Definitions”, “Units”, “Use Min Spacing”, “Via”, “Layer (Cut)”, “Layer
+//! (Masterslice or Overlap)”, “Layer (Routing)” and “Macro Pin”. The reader
+//! consumes a statement through its own terminator, checking each keyword,
+//! value position and separator against that body, and counts it in
+//! [`Omissions`]. A value is checked to be a number, a name or a quoted
+//! string. It is not scaled to database units, compared with its neighbours
+//! or kept. A keyword with no row for the block it stands in is a diagnostic:
+//! nothing is matched by prefix or skipped to the next semicolon.
 
 use crate::diagnostic::{Diagnostic, Span};
 use crate::tokens::{Token, Tokens};
 use OmissionContext::{
-    CutLayer, Library, MastersliceLayer, OverlapLayer, RoutingLayer, Units, Via,
+    CutLayer, Library, MacroPin, MastersliceLayer, OverlapLayer, RoutingLayer, Units, Via,
 };
 use Part::{Delimiters, Either, Maybe, Name, Number, OneOf, Oxide, Quoted, Repeat, Sequence, Word};
 
@@ -38,30 +38,53 @@ pub enum OmissionContext {
     OverlapLayer,
     /// In a fixed `VIA`.
     Via,
+    /// In a macro `PIN`, outside its `PORT` blocks.
+    MacroPin,
 }
 
-/// One kind of omitted statement: a keyword in one kind of block.
+/// The input an [`Omission`] span is a byte range of.
+///
+/// [`Span`](crate::diagnostic::Span) is a bare byte range, so the record
+/// names the input it indexes. The technology file and the cell files are
+/// read separately, and the same statement can stand in both at different
+/// offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OmissionInput {
+    /// The source given to [`parse`](super::parse).
+    Technology,
+    /// A source given to [`load_cells`](super::load_cells).
+    Cells,
+}
+
+/// One kind of omitted statement: a keyword in one kind of block, in one
+/// input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Omission {
+    /// The input `first` is a byte range of.
+    pub input: OmissionInput,
     pub context: OmissionContext,
     /// The keyword that opens the statement, in upper case whatever the
     /// source spelled.
     pub keyword: &'static str,
-    /// How many statements of this kind the source held.
+    /// How many statements of this kind that input held.
     pub count: usize,
     /// Where the keyword of the first of them is, as a byte range of the
-    /// source given to [`parse`](super::parse).
+    /// input `input` names.
     pub first: Span,
 }
 
-/// Every standard statement [`parse`](super::parse) consumed without
-/// modelling it: nothing the reader accepts is dropped without a count here.
+/// Every standard statement [`parse`](super::parse) and
+/// [`load_cells`](super::load_cells) consumed without modelling it: nothing
+/// the reader accepts is dropped without a count here.
 ///
 /// The record is deterministic. Statements aggregate by kind, a keyword in one
-/// kind of block, and the kinds are listed in the order the source first used
-/// them. It is also bounded: [`kinds`](Self::kinds) holds at most
-/// [`MAX_KINDS`](Self::MAX_KINDS) entries however long the source is. The
-/// statements of any further kind are counted in
+/// kind of block in one input, and the kinds are listed in the order the
+/// inputs first used them: the technology file's kinds, then those of the cell
+/// files in load order. A kind that the technology file and a cell file both
+/// use is listed twice, once per input, each with its own count and first
+/// span. It is also bounded: [`kinds`](Self::kinds) holds at most
+/// [`MAX_KINDS`](Self::MAX_KINDS) entries however many statements and inputs
+/// there are. The statements of any further kind are counted in
 /// [`unlisted`](Self::unlisted) and in [`statements`](Self::statements), so a
 /// nonzero `unlisted` tells the caller that the detail is incomplete while the
 /// total stays exact. The kinds this reader recognises number fewer than the
@@ -97,15 +120,22 @@ impl Omissions {
         self.kinds.is_empty() && self.unlisted == 0
     }
 
-    pub(super) fn record(&mut self, context: OmissionContext, keyword: &'static str, span: Span) {
+    pub(super) fn record(
+        &mut self,
+        input: OmissionInput,
+        context: OmissionContext,
+        keyword: &'static str,
+        span: Span,
+    ) {
         let listed = self
             .kinds
             .iter_mut()
-            .find(|kind| kind.context == context && kind.keyword == keyword);
+            .find(|kind| kind.input == input && kind.context == context && kind.keyword == keyword);
         if let Some(kind) = listed {
             kind.count += 1;
         } else if self.kinds.len() < Self::MAX_KINDS {
             self.kinds.push(Omission {
+                input,
                 context,
                 keyword,
                 count: 1,
@@ -114,6 +144,25 @@ impl Omissions {
         } else {
             self.unlisted += 1;
         }
+    }
+
+    /// Add the statements of `other` to this record. A kind both records
+    /// list keeps this record's first span and takes the other's count; a
+    /// kind only `other` lists follows this record's kinds.
+    pub(super) fn absorb(&mut self, other: Self) {
+        for kind in other.kinds {
+            let listed = self.kinds.iter().position(|mine| {
+                mine.input == kind.input
+                    && mine.context == kind.context
+                    && mine.keyword == kind.keyword
+            });
+            match listed {
+                Some(index) => self.kinds[index].count += kind.count,
+                None if self.kinds.len() < Self::MAX_KINDS => self.kinds.push(kind),
+                None => self.unlisted += kind.count,
+            }
+        }
+        self.unlisted += other.unlisted;
     }
 }
 
@@ -180,6 +229,7 @@ const IN_LIBRARY: &[OmissionContext] = &[Library];
 const IN_UNITS: &[OmissionContext] = &[Units];
 const IN_ROUTING: &[OmissionContext] = &[RoutingLayer];
 const IN_CUT: &[OmissionContext] = &[CutLayer];
+const IN_PIN: &[OmissionContext] = &[MacroPin];
 const IN_ROUTING_OR_CUT: &[OmissionContext] = &[RoutingLayer, CutLayer];
 const WITH_PROPERTIES: &[OmissionContext] =
     &[RoutingLayer, CutLayer, MastersliceLayer, OverlapLayer, Via];
@@ -193,6 +243,9 @@ const POINT_LIST: &[Part] = &[Word("("), Sequence(POINT), Repeat(POINT), Word(")
 const RATIO: &[Part] = &[Either(&[ONE_NUMBER, &[Word("PWL"), Sequence(POINT_LIST)]])];
 /// `value [DIFFUSEONLY]`
 const FACTOR: &[Part] = &[Number, Maybe(&[Word("DIFFUSEONLY")])];
+/// `value [LAYER layerName]`: a pin's antenna area, for one layer when
+/// `LAYER` is named.
+const PIN_AREA: &[Part] = &[Number, Maybe(&[Word("LAYER"), Name])];
 const LIMIT: &[&str] = &["PEAK", "AVERAGE", "RMS"];
 
 static STATEMENTS: &[Statement] = &[
@@ -203,6 +256,7 @@ static STATEMENTS: &[Statement] = &[
         "CLEARANCEMEASURE",
         &[OneOf(&["MAXXY", "EUCLIDEAN"])],
     ),
+    statement(IN_LIBRARY, "NOWIREEXTENSIONATPIN", &[OneOf(&["ON", "OFF"])]),
     statement(
         IN_LIBRARY,
         "USEMINSPACING",
@@ -495,6 +549,16 @@ static STATEMENTS: &[Statement] = &[
         "PROPERTY",
         &[Name, Either(&[&[Quoted], ONE_NUMBER])],
     ),
+    // “Macro Pin”: the antenna areas of the pin, its oxide model, its shape
+    // and the expression that names its net. The antenna rules themselves
+    // belong to the layers.
+    statement(IN_PIN, "ANTENNAPARTIALMETALAREA", PIN_AREA),
+    statement(IN_PIN, "ANTENNAPARTIALMETALSIDEAREA", PIN_AREA),
+    statement(IN_PIN, "ANTENNAGATEAREA", PIN_AREA),
+    statement(IN_PIN, "ANTENNADIFFAREA", PIN_AREA),
+    statement(IN_PIN, "ANTENNAMODEL", &[Oxide]),
+    statement(IN_PIN, "SHAPE", &[OneOf(&["ABUTMENT", "RING", "FEEDTHRU"])]),
+    statement(IN_PIN, "NETEXPR", &[Quoted, Maybe(&[Word("PINITNAME")])]),
 ];
 
 /// The statement `key` opens when it stands in `context`, if it is one the
@@ -621,7 +685,7 @@ fn is_oxide(text: &str) -> bool {
 mod tests {
     use super::*;
 
-    const CONTEXTS: [OmissionContext; 7] = [
+    const CONTEXTS: [OmissionContext; 8] = [
         Library,
         Units,
         RoutingLayer,
@@ -629,6 +693,7 @@ mod tests {
         MastersliceLayer,
         OverlapLayer,
         Via,
+        MacroPin,
     ];
 
     fn span(start: usize) -> Span {
@@ -642,9 +707,19 @@ mod tests {
     fn repeated_kinds_aggregate_and_keep_their_first_span() {
         let mut omitted = Omissions::default();
         assert!(omitted.is_empty());
-        omitted.record(RoutingLayer, "RESISTANCE", span(10));
-        omitted.record(CutLayer, "RESISTANCE", span(20));
-        omitted.record(RoutingLayer, "RESISTANCE", span(30));
+        omitted.record(
+            OmissionInput::Technology,
+            RoutingLayer,
+            "RESISTANCE",
+            span(10),
+        );
+        omitted.record(OmissionInput::Technology, CutLayer, "RESISTANCE", span(20));
+        omitted.record(
+            OmissionInput::Technology,
+            RoutingLayer,
+            "RESISTANCE",
+            span(30),
+        );
         assert!(!omitted.is_empty());
         let kinds: Vec<_> = omitted
             .kinds()
@@ -676,7 +751,7 @@ mod tests {
         assert!(extra > 1);
         let mut omitted = Omissions::default();
         for (start, &(context, keyword)) in kinds.iter().enumerate() {
-            omitted.record(context, keyword, span(start));
+            omitted.record(OmissionInput::Technology, context, keyword, span(start));
             assert_eq!(omitted.statements(), start + 1);
         }
         assert_eq!(omitted.kinds().len(), Omissions::MAX_KINDS);
@@ -689,11 +764,11 @@ mod tests {
         }
         // A listed kind still aggregates. A kind past the bound stays unlisted.
         let (context, keyword) = kinds[0];
-        omitted.record(context, keyword, span(0));
+        omitted.record(OmissionInput::Technology, context, keyword, span(0));
         assert_eq!(omitted.kinds()[0].count, 2);
         assert_eq!(omitted.unlisted(), extra);
         let (context, keyword) = kinds[kinds.len() - 1];
-        omitted.record(context, keyword, span(0));
+        omitted.record(OmissionInput::Technology, context, keyword, span(0));
         assert_eq!(omitted.kinds().len(), Omissions::MAX_KINDS);
         assert_eq!(omitted.unlisted(), extra + 1);
         assert_eq!(omitted.statements(), kinds.len() + 2);
@@ -701,9 +776,81 @@ mod tests {
     }
 
     #[test]
+    fn a_kind_in_two_inputs_is_listed_once_per_input() {
+        let mut omitted = Omissions::default();
+        omitted.record(OmissionInput::Technology, Library, "DIVIDERCHAR", span(4));
+        omitted.record(OmissionInput::Cells, Library, "DIVIDERCHAR", span(90));
+        omitted.record(OmissionInput::Cells, MacroPin, "SHAPE", span(30));
+        omitted.record(OmissionInput::Technology, Library, "DIVIDERCHAR", span(7));
+        let kinds: Vec<_> = omitted
+            .kinds()
+            .iter()
+            .map(|kind| (kind.input, kind.keyword, kind.count, kind.first.start))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (OmissionInput::Technology, "DIVIDERCHAR", 2, 4),
+                (OmissionInput::Cells, "DIVIDERCHAR", 1, 90),
+                (OmissionInput::Cells, "SHAPE", 1, 30),
+            ]
+        );
+        assert_eq!(omitted.statements(), 4);
+    }
+
+    #[test]
+    fn absorbing_another_record_adds_counts_and_appends_new_kinds() {
+        let mut technology = Omissions::default();
+        technology.record(OmissionInput::Technology, Library, "BUSBITCHARS", span(3));
+        technology.record(
+            OmissionInput::Technology,
+            RoutingLayer,
+            "THICKNESS",
+            span(8),
+        );
+        let before = technology.clone();
+
+        let mut cells = Omissions::default();
+        cells.record(OmissionInput::Cells, Library, "BUSBITCHARS", span(40));
+        cells.record(OmissionInput::Cells, MacroPin, "NETEXPR", span(60));
+        technology.absorb(cells.clone());
+        assert_eq!(
+            technology.statements(),
+            before.statements() + cells.statements()
+        );
+        let kinds: Vec<_> = technology
+            .kinds()
+            .iter()
+            .map(|kind| (kind.input, kind.keyword, kind.count, kind.first.start))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (OmissionInput::Technology, "BUSBITCHARS", 1, 3),
+                (OmissionInput::Technology, "THICKNESS", 1, 8),
+                (OmissionInput::Cells, "BUSBITCHARS", 1, 40),
+                (OmissionInput::Cells, "NETEXPR", 1, 60),
+            ]
+        );
+
+        // A later cell file that repeats a kind adds to its count alone.
+        let mut again = Omissions::default();
+        again.record(OmissionInput::Cells, MacroPin, "NETEXPR", span(100));
+        technology.absorb(again);
+        let kinds: Vec<_> = technology
+            .kinds()
+            .iter()
+            .map(|kind| (kind.input, kind.keyword, kind.count, kind.first.start))
+            .collect();
+        assert_eq!(kinds[3], (OmissionInput::Cells, "NETEXPR", 2, 60));
+        assert_eq!(technology.statements(), 5);
+        assert_eq!(technology.unlisted(), 0);
+    }
+
+    #[test]
     fn the_statements_the_reader_recognises_fit_within_the_bound() {
         let kinds: usize = STATEMENTS.iter().map(|row| row.contexts.len()).sum();
-        assert_eq!(kinds, 68);
+        assert_eq!(kinds, 76);
         assert!(kinds <= Omissions::MAX_KINDS);
         for (index, row) in STATEMENTS.iter().enumerate() {
             assert_eq!(row.keyword, row.keyword.to_ascii_uppercase());

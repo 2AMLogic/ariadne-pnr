@@ -418,8 +418,19 @@ fn macro_abstract(lines: &mut Vec<String>, mac: &Macro, scale: DbuScale) -> Resu
         MacroClass::Cover => "COVER",
         MacroClass::Ring => "RING",
         MacroClass::Block => "BLOCK",
-        MacroClass::Core => "CORE",
         MacroClass::Pad => "PAD",
+        MacroClass::Core(None) => "CORE",
+        MacroClass::Core(Some(CoreSubclass::Spacer)) => "CORE SPACER",
+        MacroClass::Core(Some(CoreSubclass::Welltap)) => "CORE WELLTAP",
+        MacroClass::Core(Some(CoreSubclass::Antennacell)) => "CORE ANTENNACELL",
+        MacroClass::Core(Some(CoreSubclass::Tiehigh)) => "CORE TIEHIGH",
+        MacroClass::Core(Some(CoreSubclass::Tielow)) => "CORE TIELOW",
+        MacroClass::Endcap(EndcapSubclass::Pre) => "ENDCAP PRE",
+        MacroClass::Endcap(EndcapSubclass::Post) => "ENDCAP POST",
+        MacroClass::Endcap(EndcapSubclass::Topleft) => "ENDCAP TOPLEFT",
+        MacroClass::Endcap(EndcapSubclass::Topright) => "ENDCAP TOPRIGHT",
+        MacroClass::Endcap(EndcapSubclass::Botleft) => "ENDCAP BOTLEFT",
+        MacroClass::Endcap(EndcapSubclass::Botright) => "ENDCAP BOTRIGHT",
     };
     lines.push(format!("MACRO {name}"));
     lines.push(format!("  CLASS {class} ;"));

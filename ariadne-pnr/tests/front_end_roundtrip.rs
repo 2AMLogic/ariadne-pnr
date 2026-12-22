@@ -135,7 +135,7 @@ fn fixture_sets_round_trip_in_exact_dbus() {
         assert_eq!(library.scale.dbu_per_micron(), scale, "{}", set.name);
         assert_eq!(library.sites[0].size, site, "{}", set.name);
         let core = library.macro_by_name(&library.macros[0].name).unwrap();
-        assert_eq!(core.class, MacroClass::Core, "{}", set.name);
+        assert_eq!(core.class, MacroClass::Core(None), "{}", set.name);
         let (width, height) = core.size.unwrap();
         assert_eq!((height, width % site.0), (site.1, 0), "{}", set.name);
         assert!(library
