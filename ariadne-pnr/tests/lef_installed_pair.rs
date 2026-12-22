@@ -14,7 +14,8 @@
 //! A LEF keyword matches in any ASCII case and the record lists it in upper
 //! case, so the check compares each span with its keyword without regard to
 //! case. `the_pair_check_reads_keywords_in_any_ascii_case` runs the same check
-//! on an original pair, which needs no PDK.
+//! on an original pair, which needs no PDK. It prints no report: an
+//! `ARIADNE PAIR OK` line stands for the installed pair alone.
 
 use ariadne_pnr::lef::{self, OmissionInput};
 use std::collections::BTreeMap;
@@ -23,8 +24,8 @@ use std::fs;
 
 /// Read `cells` into the library of `technology` and check the pair: the
 /// cell LEF adds at least one macro, and every span of the record reads its
-/// keyword in the input it names. Prints the report and returns the library
-/// with the number of macros the cell LEF added.
+/// keyword in the input it names. Returns the library with the number of
+/// macros the cell LEF added.
 fn read_pair(technology: &str, cells: &str) -> (lef::Technology, usize) {
     let mut library =
         lef::parse(technology).unwrap_or_else(|error| panic!("technology LEF: {error}"));
@@ -35,25 +36,46 @@ fn read_pair(technology: &str, cells: &str) -> (lef::Technology, usize) {
     assert!(cell_macros > 0);
 
     for kind in library.omitted.kinds() {
-        let (input, source) = match kind.input {
-            OmissionInput::Technology => ("technology LEF", technology),
-            OmissionInput::Cells => ("cell LEF", cells),
+        let source = match kind.input {
+            OmissionInput::Technology => technology,
+            OmissionInput::Cells => cells,
         };
         let spelled = &source[kind.first.start..kind.first.end];
         assert!(
             spelled.eq_ignore_ascii_case(kind.keyword),
-            "{input} bytes {}..{} read {spelled:?}, not {}: {kind:?}",
+            "the {} bytes {}..{} read {spelled:?}, not {}: {kind:?}",
+            input_name(kind.input),
             kind.first.start,
             kind.first.end,
             kind.keyword
         );
+    }
+    (library, cell_macros)
+}
+
+fn input_name(input: OmissionInput) -> &'static str {
+    match input {
+        OmissionInput::Technology => "technology LEF",
+        OmissionInput::Cells => "cell LEF",
+    }
+}
+
+/// Print the record of omitted statements with the input each span belongs
+/// to, the classes of the macros the cell LEF added and the macro count.
+fn report(library: &lef::Technology, cell_macros: usize) {
+    for kind in library.omitted.kinds() {
         eprintln!(
-            "omitted {input}: {:?} {} x{} first at bytes {}..{}",
-            kind.context, kind.keyword, kind.count, kind.first.start, kind.first.end
+            "omitted {}: {:?} {} x{} first at bytes {}..{}",
+            input_name(kind.input),
+            kind.context,
+            kind.keyword,
+            kind.count,
+            kind.first.start,
+            kind.first.end
         );
     }
     let mut classes = BTreeMap::new();
-    for mac in &library.macros[technology_macros..] {
+    for mac in &library.macros[library.macros.len() - cell_macros..] {
         *classes.entry(format!("{:?}", mac.class)).or_insert(0usize) += 1;
     }
     eprintln!("cell classes: {classes:?}");
@@ -64,7 +86,6 @@ fn read_pair(technology: &str, cells: &str) -> (lef::Technology, usize) {
         library.omitted.statements(),
         library.omitted.unlisted()
     );
-    (library, cell_macros)
 }
 
 #[test]
@@ -88,7 +109,8 @@ fn an_installed_technology_and_cell_pair_reads_into_one_library() {
     };
     let technology = fs::read_to_string(technology).expect("read the technology LEF");
     let cells = fs::read_to_string(cells).expect("read the cell LEF");
-    read_pair(&technology, &cells);
+    let (library, cell_macros) = read_pair(&technology, &cells);
+    report(&library, cell_macros);
 }
 
 /// The committed technology fixture, whose keywords are in upper case.
