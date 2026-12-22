@@ -33,6 +33,9 @@ pub enum WriteError {
     DuplicateViaName(String),
     DuplicateViaRuleName(String),
     DuplicateDefaultViaRule(String),
+    /// The library's record of omitted statements is not empty. Holds the
+    /// number of statements the text would lack.
+    OmittedStatements(usize),
 }
 
 impl fmt::Display for WriteError {
@@ -83,6 +86,10 @@ impl fmt::Display for WriteError {
                     "via rule {rule:?} repeats the DEFAULT for its layer combination"
                 )
             }
+            Self::OmittedStatements(statements) => write!(
+                f,
+                "the library omits {statements} statements that the writer cannot reproduce"
+            ),
         }
     }
 }
@@ -98,7 +105,15 @@ impl From<CoordinateError> for WriteError {
 /// Emit canonical LEF 5.8 with explicit units. Layer order is physical stack order.
 /// Via rules, vias, sites and macros follow in LEF statement order. Declarations
 /// within each kind retain their original order.
+///
+/// The text holds the model and nothing else, so a library that records omitted
+/// statements cannot be reproduced: the result is then
+/// [`WriteError::OmittedStatements`] in place of text that silently lacks those
+/// rules. To write the modelled subset alone, clear [`Technology::omitted`] first.
 pub fn write(tech: &Technology) -> Result<String, WriteError> {
+    if !tech.omitted.is_empty() {
+        return Err(WriteError::OmittedStatements(tech.omitted.statements()));
+    }
     let scale = tech.scale.dbu_per_micron();
     if !valid_lef_scale(scale) {
         return Err(WriteError::InvalidLefScale(scale));

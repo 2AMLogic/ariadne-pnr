@@ -413,8 +413,12 @@ fn diagnostics_locate_the_offending_token_or_eof() {
         ("LAYER L TYPE ROUTING ; END L", "END"),
         ("LAYER L TYPE ; END L", ";"),
         (
-            "LAYER L TYPE CUT ; SPACING 1 PARALLELOVERLAP ; END L",
-            "PARALLELOVERLAP",
+            "LAYER L TYPE CUT ; SPACING 1 PARALLELOVERLAP SAMENET ; END L",
+            "SAMENET",
+        ),
+        (
+            "LAYER L TYPE CUT ; SPACING 1 OVERLAPPING ; END L",
+            "OVERLAPPING",
         ),
         (
             "SITE R CLASS CORE ; SIZE 1 BY 2 ; SIZE 3 BY 4 ; END R",

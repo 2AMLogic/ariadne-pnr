@@ -1,0 +1,743 @@
+//! Standard statements the reader accepts without modelling, and the record
+//! it keeps of them.
+//!
+//! [`STATEMENTS`] gives each such statement its keyword, the blocks it is
+//! legal in and its body, transcribed from the grammar of the *LEF/DEF 5.8
+//! Language Reference*, “LEF Syntax”: “Bus Bit Characters”, “Clearance
+//! Measure”, “Divider Character”, “Property Definitions”, “Units”, “Use Min
+//! Spacing”, “Via”, “Layer (Cut)”, “Layer (Masterslice or Overlap)” and
+//! “Layer (Routing)”. The reader consumes a statement through its own
+//! terminator, checking each keyword, value position and separator against
+//! that body, and counts it in [`Omissions`]. A value is checked to be a
+//! number, a name or a quoted string. It is not scaled to database units,
+//! compared with its neighbours or kept. A keyword with no row for the block
+//! it stands in is a diagnostic: nothing is matched by prefix or skipped to
+//! the next semicolon.
+
+use crate::diagnostic::{Diagnostic, Span};
+use crate::tokens::{Token, Tokens};
+use OmissionContext::{
+    CutLayer, Library, MastersliceLayer, OverlapLayer, RoutingLayer, Units, Via,
+};
+use Part::{Delimiters, Either, Maybe, Name, Number, OneOf, Oxide, Quoted, Repeat, Sequence, Word};
+
+/// The block an omitted statement was written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OmissionContext {
+    /// Directly in the library, outside every block.
+    Library,
+    /// In the `UNITS` block.
+    Units,
+    /// In a `LAYER` of `TYPE ROUTING`.
+    RoutingLayer,
+    /// In a `LAYER` of `TYPE CUT`.
+    CutLayer,
+    /// In a `LAYER` of `TYPE MASTERSLICE`.
+    MastersliceLayer,
+    /// In a `LAYER` of `TYPE OVERLAP`.
+    OverlapLayer,
+    /// In a fixed `VIA`.
+    Via,
+}
+
+/// One kind of omitted statement: a keyword in one kind of block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Omission {
+    pub context: OmissionContext,
+    /// The keyword that opens the statement, in upper case whatever the
+    /// source spelled.
+    pub keyword: &'static str,
+    /// How many statements of this kind the source held.
+    pub count: usize,
+    /// Where the keyword of the first of them is, as a byte range of the
+    /// source given to [`parse`](super::parse).
+    pub first: Span,
+}
+
+/// Every standard statement [`parse`](super::parse) consumed without
+/// modelling it: nothing the reader accepts is dropped without a count here.
+///
+/// The record is deterministic. Statements aggregate by kind, a keyword in one
+/// kind of block, and the kinds are listed in the order the source first used
+/// them. It is also bounded: [`kinds`](Self::kinds) holds at most
+/// [`MAX_KINDS`](Self::MAX_KINDS) entries however long the source is. The
+/// statements of any further kind are counted in
+/// [`unlisted`](Self::unlisted) and in [`statements`](Self::statements), so a
+/// nonzero `unlisted` tells the caller that the detail is incomplete while the
+/// total stays exact. The kinds this reader recognises number fewer than the
+/// bound, so `unlisted` is zero for every source it reads today.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Omissions {
+    kinds: Vec<Omission>,
+    unlisted: usize,
+}
+
+impl Omissions {
+    /// The most kinds listed in detail.
+    pub const MAX_KINDS: usize = 128;
+
+    /// The kinds of omitted statement, in order of first use.
+    pub fn kinds(&self) -> &[Omission] {
+        &self.kinds
+    }
+
+    /// The number of omitted statements, of listed and unlisted kinds alike.
+    pub fn statements(&self) -> usize {
+        self.unlisted + self.kinds.iter().map(|kind| kind.count).sum::<usize>()
+    }
+
+    /// The number of omitted statements whose kind [`kinds`](Self::kinds)
+    /// has no room for. Zero when the detail is complete.
+    pub fn unlisted(&self) -> usize {
+        self.unlisted
+    }
+
+    /// Whether the reader modelled every statement of the source.
+    pub fn is_empty(&self) -> bool {
+        self.kinds.is_empty() && self.unlisted == 0
+    }
+
+    pub(super) fn record(&mut self, context: OmissionContext, keyword: &'static str, span: Span) {
+        let listed = self
+            .kinds
+            .iter_mut()
+            .find(|kind| kind.context == context && kind.keyword == keyword);
+        if let Some(kind) = listed {
+            kind.count += 1;
+        } else if self.kinds.len() < Self::MAX_KINDS {
+            self.kinds.push(Omission {
+                context,
+                keyword,
+                count: 1,
+                first: span,
+            });
+        } else {
+            self.unlisted += 1;
+        }
+    }
+}
+
+/// One element of a statement body.
+#[derive(Clone, Copy)]
+enum Part {
+    /// This keyword or punctuation mark. Keywords match in any ASCII case.
+    Word(&'static str),
+    /// One of these keywords.
+    OneOf(&'static [&'static str]),
+    /// A finite number, with or without a fraction and an exponent.
+    Number,
+    /// An identifier.
+    Name,
+    /// A double-quoted string.
+    Quoted,
+    /// This many delimiter characters in double quotes.
+    Delimiters(usize),
+    /// `OXIDE1` to `OXIDE32`.
+    Oxide,
+    /// All of these parts in order.
+    Sequence(&'static [Part]),
+    /// These parts, when the first of them comes next.
+    Maybe(&'static [Part]),
+    /// These parts once, then again for as long as the first of them comes
+    /// next.
+    Repeat(&'static [Part]),
+    /// The first alternative whose first part comes next.
+    Either(&'static [&'static [Part]]),
+}
+
+/// How a statement closes.
+#[derive(Clone, Copy)]
+enum Close {
+    /// With `;`.
+    Semicolon,
+    /// With `END` and the keyword that opened it.
+    End,
+}
+
+/// A statement the reader consumes without modelling.
+pub(super) struct Statement {
+    /// The keyword that opens the statement, as the reference spells it.
+    pub keyword: &'static str,
+    contexts: &'static [OmissionContext],
+    body: &'static [Part],
+    close: Close,
+}
+
+const fn statement(
+    contexts: &'static [OmissionContext],
+    keyword: &'static str,
+    body: &'static [Part],
+) -> Statement {
+    Statement {
+        keyword,
+        contexts,
+        body,
+        close: Close::Semicolon,
+    }
+}
+
+const IN_LIBRARY: &[OmissionContext] = &[Library];
+const IN_UNITS: &[OmissionContext] = &[Units];
+const IN_ROUTING: &[OmissionContext] = &[RoutingLayer];
+const IN_CUT: &[OmissionContext] = &[CutLayer];
+const IN_ROUTING_OR_CUT: &[OmissionContext] = &[RoutingLayer, CutLayer];
+const WITH_PROPERTIES: &[OmissionContext] =
+    &[RoutingLayer, CutLayer, MastersliceLayer, OverlapLayer, Via];
+
+const ONE_NUMBER: &[Part] = &[Number];
+const RANGE: &[Part] = &[Word("RANGE"), Number, Number];
+const POINT: &[Part] = &[Word("("), Number, Number, Word(")")];
+/// `( ( x1 y1 ) ( x2 y2 ) ... )`
+const POINT_LIST: &[Part] = &[Word("("), Sequence(POINT), Repeat(POINT), Word(")")];
+/// `{value | PWL ( ( d1 r1 ) ( d2 r2 ) ... )}`
+const RATIO: &[Part] = &[Either(&[ONE_NUMBER, &[Word("PWL"), Sequence(POINT_LIST)]])];
+/// `value [DIFFUSEONLY]`
+const FACTOR: &[Part] = &[Number, Maybe(&[Word("DIFFUSEONLY")])];
+const LIMIT: &[&str] = &["PEAK", "AVERAGE", "RMS"];
+
+static STATEMENTS: &[Statement] = &[
+    statement(IN_LIBRARY, "BUSBITCHARS", &[Delimiters(2)]),
+    statement(IN_LIBRARY, "DIVIDERCHAR", &[Delimiters(1)]),
+    statement(
+        IN_LIBRARY,
+        "CLEARANCEMEASURE",
+        &[OneOf(&["MAXXY", "EUCLIDEAN"])],
+    ),
+    statement(
+        IN_LIBRARY,
+        "USEMINSPACING",
+        &[Word("OBS"), OneOf(&["ON", "OFF"])],
+    ),
+    // {objectType propName propType [RANGE min max] [value | "stringValue"] ;} ...
+    // The reference limits RANGE to the numeric types.
+    Statement {
+        keyword: "PROPERTYDEFINITIONS",
+        contexts: IN_LIBRARY,
+        body: &[Maybe(&[Repeat(&[
+            OneOf(&[
+                "LAYER",
+                "LIBRARY",
+                "MACRO",
+                "NONDEFAULTRULE",
+                "PIN",
+                "VIA",
+                "VIARULE",
+            ]),
+            Name,
+            Either(&[
+                &[Word("STRING"), Maybe(&[Quoted])],
+                &[OneOf(&["INTEGER", "REAL"]), Maybe(RANGE), Maybe(ONE_NUMBER)],
+            ]),
+            Word(";"),
+        ])])],
+        close: Close::End,
+    },
+    // Every UNITS entry but DATABASE MICRONS, which sets the scale.
+    statement(IN_UNITS, "TIME", &[Word("NANOSECONDS"), Number]),
+    statement(IN_UNITS, "CAPACITANCE", &[Word("PICOFARADS"), Number]),
+    statement(IN_UNITS, "RESISTANCE", &[Word("OHMS"), Number]),
+    statement(IN_UNITS, "POWER", &[Word("MILLIWATTS"), Number]),
+    statement(IN_UNITS, "CURRENT", &[Word("MILLIAMPS"), Number]),
+    statement(IN_UNITS, "VOLTAGE", &[Word("VOLTS"), Number]),
+    statement(IN_UNITS, "FREQUENCY", &[Word("MEGAHERTZ"), Number]),
+    // The reader keeps `SPACING minSpacing ;` and sends the qualified forms
+    // here.
+    statement(
+        IN_ROUTING,
+        "SPACING",
+        &[
+            Number,
+            Either(&[
+                &[
+                    Word("RANGE"),
+                    Number,
+                    Number,
+                    Maybe(&[Either(&[
+                        &[Word("USELENGTHTHRESHOLD")],
+                        &[Word("INFLUENCE"), Number, Maybe(RANGE)],
+                        RANGE,
+                    ])]),
+                ],
+                &[Word("LENGTHTHRESHOLD"), Number, Maybe(RANGE)],
+                &[
+                    Word("ENDOFLINE"),
+                    Number,
+                    Word("WITHIN"),
+                    Number,
+                    Maybe(&[
+                        Word("PARALLELEDGE"),
+                        Number,
+                        Word("WITHIN"),
+                        Number,
+                        Maybe(&[Word("TWOEDGES")]),
+                    ]),
+                ],
+                &[Word("SAMENET"), Maybe(&[Word("PGONLY")])],
+                &[Word("NOTCHLENGTH"), Number],
+                &[
+                    Word("ENDOFNOTCHWIDTH"),
+                    Number,
+                    Word("NOTCHSPACING"),
+                    Number,
+                    Word("NOTCHLENGTH"),
+                    Number,
+                ],
+            ]),
+        ],
+    ),
+    // Each of the three tables is a statement of its own.
+    statement(
+        IN_ROUTING,
+        "SPACINGTABLE",
+        &[Either(&[
+            &[
+                Word("PARALLELRUNLENGTH"),
+                Repeat(ONE_NUMBER),
+                Repeat(&[Word("WIDTH"), Number, Repeat(ONE_NUMBER)]),
+            ],
+            &[
+                Word("INFLUENCE"),
+                Repeat(&[
+                    Word("WIDTH"),
+                    Number,
+                    Word("WITHIN"),
+                    Number,
+                    Word("SPACING"),
+                    Number,
+                ]),
+            ],
+            &[
+                Word("TWOWIDTHS"),
+                Repeat(&[
+                    Word("WIDTH"),
+                    Number,
+                    Maybe(&[Word("PRL"), Number]),
+                    Repeat(ONE_NUMBER),
+                ]),
+            ],
+        ])],
+    ),
+    statement(IN_ROUTING, "MINWIDTH", ONE_NUMBER),
+    statement(IN_ROUTING, "MAXWIDTH", ONE_NUMBER),
+    statement(IN_ROUTING, "AREA", ONE_NUMBER),
+    statement(
+        IN_ROUTING,
+        "MINENCLOSEDAREA",
+        &[Number, Maybe(&[Word("WIDTH"), Number])],
+    ),
+    statement(
+        IN_ROUTING,
+        "MINIMUMCUT",
+        &[
+            Number,
+            Word("WIDTH"),
+            Number,
+            Maybe(&[Word("WITHIN"), Number]),
+            Maybe(&[OneOf(&["FROMABOVE", "FROMBELOW"])]),
+            Maybe(&[Word("LENGTH"), Number, Word("WITHIN"), Number]),
+        ],
+    ),
+    statement(IN_ROUTING, "THICKNESS", ONE_NUMBER),
+    statement(IN_ROUTING, "HEIGHT", ONE_NUMBER),
+    statement(IN_ROUTING, "RESISTANCE", &[Word("RPERSQ"), Number]),
+    statement(IN_ROUTING, "CAPACITANCE", &[Word("CPERSQDIST"), Number]),
+    statement(IN_ROUTING, "EDGECAPACITANCE", ONE_NUMBER),
+    statement(IN_ROUTING, "MINIMUMDENSITY", ONE_NUMBER),
+    statement(IN_ROUTING, "MAXIMUMDENSITY", ONE_NUMBER),
+    statement(IN_ROUTING, "DENSITYCHECKWINDOW", &[Number, Number]),
+    statement(IN_ROUTING, "DENSITYCHECKSTEP", ONE_NUMBER),
+    statement(IN_ROUTING, "FILLACTIVESPACING", ONE_NUMBER),
+    // The inner semicolons close the FREQUENCY and WIDTH headings. The
+    // statement closes after the table entries.
+    statement(
+        IN_ROUTING,
+        "ACCURRENTDENSITY",
+        &[
+            OneOf(LIMIT),
+            Either(&[
+                ONE_NUMBER,
+                &[
+                    Word("FREQUENCY"),
+                    Repeat(ONE_NUMBER),
+                    Word(";"),
+                    Maybe(&[Word("WIDTH"), Repeat(ONE_NUMBER), Word(";")]),
+                    Word("TABLEENTRIES"),
+                    Repeat(ONE_NUMBER),
+                ],
+            ]),
+        ],
+    ),
+    statement(
+        IN_ROUTING,
+        "DCCURRENTDENSITY",
+        &[
+            Word("AVERAGE"),
+            Either(&[
+                ONE_NUMBER,
+                &[
+                    Word("WIDTH"),
+                    Repeat(ONE_NUMBER),
+                    Word(";"),
+                    Word("TABLEENTRIES"),
+                    Repeat(ONE_NUMBER),
+                ],
+            ]),
+        ],
+    ),
+    // The reader keeps `SPACING cutSpacing [CENTERTOCENTER] [SAMENET] ;` and
+    // sends the forms with a further qualifier here.
+    statement(
+        IN_CUT,
+        "SPACING",
+        &[
+            Number,
+            Maybe(&[Word("CENTERTOCENTER")]),
+            Maybe(&[Word("SAMENET")]),
+            Either(&[
+                &[Word("LAYER"), Name, Maybe(&[Word("STACK")])],
+                &[
+                    Word("ADJACENTCUTS"),
+                    OneOf(&["2", "3", "4"]),
+                    Word("WITHIN"),
+                    Number,
+                    Maybe(&[Word("EXCEPTSAMEPGNET")]),
+                ],
+                &[Word("PARALLELOVERLAP")],
+                &[Word("AREA"), Number],
+            ]),
+        ],
+    ),
+    statement(
+        IN_CUT,
+        "SPACINGTABLE",
+        &[
+            Word("ORTHOGONAL"),
+            Repeat(&[Word("WITHIN"), Number, Word("SPACING"), Number]),
+        ],
+    ),
+    statement(
+        IN_CUT,
+        "ARRAYSPACING",
+        &[
+            Maybe(&[Word("LONGARRAY")]),
+            Maybe(&[Word("WIDTH"), Number]),
+            Word("CUTSPACING"),
+            Number,
+            Repeat(&[Word("ARRAYCUTS"), Number, Word("SPACING"), Number]),
+        ],
+    ),
+    statement(
+        IN_CUT,
+        "PREFERENCLOSURE",
+        &[
+            Maybe(&[OneOf(&["ABOVE", "BELOW"])]),
+            Number,
+            Number,
+            Maybe(&[Word("WIDTH"), Number]),
+        ],
+    ),
+    statement(IN_CUT, "RESISTANCE", ONE_NUMBER),
+    statement(
+        IN_CUT,
+        "ACCURRENTDENSITY",
+        &[
+            OneOf(LIMIT),
+            Either(&[
+                ONE_NUMBER,
+                &[
+                    Word("FREQUENCY"),
+                    Repeat(ONE_NUMBER),
+                    Word(";"),
+                    Maybe(&[Word("CUTAREA"), Repeat(ONE_NUMBER), Word(";")]),
+                    Word("TABLEENTRIES"),
+                    Repeat(ONE_NUMBER),
+                ],
+            ]),
+        ],
+    ),
+    statement(
+        IN_CUT,
+        "DCCURRENTDENSITY",
+        &[
+            Word("AVERAGE"),
+            Either(&[
+                ONE_NUMBER,
+                &[
+                    Word("CUTAREA"),
+                    Repeat(ONE_NUMBER),
+                    Word(";"),
+                    Word("TABLEENTRIES"),
+                    Repeat(ONE_NUMBER),
+                ],
+            ]),
+        ],
+    ),
+    // The process antenna statements, each by its own keyword. The side
+    // area ones belong to routing layers alone.
+    statement(IN_ROUTING_OR_CUT, "ANTENNAMODEL", &[Oxide]),
+    statement(IN_ROUTING_OR_CUT, "ANTENNAAREARATIO", ONE_NUMBER),
+    statement(IN_ROUTING_OR_CUT, "ANTENNADIFFAREARATIO", RATIO),
+    statement(IN_ROUTING_OR_CUT, "ANTENNACUMAREARATIO", ONE_NUMBER),
+    statement(IN_ROUTING_OR_CUT, "ANTENNACUMDIFFAREARATIO", RATIO),
+    statement(IN_ROUTING_OR_CUT, "ANTENNAAREAFACTOR", FACTOR),
+    statement(IN_ROUTING, "ANTENNASIDEAREARATIO", ONE_NUMBER),
+    statement(IN_ROUTING, "ANTENNADIFFSIDEAREARATIO", RATIO),
+    statement(IN_ROUTING, "ANTENNACUMSIDEAREARATIO", ONE_NUMBER),
+    statement(IN_ROUTING, "ANTENNACUMDIFFSIDEAREARATIO", RATIO),
+    statement(IN_ROUTING, "ANTENNASIDEAREAFACTOR", FACTOR),
+    statement(IN_ROUTING_OR_CUT, "ANTENNACUMROUTINGPLUSCUT", &[]),
+    statement(IN_ROUTING_OR_CUT, "ANTENNAGATEPLUSDIFF", ONE_NUMBER),
+    statement(IN_ROUTING_OR_CUT, "ANTENNAAREAMINUSDIFF", ONE_NUMBER),
+    statement(IN_ROUTING_OR_CUT, "ANTENNAAREADIFFREDUCEPWL", POINT_LIST),
+    // PROPERTY propName propVal ; with a number or a quoted string as value.
+    statement(
+        WITH_PROPERTIES,
+        "PROPERTY",
+        &[Name, Either(&[&[Quoted], ONE_NUMBER])],
+    ),
+];
+
+/// The statement `key` opens when it stands in `context`, if it is one the
+/// reader consumes without modelling.
+pub(super) fn find(context: OmissionContext, key: Token<'_>) -> Option<&'static Statement> {
+    STATEMENTS.iter().find(|statement| {
+        key.is_keyword(statement.keyword) && statement.contexts.contains(&context)
+    })
+}
+
+impl Statement {
+    /// Consume the statement after its keyword, through its terminator.
+    pub(super) fn consume(&self, tokens: &mut Tokens<'_>) -> Result<(), Diagnostic> {
+        consume(tokens, self.body)?;
+        match self.close {
+            Close::Semicolon => tokens.expect(";"),
+            Close::End => {
+                tokens.expect("END")?;
+                tokens.expect(self.keyword)
+            }
+        }
+    }
+}
+
+fn consume(tokens: &mut Tokens<'_>, parts: &[Part]) -> Result<(), Diagnostic> {
+    for part in parts {
+        match part {
+            Sequence(inner) => consume(tokens, inner)?,
+            Maybe(inner) => {
+                if comes_next(tokens, &inner[0]) {
+                    consume(tokens, inner)?;
+                }
+            }
+            Repeat(inner) => loop {
+                consume(tokens, inner)?;
+                if !comes_next(tokens, &inner[0]) {
+                    break;
+                }
+            },
+            Either(alternatives) => {
+                let alternative = alternatives
+                    .iter()
+                    .find(|parts| comes_next(tokens, &parts[0]))
+                    .ok_or_else(|| expected(tokens, part))?;
+                consume(tokens, alternative)?;
+            }
+            Name => {
+                tokens.name()?;
+            }
+            Quoted => {
+                tokens.quoted(None)?;
+            }
+            Delimiters(count) => {
+                tokens.quoted(Some(*count))?;
+            }
+            Word(_) | OneOf(_) | Number | Oxide => {
+                if !comes_next(tokens, part) {
+                    return Err(expected(tokens, part));
+                }
+                tokens.next();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the next token can open `part`. A sequence is judged by its first
+/// part, so no sequence in [`STATEMENTS`] opens with an optional one.
+fn comes_next(tokens: &Tokens<'_>, part: &Part) -> bool {
+    let next = tokens.peek();
+    match part {
+        Word(word) => next.is_keyword(word),
+        OneOf(words) => words.iter().any(|word| next.is_keyword(word)),
+        Number => is_number(next.text),
+        Name => !next.text.is_empty() && next.text != ";",
+        Quoted | Delimiters(_) => next.text.starts_with('"'),
+        Oxide => is_oxide(next.text),
+        Sequence(parts) | Maybe(parts) | Repeat(parts) => comes_next(tokens, &parts[0]),
+        Either(alternatives) => alternatives
+            .iter()
+            .any(|parts| comes_next(tokens, &parts[0])),
+    }
+}
+
+fn expected(tokens: &Tokens<'_>, part: &Part) -> Diagnostic {
+    tokens
+        .peek()
+        .span
+        .error(format_args!("expected {}", describe(part)))
+}
+
+fn describe(part: &Part) -> String {
+    match part {
+        Word(word) => (*word).into(),
+        OneOf(words) => words.join(" or "),
+        Number => "a number".into(),
+        Name => "a name".into(),
+        Quoted => "a quoted string".into(),
+        Delimiters(count) => format!("{count} quoted delimiter characters"),
+        Oxide => "OXIDE1 to OXIDE32".into(),
+        Sequence(parts) | Maybe(parts) | Repeat(parts) => describe(&parts[0]),
+        Either(alternatives) => alternatives
+            .iter()
+            .map(|parts| describe(&parts[0]))
+            .collect::<Vec<_>>()
+            .join(" or "),
+    }
+}
+
+fn is_number(text: &str) -> bool {
+    text.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn is_oxide(text: &str) -> bool {
+    let Some((head, number)) = text.split_at_checked(5) else {
+        return false;
+    };
+    head.eq_ignore_ascii_case("OXIDE")
+        && !number.starts_with(['0', '+'])
+        && number.parse::<u8>().is_ok_and(|n| (1..=32).contains(&n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONTEXTS: [OmissionContext; 7] = [
+        Library,
+        Units,
+        RoutingLayer,
+        CutLayer,
+        MastersliceLayer,
+        OverlapLayer,
+        Via,
+    ];
+
+    fn span(start: usize) -> Span {
+        Span {
+            start,
+            end: start + 1,
+        }
+    }
+
+    #[test]
+    fn repeated_kinds_aggregate_and_keep_their_first_span() {
+        let mut omitted = Omissions::default();
+        assert!(omitted.is_empty());
+        omitted.record(RoutingLayer, "RESISTANCE", span(10));
+        omitted.record(CutLayer, "RESISTANCE", span(20));
+        omitted.record(RoutingLayer, "RESISTANCE", span(30));
+        assert!(!omitted.is_empty());
+        let kinds: Vec<_> = omitted
+            .kinds()
+            .iter()
+            .map(|kind| (kind.context, kind.keyword, kind.count, kind.first.start))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (RoutingLayer, "RESISTANCE", 2, 10),
+                (CutLayer, "RESISTANCE", 1, 20)
+            ]
+        );
+        assert_eq!(omitted.statements(), 3);
+        assert_eq!(omitted.unlisted(), 0);
+    }
+
+    #[test]
+    fn detail_stops_at_the_bound_and_the_overflow_is_still_counted() {
+        // More kinds than the reader can produce: every keyword in every block.
+        let mut keywords: Vec<_> = STATEMENTS.iter().map(|row| row.keyword).collect();
+        keywords.sort_unstable();
+        keywords.dedup();
+        let kinds: Vec<_> = CONTEXTS
+            .iter()
+            .flat_map(|&context| keywords.iter().map(move |&keyword| (context, keyword)))
+            .collect();
+        let extra = kinds.len() - Omissions::MAX_KINDS;
+        assert!(extra > 1);
+        let mut omitted = Omissions::default();
+        for (start, &(context, keyword)) in kinds.iter().enumerate() {
+            omitted.record(context, keyword, span(start));
+            assert_eq!(omitted.statements(), start + 1);
+        }
+        assert_eq!(omitted.kinds().len(), Omissions::MAX_KINDS);
+        assert_eq!(omitted.unlisted(), extra);
+        for (kind, &(context, keyword)) in omitted.kinds().iter().zip(&kinds) {
+            assert_eq!(
+                (kind.context, kind.keyword, kind.count),
+                (context, keyword, 1)
+            );
+        }
+        // A listed kind still aggregates. A kind past the bound stays unlisted.
+        let (context, keyword) = kinds[0];
+        omitted.record(context, keyword, span(0));
+        assert_eq!(omitted.kinds()[0].count, 2);
+        assert_eq!(omitted.unlisted(), extra);
+        let (context, keyword) = kinds[kinds.len() - 1];
+        omitted.record(context, keyword, span(0));
+        assert_eq!(omitted.kinds().len(), Omissions::MAX_KINDS);
+        assert_eq!(omitted.unlisted(), extra + 1);
+        assert_eq!(omitted.statements(), kinds.len() + 2);
+        assert!(!omitted.is_empty());
+    }
+
+    #[test]
+    fn the_statements_the_reader_recognises_fit_within_the_bound() {
+        let kinds: usize = STATEMENTS.iter().map(|row| row.contexts.len()).sum();
+        assert_eq!(kinds, 68);
+        assert!(kinds <= Omissions::MAX_KINDS);
+        for (index, row) in STATEMENTS.iter().enumerate() {
+            assert_eq!(row.keyword, row.keyword.to_ascii_uppercase());
+            for &context in row.contexts {
+                let twin = STATEMENTS[index + 1..]
+                    .iter()
+                    .any(|other| other.keyword == row.keyword && other.contexts.contains(&context));
+                assert!(!twin, "{} is listed twice for {context:?}", row.keyword);
+            }
+        }
+    }
+
+    /// `comes_next` judges a sequence by its first part alone.
+    #[test]
+    fn no_sequence_opens_with_an_optional_part() {
+        fn check(parts: &[Part], keyword: &str) {
+            for part in parts {
+                match part {
+                    Sequence(inner) | Maybe(inner) | Repeat(inner) => {
+                        assert!(!matches!(inner[0], Maybe(_)), "{keyword}");
+                        check(inner, keyword);
+                    }
+                    Either(alternatives) => {
+                        for inner in *alternatives {
+                            assert!(!matches!(inner[0], Maybe(_)), "{keyword}");
+                            check(inner, keyword);
+                        }
+                    }
+                    Word(_) | OneOf(_) | Number | Name | Quoted | Delimiters(_) | Oxide => {}
+                }
+            }
+        }
+        for row in STATEMENTS {
+            check(row.body, row.keyword);
+        }
+    }
+}
