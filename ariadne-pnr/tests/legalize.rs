@@ -618,6 +618,118 @@ fn a_placed_cell_without_a_target_moves_to_the_nearest_site() {
     assert_eq!(legal.stats.l1_displacement, 370.0);
 }
 
+/// A grid with one-DBU site dimensions for testing individual coordinate bits.
+fn unit_grid(
+    x: i64,
+    y: i64,
+    count: i64,
+    row_count: usize,
+    cells: Vec<Component>,
+) -> (Design, Technology) {
+    let tech = lef::parse(
+        "UNITS DATABASE MICRONS 1000 ; END UNITS
+        SITE unit CLASS CORE ; SIZE 0.001 BY 0.001 ; END unit
+        MACRO W1 CLASS CORE ; SIZE 0.001 BY 0.001 ; SITE unit ; END W1 END LIBRARY",
+    )
+    .unwrap();
+    let rows = (0..row_count)
+        .map(|i| {
+            let mut r = row(&format!("r{i}"), y + i as i64, count, N);
+            r.origin.0 = x;
+            r.step = Some((1, Some(0)));
+            r
+        })
+        .collect();
+    let mut input = design((x + count, y + row_count as i64), rows, cells);
+    input.die_area.as_mut().unwrap().points[0] = (x, y);
+    (input, tech)
+}
+
+#[test]
+fn immutable_footprints_may_touch_but_must_not_overlap() {
+    let cells = vec![
+        fixed("fixed", "W1", 0, 0, N),
+        placed("u", "W1", 2, 0, N),
+        component("cover", "W1", Placement::Cover(at(0, 0, N))),
+    ];
+    let (mut input, tech) = unit_grid(0, 0, 10, 1, cells);
+    assert_eq!(
+        legalize(&input, &tech, &Targets::new()),
+        Err(LegalizeError::OverlappingObstacles {
+            first: "fixed".into(),
+            second: "cover".into(),
+        })
+    );
+    input.components[2].placement = Placement::Cover(at(1, 0, N));
+    let legal = legalize(&input, &tech, &Targets::new()).unwrap();
+    assert_eq!(legal.design, input);
+    assert!(verify(&legal.design, &tech).unwrap().is_legal());
+}
+
+#[test]
+fn capacity_and_cluster_endpoints_fit_on_maximum_length_rows() {
+    let last_site = i64::MAX - 1;
+    let cells = vec![placed("u", "W1", last_site, 0, N)];
+    let (input, tech) = unit_grid(0, 0, i64::MAX, 1, cells);
+    let legal = legalize(&input, &tech, &Targets::new()).unwrap();
+    assert_eq!(legal.design, input);
+    assert_eq!(legal.stats.squared_displacement, 0.0);
+
+    let cells = vec![placed("a", "W1", 0, 0, N), placed("b", "W1", 0, 0, N)];
+    let (input, mut tech) = unit_grid(0, 0, i64::MAX, 2, cells);
+    tech.macros[0].size = Some((1_i64 << 62, 1));
+    let legal = legalize(&input, &tech, &Targets::new()).unwrap();
+    assert_eq!(location(&legal.design, "a").location, (0, 0));
+    assert_eq!(location(&legal.design, "b").location, (0, 1));
+    assert!(verify(&legal.design, &tech).unwrap().is_legal());
+}
+
+#[test]
+fn ordered_placements_and_costs_preserve_single_dbu_at_large_origins() {
+    let origin = (1_i64 << 53) + 1;
+    // Adjacent integer targets can map to the same f64. Reverse declaration
+    // and name order so a rounded sort cannot silently exchange their sites.
+    let cells = vec![
+        placed("a", "W1", origin + 3, origin, N),
+        placed("z", "W1", origin + 2, origin, N),
+        placed("b", "W1", origin + 1, origin + 1, N),
+    ];
+    let (input, tech) = unit_grid(origin, origin, 10, 2, cells);
+    let legal = legalize(&input, &tech, &Targets::new()).unwrap();
+    assert_eq!(legal.design, input);
+    assert_eq!(legal.stats.squared_displacement, 0.0);
+    assert_eq!(legal.stats.l1_displacement, 0.0);
+
+    // An explicit target just outside the grid is also measured relative to
+    // the exact row origin. Both coordinates must move by one DBU.
+    let wanted = targets(&[("b", (origin - 1) as f64, (origin - 1) as f64)]);
+    let legal = legalize(&input, &tech, &wanted).unwrap();
+    assert_eq!(location(&legal.design, "b").location, (origin, origin));
+    assert_eq!(legal.stats.squared_displacement, 2.0);
+    assert_eq!(legal.stats.l1_displacement, 2.0);
+}
+
+#[test]
+fn ordered_placement_rounds_to_the_nearest_site_on_both_sides_of_a_tie() {
+    let cells = vec![component("u", "W1", Placement::Unplaced)];
+    let (input, tech) = unit_grid(-2, 0, 10, 1, cells);
+    for tie in [-0.5_f64, 0.5] {
+        for (target, expected) in [
+            (tie.next_down(), tie.floor()),
+            (tie, tie.ceil()),
+            (tie.next_up(), tie.ceil()),
+        ] {
+            let legal = legalize(&input, &tech, &targets(&[("u", target, 0.0)])).unwrap();
+            assert_eq!(location(&legal.design, "u").location, (expected as i64, 0));
+            assert_eq!(legal.stats.l1_displacement, (expected - target).abs());
+            assert_eq!(
+                legal.stats.squared_displacement,
+                exhaustive(&[1], &[target], -2, 8)
+            );
+        }
+    }
+}
+
 /// Three rows of ten sites in a die that fits them. Cells share edges with
 /// each other, with the fixed cell and with the die.
 fn touching() -> Design {
@@ -886,16 +998,16 @@ fn defects_are_typed_errors_and_leave_the_design_as_it_was() {
     };
     cases.push(("a macro without SIZE", of("NOSIZE"), error));
     let (component, model) = named("NOSITE");
-    cases.push((
-        "a macro without SITE",
-        of("NOSITE"),
-        MissingSite { component, model },
-    ));
+    let error = MissingSite { component, model };
+    assert_eq!(verify(&base("NOSITE"), &library), Err(error.clone()));
+    cases.push(("a macro without SITE", of("NOSITE"), error));
     let (component, model) = named("DOUBLE");
     let error = UnsupportedMultiHeight { component, model };
+    assert_eq!(verify(&base("DOUBLE"), &library), Err(error.clone()));
     cases.push(("a movable cell two rows high", of("DOUBLE"), error));
     let (component, model) = named("ODD");
     let error = IncompatibleSite { component, model };
+    assert_eq!(verify(&base("ODD"), &library), Err(error.clone()));
     cases.push(("a width between sites", of("ODD"), error));
     let (component, model) = named("HIGH");
     let error = IncompatibleSite { component, model };

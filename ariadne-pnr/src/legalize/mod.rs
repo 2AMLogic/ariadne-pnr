@@ -38,6 +38,8 @@
 //! obstacle blocks every site it shares area with, so an off-grid obstacle
 //! blocks the sites it cuts into, and a tall one blocks every row it
 //! crosses. [`site_intervals`] returns the maximal runs of free sites.
+//! If two immutable footprints overlap, [`legalize`] returns
+//! [`LegalizeError::OverlappingObstacles`] with both component names.
 //!
 //! # Orientation
 //!
@@ -109,9 +111,15 @@
 //! Take `n` movable cells, `b` immutable components, `r` rows, `i` free
 //! intervals and a library of `l` macros with a bounded number of sites.
 //! [`Stats`] counts the row trials `R`, the interval trials `T` and the
-//! cluster merges `C` of one run. Reading the inputs is
-//! `O(n + b + l + r log r)`. Building intervals is `O((r + b) log(r + b) + k)`
-//! for `k` pairs of a row and an obstacle that share a y range. Sorting is
+//! cluster merges `C` of one run. Each overlap check cuts its input rectangles
+//! at their distinct y edges. For `p` rectangles and `s` rectangle/slab
+//! entries it takes `O((p + s) log(p + s + 1))` time and `O(p + s)` space.
+//! Reading the inputs takes `O(n + b + l + r)` time and space plus this check
+//! on the rows. Row/slab entries can be quadratic in `r` even for disjoint rows.
+//! Legalization also checks the immutable footprints for overlap.
+//! Building intervals visits `k` candidate row/obstacle pairs and sorts the
+//! blocked ranges within each row, taking `O((r + b + k) log(r + b + 1))`
+//! time and `O(r + k)` space. Sorting the movable cells is
 //! `O(n log n)`, and assignment is `O(n log r + R log i + T + C)`. A cell
 //! tries rows outward until a row's distance alone rules it out, so `R` is
 //! `O(n r)` and `T` is `O(n i)` in the worst case, which a design with many
@@ -120,10 +128,9 @@
 //! them in place, so `C` is `O(T n)` in the worst case. No step enumerates
 //! sites or DBUs.
 //!
-//! [`verify`] is `O((n + b) log r + s log s)`, where `s` counts, over all
-//! footprints, the horizontal slabs between distinct footprint edges that
-//! each one spans. It compares footprints that are neighbours in a slab and
-//! never scans every pair.
+//! After reading the inputs, [`verify`] sorts the rows in `O(r log r)` time,
+//! looks up rows in `O(n log(r + 1))` time and runs the overlap check on all
+//! placed footprints.
 
 use crate::def::{Design, DieArea, Orientation, Position, Row};
 use crate::geometry::Dbu;
@@ -237,6 +244,11 @@ pub enum LegalizeError {
         component: String,
         model: String,
     },
+    /// Two immutable footprints share positive area, in declaration order.
+    OverlappingObstacles {
+        first: String,
+        second: String,
+    },
     /// A target names no movable component.
     UnknownTarget {
         component: String,
@@ -309,6 +321,9 @@ impl fmt::Display for LegalizeError {
                 f,
                 "no row takes an orientation that macro {model} of component {component} allows"
             ),
+            Self::OverlappingObstacles { first, second } => {
+                write!(f, "immutable components {first} and {second} overlap")
+            }
             Self::UnknownTarget { component } => {
                 write!(f, "target {component} names no movable component")
             }

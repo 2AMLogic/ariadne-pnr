@@ -1,6 +1,6 @@
-//! The placement verifier. It reads the inputs as the legalizer does and
-//! shares nothing else with it: neither the free intervals nor the
-//! assignment.
+//! The placement verifier shares the input geometry and overlap sweep with
+//! the legalizer. It checks the placements independently of the free
+//! intervals and row assignment.
 use super::{flipped, overlap_witnesses, LegalizeError, Model, Rect};
 use crate::def::{Design, Placement};
 use crate::lef::Technology;
@@ -104,18 +104,19 @@ pub fn verify(design: &Design, technology: &Technology) -> Result<Verification, 
     for (index, component) in design.components.iter().enumerate() {
         let name = component.name.as_str();
         let position = match component.placement {
-            Placement::Unplaced => {
-                result.record(ViolationKind::Unplaced, name, None);
-                continue;
-            }
+            Placement::Unplaced => None,
             Placement::Fixed(position) | Placement::Cover(position) => {
                 footprints.push(model.footprint(index, position)?);
                 owners.push(index);
                 continue;
             }
-            Placement::Placed(position) => position,
+            Placement::Placed(position) => Some(position),
         };
         let (site, _) = model.movable(index)?;
+        let Some(position) = position else {
+            result.record(ViolationKind::Unplaced, name, None);
+            continue;
+        };
         let footprint = model.footprint(index, position)?;
         footprints.push(footprint);
         owners.push(index);
