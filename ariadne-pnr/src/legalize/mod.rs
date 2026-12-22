@@ -72,24 +72,25 @@
 //! equal distance.
 //!
 //! Within an interval the cells keep their order and abut in clusters, as in
-//! Abacus. A cluster of `e` cells holds the start `m` that minimises its cost
-//! and the cost `v` left at `m`, so its cost at start `x` is
-//! `v + e * (x - m)^2`. The start is `m` clamped to the interval. A cluster
-//! that overlaps the one before it merges with it. With the second cluster's
-//! `m` reduced by the first's width `w`, the merged values are
-//! `e = e1 + e2`, `m = (e1 * m1 + e2 * m2) / e` and
-//! `v = v1 + v2 + e1 * e2 / e * (m1 - m2)^2`. These are the paper's `e`, `q`
-//! and `w` with `m = q / e`; keeping `v` gives the cost of a trial without
-//! placing the row again.
+//! Abacus. A cluster of `e` cells stores the sum `q` of their target x
+//! coordinates after subtracting each cell's offset in the cluster. Its
+//! optimal start is `q / e` clamped to the interval. When clusters overlap,
+//! the second starts one first-cluster width `w` after the first, so their
+//! merged sum is `q1 + q2 - e2 * w` and their weights add.
 //!
-//! Positions are continuous until the end. Each cluster start is then
-//! rounded to the nearest site, half a site rounding up. Rounding is
-//! monotone, so clusters stay in order and apart, and the result minimises
-//! the squared displacement over on-site placements of that interval in that
-//! order: the optimum of this ordered problem is a maximum over minima of
-//! block means, and a monotone rounding commutes with both. A final integer
-//! pass keeps starts in order and inside the interval whatever the rounding
-//! error of the floating-point sums.
+//! An append charges the new cell's initial displacement. Each merge adds
+//! the change in cost for moving each participating cluster from its current
+//! start `s` by `d`, namely `d * (e*d + 2*(e*s - q))`. This follows by
+//! expanding the difference of the two squared-displacement objectives.
+//!
+//! Integer DBUs and finite binary floating-point targets have exact rational
+//! representations. Trial costs, cluster sums and bounded starts use these
+//! rationals through the final rounding to the nearest site, half a site
+//! rounding up. Rounding is monotone, so clusters stay in order and apart,
+//! and the result minimises squared displacement over on-site placements of
+//! that interval in that order: the optimum of this ordered problem is a
+//! maximum over minima of block means, and a monotone rounding commutes with
+//! both. Displacement statistics are reported in floating point.
 //!
 //! # Limitations
 //!
@@ -120,7 +121,9 @@
 //! Building intervals visits `k` candidate row/obstacle pairs and sorts the
 //! blocked ranges within each row, taking `O((r + b + k) log(r + b + 1))`
 //! time and `O(r + k)` space. Sorting the movable cells is
-//! `O(n log n)`, and assignment is `O(n log r + R log i + T + C)`. A cell
+//! `O(n log n)` comparisons, and assignment uses `O(n log r + R log i + T + C)`
+//! arithmetic operations and comparisons. The cost per rational operation
+//! depends on the bit lengths of its numerators and denominators. A cell
 //! tries rows outward until a row's distance alone rules it out, so `R` is
 //! `O(n r)` and `T` is `O(n i)` in the worst case, which a design with many
 //! full intervals near the targets approaches. A trial walks back only

@@ -14,3 +14,7 @@ categories = ["science", "algorithms"]
 [[bin]]
 name = "ariadne-metrics"
 path = "src/bin/metrics.rs"
+
+[dependencies]
+dashu-base = "0.6.2"
+dashu-ratio = { version = "0.6.2", default-features = false, features = ["std"] }

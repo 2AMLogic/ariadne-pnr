@@ -730,6 +730,43 @@ fn ordered_placement_rounds_to_the_nearest_site_on_both_sides_of_a_tie() {
     }
 }
 
+#[test]
+fn row_trials_charge_only_the_incremental_displacement() {
+    let cells = vec![
+        placed("a", "W2", -200_000_000, 0, N),
+        placed("b", "W1", 0, 0, N),
+        placed("c", "W2", 3, 0, N),
+    ];
+    let (mut input, mut tech) = unit_grid(0, 0, 4, 2, cells);
+    input.rows[1].count = Some((1, 1));
+    let mut wide = tech.macros[0].clone();
+    wide.name = "W2".into();
+    wide.size = Some((2, 1));
+    tech.macros.push(wide);
+
+    let legal = legalize(&input, &tech, &Targets::new()).unwrap();
+    assert_eq!(location(&legal.design, "a").location, (0, 0));
+    assert_eq!(location(&legal.design, "b").location, (0, 1));
+    assert_eq!(location(&legal.design, "c").location, (2, 0));
+    assert!(verify(&legal.design, &tech).unwrap().is_legal());
+}
+
+#[test]
+fn adjacent_cells_preserve_the_side_of_a_half_site_tie() {
+    let cells = vec![placed("a", "W1", 0, 0, N), placed("b", "W1", 1, 0, N)];
+    let (input, tech) = unit_grid(-3, 0, 8, 1, cells);
+    for (x, first) in [(0.5_f64.next_down(), -1), (0.5, 0), (0.5_f64.next_up(), 0)] {
+        let wanted = targets(&[("a", -0.5, 0.0), ("b", x, 0.0)]);
+        let legal = legalize(&input, &tech, &wanted).unwrap();
+        assert_eq!(location(&legal.design, "a").location, (first, 0));
+        assert_eq!(location(&legal.design, "b").location, (first + 1, 0));
+        assert_eq!(
+            legal.stats.squared_displacement,
+            exhaustive(&[1, 1], &[-0.5, x], -3, 5)
+        );
+    }
+}
+
 /// Three rows of ten sites in a die that fits them. Cells share edges with
 /// each other, with the fixed cell and with the die.
 fn touching() -> Design {

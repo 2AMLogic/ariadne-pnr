@@ -4,6 +4,8 @@ use super::{overlap_witnesses, Cell, LegalizeError, Model, Rect, Site};
 use crate::def::{Design, Orientation, Placement, Position};
 use crate::geometry::Dbu;
 use crate::lef::Technology;
+use dashu_base::Abs;
+use dashu_ratio::RBig;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -113,9 +115,12 @@ pub fn legalize(
                         component: name(index),
                     });
                 }
-                (Coordinate::target(x), Coordinate::target(y))
+                (
+                    RBig::try_from(x).expect("validated finite target"),
+                    RBig::try_from(y).expect("validated finite target"),
+                )
             }
-            (None, Some((x, y))) => (Coordinate::integer(x.into()), Coordinate::integer(y.into())),
+            (None, Some((x, y))) => (RBig::from(x), RBig::from(y)),
             (None, None) => {
                 return Err(LegalizeError::MissingTarget {
                     component: name(index),
@@ -186,8 +191,8 @@ pub fn legalize(
 
     let key = |cell: &Movable| design.components[cell.component].name.as_str();
     movables.sort_by(|a, b| {
-        a.x.cmp(b.x)
-            .then(a.y.cmp(b.y))
+        a.x.cmp(&b.x)
+            .then(a.y.cmp(&b.y))
             .then_with(|| key(a).cmp(key(b)))
     });
 
@@ -214,14 +219,14 @@ pub fn legalize(
     };
     for (index, cell) in movables.iter().enumerate() {
         let info = &model.cells[cell.component];
-        let mut best: Option<(f64, usize, Appended)> = None;
-        let above = bands.partition_point(|band| cell.y.offset(intervals[band.start].y) > 0.0);
+        let mut best: Option<(RBig, usize, Appended)> = None;
+        let above = bands.partition_point(|band| cell.y > RBig::from(intervals[band.start].y));
         outward(
             0..bands.len(),
             above,
-            |band| cell.y.offset(band_y(band)).abs(),
+            |band| (&cell.y - RBig::from(band_y(band))).abs(),
             |band, dy| {
-                let vertical = dy * dy;
+                let vertical = &dy * &dy;
                 if best.as_ref().is_some_and(|(cost, ..)| vertical >= *cost) {
                     return false;
                 }
@@ -229,23 +234,23 @@ pub fn legalize(
                 let band = bands[band].clone();
                 let right = band.start
                     + intervals[band.clone()]
-                        .partition_point(|interval| cell.x.offset(interval.x) >= 0.0);
+                        .partition_point(|interval| cell.x >= RBig::from(interval.x));
                 // How far the cell must move in x to lie inside the interval:
                 // right to its start, or left to the last place it fits.
                 let reach = |segment: usize| {
                     let interval = &intervals[segment];
                     let end = interval.x + interval.sites * interval.site_width;
-                    let from_start = cell.x.offset(interval.x);
-                    if from_start < 0.0 {
+                    let from_start = &cell.x - RBig::from(interval.x);
+                    if from_start < RBig::ZERO {
                         -from_start
                     } else {
-                        cell.x.shifted(i128::from(info.size.0)).offset(end).max(0.0)
+                        (&cell.x - RBig::from(end) + RBig::from(info.size.0)).max(RBig::ZERO)
                     }
                 };
                 outward(band, right, reach, |segment, dx| {
                     if best
                         .as_ref()
-                        .is_some_and(|(cost, ..)| vertical + dx * dx >= *cost)
+                        .is_some_and(|(cost, ..)| &vertical + &dx * &dx >= *cost)
                     {
                         return false;
                     }
@@ -260,9 +265,9 @@ pub fn legalize(
                     {
                         return true;
                     }
-                    let target = cell.x.shifted(-i128::from(interval.x));
+                    let target = &cell.x - RBig::from(interval.x);
                     let appended = state.append(target, cell.sites, &mut stats.merges);
-                    let cost = vertical + appended.increase;
+                    let cost = &vertical + &appended.increase;
                     if best.as_ref().is_none_or(|(least, ..)| cost < *least) {
                         best = Some((cost, segment, appended));
                     }
@@ -300,7 +305,8 @@ pub fn legalize(
                 let info = &model.cells[cell.component];
                 let orientation = orientation_in(interval.orientation, info, site)
                     .expect("the trial checked the orientation");
-                let (dx, dy) = (cell.x.offset(location.0), cell.y.offset(location.1));
+                let dx = (&cell.x - RBig::from(location.0)).to_f64().value();
+                let dy = (&cell.y - RBig::from(location.1)).to_f64().value();
                 stats.squared_displacement += dx * dx + dy * dy;
                 stats.l1_displacement += dx.abs() + dy.abs();
                 legal.components[cell.component].placement = Placement::Placed(Position {
@@ -319,68 +325,10 @@ pub fn legalize(
 /// A movable component, its target and its width in sites.
 struct Movable {
     component: usize,
-    x: Coordinate,
-    y: Coordinate,
+    x: RBig,
+    y: RBig,
     site: usize,
     sites: i64,
-}
-
-/// Whole DBUs and a residual of at most half a DBU. Keeping the parts
-/// separate preserves site-scale differences at large DEF coordinates.
-#[derive(Clone, Copy)]
-struct Coordinate {
-    whole: i128,
-    fraction: f64,
-}
-
-impl Coordinate {
-    fn integer(whole: i128) -> Self {
-        Self {
-            whole,
-            fraction: 0.0,
-        }
-    }
-
-    fn target(value: f64) -> Self {
-        let nearest = value.round();
-        Self {
-            whole: nearest as i128,
-            fraction: value - nearest,
-        }
-    }
-
-    fn shifted(self, dbu: i128) -> Self {
-        Self {
-            whole: self.whole + dbu,
-            ..self
-        }
-    }
-
-    fn offset(self, origin: Dbu) -> f64 {
-        (self.whole - i128::from(origin)) as f64 + self.fraction
-    }
-
-    fn difference(self, other: Self) -> f64 {
-        (self.whole - other.whole) as f64 + (self.fraction - other.fraction)
-    }
-
-    fn cmp(self, other: Self) -> std::cmp::Ordering {
-        self.whole
-            .cmp(&other.whole)
-            .then_with(|| self.fraction.total_cmp(&other.fraction))
-    }
-
-    fn plus(self, other: Self) -> Self {
-        Self::target(self.fraction + other.fraction).shifted(self.whole + other.whole)
-    }
-
-    /// Round self / divisor to the nearest integer, choosing the higher
-    /// integer at a tie. Compare the remainder directly with half a stride.
-    fn nearest(self, divisor: i128) -> i128 {
-        let lower = self.whole.div_euclid(divisor);
-        let twice_remainder = 2 * self.whole.rem_euclid(divisor);
-        lower + i128::from((twice_remainder - divisor) as f64 >= -2.0 * self.fraction)
-    }
 }
 
 /// The orientation a cell takes in a row of orientation `row`: the row's
@@ -407,8 +355,8 @@ fn orientation_in(row: Orientation, cell: &Cell, site: &Site) -> Option<Orientat
 fn outward(
     range: Range<usize>,
     middle: usize,
-    distance: impl Fn(usize) -> f64,
-    mut visit: impl FnMut(usize, f64) -> bool,
+    distance: impl Fn(usize) -> RBig,
+    mut visit: impl FnMut(usize, RBig) -> bool,
 ) {
     let (mut low, mut high) = (middle, middle);
     loop {
@@ -432,15 +380,13 @@ fn outward(
 }
 
 /// Cells that abut, with targets measured from the start of their interval.
-#[derive(Clone)]
 struct Cluster {
     /// The number of cells: the weight of the cluster.
-    e: i128,
-    /// Sum of the target DBUs relative to the interval, with each cell's
-    /// offset inside the cluster subtracted. Its mean is the optimal start.
-    sum: Coordinate,
-    /// The cost at the optimal start, in squared DBUs.
-    v: f64,
+    e: i64,
+    /// Sum of target DBUs relative to the interval, less in-cluster offsets.
+    sum: RBig,
+    /// The optimal continuous start, clamped inside the interval.
+    start: RBig,
     /// The width in sites.
     w: i64,
     /// Index of the first cell in `Segment::cells`.
@@ -448,13 +394,15 @@ struct Cluster {
 }
 
 impl Cluster {
-    fn mean(&self) -> Coordinate {
-        let whole = self.sum.nearest(self.e);
-        let remainder = self.sum.whole - whole * self.e;
-        Coordinate {
-            whole,
-            fraction: (remainder as f64 + self.sum.fraction) / self.e as f64,
+    /// Moving the old start by d changes sum((x - target)^2) by
+    /// d * (e*d + 2*(e*start - sum)). The constant cost cancels algebraically.
+    fn movement_cost(&self, new_start: &RBig) -> RBig {
+        let d = new_start - &self.start;
+        if d.is_zero() {
+            return d;
         }
+        let gradient = (&self.start * RBig::from(self.e) - &self.sum) * RBig::from(2);
+        &d * (&d * RBig::from(self.e) + gradient)
     }
 }
 
@@ -465,7 +413,7 @@ struct Appended {
     /// The cluster that replaces the rest and holds the new cell.
     cluster: Cluster,
     /// The increase of the interval's cost, in squared DBUs.
-    increase: f64,
+    increase: RBig,
 }
 
 /// The cells assigned to one interval.
@@ -489,55 +437,42 @@ impl Segment {
         }
     }
 
-    /// Where the cluster starts: its optimum, kept inside the interval.
-    fn start(&self, cluster: &Cluster) -> Coordinate {
-        let mean = cluster.mean();
-        let last = (self.sites - cluster.w) * self.site_width;
-        if mean.offset(0) < 0.0 {
-            Coordinate::integer(0)
-        } else if mean.offset(last) > 0.0 {
-            Coordinate::integer(last.into())
-        } else {
-            mean
-        }
-    }
-
-    fn cost(&self, cluster: &Cluster) -> f64 {
-        let offset = self.start(cluster).difference(cluster.mean());
-        cluster.v + cluster.e as f64 * offset * offset
-    }
-
     /// Appends a cell of `width` sites wanted at `target`, merging backwards
     /// while the last cluster overlaps the one before it. The caller checks
     /// that the cell fits. Nothing is stored.
-    fn append(&self, target: Coordinate, width: i64, merges: &mut u64) -> Appended {
+    fn append(&self, target: RBig, width: i64, merges: &mut u64) -> Appended {
+        let bounded = |start: RBig, width| {
+            start.clamp(
+                RBig::ZERO,
+                RBig::from((self.sites - width) * self.site_width),
+            )
+        };
+        let start = bounded(target.clone(), width);
+        let displacement = &start - &target;
+        let mut increase = &displacement * &displacement;
         let mut cluster = Cluster {
             e: 1,
             sum: target,
-            v: 0.0,
+            start,
             w: width,
             first: self.cells.len(),
         };
         let mut keep = self.clusters.len();
-        let mut replaced = 0.0;
         while let Some(before) = keep.checked_sub(1).map(|last| &self.clusters[last]) {
-            let width_dbu = i128::from(before.w * self.site_width);
-            let before_end = self.start(before).shifted(width_dbu);
-            if before_end.difference(self.start(&cluster)) <= 0.0 {
+            let width_dbu = RBig::from(before.w * self.site_width);
+            if &before.start + &width_dbu <= cluster.start {
                 break;
             }
-            replaced += self.cost(before);
-            // Where `before` starts when `cluster` sits at its optimum.
-            let shifted = cluster.sum.shifted(-width_dbu * cluster.e);
             let e = before.e + cluster.e;
-            let apart = before.mean().difference(cluster.mean().shifted(-width_dbu));
+            let w = before.w + cluster.w;
+            let sum = &before.sum + &cluster.sum - &width_dbu * RBig::from(cluster.e);
+            let start = bounded(&sum / RBig::from(e), w);
+            increase += before.movement_cost(&start) + cluster.movement_cost(&(&start + width_dbu));
             cluster = Cluster {
                 e,
-                sum: before.sum.plus(shifted),
-                v: before.v
-                    + cluster.v
-                    + before.e as f64 * cluster.e as f64 / e as f64 * apart * apart,
-                w: before.w + cluster.w,
+                sum,
+                start,
+                w,
                 first: before.first,
             };
             keep -= 1;
@@ -545,27 +480,20 @@ impl Segment {
         }
         Appended {
             keep,
-            increase: self.cost(&cluster) - replaced,
+            increase,
             cluster,
         }
     }
 
-    /// The first site of each cluster: its start rounded to the nearest
-    /// site, then kept in order and inside the interval in whole sites.
-    fn starts(&self) -> Vec<i64> {
-        let mut starts = Vec::with_capacity(self.clusters.len());
-        let mut free = 0;
-        let mut remaining = self.used;
-        for cluster in &self.clusters {
-            // Rounding the mean onto a site divides the sum only once.
-            // Reserve space for this and all later clusters before adding widths.
-            let site = cluster.sum.nearest(cluster.e * i128::from(self.site_width));
-            let start = site.clamp(i128::from(free), i128::from(self.sites - remaining)) as i64;
-            starts.push(start);
-            free = start + cluster.w;
-            remaining -= cluster.w;
-        }
-        starts
+    /// Bounded starts are nonnegative. Rounding them to sites preserves
+    /// their order and their separation by whole cell widths.
+    fn starts(&self) -> impl Iterator<Item = i64> + '_ {
+        self.clusters.iter().map(|cluster| {
+            (&cluster.start / RBig::from(self.site_width))
+                .round()
+                .try_into()
+                .expect("a bounded cluster start fits within the interval")
+        })
     }
 }
 
