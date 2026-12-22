@@ -102,7 +102,7 @@ use crate::lef::Technology;
 use std::fmt;
 
 mod density;
-mod geometry;
+pub(crate) mod geometry;
 pub mod grid;
 mod json;
 mod rudy;
