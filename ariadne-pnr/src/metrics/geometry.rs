@@ -27,12 +27,20 @@ pub(crate) fn rotate(orientation: Orientation, x: i128, y: i128) -> (i128, i128)
     }
 }
 
-/// Whether the orientation swaps the width and the height of a macro.
-fn swaps_axes(orientation: Orientation) -> bool {
-    matches!(
-        orientation,
-        Orientation::W | Orientation::E | Orientation::FW | Orientation::FE
-    )
+/// The dimensions of a macro of `size` (width, height) once oriented, and
+/// where the origin of its `SIZE` box lies when the oriented box has its lower
+/// left corner at zero. Both follow from [`rotate`]: the image of `(1, 1)`
+/// gives the direction of each output axis, and an axis that points backwards
+/// moves the origin up by the extent along it.
+pub(crate) fn oriented(
+    orientation: Orientation,
+    size: (i128, i128),
+) -> ((i128, i128), (i128, i128)) {
+    let (sign_x, sign_y) = rotate(orientation, 1, 1);
+    let (x, y) = rotate(orientation, size.0, size.1);
+    let (w, h) = (sign_x * x, sign_y * y);
+    let offset = |sign: i128, extent| if sign < 0 { extent } else { 0 };
+    ((w, h), (offset(sign_x, w), offset(sign_y, h)))
 }
 
 /// The oriented footprint of a macro of `size` (width, height) placed with
@@ -43,26 +51,8 @@ pub(crate) fn footprint(
     size: (i128, i128),
 ) -> [(i128, i128); 2] {
     let (x, y) = (i128::from(location.0), i128::from(location.1));
-    let (w, h) = if swaps_axes(orientation) {
-        (size.1, size.0)
-    } else {
-        size
-    };
+    let ((w, h), _) = oriented(orientation, size);
     [(x, y), (x + w, y + h)]
-}
-
-/// Where the origin of a macro's LEF coordinate system lies once the macro
-/// of `size` is oriented with its box's lower left corner at zero.
-fn anchor(orientation: Orientation, (w, h): (i128, i128)) -> (i128, i128) {
-    match orientation {
-        Orientation::N | Orientation::FW => (0, 0),
-        Orientation::S => (w, h),
-        Orientation::W => (h, 0),
-        Orientation::E => (0, w),
-        Orientation::FN => (w, 0),
-        Orientation::FS => (0, h),
-        Orientation::FE => (h, w),
-    }
 }
 
 /// An axis-aligned region in DEF DBU.
@@ -135,7 +125,7 @@ impl<'a> MacroGeometry<'a> {
             region.low.1 + region.high.1 + 2 * self.origin.1,
         );
         let (rx, ry) = rotate(position.orientation, sum_x, sum_y);
-        let (ax, ay) = anchor(position.orientation, self.size);
+        let (_, (ax, ay)) = oriented(position.orientation, self.size);
         Some((
             2 * (i128::from(position.location.0) + ax) + rx,
             2 * (i128::from(position.location.1) + ay) + ry,
