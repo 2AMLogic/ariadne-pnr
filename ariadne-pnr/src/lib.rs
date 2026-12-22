@@ -5,4 +5,5 @@ pub mod diagnostic;
 pub mod geometry;
 pub mod lef;
 pub mod metrics;
+pub mod place;
 mod tokens;
