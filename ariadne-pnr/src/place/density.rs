@@ -316,8 +316,28 @@ impl Footprint {
 /// # Errors
 ///
 /// Rejects invalid grid dimensions, invalid target, nonfinite coordinates,
-/// nonpositive or nonfinite sizes, and rectangles outside the region. A
-/// rectangle error identifies its slice and index.
+/// nonpositive or nonfinite sizes, and rectangles outside the region.
+/// [`DensityError::InvalidRectangle`] and [`DensityError::OutsideRegion`]
+/// carry the input slice and the index of the offending rectangle in it.
+///
+/// [`DensityError::NumericalRange`] carries neither, even when one rectangle
+/// causes it. It reports a quantity derived from the inputs that falls
+/// outside the range `f64` can represent, for instance a bin or rectangle
+/// area that rounds to zero or overflows, or an energy, overflow or gradient
+/// that is not finite. Finite, positive inputs that pass every other check
+/// can therefore still produce it:
+///
+/// ```
+/// use ariadne_pnr::place::density::{evaluate, DensityError, Rect};
+///
+/// let region = Rect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 };
+/// // The cell fits inside the region, but its area of 1e-400 rounds to zero.
+/// let cell = Rect { width: 1e-200, height: 1e-200, ..region };
+/// assert_eq!(
+///     evaluate(region, (2, 2), &[cell], &[], &[], 0.5),
+///     Err(DensityError::NumericalRange)
+/// );
+/// ```
 pub fn evaluate(
     region: Rect,
     bins: (usize, usize),
