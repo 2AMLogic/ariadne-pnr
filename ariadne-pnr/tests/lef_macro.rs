@@ -1,6 +1,6 @@
 use ariadne_pnr::lef::{
-    self, Foreign, LayerGeometry, MacroClass, Orientation, PinDirection, PinUse, Port, Shape,
-    Symmetry, WriteError,
+    self, CoreSubclass, EndcapSubclass, Foreign, LayerGeometry, MacroClass, Omissions, Orientation,
+    PinDirection, PinUse, Port, Shape, Symmetry, WriteError,
 };
 
 const FIXTURE: &str = include_str!("fixtures/macros.lef");
@@ -125,7 +125,7 @@ fn macro_abstracts_round_trip_in_exact_dbus() {
     assert_eq!(names, ["Inv", "Mem_Block", "Fill_Tile"]);
 
     let inv = &tech.macros[0];
-    assert_eq!(inv.class, MacroClass::Core);
+    assert_eq!(inv.class, MacroClass::Core(None));
     assert_eq!(inv.origin, (0, 0));
     assert_eq!(
         inv.foreign,
@@ -446,7 +446,7 @@ fn macro_defaults_and_foreign_forms() {
     assert!(a.obstructions.is_empty());
     assert_eq!(b.class, MacroClass::Pad);
     assert_eq!(b.foreign, [foreign("H", Some((25, -50)), None)]);
-    assert_eq!(c.class, MacroClass::Core);
+    assert_eq!(c.class, MacroClass::Core(None));
     assert_eq!(c.pins[0].direction, PinDirection::Input);
     assert!(c.foreign.is_empty());
     assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
@@ -482,8 +482,40 @@ fn every_supported_keyword_round_trips() {
         ("COVER", MacroClass::Cover),
         ("RING", MacroClass::Ring),
         ("BLOCK", MacroClass::Block),
-        ("CORE", MacroClass::Core),
+        ("CORE", MacroClass::Core(None)),
+        ("CORE SPACER", MacroClass::Core(Some(CoreSubclass::Spacer))),
+        (
+            "CORE WELLTAP",
+            MacroClass::Core(Some(CoreSubclass::Welltap)),
+        ),
+        (
+            "CORE ANTENNACELL",
+            MacroClass::Core(Some(CoreSubclass::Antennacell)),
+        ),
+        (
+            "CORE TIEHIGH",
+            MacroClass::Core(Some(CoreSubclass::Tiehigh)),
+        ),
+        ("CORE TIELOW", MacroClass::Core(Some(CoreSubclass::Tielow))),
         ("PAD", MacroClass::Pad),
+        ("ENDCAP PRE", MacroClass::Endcap(EndcapSubclass::Pre)),
+        ("ENDCAP POST", MacroClass::Endcap(EndcapSubclass::Post)),
+        (
+            "ENDCAP TOPLEFT",
+            MacroClass::Endcap(EndcapSubclass::Topleft),
+        ),
+        (
+            "ENDCAP TOPRIGHT",
+            MacroClass::Endcap(EndcapSubclass::Topright),
+        ),
+        (
+            "ENDCAP BOTTOMLEFT",
+            MacroClass::Endcap(EndcapSubclass::Bottomleft),
+        ),
+        (
+            "ENDCAP BOTTOMRIGHT",
+            MacroClass::Endcap(EndcapSubclass::Bottomright),
+        ),
     ];
     let orientations = [
         ("N", Orientation::N),
@@ -510,9 +542,9 @@ fn every_supported_keyword_round_trips() {
         ("CLOCK", PinUse::Clock),
     ];
     let mut source = String::from(UNITS);
-    for (keyword, _) in classes {
+    for (index, (keyword, _)) in classes.iter().enumerate() {
         source.push_str(&format!(
-            "MACRO c{keyword} CLASS {keyword} ; SIZE 1 BY 1 ; END c{keyword} "
+            "MACRO c{index} CLASS {keyword} ; SIZE 1 BY 1 ; END c{index} "
         ));
     }
     for (keyword, _) in orientations {
@@ -580,6 +612,98 @@ fn every_supported_keyword_round_trips() {
         }
     }
     assert_eq!(lef::parse(&emitted).unwrap(), tech);
+}
+
+#[test]
+fn macro_classes_keep_their_subclass_through_both_readers() {
+    let classes = [
+        ("CORE", MacroClass::Core(None)),
+        ("core Spacer", MacroClass::Core(Some(CoreSubclass::Spacer))),
+        (
+            "CORE WELLTAP",
+            MacroClass::Core(Some(CoreSubclass::Welltap)),
+        ),
+        (
+            "CoRe AnTeNnAcElL",
+            MacroClass::Core(Some(CoreSubclass::Antennacell)),
+        ),
+        (
+            "CORE TIEHIGH",
+            MacroClass::Core(Some(CoreSubclass::Tiehigh)),
+        ),
+        ("CORE tielow", MacroClass::Core(Some(CoreSubclass::Tielow))),
+        ("ENDCAP PRE", MacroClass::Endcap(EndcapSubclass::Pre)),
+        ("ENDCAP POST", MacroClass::Endcap(EndcapSubclass::Post)),
+        (
+            "ENDCAP TOPLEFT",
+            MacroClass::Endcap(EndcapSubclass::Topleft),
+        ),
+        (
+            "endcap TOPRIGHT",
+            MacroClass::Endcap(EndcapSubclass::Topright),
+        ),
+        (
+            "ENDCAP BOTTOMLEFT",
+            MacroClass::Endcap(EndcapSubclass::Bottomleft),
+        ),
+        (
+            "ENDCAP BOTTOMRIGHT",
+            MacroClass::Endcap(EndcapSubclass::Bottomright),
+        ),
+    ];
+    let mut body = String::new();
+    for (index, (class, _)) in classes.iter().enumerate() {
+        body.push_str(&format!(
+            "MACRO m{index} CLASS {class} ; SIZE 1 BY 1 ; END m{index} "
+        ));
+    }
+    body.push_str("MACRO Bare END Bare");
+    let units = "UNITS DATABASE MICRONS 1000 ; END UNITS ";
+    let single = lef::parse(&format!("{units}{body} END LIBRARY")).unwrap();
+    let mut split = lef::parse(CELL_TECHNOLOGY).unwrap();
+    lef::load_cells(&format!("{body} END LIBRARY"), &mut split).unwrap();
+    let loaded = split.macros.split_off(1);
+    assert_eq!(single.macros, loaded);
+    assert_eq!(single.omitted, Omissions::default());
+    assert_eq!(split.omitted, Omissions::default());
+    for (mac, (class, expected)) in single.macros.iter().zip(&classes) {
+        assert_eq!(mac.class, *expected, "{class}");
+    }
+    assert_eq!(single.macros[classes.len()].class, MacroClass::Core(None));
+
+    let emitted = lef::write(&single).unwrap();
+    for (class, _) in &classes {
+        let canonical = class.to_ascii_uppercase();
+        assert!(
+            emitted.contains(&format!("\n  CLASS {canonical} ;\n")),
+            "{class}"
+        );
+    }
+    assert_eq!(lef::parse(&emitted).unwrap(), single);
+}
+
+/// The spellings of “Macro”, written out here: the class tables above read
+/// and write one string, so they agree with any spelling the two share.
+#[test]
+fn the_writer_emits_the_standard_spelling_of_each_endcap_subclass() {
+    let mut tech = lef::parse(&format!("{UNITS}{CELL}END Cell END LIBRARY")).unwrap();
+    for (subclass, line) in [
+        (EndcapSubclass::Pre, "  CLASS ENDCAP PRE ;"),
+        (EndcapSubclass::Post, "  CLASS ENDCAP POST ;"),
+        (EndcapSubclass::Topleft, "  CLASS ENDCAP TOPLEFT ;"),
+        (EndcapSubclass::Topright, "  CLASS ENDCAP TOPRIGHT ;"),
+        (EndcapSubclass::Bottomleft, "  CLASS ENDCAP BOTTOMLEFT ;"),
+        (EndcapSubclass::Bottomright, "  CLASS ENDCAP BOTTOMRIGHT ;"),
+    ] {
+        tech.macros[0].class = MacroClass::Endcap(subclass);
+        let emitted = lef::write(&tech).unwrap();
+        let classes: Vec<_> = emitted
+            .lines()
+            .filter(|line| line.trim_start().starts_with("CLASS"))
+            .collect();
+        assert_eq!(classes, [line], "{subclass:?}");
+        assert_eq!(lef::parse(&emitted).unwrap(), tech, "{subclass:?}");
+    }
 }
 
 #[test]
@@ -789,10 +913,6 @@ fn malformed_macros_report_a_source_span() {
             "expected a macro property or END",
         ),
         (
-            format!("{UNITS}{CELL}{PIN}⟦ANTENNAPARTIALMETALAREA⟧ 0.1 ; END p END Cell END LIBRARY"),
-            "expected a pin property or END",
-        ),
-        (
             format!(
                 "{UNITS}{CELL}{PIN}PORT LAYER m ; ⟦VIA⟧ v ; END END p END Cell END LIBRARY"
             ),
@@ -825,12 +945,28 @@ fn malformed_macros_report_a_source_span() {
             "unsupported macro class",
         ),
         (
-            format!("{UNITS}MACRO Cell CLASS ⟦ENDCAP⟧ ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
-            "unsupported macro class",
+            format!("{UNITS}MACRO Cell CLASS ENDCAP ⟦;⟧ SIZE 1 BY 1 ; END Cell END LIBRARY"),
+            "expected PRE, POST, TOPLEFT, TOPRIGHT, BOTTOMLEFT or BOTTOMRIGHT",
         ),
         (
-            format!("{UNITS}MACRO Cell CLASS ⟦ENDCAP⟧ TOPLEFT ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
-            "unsupported macro class",
+            format!("{UNITS}MACRO Cell CLASS ENDCAP ⟦MIDDLE⟧ ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
+            "expected PRE, POST, TOPLEFT, TOPRIGHT, BOTTOMLEFT or BOTTOMRIGHT",
+        ),
+        (
+            format!("{UNITS}MACRO Cell CLASS ENDCAP ⟦BOTLEFT⟧ ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
+            "expected PRE, POST, TOPLEFT, TOPRIGHT, BOTTOMLEFT or BOTTOMRIGHT",
+        ),
+        (
+            format!("{UNITS}MACRO Cell CLASS ENDCAP ⟦BOTRIGHT⟧ ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
+            "expected PRE, POST, TOPLEFT, TOPRIGHT, BOTTOMLEFT or BOTTOMRIGHT",
+        ),
+        (
+            format!("{UNITS}MACRO Cell CLASS CORE ⟦FOO⟧ ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
+            "expected SPACER, WELLTAP, ANTENNACELL, TIEHIGH or TIELOW",
+        ),
+        (
+            format!("{UNITS}MACRO Cell CLASS CORE SPACER ⟦EXTRA⟧ ; SIZE 1 BY 1 ; END Cell END LIBRARY"),
+            "expected ;",
         ),
         (
             format!("{UNITS}{CELL}PIN p DIRECTION ⟦NORTH⟧ ; END p END Cell END LIBRARY"),

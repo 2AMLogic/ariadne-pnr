@@ -28,11 +28,12 @@
 //!
 //! | Block | Statements |
 //! |---|---|
-//! | library | `BUSBITCHARS`, `DIVIDERCHAR`, `CLEARANCEMEASURE`, `USEMINSPACING`, `PROPERTYDEFINITIONS` |
+//! | library | `BUSBITCHARS`, `DIVIDERCHAR`, `CLEARANCEMEASURE`, `NOWIREEXTENSIONATPIN`, `USEMINSPACING`, `PROPERTYDEFINITIONS` |
 //! | `UNITS` | `TIME`, `CAPACITANCE`, `RESISTANCE`, `POWER`, `CURRENT`, `VOLTAGE`, `FREQUENCY` |
 //! | routing layer | `SPACING` with a qualifier, `SPACINGTABLE`, `MINWIDTH`, `MAXWIDTH`, `AREA`, `MINENCLOSEDAREA`, `MINIMUMCUT`, `THICKNESS`, `HEIGHT`, `RESISTANCE`, `CAPACITANCE`, `EDGECAPACITANCE`, `MINIMUMDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP`, `FILLACTIVESPACING`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
 //! | cut layer | `SPACING` with a qualifier other than `CENTERTOCENTER` and `SAMENET`, `SPACINGTABLE`, `ARRAYSPACING`, `PREFERENCLOSURE`, `RESISTANCE`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
 //! | masterslice layer, overlap layer, fixed via | `PROPERTY` |
+//! | macro `PIN` | `ANTENNAPARTIALMETALAREA`, `ANTENNAPARTIALMETALSIDEAREA`, `ANTENNAGATEAREA`, `ANTENNADIFFAREA`, each `value [LAYER layerName]`; `ANTENNAMODEL {OXIDE1 | OXIDE2 | OXIDE3 | OXIDE4}`; `SHAPE {ABUTMENT | RING | FEEDTHRU}`; `NETEXPR "netExprPropName defaultNetName"` |
 //!
 //! Routing and cut layers take `ANTENNAMODEL`, `ANTENNAAREARATIO`,
 //! `ANTENNADIFFAREARATIO`, `ANTENNACUMAREARATIO`, `ANTENNACUMDIFFAREARATIO`,
@@ -49,8 +50,8 @@
 //! lines and semicolons, per “Character Information”. The statement that
 //! holds it ends at the semicolon after the closing quote.
 //!
-//! [`Omissions`] is the record: one entry per keyword and block, with its
-//! count and the span of its first use, in order of first use. The list
+//! [`Omissions`] is the record: one entry per keyword, block and input, with
+//! its count and the span of its first use, in order of first use. The list
 //! holds at most [`Omissions::MAX_KINDS`] entries. Statements of a further
 //! kind are counted in [`Omissions::unlisted`], so a nonzero value there
 //! tells the caller that the detail is incomplete, and the total in
@@ -59,9 +60,20 @@
 //! [`WriteError::OmittedStatements`]. A library whose record is empty
 //! round-trips without loss.
 //!
-//! The record belongs to the file [`parse`] read, and its spans are byte
-//! ranges of that file. [`load_cells`] omits nothing: in a cell file these
-//! statements are a diagnostic, and the record is left as it was.
+//! # Which input a span belongs to
+//!
+//! A span is a byte range of one input, and [`Omission::input`] names it.
+//! The record of the file [`parse`] read holds [`OmissionInput::Technology`]
+//! entries, and its spans are byte ranges of that file. [`load_cells`] adds
+//! [`OmissionInput::Cells`] entries for the cell file, whose spans are byte
+//! ranges of the cell file, and leaves the technology entries as they were.
+//! A statement that stands in both files, such as `DIVIDERCHAR`, is listed
+//! once per input, so each span is read against the right file. The cell
+//! entries aggregate every cell file loaded so far: a kind that several of
+//! them omit is listed once, with the span of its first occurrence in the
+//! earliest of them. The record [`load_cells`] returns describes that load
+//! alone. A cell load that fails with a diagnostic changes neither the
+//! macros nor the record.
 //!
 //! Keywords and enumerated values are case-insensitive per “Typographic and
 //! Syntax Conventions” and match in any ASCII case; identifiers retain their
@@ -88,10 +100,11 @@
 //! GENERATE produce a diagnostic, as does PROPERTY in a generated rule.
 //!
 //! A macro keeps its class, origin, foreign references, size, symmetry and site.
-//! A pin keeps its direction and use. Each `PORT` keeps `RECT` and `POLYGON`
-//! geometry on explicit layers. Geometry from all `OBS` blocks is kept in
-//! declaration order. To read a split library, use [`parse`] for the technology
-//! file, then [`load_cells`] for each cell file.
+//! Its class keeps the subclass of a `CORE` or `ENDCAP` macro. A pin keeps its
+//! direction and use. Each `PORT` keeps `RECT` and `POLYGON` geometry on
+//! explicit layers. Geometry from all `OBS` blocks is kept in declaration
+//! order. To read a split library, use [`parse`] for the technology file,
+//! then [`load_cells`] for each cell file.
 
 use crate::geometry::{Dbu, DbuScale};
 use std::num::NonZeroU32;
@@ -99,7 +112,7 @@ use std::num::NonZeroU32;
 mod omitted;
 mod parser;
 mod writer;
-pub use omitted::{Omission, OmissionContext, Omissions};
+pub use omitted::{Omission, OmissionContext, OmissionInput, Omissions};
 pub use parser::{load_cells, parse};
 pub use writer::{write, WriteError};
 
@@ -112,8 +125,9 @@ pub struct Technology {
     pub vias: Vec<Via>,
     pub via_rules: Vec<ViaRule>,
     pub macros: Vec<Macro>,
-    /// The standard statements the reader consumed without modelling them.
-    /// Empty for a library that holds everything its source said.
+    /// The standard statements the reader consumed without modelling them,
+    /// in this file and in every cell file loaded into it. Empty for a
+    /// library that holds everything its sources said.
     pub omitted: Omissions,
 }
 
@@ -448,13 +462,44 @@ fn check_macro_dimension(value: Dbu, dimension: &'static str) -> Result<Dbu, Wri
     }
 }
 
+/// “Macro”: `CLASS {COVER | RING | BLOCK | CORE | PAD | ENDCAP}`.
+///
+/// `CORE` takes one optional subclass and `ENDCAP` requires one, per the
+/// reference's class list. A macro that declares no CLASS reads as `CORE`
+/// without a subclass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacroClass {
     Cover,
     Ring,
     Block,
-    Core,
     Pad,
+    /// `CLASS CORE [subclass]`.
+    Core(Option<CoreSubclass>),
+    /// `CLASS ENDCAP subclass`.
+    Endcap(EndcapSubclass),
+}
+
+/// The subclass of a `CLASS CORE` macro: a filler, a well tap, an antenna
+/// diode, or a cell that ties a net to logic 1 or logic 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreSubclass {
+    Spacer,
+    Welltap,
+    Antennacell,
+    Tiehigh,
+    Tielow,
+}
+
+/// The subclass of a `CLASS ENDCAP` macro: the corner or edge of the row it
+/// closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndcapSubclass {
+    Pre,
+    Post,
+    Topleft,
+    Topright,
+    Bottomleft,
+    Bottomright,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

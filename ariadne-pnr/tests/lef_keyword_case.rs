@@ -1,4 +1,4 @@
-use ariadne_pnr::lef::{self, LayerKind, PinDirection};
+use ariadne_pnr::lef::{self, CoreSubclass, EndcapSubclass, LayerKind, MacroClass, PinDirection};
 
 const TECHNOLOGY: &str = include_str!("fixtures/technology.lef");
 const MACROS: &str = include_str!("fixtures/macros.lef");
@@ -20,6 +20,25 @@ const COMPLEMENT: &str =
       SIZE 1 BY 1 ;
     END Turns
     END LIBRARY";
+/// The macro classes with a subclass and the statements a cell file omits.
+const OMITTED: &str = "LAYER Bottom TYPE MASTERSLICE ; END Bottom
+    LAYER Top TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 1 ; WIDTH 0.1 ; END Top
+    VERSION 5.7 ;
+    NOWIREEXTENSIONATPIN ON ;
+    DIVIDERCHAR \"/\" ;
+    MACRO Filler CLASS CORE SPACER ; SIZE 1 BY 1 ; END Filler
+    MACRO Tap CLASS CORE WELLTAP ; SIZE 1 BY 1 ; END Tap
+    MACRO Diode CLASS CORE ANTENNACELL ; SIZE 1 BY 1 ;
+      PIN D DIRECTION INPUT ; ANTENNAGATEAREA 0.1 LAYER Top ; ANTENNADIFFAREA 0.2 ; SHAPE ABUTMENT ;
+        NETEXPR \"gate D\" ;
+        PORT LAYER Top ; RECT 0 0 1 1 ; END
+      END D
+    END Diode
+    MACRO High CLASS CORE TIEHIGH ; SIZE 1 BY 1 ; END High
+    MACRO Low CLASS CORE TIELOW ; SIZE 1 BY 1 ; END Low
+    MACRO End CLASS ENDCAP PRE ; SIZE 1 BY 1 ; END End
+    END LIBRARY";
+
 const COLLIDING: &str = "LAYER Bottom TYPE MASTERSLICE ; END Bottom
     LAYER cut TYPE CUT ; END cut
     LAYER Top TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 1 ; WIDTH 0.1 ; END Top
@@ -37,7 +56,9 @@ const KEYWORDS: &str = "VERSION UNITS DATABASE MICRONS END LIBRARY MANUFACTURING
     PITCH WIDTH OFFSET SPACING CENTERTOCENTER SAMENET ENCLOSURE ABOVE BELOW EXCEPTEXTRACUT \
     LENGTH SITE CLASS CORE SIZE BY SYMMETRY X Y R90 VIA DEFAULT RESISTANCE RECT POLYGON MASK \
     VIARULE GENERATE TO MACRO FOREIGN ORIGIN PIN OBS INPUT OUTPUT TRISTATE INOUT FEEDTHRU USE \
-    SIGNAL ANALOG POWER GROUND CLOCK PORT COVER RING BLOCK PAD N W S E FN FW FS FE";
+    SIGNAL ANALOG POWER GROUND CLOCK PORT COVER RING BLOCK PAD N W S E FN FW FS FE \
+    NOWIREEXTENSIONATPIN ON ANTENNAGATEAREA ANTENNADIFFAREA SHAPE ABUTMENT NETEXPR \
+    SPACER WELLTAP ANTENNACELL TIEHIGH TIELOW ENDCAP PRE";
 
 fn mixed_case(word: &str) -> String {
     let mut letters = 0;
@@ -74,7 +95,7 @@ fn recase_keywords(source: &str, recase: impl Fn(&str) -> String) -> String {
 
 #[test]
 fn every_keyword_appears_in_a_source_that_is_recased() {
-    let words: Vec<_> = [TECHNOLOGY, MACROS, COMPLEMENT, COLLIDING]
+    let words: Vec<_> = [TECHNOLOGY, MACROS, COMPLEMENT, COLLIDING, OMITTED]
         .iter()
         .flat_map(|source| source.split_whitespace())
         .collect();
@@ -97,6 +118,39 @@ fn keywords_parse_in_any_ascii_case() {
             assert_eq!(lef::write(&tech).unwrap(), lef::write(&upper).unwrap());
             assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
         }
+    }
+}
+
+#[test]
+fn cell_file_keywords_and_classes_parse_in_any_ascii_case() {
+    let upper = lef::parse(OMITTED).unwrap();
+    assert_eq!(upper.omitted.statements(), 6);
+    for recased in [
+        recase_keywords(OMITTED, str::to_ascii_lowercase),
+        recase_keywords(OMITTED, mixed_case),
+    ] {
+        assert_ne!(recased, OMITTED);
+        let tech = lef::parse(&recased).unwrap();
+        assert_eq!(tech, upper, "{recased}");
+    }
+    let classes: Vec<_> = upper
+        .macros
+        .iter()
+        .map(|mac| (mac.name.as_str(), mac.class))
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            ("Filler", MacroClass::Core(Some(CoreSubclass::Spacer))),
+            ("Tap", MacroClass::Core(Some(CoreSubclass::Welltap))),
+            ("Diode", MacroClass::Core(Some(CoreSubclass::Antennacell))),
+            ("High", MacroClass::Core(Some(CoreSubclass::Tiehigh))),
+            ("Low", MacroClass::Core(Some(CoreSubclass::Tielow))),
+            ("End", MacroClass::Endcap(EndcapSubclass::Pre)),
+        ]
+    );
+    for kind in upper.omitted.kinds() {
+        assert_eq!(&OMITTED[kind.first.start..kind.first.end], kind.keyword);
     }
 }
 

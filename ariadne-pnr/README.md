@@ -20,6 +20,10 @@ ARIADNE IMPORT OK regular_nets=4 special_nets=2 connections=20
 
 Recorded with OpenROAD `26Q3-1510-g6cb3f2b704` on the committed fixture: `Created 4 nets and 7 connections.`, `Created 2 special nets and 9 connections.` and `Finished DEF file: design.def.`, with no warning or error lines. `cargo test -p ariadne-pnr --test front_end_roundtrip` runs the same script and fails on any `[WARNING]` or `[ERROR]` line or on a changed net count; without an `openroad` binary the test is skipped. A connection to a pin its macro does not declare (`ODB-0158`), a via that does not touch its wire (`ODB-0108`) and a via whose layers OpenROAD cannot resolve (`ODB-0242`) each produce such a line, so the test also guards the routed topology.
 
+## Installed PDK pair check
+
+No PDK file is part of this repository. `cargo test -p ariadne-pnr --test lef_installed_pair` reads one unmodified technology LEF and cell LEF pair from an installed PDK through `lef::parse` and `lef::load_cells` when `ARIADNE_LEF_TECHNOLOGY` and `ARIADNE_LEF_CELLS` name the two files, asserts a nonzero macro count and, with `-- --nocapture`, prints the macro count, the macro classes and every omitted statement with the file its span belongs to. With neither variable set the test prints a message and returns; such a run shows only that the test built, not that any library reads.
+
 ### Polygons in vias and pins
 
 DEF 5.8 and LEF 5.8 allow `POLYGON` shapes, which this crate reads and writes. OpenROAD `26Q3-1510-g6cb3f2b704` treats the three placements below differently, so the SKY130-like set uses a `RECT` of the same extents in each and keeps polygons everywhere else:

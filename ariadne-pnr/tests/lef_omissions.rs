@@ -2,16 +2,19 @@
 //! through its own terminator, counts it in `Technology::omitted` and keeps
 //! the modelled fields around it. Statement grammar: *LEF/DEF 5.8 Language
 //! Reference*, “LEF Syntax”, sections “Bus Bit Characters”, “Clearance
-//! Measure”, “Divider Character”, “Property Definitions”, “Units”, “Use Min
-//! Spacing”, “Version”, “Via”, “Layer (Cut)”, “Layer (Masterslice or
-//! Overlap)” and “Layer (Routing)”; quoted strings per “Character
-//! Information”.
+//! Measure”, “Divider Character”, “No Wire Extension At Pin”, “Property
+//! Definitions”, “Units”, “Use Min Spacing”, “Version”, “Via”, “Layer (Cut)”,
+//! “Layer (Masterslice or Overlap)”, “Layer (Routing)” and “Macro Pin”;
+//! quoted strings per “Character Information”.
 
 use ariadne_pnr::diagnostic::Span;
 use ariadne_pnr::lef::OmissionContext::{
-    CutLayer, Library, MastersliceLayer, OverlapLayer, RoutingLayer, Units, Via,
+    CutLayer, Library, MacroPin, MastersliceLayer, OverlapLayer, RoutingLayer, Units, Via,
 };
-use ariadne_pnr::lef::{self, LayerKind, Ohms, Omission, OmissionContext, Omissions, WriteError};
+use ariadne_pnr::lef::{
+    self, CoreSubclass, EndcapSubclass, LayerGeometry, LayerKind, MacroClass, Ohms, Omission,
+    OmissionContext, OmissionInput, Omissions, PinDirection, PinUse, Shape, WriteError,
+};
 
 const RULES: &str = include_str!("fixtures/technology_rules.lef");
 const MODELLED: &str = include_str!("fixtures/technology_rules_modelled.lef");
@@ -20,11 +23,25 @@ const MODELLED: &str = include_str!("fixtures/technology_rules_modelled.lef");
 type Expected = (OmissionContext, &'static str, usize, &'static str);
 
 fn omission(source: &str, (context, keyword, count, opening): Expected) -> Omission {
+    omission_in(
+        OmissionInput::Technology,
+        source,
+        (context, keyword, count, opening),
+    )
+}
+
+/// The entry the reader lists for `kind` in `input`.
+fn omission_in(
+    input: OmissionInput,
+    source: &str,
+    (context, keyword, count, opening): Expected,
+) -> Omission {
     assert!(opening.starts_with(keyword), "{opening:?}");
     let start = source
         .find(opening)
         .unwrap_or_else(|| panic!("{opening:?} is not in the source"));
     Omission {
+        input,
         context,
         keyword,
         count,
@@ -33,6 +50,16 @@ fn omission(source: &str, (context, keyword, count, opening): Expected) -> Omiss
             end: start + keyword.len(),
         },
     }
+}
+
+/// The entries of `record` that belong to `input`, in its order.
+fn input_kinds(record: &Omissions, input: OmissionInput) -> Vec<Omission> {
+    record
+        .kinds()
+        .iter()
+        .filter(|kind| kind.input == input)
+        .cloned()
+        .collect()
 }
 
 /// The library with its record of omissions set aside.
@@ -75,6 +102,11 @@ fn library(slot: OmissionContext, statement: &str) -> String {
          VIA Link RESISTANCE 2.5 ; LAYER Sub ; RECT 0 0 1 1 ; LAYER Hole ; RECT 0 0 1 1 ;
            LAYER Wire ; RECT 0 0 1 1 ; {via} END Link
          SITE Row CLASS CORE ; SIZE 0.5 BY 4 ; END Row
+         MACRO Cell CLASS CORE ; SIZE 0.5 BY 4 ; SITE Row ;
+           PIN p DIRECTION INPUT ; USE SIGNAL ; {pin} PORT LAYER Wire ; RECT 0 0 0.1 0.1 ; END
+           END p
+           OBS LAYER Wire ; RECT 0 0 0.5 4 ; END
+         END Cell
          END LIBRARY",
         library = at(Library),
         units = at(Units),
@@ -83,6 +115,7 @@ fn library(slot: OmissionContext, statement: &str) -> String {
         routing = at(RoutingLayer),
         overlap = at(OverlapLayer),
         via = at(Via),
+        pin = at(MacroPin),
     )
 }
 
@@ -91,6 +124,8 @@ const LIBRARY_STATEMENTS: &[&str] = &[
     "DIVIDERCHAR \"/\" ;",
     "CLEARANCEMEASURE MAXXY ;",
     "CLEARANCEMEASURE EUCLIDEAN ;",
+    "NOWIREEXTENSIONATPIN ON ;",
+    "NOWIREEXTENSIONATPIN OFF ;",
     "USEMINSPACING OBS ON ;",
     "USEMINSPACING OBS OFF ;",
     "PROPERTYDEFINITIONS END PROPERTYDEFINITIONS",
@@ -108,6 +143,26 @@ const UNITS_STATEMENTS: &[&str] = &[
     "CURRENT MILLIAMPS 1 ;",
     "VOLTAGE VOLTS 1 ;",
     "FREQUENCY MEGAHERTZ 1 ;",
+];
+
+const PIN_STATEMENTS: &[&str] = &[
+    "ANTENNAPARTIALMETALAREA 0.1 ;",
+    "ANTENNAPARTIALMETALAREA 0.1 LAYER Wire ;",
+    "ANTENNAPARTIALMETALSIDEAREA 0.2 ;",
+    "ANTENNAPARTIALMETALSIDEAREA 0.2 LAYER Wire ;",
+    "ANTENNAGATEAREA 0.3 ;",
+    "ANTENNAGATEAREA 0.3 LAYER Wire ;",
+    "ANTENNADIFFAREA 0.4 ;",
+    "ANTENNADIFFAREA 0.4 LAYER Wire ;",
+    "ANTENNAMODEL OXIDE1 ;",
+    "ANTENNAMODEL OXIDE2 ;",
+    "ANTENNAMODEL OXIDE3 ;",
+    "ANTENNAMODEL OXIDE4 ;",
+    "SHAPE ABUTMENT ;",
+    "SHAPE RING ;",
+    "SHAPE FEEDTHRU ;",
+    "NETEXPR \"rail VDD\" ;",
+    "NETEXPR \"Rail2 core/VDD[3]\" ;",
 ];
 
 const ROUTING_STATEMENTS: &[&str] = &[
@@ -547,7 +602,7 @@ fn modelled_fields_keep_their_values_beside_omitted_statements() {
 
 #[test]
 fn each_statement_is_omitted_in_its_legal_block_and_changes_nothing_else() {
-    let blocks: [(OmissionContext, &[&str]); 7] = [
+    let blocks: [(OmissionContext, &[&str]); 8] = [
         (Library, LIBRARY_STATEMENTS),
         (Units, UNITS_STATEMENTS),
         (RoutingLayer, ROUTING_STATEMENTS),
@@ -555,6 +610,7 @@ fn each_statement_is_omitted_in_its_legal_block_and_changes_nothing_else() {
         (MastersliceLayer, PROPERTY_STATEMENTS),
         (OverlapLayer, PROPERTY_STATEMENTS),
         (Via, PROPERTY_STATEMENTS),
+        (MacroPin, PIN_STATEMENTS),
     ];
     let baseline = lef::parse(&library(Library, "")).unwrap();
     assert!(baseline.omitted.is_empty());
@@ -723,6 +779,28 @@ fn a_statement_outside_its_block_and_an_unknown_keyword_are_diagnostics() {
         (Units, "TIME SECONDS 1 ;", "SECONDS"),
         (Units, "TIME NANOSECONDS ;", "; DATABASE"),
         (Units, "DISTANCE MICRONS 1000 ;", "DISTANCE"),
+        (Library, "NOWIREEXTENSIONATPIN MAYBE ;", "MAYBE"),
+        (Library, "NOWIREEXTENSIONATPIN ON OFF ;", "OFF"),
+        (Library, "BUSBITCHARS \"[]\" ; SHAPE ABUTMENT ;", "SHAPE"),
+        (MacroPin, "THICKNESS 0.3 ;", "THICKNESS"),
+        (MacroPin, "ANTENNAAREARATIO 300 ;", "ANTENNAAREARATIO"),
+        (
+            MacroPin,
+            "ANTENNACUMROUTINGPLUSCUT ;",
+            "ANTENNACUMROUTINGPLUSCUT",
+        ),
+        (MacroPin, "ANTENNAGATEPLUSDIFF 1 ;", "ANTENNAGATEPLUSDIFF"),
+        (MacroPin, "ANTENNAMODEL OXIDE5 ;", "OXIDE5"),
+        (MacroPin, "ANTENNAMODEL OXIDE32 ;", "OXIDE32"),
+        (MacroPin, "ANTENNAMODEL OXIDE33 ;", "OXIDE33"),
+        (MacroPin, "ANTENNAMODEL OXIDE0 ;", "OXIDE0"),
+        (MacroPin, "ANTENNAMODEL OXIDE04 ;", "OXIDE04"),
+        (MacroPin, "ANTENNAGATEAREA wide ;", "wide"),
+        (MacroPin, "ANTENNAGATEAREA 0.1 Ghost ;", "Ghost"),
+        (MacroPin, "SHAPE ROUNDED ;", "ROUNDED"),
+        (MacroPin, "NETEXPR VDD ;", "VDD"),
+        (MacroPin, "NETEXPR \"VDD\" ;", "\"VDD\""),
+        (MacroPin, "NETEXPR \"rail VDD\" PINITNAME ;", "PINITNAME"),
     ] {
         assert_error_at(&library(slot, statement), offending);
     }
@@ -734,6 +812,107 @@ fn a_statement_outside_its_block_and_an_unknown_keyword_are_diagnostics() {
     assert_eq!(
         assert_error_at(&library(Library, "FIXEDMASK ;"), "FIXEDMASK"),
         "unsupported technology statement"
+    );
+}
+
+/// “Macro Pin” lists `OXIDE1` to `OXIDE4` for a pin's `ANTENNAMODEL`.
+#[test]
+fn a_pin_names_one_of_four_oxide_models() {
+    for model in 1..=4 {
+        let source = library(MacroPin, &format!("ANTENNAMODEL OXIDE{model} ;"));
+        let tech = lef::parse(&source).unwrap_or_else(|error| panic!("OXIDE{model}: {error}"));
+        assert_eq!(
+            tech.omitted.kinds(),
+            [omission(
+                &source,
+                (MacroPin, "ANTENNAMODEL", 1, "ANTENNAMODEL")
+            )],
+            "OXIDE{model}"
+        );
+    }
+    for model in [
+        "OXIDE0", "OXIDE5", "OXIDE6", "OXIDE31", "OXIDE32", "OXIDE33",
+    ] {
+        let source = library(MacroPin, &format!("ANTENNAMODEL {model} ;"));
+        assert_eq!(
+            assert_error_at(&source, model),
+            "expected OXIDE1 to OXIDE4",
+            "{model}"
+        );
+    }
+    // The layer statement has a row of its own, with its own range.
+    for model in ["OXIDE4", "OXIDE5", "OXIDE32"] {
+        let source = library(RoutingLayer, &format!("ANTENNAMODEL {model} ;"));
+        let tech = lef::parse(&source).unwrap_or_else(|error| panic!("{model}: {error}"));
+        assert_eq!(tech.omitted.statements(), 1, "{model}");
+    }
+    assert_eq!(
+        assert_error_at(&library(CutLayer, "ANTENNAMODEL OXIDE33 ;"), "OXIDE33"),
+        "expected OXIDE1 to OXIDE32"
+    );
+}
+
+/// “Macro Pin”: `NETEXPR "netExprPropName defaultNetName" ;`. Both names
+/// stand inside the quotes and the semicolon follows them.
+#[test]
+fn a_pin_net_expression_holds_a_property_name_and_a_default_net_name() {
+    for expression in [
+        "\"rail VDD\"",
+        "\"Rail2 core/VDD[3]\"",
+        "\" rail  VDD \"",
+        "\"rail\n             VDD\"",
+    ] {
+        let source = library(MacroPin, &format!("NETEXPR {expression} ;"));
+        let tech = lef::parse(&source).unwrap_or_else(|error| panic!("{expression}: {error}"));
+        assert_eq!(
+            tech.omitted.kinds(),
+            [omission(&source, (MacroPin, "NETEXPR", 1, "NETEXPR"))],
+            "{expression}"
+        );
+    }
+    // The diagnostic covers the whole quoted string.
+    for expression in [
+        // No default net name, or no name at all.
+        "\"VDD\"",
+        "\"rail \"",
+        "\"\"",
+        // A third name.
+        "\"rail VDD VSS\"",
+        "\"rail VDD PINITNAME\"",
+        // The property name is alphanumeric and does not open with a digit.
+        "\"2rail VDD\"",
+        "\"rail$ VDD\"",
+        "\"rail_1 VDD\"",
+    ] {
+        let source = library(MacroPin, &format!("NETEXPR {expression} ;"));
+        let error = lef::parse(&source).unwrap_err();
+        let start = source.find(expression).unwrap();
+        assert_eq!(
+            error.message,
+            "expected an alphanumeric property name and a default net name in the quotes",
+            "{expression}"
+        );
+        assert_eq!(
+            error.span.start..error.span.end,
+            start..start + expression.len(),
+            "{expression}"
+        );
+    }
+    // Nothing stands between the closing quote and the semicolon.
+    for (statement, offending) in [
+        ("NETEXPR \"rail VDD\" PINITNAME ;", "PINITNAME"),
+        ("NETEXPR \"rail VDD\" \"VSS\" ;", "\"VSS\""),
+        ("NETEXPR \"rail VDD\" VSS ;", "VSS ;"),
+    ] {
+        assert_eq!(
+            assert_error_at(&library(MacroPin, statement), offending),
+            "expected ;",
+            "{statement}"
+        );
+    }
+    assert_eq!(
+        assert_error_at(&library(MacroPin, "NETEXPR rail VDD ;"), "rail"),
+        "expected a quoted string"
     );
 }
 
@@ -1050,53 +1229,415 @@ fn a_fixed_via_keeps_its_resistance_before_between_or_after_its_layers() {
     );
 }
 
+/// `source` with the marks `⟦` and `⟧` removed, and the byte range of the
+/// text they enclosed.
+fn unmarked(source: &str) -> (String, std::ops::Range<usize>) {
+    let open = source.find('⟦').expect("an opening mark");
+    let close = source.find('⟧').expect("a closing mark");
+    let token = &source[open + '⟦'.len_utf8()..close];
+    let source = source.replace(['⟦', '⟧'], "");
+    let span = open..open + token.len();
+    assert_eq!(&source[span.clone()], token);
+    (source, span)
+}
+
+/// An original cell file in the shape the open PDKs ship: the header of a
+/// technology file, a macro of every class those libraries use, and pins
+/// with antenna areas, a shape and a net expression.
+const CELLS: &str = "\
+    VERSION 5.7 ;
+    NOWIREEXTENSIONATPIN ON ;
+    DIVIDERCHAR \"/\" ;
+    BUSBITCHARS \"[]\" ;
+    MACRO Tape
+      CLASS CORE SPACER ;
+      FOREIGN Tape_Gate 0 0 N ;
+      ORIGIN 0 0 ;
+      SIZE 0.21 BY 1.68 ;
+      SYMMETRY X Y ;
+      SITE Stripe ;
+      OBS
+        LAYER Rail_1 ;
+          RECT 0 0 0.21 1.68 ;
+      END
+    END Tape
+    MACRO Tap
+      CLASS CORE WELLTAP ;
+      SIZE 0.21 BY 1.68 ;
+      SITE Stripe ;
+      PIN VPWR
+        DIRECTION INOUT ; USE POWER ; SHAPE ABUTMENT ;
+        ANTENNAGATEAREA 0.126 ;
+        PORT LAYER Rail_1 ; RECT 0 0 0.21 0.2 ; END
+      END VPWR
+      PIN VGND
+        DIRECTION INOUT ; USE GROUND ; SHAPE ABUTMENT ;
+        ANTENNAGATEAREA 0.126 ;
+        PORT LAYER Rail_1 ; RECT 0 1.48 0.21 1.68 ; END
+      END VGND
+    END Tap
+    MACRO Diode
+      CLASS CORE ANTENNACELL ;
+      SIZE 0.21 BY 1.68 ;
+      SITE Stripe ;
+      PIN DIODE
+        DIRECTION INOUT ; USE SIGNAL ; SHAPE ABUTMENT ;
+        ANTENNAGATEAREA 0.2475 ;
+        ANTENNADIFFAREA 0.429 ;
+        PORT LAYER Rail_1 ; RECT 0 0.2 0.21 1.48 ; END
+      END DIODE
+    END Diode
+    MACRO Tie
+      CLASS CORE TIEHIGH ;
+      SIZE 0.42 BY 1.68 ;
+      SITE Stripe ;
+      PIN Z
+        DIRECTION OUTPUT ; USE SIGNAL ; NETEXPR \"rail VDD\" ;
+        ANTENNAMODEL OXIDE2 ;
+        ANTENNAGATEAREA 0.495 LAYER Rail_1 ;
+        ANTENNADIFFAREA 0.891 LAYER Rail_1 ;
+        PORT LAYER Rail_2 ; RECT 0.19 1.19 0.23 1.23 ; END
+      END Z
+    END Tie
+    MACRO Edge
+      CLASS ENDCAP PRE ;
+      SIZE 0.21 BY 1.68 ;
+      SITE Stripe ;
+    END Edge
+    END LIBRARY";
+
+const CELL_KINDS: [Expected; 8] = [
+    (
+        Library,
+        "NOWIREEXTENSIONATPIN",
+        1,
+        "NOWIREEXTENSIONATPIN ON",
+    ),
+    (Library, "DIVIDERCHAR", 1, "DIVIDERCHAR \"/\""),
+    (Library, "BUSBITCHARS", 1, "BUSBITCHARS \"[]\""),
+    (MacroPin, "SHAPE", 3, "SHAPE ABUTMENT"),
+    (MacroPin, "ANTENNAGATEAREA", 4, "ANTENNAGATEAREA 0.126"),
+    (MacroPin, "ANTENNADIFFAREA", 2, "ANTENNADIFFAREA 0.429"),
+    (MacroPin, "NETEXPR", 1, "NETEXPR \"rail VDD\""),
+    (MacroPin, "ANTENNAMODEL", 1, "ANTENNAMODEL OXIDE2"),
+];
+
 #[test]
-fn a_cell_load_reads_both_versions_omits_nothing_and_keeps_the_record() {
+fn a_cell_load_records_each_omitted_statement_with_its_count_and_first_span() {
+    let technology = lef::parse(RULES).unwrap();
+    let mut library = technology.clone();
+    let record = lef::load_cells(CELLS, &mut library).unwrap();
+    let expected: Vec<Omission> = CELL_KINDS
+        .iter()
+        .map(|&kind| omission_in(OmissionInput::Cells, CELLS, kind))
+        .collect();
+    assert_eq!(record.kinds(), expected);
+    assert_eq!(record.statements(), 14);
+    assert_eq!(record.unlisted(), 0);
+    assert!(record
+        .kinds()
+        .iter()
+        .all(|kind| kind.input == OmissionInput::Cells));
+    // The library holds the technology record, then the cell record.
+    let mut combined = technology.omitted.kinds().to_vec();
+    combined.extend(record.kinds().iter().cloned());
+    assert_eq!(library.omitted.kinds(), combined);
+    assert_eq!(
+        library.omitted.statements(),
+        technology.omitted.statements() + record.statements()
+    );
+    assert_eq!(
+        input_kinds(&library.omitted, OmissionInput::Technology),
+        technology.omitted.kinds()
+    );
+
+    // The modelled data around the omitted statements is intact.
+    let names: Vec<_> = library
+        .macros
+        .iter()
+        .skip(technology.macros.len())
+        .map(|mac| mac.name.as_str())
+        .collect();
+    assert_eq!(names, ["Tape", "Tap", "Diode", "Tie", "Edge"]);
+    let [tape, tap, diode, tie, edge] = &library.macros[technology.macros.len()..] else {
+        panic!("expected the five cells")
+    };
+    assert_eq!(tape.class, MacroClass::Core(Some(CoreSubclass::Spacer)));
+    assert_eq!(tap.class, MacroClass::Core(Some(CoreSubclass::Welltap)));
+    assert_eq!(
+        diode.class,
+        MacroClass::Core(Some(CoreSubclass::Antennacell))
+    );
+    assert_eq!(tie.class, MacroClass::Core(Some(CoreSubclass::Tiehigh)));
+    assert_eq!(edge.class, MacroClass::Endcap(EndcapSubclass::Pre));
+    assert_eq!(tape.size, Some((420, 3360)));
+    assert_eq!(
+        tape.obstructions,
+        [LayerGeometry {
+            layer: "Rail_1".into(),
+            shapes: vec![Shape::Rect((0, 0), (420, 3360))]
+        }]
+    );
+    assert_eq!(tap.pins[0].direction, PinDirection::Inout);
+    assert_eq!(tap.pins[0].purpose, PinUse::Power);
+    assert_eq!(
+        tap.pins[0].ports[0].geometry,
+        [LayerGeometry {
+            layer: "Rail_1".into(),
+            shapes: vec![Shape::Rect((0, 0), (420, 400))]
+        }]
+    );
+    assert_eq!(
+        tie.pins[0].ports[0].geometry,
+        [LayerGeometry {
+            layer: "Rail_2".into(),
+            shapes: vec![Shape::Rect((380, 2380), (460, 2460))]
+        }]
+    );
+}
+
+#[test]
+fn a_keyword_in_both_files_is_listed_once_per_input() {
+    let technology = lef::parse(RULES).unwrap();
+    let technology_offset = RULES.find("DIVIDERCHAR").unwrap();
+    let cell_offset = CELLS.find("DIVIDERCHAR").unwrap();
+    assert_ne!(technology_offset, cell_offset);
+    let mut library = technology.clone();
+    lef::load_cells(CELLS, &mut library).unwrap();
+    let listed: Vec<_> = library
+        .omitted
+        .kinds()
+        .iter()
+        .filter(|kind| kind.keyword == "DIVIDERCHAR")
+        .map(|kind| (kind.input, kind.count, kind.first.start, kind.first.end))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (
+                OmissionInput::Technology,
+                1,
+                technology_offset,
+                technology_offset + "DIVIDERCHAR".len()
+            ),
+            (
+                OmissionInput::Cells,
+                1,
+                cell_offset,
+                cell_offset + "DIVIDERCHAR".len()
+            )
+        ]
+    );
+    // Each span reads the keyword in the input it names.
+    for kind in library.omitted.kinds() {
+        let source = match kind.input {
+            OmissionInput::Technology => RULES,
+            OmissionInput::Cells => CELLS,
+        };
+        assert_eq!(
+            &source[kind.first.start..kind.first.end],
+            kind.keyword,
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn a_cell_load_reads_both_versions_and_a_rejected_load_changes_nothing() {
     let technology = lef::parse(RULES).unwrap();
     assert!(!technology.omitted.is_empty());
     let mut library = technology.clone();
     for (version, name) in [("5.7", "Early"), ("5.8", "Late")] {
         let cells = format!("VERSION {version} ; MACRO {name} END {name} END LIBRARY");
-        lef::load_cells(&cells, &mut library).unwrap();
+        let record = lef::load_cells(&cells, &mut library).unwrap();
+        assert!(record.is_empty());
     }
-    let names: Vec<_> = library.macros.iter().map(|mac| &mac.name).collect();
-    assert_eq!(names, ["Early", "Late"]);
-    // The record still describes the technology file alone.
+    let names: Vec<_> = library.macros.iter().map(|mac| mac.name.as_str()).collect();
+    assert_eq!(&names[names.len() - 2..], ["Early", "Late"]);
+    // Loads that omitted nothing leave the technology record as it was.
     assert_eq!(library.omitted, technology.omitted);
+    lef::load_cells(CELLS, &mut library).unwrap();
     let loaded = library.clone();
 
-    for (cells, offending, message) in [
+    let port = "PORT LAYER Rail_1 ; RECT 0 0 0.1 0.1 ; END END p END New END LIBRARY";
+    for (input, message) in [
         (
-            "VERSION 5.6 ; MACRO New END New END LIBRARY",
-            "5.6",
+            "VERSION ⟦5.6⟧ ; MACRO New END New END LIBRARY",
             "unsupported LEF version: expected 5.7 or 5.8",
         ),
         (
-            "BUSBITCHARS \"[]\" ; MACRO New END New END LIBRARY",
-            "BUSBITCHARS",
+            "UNITS ⟦TIME⟧ NANOSECONDS 1 ; END UNITS MACRO New END New END LIBRARY",
             "unsupported cell LEF statement",
         ),
         (
-            "UNITS TIME NANOSECONDS 1 ; END UNITS MACRO New END New END LIBRARY",
-            "TIME",
+            "UNITS DATABASE MICRONS 2000 ; ⟦CURRENT⟧ MILLIAMPS 1 ; END UNITS END LIBRARY",
             "unsupported cell LEF statement",
         ),
         (
-            "UNITS DATABASE MICRONS 2000 ; CURRENT MILLIAMPS 1 ; END UNITS END LIBRARY",
-            "CURRENT",
+            "⟦LAYER⟧ Other TYPE CUT ; END Other END LIBRARY",
             "unsupported cell LEF statement",
+        ),
+        (
+            "⟦SITE⟧ Other CLASS CORE ; SIZE 1 BY 1 ; END Other END LIBRARY",
+            "unsupported cell LEF statement",
+        ),
+        (
+            "⟦MANUFACTURINGGRID⟧ 0.005 ; MACRO New END New END LIBRARY",
+            "unsupported cell LEF statement",
+        ),
+        (
+            "⟦SOURCE⟧ USER ; MACRO New END New END LIBRARY",
+            "unsupported cell LEF statement",
+        ),
+        (
+            "NOWIREEXTENSIONATPIN ⟦;⟧ MACRO New END New END LIBRARY",
+            "expected ON or OFF",
+        ),
+        (
+            "MACRO New PIN p DIRECTION INPUT ; ANTENNAGATEAREA 0.1 LAYER ⟦;⟧ {port}",
+            "expected a LEF/DEF identifier",
+        ),
+        (
+            "MACRO New PIN p DIRECTION INPUT ; ANTENNAGATEAREA ⟦wide⟧ ; {port}",
+            "expected a number",
+        ),
+        (
+            "MACRO New PIN p DIRECTION INPUT ; NETEXPR ⟦VDD⟧ ; {port}",
+            "expected a quoted string",
+        ),
+        (
+            "MACRO New PIN p DIRECTION INPUT ; NETEXPR ⟦\"VDD\"⟧ ; {port}",
+            "expected an alphanumeric property name and a default net name in the quotes",
+        ),
+        (
+            "MACRO New PIN p DIRECTION INPUT ; NETEXPR \"rail VDD\" ⟦PINITNAME⟧ ; {port}",
+            "expected ;",
+        ),
+        (
+            "MACRO New PIN p DIRECTION INPUT ; ANTENNAMODEL ⟦OXIDE5⟧ ; {port}",
+            "expected OXIDE1 to OXIDE4",
+        ),
+        (
+            "MACRO New PIN p DIRECTION INPUT ; ⟦THICKNESS⟧ 0.3 ; {port}",
+            "expected a pin property or END",
+        ),
+        (
+            "MACRO New PIN p DIRECTION INPUT ; ANTENNAGATEAREA ⟦;⟧ {port}",
+            "expected a number",
+        ),
+        (
+            "MACRO New PIN p DIRECTION INPUT ; SHAPE ⟦;⟧ {port}",
+            "expected ABUTMENT or RING or FEEDTHRU",
+        ),
+        (
+            "MACRO New ⟦SHAPE⟧ ABUTMENT ; END New END LIBRARY",
+            "expected a macro property or END",
+        ),
+        (
+            "MACRO New PIN p DIRECTION INPUT ; ⟦PROPERTY⟧ Note 1 ; {port}",
+            "expected a pin property or END",
         ),
     ] {
-        let error = lef::load_cells(cells, &mut library).unwrap_err();
-        let start = cells.find(offending).unwrap();
-        assert_eq!(
-            error.span.start..error.span.end,
-            start..start + offending.len(),
-            "{cells}: {error}"
-        );
-        assert_eq!(error.message, message, "{cells}");
-        assert_eq!(library, loaded);
+        let marked = input.replace("{port}", port);
+        let (source, span) = unmarked(&marked);
+        let error = lef::load_cells(&source, &mut library).unwrap_err();
+        assert_eq!(error.message, message, "{source}");
+        assert_eq!(error.span.start..error.span.end, span, "{source}: {error}");
+        assert_eq!(library, loaded, "{source}");
     }
+
+    // A later load adds to the record of the earlier one.
+    let second = String::from(
+        "MACRO Later PIN q DIRECTION INPUT ; SHAPE ABUTMENT ; NETEXPR \"gate Q\" ; \
+         PORT LAYER Rail_1 ; RECT 0 0 0.1 0.1 ; END END q END Later END LIBRARY",
+    );
+    let record = lef::load_cells(&second, &mut library).unwrap();
+    assert_eq!(
+        record.kinds(),
+        [
+            omission_in(
+                OmissionInput::Cells,
+                &second,
+                (MacroPin, "SHAPE", 1, "SHAPE ABUTMENT")
+            ),
+            omission_in(
+                OmissionInput::Cells,
+                &second,
+                (MacroPin, "NETEXPR", 1, "NETEXPR \"gate Q\"")
+            )
+        ]
+    );
+    let combined: Vec<_> = library
+        .omitted
+        .kinds()
+        .iter()
+        .filter(|kind| kind.keyword == "SHAPE" || kind.keyword == "NETEXPR")
+        .map(|kind| (kind.input, kind.keyword, kind.count, kind.first.start))
+        .collect();
+    assert_eq!(
+        combined,
+        [
+            (
+                OmissionInput::Cells,
+                "SHAPE",
+                4,
+                CELLS.find("SHAPE").unwrap()
+            ),
+            (
+                OmissionInput::Cells,
+                "NETEXPR",
+                2,
+                CELLS.find("NETEXPR").unwrap()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn the_modelled_cells_equal_a_twin_without_the_omitted_statements() {
+    let mut stripped = CELLS.to_string();
+    for statement in [
+        "NOWIREEXTENSIONATPIN ON ;",
+        "DIVIDERCHAR \"/\" ;",
+        "BUSBITCHARS \"[]\" ;",
+        "SHAPE ABUTMENT ;",
+        "ANTENNAGATEAREA 0.126 ;",
+        "ANTENNAGATEAREA 0.2475 ;",
+        "ANTENNADIFFAREA 0.429 ;",
+        "NETEXPR \"rail VDD\" ;",
+        "ANTENNAMODEL OXIDE2 ;",
+        "ANTENNAGATEAREA 0.495 LAYER Rail_1 ;",
+        "ANTENNADIFFAREA 0.891 LAYER Rail_1 ;",
+    ] {
+        assert!(stripped.contains(statement), "{statement}");
+        stripped = stripped.replace(statement, "");
+    }
+    assert_ne!(stripped, CELLS);
+    let technology = lef::parse(MODELLED).unwrap();
+    let mut with = technology.clone();
+    let record = lef::load_cells(CELLS, &mut with).unwrap();
+    let mut without = technology.clone();
+    assert!(lef::load_cells(&stripped, &mut without).unwrap().is_empty());
+    assert_eq!(modelled(with), without);
+    assert_eq!(lef::parse(&lef::write(&without).unwrap()).unwrap(), without);
+    assert_eq!(record.statements(), 14);
+}
+
+#[test]
+fn the_writer_reports_a_loss_that_lies_in_the_cell_file_alone() {
+    let technology = lef::parse(MODELLED).unwrap();
+    assert!(technology.omitted.is_empty());
+    let mut library = technology.clone();
+    let record = lef::load_cells(CELLS, &mut library).unwrap();
+    assert_eq!(record.statements(), 14);
+    assert_eq!(lef::write(&library), Err(WriteError::OmittedStatements(14)));
+    // Setting the record aside writes the modelled subset, which is lossless.
+    library.omitted = Omissions::default();
+    let text = lef::write(&library).unwrap();
+    assert!(text.contains("\n  CLASS CORE SPACER ;\n"));
+    assert!(text.contains("\n  CLASS ENDCAP PRE ;\n"));
+    assert_eq!(lef::parse(&text).unwrap(), library);
+    assert_eq!(lef::write(&lef::parse(&text).unwrap()).unwrap(), text);
 }
 
 #[test]
