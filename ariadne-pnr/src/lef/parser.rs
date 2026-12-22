@@ -11,10 +11,16 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 /// a shorter library. Keywords match in any ASCII case. Layer, site, via, via rule and macro
 /// names are case-sensitive and unique within their own kind. Pin names are unique within their
 /// macro. Reading a partial file would require an explicit opt-in.
+///
+/// A `VERSION` statement must name 5.7 or 5.8. A standard statement outside the model is read
+/// through its terminator and counted in [`Technology::omitted`], whose spans are byte ranges
+/// of `source`. The module documentation lists those statements. Any other keyword is a
+/// diagnostic.
 pub fn parse(source: &str) -> Result<Technology> {
     let mut parser = Parser {
         tokens: Tokens::new(source),
         scale: DbuScale::new(100).expect("positive LEF default scale"),
+        omitted: Omissions::default(),
     };
     let mut layers: Vec<Layer> = Vec::new();
     let mut sites: Vec<CoreSite> = Vec::new();
@@ -31,7 +37,12 @@ pub fn parse(source: &str) -> Result<Technology> {
             "" => return Err(key.span.error("expected END LIBRARY")),
             "VERSION" if !version_seen => {
                 version_seen = true;
-                parser.tokens.expect("5.8")?;
+                let number = parser.tokens.next();
+                if !["5.7", "5.8"].contains(&number.text) {
+                    return Err(number
+                        .span
+                        .error("unsupported LEF version: expected 5.7 or 5.8"));
+                }
                 parser.tokens.expect(";")?;
             }
             "UNITS" => {
@@ -85,7 +96,11 @@ pub fn parse(source: &str) -> Result<Technology> {
                 }
                 break;
             }
-            _ => return Err(key.span.error("unsupported technology statement")),
+            _ => parser.omit(
+                OmissionContext::Library,
+                key,
+                "unsupported technology statement",
+            )?,
         }
     }
     Ok(Technology {
@@ -96,12 +111,14 @@ pub fn parse(source: &str) -> Result<Technology> {
         vias,
         via_rules,
         macros,
+        omitted: parser.omitted,
     })
 }
 
 struct Parser<'a> {
     tokens: Tokens<'a>,
     scale: DbuScale,
+    omitted: Omissions,
 }
 
 fn set_once<T>(field: &mut Option<T>, key: Token<'_>, value: T) -> Result<()> {
@@ -130,8 +147,41 @@ fn reject_duplicate<'a>(
 }
 
 impl<'a> Parser<'a> {
+    /// Consume the standard statement `key` opens in `context`, which the model does not hold,
+    /// through its terminator, and count it. A keyword the reference does not give that block
+    /// is the diagnostic `unknown`.
+    fn omit(&mut self, context: OmissionContext, key: Token<'a>, unknown: &str) -> Result<()> {
+        let statement = omitted::find(context, key).ok_or_else(|| key.span.error(unknown))?;
+        statement.consume(&mut self.tokens)?;
+        self.omitted.record(context, statement.keyword, key.span);
+        Ok(())
+    }
+
+    /// Whether the SPACING statement at the cursor is the modelled form: one value, any of
+    /// `modifiers` in their order, and the semicolon.
+    fn modelled_spacing(&self, modifiers: &[&str]) -> bool {
+        let mut ahead = self.tokens.clone();
+        ahead.next();
+        for modifier in modifiers {
+            ahead.eat(modifier);
+        }
+        ahead.peek().text == ";"
+    }
+
+    /// “Units”: the entries in any order. DATABASE MICRONS sets the scale. The other units
+    /// have fixed convert factors, which the model does not hold.
     fn units(&mut self) -> Result<()> {
-        if self.tokens.eat("DATABASE") {
+        let mut database = None;
+        loop {
+            let key = self.tokens.next();
+            if key.is_keyword("END") {
+                return self.tokens.expect("UNITS");
+            }
+            if !key.is_keyword("DATABASE") {
+                self.omit(OmissionContext::Units, key, "expected a UNITS entry or END")?;
+                continue;
+            }
+            set_once(&mut database, key, ())?;
             self.tokens.expect("MICRONS")?;
             let token = self.tokens.next();
             let scale = token
@@ -147,8 +197,6 @@ impl<'a> Parser<'a> {
             self.scale = DbuScale::new(scale).map_err(|e| token.span.error(e))?;
             self.tokens.expect(";")?;
         }
-        self.tokens.expect("END")?;
-        self.tokens.expect("UNITS")
     }
 
     fn distance(&mut self) -> Result<Dbu> {
@@ -482,11 +530,16 @@ impl<'a> Parser<'a> {
             }
             "MASTERSLICE" | "OVERLAP" => {
                 self.tokens.expect(";")?;
-                if layer_type.is_keyword("MASTERSLICE") {
-                    LayerKind::Masterslice
+                let (kind, context) = if layer_type.is_keyword("MASTERSLICE") {
+                    (LayerKind::Masterslice, OmissionContext::MastersliceLayer)
                 } else {
-                    LayerKind::Overlap
+                    (LayerKind::Overlap, OmissionContext::OverlapLayer)
+                };
+                while !self.tokens.peek().is_keyword("END") {
+                    let key = self.tokens.next();
+                    self.omit(context, key, "expected a layer property or END")?;
                 }
+                kind
             }
             _ => return Err(layer_type.span.error("unsupported layer type")),
         };
@@ -528,8 +581,12 @@ impl<'a> Parser<'a> {
                 "PITCH" => set_once(&mut pitch, key, self.axes()?)?,
                 "WIDTH" => set_once(&mut width, key, self.distance()?)?,
                 "OFFSET" => set_once(&mut offset, key, self.axes()?)?,
-                "SPACING" => spacing.push(self.distance()?),
-                _ => return Err(key.span.error("expected a routing property or END")),
+                "SPACING" if self.modelled_spacing(&[]) => spacing.push(self.distance()?),
+                _ => {
+                    let unknown = "expected a routing property or END";
+                    self.omit(OmissionContext::RoutingLayer, key, unknown)?;
+                    continue;
+                }
             }
             self.tokens.expect(";")?;
         }
@@ -541,13 +598,19 @@ impl<'a> Parser<'a> {
             let key = self.tokens.next();
             match key.text.to_ascii_uppercase().as_str() {
                 "WIDTH" => set_once(&mut cut.width, key, self.distance()?)?,
-                "SPACING" => cut.spacing.push(CutSpacing {
-                    distance: self.distance()?,
-                    center_to_center: self.tokens.eat("CENTERTOCENTER"),
-                    same_net: self.tokens.eat("SAMENET"),
-                }),
+                "SPACING" if self.modelled_spacing(&["CENTERTOCENTER", "SAMENET"]) => {
+                    cut.spacing.push(CutSpacing {
+                        distance: self.distance()?,
+                        center_to_center: self.tokens.eat("CENTERTOCENTER"),
+                        same_net: self.tokens.eat("SAMENET"),
+                    })
+                }
                 "ENCLOSURE" => cut.enclosures.push(self.enclosure()?),
-                _ => return Err(key.span.error("expected a cut property or END")),
+                _ => {
+                    let unknown = "expected a cut property or END";
+                    self.omit(OmissionContext::CutLayer, key, unknown)?;
+                    continue;
+                }
             }
             self.tokens.expect(";")?;
         }
@@ -624,7 +687,7 @@ impl<'a> Parser<'a> {
                     return Ok(via);
                 }
                 "VIARULE" => return Err(key.span.error("unsupported generated via")),
-                _ => return Err(key.span.error("expected a via property or END")),
+                _ => self.omit(OmissionContext::Via, key, "expected a via property or END")?,
             }
         }
     }
@@ -647,7 +710,7 @@ impl<'a> Parser<'a> {
                     self.tokens.next();
                     self.polygon()?
                 }
-                "LAYER" | "END" if !shapes.is_empty() => break,
+                "LAYER" | "END" | "PROPERTY" | "RESISTANCE" if !shapes.is_empty() => break,
                 _ => return Err(key.span.error("expected RECT or POLYGON")),
             };
             shapes.push(shape);

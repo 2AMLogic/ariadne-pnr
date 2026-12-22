@@ -6,8 +6,57 @@
 //! “Layer (Nonrouting)”, “Via”, “Via Rule Generate”, “Macro”, “Macro Pin”, “Obs”
 //! and “Layer Geometries”. Distances in this
 //! model are signed DBUs. Routing spacing supports plain SPACING records; cut
-//! spacing additionally supports CENTERTOCENTER and SAMENET. Other rules
-//! produce a diagnostic.
+//! spacing additionally supports CENTERTOCENTER and SAMENET. The other rules
+//! listed under “Statements outside the model” are read and counted, not
+//! kept. Any further keyword produces a diagnostic.
+//!
+//! # Versions
+//!
+//! [`parse`] reads a file that declares `VERSION 5.7` or `VERSION 5.8`, or no
+//! version at all. It applies the one grammar described here to each of them
+//! and does not reject a 5.7 file for using a 5.8 addition such as `MASK`.
+//! Any other version is a diagnostic at the number: reading one needs
+//! fixtures for the grammar that version accepts. [`write`](fn@write) always
+//! emits `VERSION 5.8`.
+//!
+//! # Statements outside the model
+//!
+//! The reader consumes these standard statements without modelling them. It
+//! checks each one against its grammar in the reference, through the
+//! statement's own terminator, and counts it in [`Technology::omitted`].
+//!
+//! | Block | Statements |
+//! |---|---|
+//! | library | `BUSBITCHARS`, `DIVIDERCHAR`, `CLEARANCEMEASURE`, `USEMINSPACING`, `PROPERTYDEFINITIONS` |
+//! | `UNITS` | `TIME`, `CAPACITANCE`, `RESISTANCE`, `POWER`, `CURRENT`, `VOLTAGE`, `FREQUENCY` |
+//! | routing layer | `SPACING` with a qualifier, `SPACINGTABLE`, `MINWIDTH`, `MAXWIDTH`, `AREA`, `MINENCLOSEDAREA`, `MINIMUMCUT`, `THICKNESS`, `HEIGHT`, `RESISTANCE`, `CAPACITANCE`, `EDGECAPACITANCE`, `MINIMUMDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP`, `FILLACTIVESPACING`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
+//! | cut layer | `SPACING` with a qualifier other than `CENTERTOCENTER` and `SAMENET`, `SPACINGTABLE`, `ARRAYSPACING`, `PREFERENCLOSURE`, `RESISTANCE`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
+//! | masterslice layer, overlap layer, fixed via | `PROPERTY` |
+//!
+//! Routing and cut layers take `ANTENNAMODEL`, `ANTENNAAREARATIO`,
+//! `ANTENNADIFFAREARATIO`, `ANTENNACUMAREARATIO`, `ANTENNACUMDIFFAREARATIO`,
+//! `ANTENNAAREAFACTOR`, `ANTENNACUMROUTINGPLUSCUT`, `ANTENNAGATEPLUSDIFF`,
+//! `ANTENNAAREAMINUSDIFF` and `ANTENNAAREADIFFREDUCEPWL`. Routing layers also
+//! take `ANTENNASIDEAREARATIO`, `ANTENNADIFFSIDEAREARATIO`,
+//! `ANTENNACUMSIDEAREARATIO`, `ANTENNACUMDIFFSIDEAREARATIO` and
+//! `ANTENNASIDEAREAFACTOR`.
+//!
+//! A statement in a block the table does not give it, and a keyword outside
+//! both the model and the table, is a diagnostic at that keyword. So is a
+//! statement, table, block or quoted string that does not close. A property
+//! string runs from one double quote to the next, across white space, new
+//! lines and semicolons, per “Character Information”. The statement that
+//! holds it ends at the semicolon after the closing quote.
+//!
+//! [`Omissions`] is the record: one entry per keyword and block, with its
+//! count and the span of its first use, in order of first use. The list
+//! holds at most [`Omissions::MAX_KINDS`] entries. Statements of a further
+//! kind are counted in [`Omissions::unlisted`], so a nonzero value there
+//! tells the caller that the detail is incomplete, and the total in
+//! [`Omissions::statements`] stays exact. [`write`](fn@write) reproduces the
+//! model alone, so for a library whose record is not empty it returns
+//! [`WriteError::OmittedStatements`]. A library whose record is empty
+//! round-trips without loss.
 //!
 //! Keywords and enumerated values are case-insensitive per “Typographic and
 //! Syntax Conventions” and match in any ASCII case; identifiers retain their
@@ -19,7 +68,10 @@
 //! uppercase keywords and each name as it was read.
 //!
 //! A fixed via keeps its RECT and POLYGON shapes per LAYER entry, in file
-//! order. As described in “Via” and “Order of LEF Statements”, those entries
+//! order. “Via” writes its RESISTANCE ahead of the LAYER entries. Open PDK
+//! technology files also put it after the geometry, so the reader takes it
+//! before, between or after the entries, once. The writer emits it first.
+//! As described in “Via” and “Order of LEF Statements”, those entries
 //! reference one declared cut layer between two distinct declared routing or
 //! masterslice layers. Generated rules use the same stack roles and allow
 //! one default per layer combination. All cut shapes in a fixed via must
@@ -27,8 +79,8 @@
 //! vertical, or 45 degrees. Points may be bare or parenthesized. Sub-statements
 //! require semicolons, with one exception for “Via Rule Generate” Example 1-45:
 //! the cut layer header may be followed directly by RECT. The writer includes
-//! every semicolon. A via carrying VIARULE parameters, a via rule without
-//! GENERATE, and PROPERTY statements produce a diagnostic.
+//! every semicolon. A via carrying VIARULE parameters and a via rule without
+//! GENERATE produce a diagnostic, as does PROPERTY in a generated rule.
 //!
 //! A macro keeps its class, origin, foreign references, size, symmetry and site.
 //! A pin keeps its direction and use. Each `PORT` keeps `RECT` and `POLYGON`
@@ -38,8 +90,10 @@
 use crate::geometry::{Dbu, DbuScale};
 use std::num::NonZeroU32;
 
+mod omitted;
 mod parser;
 mod writer;
+pub use omitted::{Omission, OmissionContext, Omissions};
 pub use parser::parse;
 pub use writer::{write, WriteError};
 
@@ -52,6 +106,9 @@ pub struct Technology {
     pub vias: Vec<Via>,
     pub via_rules: Vec<ViaRule>,
     pub macros: Vec<Macro>,
+    /// The standard statements the reader consumed without modelling them.
+    /// Empty for a library that holds everything its source said.
+    pub omitted: Omissions,
 }
 
 impl Technology {

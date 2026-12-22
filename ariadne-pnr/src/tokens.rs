@@ -43,15 +43,20 @@ impl<'a> Tokens<'a> {
         }
     }
 
-    fn scan(&mut self, name: bool) -> Token<'a> {
+    /// The source from the next token on, past white space and `#` comments.
+    fn rest(&self) -> &'a str {
         let mut rest = &self.source[self.pos..];
         loop {
             rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
             if !rest.starts_with('#') {
-                break;
+                return rest;
             }
             rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
         }
+    }
+
+    fn scan(&mut self, name: bool) -> Token<'a> {
+        let rest = self.rest();
         let start = self.source.len() - rest.len();
         let len = if !name && rest.starts_with([';', '(', ')']) {
             1
@@ -95,6 +100,42 @@ impl<'a> Tokens<'a> {
         } else {
             Err(token.span.error(format_args!("expected {keyword}")))
         }
+    }
+
+    /// A property string value per “Character Information”: a pair of double
+    /// quotes around any characters. White space, new lines, `;` and `#`
+    /// between the quotes belong to the string, and a backslash escapes the
+    /// character after it. The token includes both quotes. A string with no
+    /// closing quote is a diagnostic at the opening one.
+    pub fn quoted(&mut self) -> Result<Token<'a>, Diagnostic> {
+        let rest = self.rest();
+        let start = self.source.len() - rest.len();
+        if !rest.starts_with('"') {
+            return Err(self.next().span.error("expected a quoted string"));
+        }
+        let mut escaped = false;
+        for (offset, c) in rest.char_indices().skip(1) {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => {
+                    self.pos = start + offset + 1;
+                    return Ok(Token {
+                        text: &rest[..=offset],
+                        span: Span {
+                            start,
+                            end: self.pos,
+                        },
+                    });
+                }
+                _ => {}
+            }
+        }
+        let opening = Span {
+            start,
+            end: start + 1,
+        };
+        Err(opening.error("unterminated quoted string"))
     }
 
     pub fn at_name_list_end(&self) -> bool {
