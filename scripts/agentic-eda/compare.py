@@ -200,6 +200,12 @@ def main():
                 "placement_violations": score["layout"]["grid"],
                 "def_verilog_agreement": score["layout"]["netlist_agreement"],
                 "drc": score["klayout"],
+                "ariadne_check": {
+                    name: gate["status"]
+                    for name, gate in score.get("ariadne_check", {})
+                    .get("gates", {})
+                    .items()
+                },
             }
             if openroad(score):
                 gates["placement_violations"] = openroad(score)["placement"]

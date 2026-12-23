@@ -54,7 +54,8 @@ Every tool that reads a download ran in a container with no network, no
 capabilities, a read-only root filesystem, two CPUs and no credentials.
 Nothing under `solver/` was opened. The commands are in the
 [README](../../scripts/agentic-eda/README.md); scoring `ng45-bp_fe` took
-23 s in OpenROAD and 5 s of text parsing on a shared worker.
+31 s in OpenROAD, 5 s of text parsing and 4 s in `ariadne-check` on a shared
+worker.
 
 Conditions the paper names and whether this run matches them: typical
 corner, yes; 0.2 switching activity, yes; coupled RC extraction, partly
@@ -126,6 +127,14 @@ Gates Table 3 has no column for:
 | Routing | 0 unrouted of 30,148 signal nets; 320,694 vias |
 | DEF against Verilog | same 23,853 logical instances with the same masters, same 2,511 signal ports and directions, same 30,148 nets and connections; the DEF adds 3424 `TAPCELL_X1`; 44 concatenated macro bus pins checked bit by bit |
 | Logical equivalence with the input netlist | unverified: the input netlist is not released |
+| `ariadne-check`, the checker of this repository | unverified at `def_netlist_agree`: the platform's cell LEF declares version 5.6, which the checker's LEF reader refuses |
+
+The checker landed on `main` while this pass ran, so it was also run on the
+same two files in the same container
+([`ariadne_check`](agentic-eda/scores/ng45-bp_fe.json)). It reports every
+gate `unverified`: the LEF version above, and no `klt` or input netlist for
+`equivalence`. The text comparison in the table is therefore kept until the
+reader accepts that file; then it should give way to the checker.
 
 Details: 27,277 instances of 88 masters (11 macros), 1398 rows, wirelength
 245.3 / 347.5 / 189.9 / 292.7 / 330.7 mm on metal2 to metal6, power 25.5 mW
@@ -182,6 +191,9 @@ scripts ([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.jso
 | Max-transition violations | 768 | 0 | |
 | Max-capacitance violations | 144 | 0 | |
 
+The repository's checker reports the same `unverified` gates on this
+baseline as on the released layout.
+
 The paper's OpenROAD numbers are not reproduced. The pinned flow closes
 timing where the paper's run does not, with fewer wires and no electrical
 violators.
@@ -203,6 +215,8 @@ the timing agreement above is a consistency check, not a confirmation.
   longer budget. Until then "zero DRC" is unconfirmed on both nodes.
 - Establish the ASAP7 macro models before reporting anything beyond the
   structural checks on that node.
+- Let `ariadne-check` read the Nangate45 cell LEF (version 5.6) and retire
+  the text comparison in `layout_stats.py` once it does.
 
 ## Out-of-scope notes
 

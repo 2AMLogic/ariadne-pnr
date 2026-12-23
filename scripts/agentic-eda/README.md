@@ -16,6 +16,7 @@ with no network and no credentials. Each metric is a number or an explicit
 | Download the release | `download.sh DIR` | host, network | no |
 | Check digests, unpack | `verify_digests.py` | container | yes |
 | Score one layout | `score.py` (calls `layout_stats.py`, `score.tcl`, KLayout) | container | yes |
+| Run the repository's checker | `score.py --ariadne-check DIR` | container | yes |
 | Record the flow's inputs | `orfs_inputs.py` | container | no |
 | Compare with Table 3 | `compare.py` | host | no (JSON only) |
 | Identify the flow commit | `orfs_tree_commit.py` | host, git | no |
@@ -26,8 +27,10 @@ scripts/agentic-eda/download.sh "$WORK/downloads"
 scripts/agentic-eda/container.sh --ro "$WORK/downloads:/downloads" --ro "$PWD/scripts/agentic-eda:/scripts" \
     --rw "$WORK:/out" -- python3 /scripts/verify_digests.py --downloads /downloads --out /out \
     --pinned /scripts/release-v1.0.0.assets.json
+RUSTFLAGS='-C target-feature=+crt-static' cargo build --release \
+    --target x86_64-unknown-linux-gnu -p ariadne-pnr --bin ariadne-check
 scripts/agentic-eda/score.py --work "$WORK" --results docs/evaluations/agentic-eda/scores \
-    ng45-bp_fe asap7-bp_fe
+    --ariadne-check "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release" ng45-bp_fe asap7-bp_fe
 scripts/agentic-eda/compare.py --table3 docs/evaluations/agentic-eda/table3.json \
     --scores docs/evaluations/agentic-eda/scores --out docs/evaluations/agentic-eda/comparison.json \
     ng45-bp_fe asap7-bp_fe
@@ -68,6 +71,12 @@ and the Verilog name the same instances, ports and connections.
 OpenRCX extraction, setup and hold slack under the constraints file as
 written and again with the clock tree propagated, power with 0.2 activity
 on the inputs, and max-transition, max-capacitance and max-fanout violators.
+
+With `--ariadne-check DIR`, `score.py` also runs this repository's
+`ariadne-check` on the same DEF and netlist inside the container. Build it as
+a static binary so it runs in the image; the input netlist and reference
+floorplan, which a release does not carry, are left absent and the checker
+reports them itself.
 
 KLayout merges the DEF into the library GDS through the flow's own targets.
 The flow's DRC deck is off by default (`--drc SECONDS` enables it): it ran

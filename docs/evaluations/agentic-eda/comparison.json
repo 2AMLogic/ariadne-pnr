@@ -8,6 +8,7 @@
  "layouts": {
   "asap7-bp_fe": {
    "gates": {
+    "ariadne_check": {},
     "def_verilog_agreement": {
      "concatenated_pins": {
       "bit_order_or_member_differs": {
@@ -155,6 +156,15 @@
   },
   "baseline-ng45-bp_fe": {
    "gates": {
+    "ariadne_check": {
+     "def_netlist_agree": "unverified",
+     "drc_clean": "unverified",
+     "equivalence": "unverified",
+     "inputs_unchanged": "unverified",
+     "nets_routed": "unverified",
+     "placement_legal": "unverified",
+     "power_connected": "unverified"
+    },
     "def_verilog_agreement": {
      "concatenated_pins": {
       "bit_order_or_member_differs": {
@@ -311,6 +321,15 @@
   },
   "ng45-bp_fe": {
    "gates": {
+    "ariadne_check": {
+     "def_netlist_agree": "unverified",
+     "drc_clean": "unverified",
+     "equivalence": "unverified",
+     "inputs_unchanged": "unverified",
+     "nets_routed": "unverified",
+     "placement_legal": "unverified",
+     "power_connected": "unverified"
+    },
     "def_verilog_agreement": {
      "concatenated_pins": {
       "bit_order_or_member_differs": {

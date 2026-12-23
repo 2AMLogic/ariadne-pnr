@@ -1,4 +1,203 @@
 {
+ "ariadne_check": {
+  "exit_status": 3,
+  "gates": {
+   "def_netlist_agree": {
+    "checks": [
+     {
+      "findings": [
+       {
+        "code": "input_unreadable",
+        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "status": "unverified",
+        "subject": "submission_def"
+       }
+      ],
+      "name": "instances",
+      "status": "unverified"
+     },
+     {
+      "findings": [
+       {
+        "code": "input_unreadable",
+        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "status": "unverified",
+        "subject": "submission_def"
+       }
+      ],
+      "name": "connectivity",
+      "status": "unverified"
+     }
+    ],
+    "status": "unverified"
+   },
+   "drc_clean": {
+    "checks": [
+     {
+      "findings": [
+       {
+        "code": "not_implemented",
+        "message": "this gate is reserved and judges nothing yet",
+        "status": "unverified",
+        "subject": "drc_clean"
+       }
+      ],
+      "name": "drc_clean",
+      "status": "unverified"
+     }
+    ],
+    "status": "unverified"
+   },
+   "equivalence": {
+    "checks": [
+     {
+      "findings": [
+       {
+        "code": "tool_missing",
+        "message": "`klt --version` did not run",
+        "status": "unverified",
+        "subject": "klt equiv"
+       }
+      ],
+      "name": "yosys-sequential",
+      "status": "unverified"
+     }
+    ],
+    "status": "unverified"
+   },
+   "inputs_unchanged": {
+    "checks": [
+     {
+      "findings": [
+       {
+        "code": "input_unreadable",
+        "message": "cannot read floorplan.def: No such file or directory (os error 2)",
+        "status": "unverified",
+        "subject": "reference_def"
+       },
+       {
+        "code": "input_unreadable",
+        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "status": "unverified",
+        "subject": "submission_def"
+       }
+      ],
+      "name": "die",
+      "status": "unverified"
+     },
+     {
+      "findings": [
+       {
+        "code": "input_unreadable",
+        "message": "cannot resolve input.v: No such file or directory (os error 2)",
+        "status": "unverified",
+        "subject": "input_netlist"
+       }
+      ],
+      "name": "ports",
+      "status": "unverified"
+     },
+     {
+      "findings": [
+       {
+        "code": "input_unreadable",
+        "message": "cannot read floorplan.def: No such file or directory (os error 2)",
+        "status": "unverified",
+        "subject": "reference_def"
+       },
+       {
+        "code": "input_unreadable",
+        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "status": "unverified",
+        "subject": "submission_def"
+       }
+      ],
+      "name": "fixed_instances",
+      "status": "unverified"
+     },
+     {
+      "findings": [
+       {
+        "code": "input_unreadable",
+        "message": "cannot resolve input.v: No such file or directory (os error 2)",
+        "status": "unverified",
+        "subject": "input_netlist"
+       }
+      ],
+      "name": "sequential_cells",
+      "status": "unverified"
+     }
+    ],
+    "status": "unverified"
+   },
+   "nets_routed": {
+    "checks": [
+     {
+      "findings": [
+       {
+        "code": "not_implemented",
+        "message": "this gate is reserved and judges nothing yet",
+        "status": "unverified",
+        "subject": "nets_routed"
+       }
+      ],
+      "name": "nets_routed",
+      "status": "unverified"
+     }
+    ],
+    "status": "unverified"
+   },
+   "placement_legal": {
+    "checks": [
+     {
+      "findings": [
+       {
+        "code": "not_implemented",
+        "message": "this gate is reserved and judges nothing yet",
+        "status": "unverified",
+        "subject": "placement_legal"
+       }
+      ],
+      "name": "placement_legal",
+      "status": "unverified"
+     }
+    ],
+    "status": "unverified"
+   },
+   "power_connected": {
+    "checks": [
+     {
+      "findings": [
+       {
+        "code": "not_implemented",
+        "message": "this gate is reserved and judges nothing yet",
+        "status": "unverified",
+        "subject": "power_connected"
+       }
+      ],
+      "name": "power_connected",
+      "status": "unverified"
+     }
+    ],
+    "status": "unverified"
+   }
+  },
+  "report_sha256": "d1ea0aa7a0a4f80f0f6228506463522efd0a57c058bda9e5aad312779023450e",
+  "status": "verified",
+  "tools": {
+   "klt": {
+    "binary": "klt",
+    "pin": null,
+    "version": null
+   },
+   "yosys": {
+    "binary": "/OpenROAD-flow-scripts/tools/install/yosys/bin/yosys",
+    "pin": "Yosys 0.68",
+    "version": "Yosys 0.68+post (git sha1 UNKNOWN, Release, GNU /usr/local/bin/wrapped-cc/g++ 11.4.0)"
+   }
+  },
+  "verdict": "unverified"
+ },
  "design": "bp_fe",
  "id": "ng45-bp_fe",
  "image": {
@@ -443,7 +642,8 @@
  },
  "schema_version": 1,
  "seconds": {
-  "openroad": 22.7
+  "ariadne_check": 4.2,
+  "openroad": 31.2
  },
  "source": "release",
  "tools": {

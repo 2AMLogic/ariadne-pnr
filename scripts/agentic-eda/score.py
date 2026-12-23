@@ -30,6 +30,11 @@ DEFAULT_IMAGE = "openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f7
 DESIGN_DIRS = {"bp_fe": "bp_fe_top", "bp_be": "bp_be_top", "bp_multi": "bp_multi_top"}
 SDC_FILES = {"ariane133": "ariane.sdc"}
 CONFIGURED = {("asap7", "swerv_wrapper")}
+YOSYS = {
+    "binary": "/OpenROAD-flow-scripts/tools/install/yosys/bin/yosys",
+    "version": "Yosys 0.68",
+    "timeout_s": 600,
+}
 SAFE_TOKEN = re.compile(r"^[A-Za-z0-9_./+$-]+$")
 MACRO_FILE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 
@@ -397,6 +402,99 @@ def score_klayout(layout, args, mounts, log_dir):
     return result
 
 
+def score_ariadne_check(layout, args, mounts, log_dir):
+    """Run this repository's checker on the same DEF and netlist.
+
+    It is built on the host as a static binary and mounted read-only; the
+    input netlist and reference floorplan the release does not carry are
+    named and left absent, so the checker reports them itself.
+    """
+    directory = design_dir(layout["node"], layout["design"])
+    if not args.ariadne_check:
+        return unverified("not requested (--ariadne-check DIR)")
+    if directory is None:
+        return unverified(
+            "the pinned flow has no LEF and Liberty selection for this design"
+        )
+    lefs, libs, missing = collateral(layout["node"], layout["masters"])
+    if missing:
+        return unverified("the pinned platform cannot supply %s" % ", ".join(missing))
+    guest = "/data/work/%s/check" % layout["slug"]
+    root = os.path.join(args.work, layout["slug"], "check")
+    request = {
+        "schema": "ariadne-pnr/check-request/1",
+        "top": layout["top"],
+        "inputs": {
+            "netlist": "input.v",
+            "def": "floorplan.def",
+            "lef": ["lef/" + os.path.basename(path) for path in lefs],
+            "liberty": ["lib/" + os.path.basename(path) for path in libs],
+        },
+        "submission": {
+            "def": os.path.relpath(layout["def_guest"], guest),
+            "netlist": os.path.relpath(layout["verilog_guest"], guest),
+        },
+        "tools": {"yosys": YOSYS},
+        "max_findings": 20,
+    }
+    os.makedirs(os.path.join(root, "lef"), exist_ok=True)
+    os.makedirs(os.path.join(root, "lib"), exist_ok=True)
+    with open(os.path.join(root, "request.json"), "w", encoding="utf-8") as handle:
+        json.dump(request, handle, indent=1, sort_keys=True)
+        handle.write("\n")
+    copies = " && ".join(
+        "cp %s %s/%s/" % (path, guest, kind)
+        for kind, paths in (("lef", lefs), ("lib", libs))
+        for path in paths
+    )
+    command = [
+        "bash",
+        "-c",
+        "%s && /tool/ariadne-check %s/request.json --output %s/report.json"
+        % (copies, guest, guest),
+    ]
+    started = time.time()
+    code = run(
+        container(mounts + [("ro", args.ariadne_check, "/tool")], command),
+        os.path.join(log_dir, "ariadne-check.log"),
+        args.openroad_timeout,
+    )
+    layout["seconds"]["ariadne_check"] = round(time.time() - started, 1)
+    path = os.path.join(root, "report.json")
+    if not os.path.exists(path):
+        return unverified("ariadne-check wrote no report (exit %s)" % code)
+    report = load(path)
+    gates = {}
+    for gate in report["gates"]:
+        gates[gate["name"]] = {
+            "status": gate["status"],
+            "checks": [
+                {
+                    "name": check["name"],
+                    "status": check["status"],
+                    "findings": [
+                        dict(
+                            status=f["status"],
+                            code=f["code"],
+                            subject=f["subject"],
+                            message=f["message"],
+                        )
+                        for f in check["findings"][:5]
+                    ],
+                }
+                for check in gate["checks"]
+            ],
+        }
+    return {
+        "status": "verified",
+        "verdict": report["verdict"],
+        "exit_status": code,
+        "gates": gates,
+        "tools": report["tools"],
+        "report_sha256": sha256(path),
+    }
+
+
 def score(layout, args):
     mounts = [("ro", HERE, "/data/scripts"), ("rw", args.work, "/data/work")]
     log_dir = os.path.join(args.work, layout["slug"], "logs")
@@ -474,6 +572,7 @@ def score(layout, args):
             if args.skip_klayout
             else score_klayout(layout, args, mounts, log_dir)
         ),
+        "ariadne_check": score_ariadne_check(layout, args, mounts, log_dir),
     }
     out = os.path.join(args.work, layout["slug"], "score.json")
     targets = [out] + (
@@ -490,9 +589,20 @@ def score(layout, args):
             out,
         )
     )
-    for name in ("openroad", "klayout"):
+    for name in ("openroad", "klayout", "ariadne_check"):
         if result[name]["status"] == "unverified":
             print("  %s unverified: %s" % (name, result[name]["reason"]))
+    if result["ariadne_check"]["status"] == "verified":
+        print(
+            "  ariadne-check verdict %s: %s"
+            % (
+                result["ariadne_check"]["verdict"],
+                ", ".join(
+                    "%s %s" % (name, gate["status"])
+                    for name, gate in result["ariadne_check"]["gates"].items()
+                ),
+            )
+        )
 
 
 def main():
@@ -508,6 +618,11 @@ def main():
         help="seconds for the KLayout DRC deck; 0 skips it",
     )
     parser.add_argument("--skip-klayout", action="store_true")
+    parser.add_argument(
+        "--ariadne-check",
+        help="directory holding a static ariadne-check binary, built on the host with "
+        "RUSTFLAGS='-C target-feature=+crt-static'; runs it on the same files",
+    )
     parser.add_argument("--openroad-timeout", type=int, default=7200)
     parser.add_argument("--klayout-timeout", type=int, default=1800)
     parser.add_argument(
