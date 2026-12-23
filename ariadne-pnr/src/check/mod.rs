@@ -52,7 +52,9 @@
 //! equivalence: a latch, a memory or a renamed register is `unverified`.
 //! `nets_routed` sees wiring, not where it reaches: a net wired up to an
 //! open passes, and so does a supply net that names a pin its wiring never
-//! reaches. Timing and signal integrity are not judged yet.
+//! reaches. A port declared `[0:0]` reads as a scalar, so
+//! `def_netlist_agree` fails a correct submission whose DEF names it
+//! `name[0]`. Timing and signal integrity are not judged yet.
 use crate::def;
 use crate::lef;
 use crate::metrics::json::Writer;
