@@ -544,16 +544,6 @@ pub struct UnsupportedTracks {
     pub reason: &'static str,
 }
 
-/// How overlapping `TRACKS` grids on one layer were reconciled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Deduplication {
-    /// Each track coordinate counts once.
-    Exact,
-    /// More grids share a layer and axis than are reconciled, so a
-    /// coordinate two of them define counts twice.
-    Partial,
-}
-
 /// Directional RUDY per bin.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rudy {
@@ -572,7 +562,6 @@ pub struct Rudy {
     /// The first entries that supply no track; see the schema.
     pub unsupported: Vec<UnsupportedTracks>,
     pub unsupported_omitted: usize,
-    pub deduplication: Deduplication,
     /// Bin and direction pairs of positive demand.
     pub hotspot_total: usize,
     /// The `top_hotspots` of them; see the schema.

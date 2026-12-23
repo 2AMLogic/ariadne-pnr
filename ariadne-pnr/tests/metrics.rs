@@ -1117,7 +1117,6 @@ fn track_supply_counts_coordinates_once_and_owns_boundaries() {
     // m2 holds {1, 2, 3, 5, 6, 7, 10} once each and m4 {1, 3, 5, 7}: columns
     // hold 3 + 2, 2 + 1 and 2 + 1 tracks, times height.
     assert_eq!(report.rudy.vertical_supply, vec![50, 30, 30, 50, 30, 30]);
-    assert_eq!(report.rudy.deduplication, metrics::Deduplication::Exact);
     assert_eq!(report.rudy.track_statements, 9);
     assert_eq!(report.rudy.layer_entries, 9);
     let unsupported = &report.rudy.unsupported;
@@ -1153,7 +1152,6 @@ fn track_supply_keeps_single_point_intersections() {
     let design = parse_design(1000, &body);
     let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
     assert_eq!(report.rudy.horizontal_supply, vec![110]);
-    assert_eq!(report.rudy.deduplication, metrics::Deduplication::Exact);
 }
 
 #[test]
@@ -1635,6 +1633,7 @@ fn json_is_stable_valid_and_bounded() {
     assert!(first.contains("\"bin_width\":[4,3,3],\"bin_height\":[10,10]"));
     assert!(first.contains("\"population\":{\"components\":{\"total\":0,\"movable\":0,\"fixed\":0,\"cover\":0,\"unplaced\":0}"));
     assert!(first.contains("\"special_nets\":0,\"top_level_pins\":12}"));
+    assert!(first.contains("\"deduplication\":\"exact\""));
     assert!(first.contains("\"hotspots\":{\"total\":12,\"returned\":12,\"omitted\":0"));
     let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
     check_json(&report.to_json());

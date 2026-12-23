@@ -23,8 +23,7 @@
 //! and is reported.
 use super::grid::Grid;
 use super::{
-    Code, Deduplication, Direction, Hotspot, MetricsError, Operations, Rudy, UnsupportedTracks,
-    Wirelength,
+    Code, Direction, Hotspot, MetricsError, Operations, Rudy, UnsupportedTracks, Wirelength,
 };
 use crate::def::{Axis, Design, Tracks};
 use crate::lef::{Direction as LayerDirection, LayerKind, Technology};
@@ -332,7 +331,6 @@ pub(crate) fn rudy(
         layer_entries: supply.layer_entries,
         unsupported: supply.unsupported,
         unsupported_omitted: supply.unsupported_omitted,
-        deduplication: Deduplication::Exact,
         hotspot_total,
         hotspots: candidates,
     })
