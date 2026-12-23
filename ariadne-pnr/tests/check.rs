@@ -683,6 +683,77 @@ fn a_bus_pin_on_an_instance_keeps_the_indices_it_declares() {
     ));
 }
 
+/// `LC_BUSAND_1` with its output a bus too, so that it has no `pin` group: a
+/// placed one that the netlist does not instantiate is not physical-only,
+/// where the filler and the capacitor are.
+#[test]
+fn a_placed_bus_only_cell_the_netlist_lacks_fails_agreement() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("bus-only");
+    edit(
+        &dir,
+        "bus.lib",
+        "pin (Y) { direction : output; function : \"(A[3] A[4])\"; }",
+        "bus (Y) { bus_type : LC_BUS2; direction : output; }",
+    );
+    edit(
+        &dir,
+        "bus.lef",
+        r#"  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.7 1.0 0.85 1.15 ;
+    END
+  END Y
+"#,
+        r#"  PIN Y[3]
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.55 1.0 0.70 1.15 ;
+    END
+  END Y[3]
+  PIN Y[4]
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.70 1.0 0.85 1.15 ;
+    END
+  END Y[4]
+"#,
+    );
+    edit(&dir, "output.def", "COMPONENTS 7 ;", "COMPONENTS 8 ;");
+    edit(
+        &dir,
+        "output.def",
+        "    - u_fill0 LC_FILL_1 + PLACED ( 8000 4000 ) N ;\n",
+        "    - u_fill0 LC_FILL_1 + PLACED ( 8000 4000 ) N ;\n    - u_busx LC_BUSAND_1 + PLACED ( 9500 6000 ) N ;\n",
+    );
+    let report = check::run(&request_from(
+        &dir,
+        r#"["technology.lef", "cells.lef", "bus.lef"]"#,
+        r#"["cells.lib", "bus.lib"]"#,
+        "",
+        "",
+    ));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail, "{:?}", agree.checks);
+    assert!(has(
+        agree,
+        Status::Fail,
+        "component_not_in_netlist",
+        "u_busx"
+    ));
+    assert_eq!(
+        agree.checks[0].counts,
+        [("compared", 5), ("physical_only", 2)],
+        "the filler and the capacitor alone are physical-only"
+    );
+}
+
 #[test]
 fn a_latch_is_unverified_never_a_pass() {
     if !with_tools() {
