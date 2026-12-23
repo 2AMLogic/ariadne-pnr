@@ -31,6 +31,7 @@ use crate::geometry::{Dbu, DbuScale};
 mod parser;
 mod validate;
 mod writer;
+pub use crate::geometry::Orientation;
 pub use parser::parse;
 pub use validate::validate;
 pub use writer::{write, WriteError};
@@ -380,17 +381,4 @@ pub enum Placement {
 pub struct Position {
     pub location: (Dbu, Dbu),
     pub orientation: Orientation,
-}
-
-/// The eight orientations, mirrored (`F`) and rotated about the origin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Orientation {
-    N,
-    S,
-    W,
-    E,
-    FN,
-    FS,
-    FE,
-    FW,
 }

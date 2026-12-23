@@ -112,6 +112,7 @@ use std::num::NonZeroU32;
 mod omitted;
 mod parser;
 mod writer;
+pub use crate::geometry::Orientation;
 pub use omitted::{Omission, OmissionContext, OmissionInput, Omissions};
 pub use parser::{load_cells, parse};
 pub use writer::{write, WriteError};
@@ -507,18 +508,6 @@ pub struct Foreign {
     pub name: String,
     pub origin: Option<(Dbu, Dbu)>,
     pub orientation: Option<Orientation>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Orientation {
-    N,
-    W,
-    S,
-    E,
-    Fn,
-    Fw,
-    Fs,
-    Fe,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

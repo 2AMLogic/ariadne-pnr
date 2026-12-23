@@ -15,6 +15,10 @@ categories = ["science", "algorithms"]
 name = "ariadne-metrics"
 path = "src/bin/metrics.rs"
 
+[[bin]]
+name = "ariadne-check"
+path = "src/bin/check.rs"
+
 [dependencies]
 dashu-base = "0.6.2"
 dashu-ratio = { version = "0.6.2", default-features = false, features = ["std"] }

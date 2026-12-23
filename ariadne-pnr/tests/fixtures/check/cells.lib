@@ -1,0 +1,108 @@
+/* An original standard-cell library for the checker fixture. Every cell is
+   written here from the Liberty syntax; no cell comes from a PDK. */
+library (Lc) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  capacitive_load_unit (1, pf);
+  voltage_unit : "1V";
+  nom_voltage : 1.8;
+  nom_temperature : 25.0;
+
+  cell (LC_INV_1) {
+    area : 1.0;
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "A'"; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+  cell (LC_INV_2) {
+    area : 2.0;
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "A'"; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+  cell (LC_BUF_1) {
+    area : 1.5;
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "A"; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+  cell (LC_NAND2_1) {
+    area : 1.5;
+    pin (A) { direction : input; }
+    pin (B) { direction : input; }
+    pin (Y) { direction : output; function : "(A B)'"; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+  /* One drive-strength family of a D flip-flop without a reset. */
+  cell (LC_DFF_1) {
+    area : 4.0;
+    ff (IQ, IQN) {
+      clocked_on : "CLK";
+      next_state : "D";
+    }
+    pin (CLK) { direction : input; clock : true; }
+    pin (D) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+  cell (LC_DFF_2) {
+    area : 6.0;
+    ff (IQ, IQN) {
+      clocked_on : "CLK";
+      next_state : "D";
+    }
+    pin (CLK) { direction : input; clock : true; }
+    pin (D) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+  /* A different sequential function: the same flop with an active-low
+     asynchronous clear. Retyping a flop to it changes the sequential cells. */
+  cell (LC_DFFR_1) {
+    area : 4.5;
+    ff (IQ, IQN) {
+      clocked_on : "CLK";
+      next_state : "D";
+      clear : "RST_B'";
+    }
+    pin (CLK) { direction : input; clock : true; }
+    pin (D) { direction : input; }
+    pin (RST_B) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+  /* A transparent latch, which the equivalence engine does not support. */
+  cell (LC_LAT_1) {
+    area : 3.0;
+    latch (IQ, IQN) {
+      enable : "EN";
+      data_in : "D";
+    }
+    pin (EN) { direction : input; }
+    pin (D) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+  /* A capacitor block the floorplan holds fixed. Like the filler it is
+     physical-only: it has no signal pin, so no netlist instantiates it. */
+  cell (LC_CAP) {
+    area : 32.0;
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+  /* A physical-only cell: it has no signal pin, so a netlist never
+     instantiates it and a placed design may add it freely. */
+  cell (LC_FILL_1) {
+    area : 1.0;
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+}

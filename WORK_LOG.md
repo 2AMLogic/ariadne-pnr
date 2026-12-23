@@ -10,6 +10,15 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-23
+
+- **PR #75**: refactor: remove the redundant RUDY deduplication mode
+- **PR #72**: refactor: share one Orientation type between LEF and DEF front ends
+- **PR #71**: fix: reject duplicate LEF names in writing and metrics
+- **Issue #73** (closed): Remove metrics::Deduplication: its Partial variant is unreachable and documents double counting that is now an error
+- **Issue #70** (closed): Refuse repeated site and macro names in an in-memory Technology in the LEF writer and the metrics
+- **Issue #69** (closed): Remove the duplicate LEF Orientation enum: share one orientation type between the LEF and DEF front ends
+
 ### 2026-12-22
 
 - **PR #65**: feat: read open-PDK cell LEF headers, pin statements and classes

@@ -90,6 +90,11 @@ impl<'a> Writer<'a> {
         self.out.push_str("null");
     }
 
+    pub fn boolean(&mut self, value: bool) {
+        self.separate();
+        self.out.push_str(if value { "true" } else { "false" });
+    }
+
     pub fn int(&mut self, value: impl Into<i128>) {
         self.separate();
         write!(self.out, "{}", value.into()).expect("a String takes writes");
@@ -426,10 +431,7 @@ impl super::Report {
         w.key("supported_layer_entries");
         w.usize(rudy.layer_entries - rudy.unsupported.len() - rudy.unsupported_omitted);
         w.key("deduplication");
-        w.string(match rudy.deduplication {
-            super::Deduplication::Exact => "exact",
-            super::Deduplication::Partial => "partial",
-        });
+        w.string("exact");
         w.key("unsupported");
         w.begin_object();
         w.key("total");
