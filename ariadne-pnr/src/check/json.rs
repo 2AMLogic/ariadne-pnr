@@ -55,6 +55,23 @@ impl Value {
         }
     }
 
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// The value as a finite number, whether it was written as an integer
+    /// or with a point.
+    pub(crate) fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Int(int) => Some(*int as f64),
+            Self::Float(float) if float.is_finite() => Some(*float),
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_array(&self) -> Option<&[Self]> {
         match self {
             Self::Array(items) => Some(items),

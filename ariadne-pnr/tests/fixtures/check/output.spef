@@ -1,0 +1,101 @@
+*SPEF "IEEE 1481-1999"
+*DESIGN "LcChip"
+*DATE "2026-12-23"
+*VENDOR "ariadne-pnr fixture"
+*PROGRAM "written by hand"
+*VERSION "1"
+*DESIGN_FLOW "PIN_CAP NONE" "NAME_SCOPE LOCAL"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER [ ]
+*T_UNIT 1 NS
+*C_UNIT 1 PF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+
+// The parasitics of the submitted wiring of output.def, written by hand for
+// the checker fixture. No extraction tool produced it and every value is
+// arbitrary; the nets are those of the DEF, in its order.
+*D_NET clk 0.0172
+*CONN
+*P clk I
+*I u_dff0:CLK I
+*I u_dff1:CLK I
+*CAP
+1 clk 0.0010
+2 u_dff0:CLK 0.0081
+3 u_dff1:CLK 0.0081
+*RES
+1 clk u_dff0:CLK 40.0
+2 clk u_dff1:CLK 150.0
+*END
+*D_NET n_0 0.0042
+*CONN
+*P d[0] I
+*I u_inv0:A I
+*CAP
+1 d[0] 0.0010
+2 u_inv0:A 0.0032
+*RES
+1 d[0] u_inv0:A 12.5
+*END
+*D_NET n_1 0.0061
+*CONN
+*I u_inv0:Y O
+*I u_dff0:D I
+*CAP
+1 u_inv0:Y 0.0011
+2 u_dff0:D 0.0050
+*RES
+1 u_inv0:Y u_dff0:D 38.0
+*END
+*D_NET n_2 0.0088
+*CONN
+*I u_dff0:Q O
+*P q[0] O
+*CAP
+1 u_dff0:Q 0.0016
+2 q[0] 0.0072
+*RES
+1 u_dff0:Q q[0] 80.0
+*END
+*D_NET n_3 0.0047
+*CONN
+*P d[1] I
+*I u_dff1:D I
+*CAP
+1 d[1] 0.0010
+2 u_dff1:D 0.0037
+*RES
+1 d[1] u_dff1:D 20.0
+*END
+*D_NET n_4 0.0055
+*CONN
+*I u_dff1:Q O
+*I u_buf0:A I
+*CAP
+1 u_dff1:Q 0.0021
+2 u_buf0:A 0.0034
+*RES
+1 u_dff1:Q u_buf0:A 30.0
+*END
+*D_NET n_5 0.0058
+*CONN
+*I u_buf0:Y O
+*I u_inv2:A I
+*CAP
+1 u_buf0:Y 0.0016
+2 u_inv2:A 0.0042
+*RES
+1 u_buf0:Y u_inv2:A 36.0
+*END
+*D_NET n_6 0.0081
+*CONN
+*I u_inv2:Y O
+*P q[1] O
+*CAP
+1 u_inv2:Y 0.0016
+2 q[1] 0.0065
+*RES
+1 u_inv2:Y q[1] 70.0
+*END

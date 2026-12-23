@@ -1,10 +1,11 @@
 //! Running the checker's external tools and recording their versions. A tool
 //! is run as a program, never linked: Yosys reads each netlist into the
 //! structural model of [`super::netlist`], `klt equiv` proves or refutes
-//! equivalence, OpenROAD's `check_placement` judges placement and `klt drc`
-//! runs a deck. Every run has a wall-clock bound and a bounded amount of
-//! captured output, and every failure is a [`ToolError`] that the gate
-//! reports, never a verdict of its own.
+//! equivalence, OpenROAD's `check_placement` judges placement, `klt drc`
+//! runs a deck and `klt sta` times the submission with its parasitics. Every
+//! run has a wall-clock bound and a bounded amount of captured output, and
+//! every failure is a [`ToolError`] that the gate or the metric reports,
+//! never a verdict of its own.
 use super::json::{self, Value};
 use crate::metrics::json::Writer;
 use std::io::Read;
@@ -229,6 +230,70 @@ pub(crate) fn klt_equiv(
         .map_err(|_| ToolError::Unreadable("klt equiv wrote no UTF-8".to_owned()))?;
     json::parse(&stdout)
         .map_err(|error| ToolError::Unreadable(format!("klt equiv wrote no JSON report: {error}")))
+}
+
+/// Runs `klt sta` on `request`, written into `directory`, and returns its
+/// JSON report. A fresh run carries a report only on exit 0: slack and
+/// violation counts are data whatever they are, so a failing run is one
+/// that did not analyse the design.
+pub(crate) fn klt_sta(
+    klt: &Tool,
+    request: &Value,
+    directory: &Path,
+    timeout: Duration,
+) -> Result<Value, ToolError> {
+    let path = directory.join("sta-request.json");
+    let mut text = String::new();
+    request.write(&mut text);
+    std::fs::write(&path, text)
+        .map_err(|error| ToolError::Failed(format!("cannot write the request: {error}")))?;
+    let run = run(
+        Command::new(&klt.binary)
+            .arg("sta")
+            .arg(&path)
+            .arg("--work-dir")
+            .arg(directory.join("sta"))
+            .args(["--format", "json"]),
+        timeout,
+    )?;
+    let code = run.status.code().unwrap_or(-1);
+    if code != 0 {
+        return Err(ToolError::Failed(format!(
+            "klt sta exited with {code}: {}",
+            klt_error(&run)
+        )));
+    }
+    let stdout = String::from_utf8(run.stdout)
+        .map_err(|_| ToolError::Unreadable("klt sta wrote no UTF-8".to_owned()))?;
+    json::parse(&stdout)
+        .map_err(|error| ToolError::Unreadable(format!("klt sta wrote no JSON report: {error}")))
+}
+
+/// What a failed `klt` run said: the `error.message` of the JSON envelope it
+/// writes to stderr, without the invocation record that follows it, or else
+/// its raw output.
+fn klt_error(run: &Run) -> String {
+    let text = Run::text(if run.stderr.is_empty() {
+        &run.stdout
+    } else {
+        &run.stderr
+    });
+    let message = json::parse(&text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or(text);
+    message
+        .split(" -- openroad invocation:")
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
 }
 
 /// A path or name as one word of a Yosys script.

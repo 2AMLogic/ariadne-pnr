@@ -330,10 +330,19 @@ fn a_floorplan_only_def_fails_routing_and_power() {
         assert_eq!(codes(gate(&report, name), Status::Fail, "tool_missing"), 0);
     }
     assert_eq!(report.metrics.len(), 9);
-    assert!(report
-        .metrics
-        .iter()
-        .all(|metric| metric.status == Status::Unverified && metric.value.is_none()));
+    for metric in &report.metrics {
+        // Area and wirelength need the DEF and LEF only; the rest need a
+        // `klt sta` run the request does not ask for.
+        if matches!(metric.name, "cell_area_um2" | "routed_wirelength_um") {
+            assert!(metric.is_measured(), "{}", metric.name);
+        } else {
+            assert!(
+                !metric.is_measured() && metric.value.is_none(),
+                "{}",
+                metric.name
+            );
+        }
+    }
     assert_eq!(report.tools["yosys"].version, None);
     assert_eq!(report.tools["openroad"].version, None);
     assert_eq!(report.files.len(), 7);
@@ -1174,20 +1183,18 @@ fn drc_judges_the_layout_the_request_names() {
         .collect();
     for (name, value) in [
         ("deck", "sky130"),
-        (
-            "deck_hash",
-            "sha256:28d58da2b06543bc7b11c9e282a11ce99c22a259236a17eb1c975c50dca3ee25",
-        ),
         ("deck_released", "false"),
         ("rules_checked", "6"),
         ("layers_without_rules", "0"),
     ] {
         assert!(details.contains(&(name, value)), "{name}: {details:?}");
     }
-    assert!(drc.checks[0]
-        .details
-        .iter()
-        .any(|(name, _)| *name == "klt_version"));
+    // The hash follows the installed `klt`'s deck, so only its form is fixed.
+    assert!(details.iter().any(|(name, value)| *name == "deck_hash"
+        && value.strip_prefix("sha256:").is_some_and(
+            |hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        )));
+    assert!(details.iter().any(|(name, _)| *name == "klt_version"));
     assert_ne!(report.verdict(), Status::Fail);
 }
 
