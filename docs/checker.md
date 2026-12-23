@@ -126,7 +126,7 @@ of the fixture. The tests that need `yosys` and `klt` print `SKIPPED` and
 return when either is not on `PATH`; CI installs neither, so a skipped run is
 not evidence of a verdict. Recorded locally on 2026-12-23 with Yosys
 `0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159)` and `klt
-0.10.11.dev670+ge2af956e0845`, on the AWS dispatch worker `loom-crew-7`:
+0.10.11.dev670+ge2af956e0845`, on a Linux host with both installed:
 
 | Test | Result |
 |---|---|
