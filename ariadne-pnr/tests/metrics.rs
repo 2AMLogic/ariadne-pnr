@@ -950,6 +950,30 @@ fn displacement_without_a_reference_or_without_movable_components() {
 }
 
 #[test]
+fn evaluator_rejects_duplicate_macros_used_by_components() {
+    let mut library = technology(1000, "MACRO B SIZE 0.005 BY 0.010 ; END B");
+    let mut wider = library.macros[0].clone();
+    wider.size = Some((10, 10));
+    library.macros.push(wider);
+
+    let mut design = parse_design(
+        1000,
+        "DIEAREA ( 0 0 ) ( 20 10 ) ;
+         COMPONENTS 1 ; - a B + PLACED ( 0 0 ) N ; END COMPONENTS",
+    );
+    let options = grid(2, 1);
+    for _ in 0..2 {
+        let error = evaluate(&library, &design, &options, None).unwrap_err();
+        assert_eq!(code_of(&error), [Code::DuplicateMacro]);
+        assert_eq!(error.diagnostics[0].subject, "B");
+        library.macros.reverse();
+    }
+
+    design.components.clear();
+    evaluate(&library, &design, &options, None).unwrap();
+}
+
+#[test]
 fn reference_coordinates_require_a_def_scale() {
     let mut design = parse_design(
         2000,

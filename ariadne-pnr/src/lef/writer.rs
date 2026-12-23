@@ -8,6 +8,8 @@ use std::fmt;
 pub enum WriteError {
     InvalidName(String),
     InvalidLefScale(i64),
+    DuplicateLayer(String),
+    DuplicateSite(String),
     DuplicateMacro(String),
     DuplicatePin(String),
     PinWithoutPort(String),
@@ -45,6 +47,8 @@ impl fmt::Display for WriteError {
             Self::InvalidLefScale(scale) => {
                 write!(f, "{scale} is not a LEF 5.8 database conversion factor")
             }
+            Self::DuplicateLayer(name) => write!(f, "duplicate LAYER {name}"),
+            Self::DuplicateSite(name) => write!(f, "duplicate SITE {name}"),
             Self::DuplicateMacro(name) => write!(f, "duplicate MACRO {name}"),
             Self::DuplicatePin(name) => write!(f, "duplicate PIN {name}"),
             Self::PinWithoutPort(name) => write!(f, "PIN {name} needs at least one PORT"),
@@ -128,8 +132,12 @@ pub fn write(tech: &Technology) -> Result<String, WriteError> {
     if let Some(grid) = tech.manufacturing_grid {
         lines.push(format!("MANUFACTURINGGRID {} ;", decimal(grid)?));
     }
+    let mut layer_names = HashSet::new();
     for layer in &tech.layers {
         let name = checked_name(&layer.name)?;
+        if !layer_names.insert(name) {
+            return Err(WriteError::DuplicateLayer(name.to_owned()));
+        }
         lines.push(format!("LAYER {name}"));
         match &layer.kind {
             LayerKind::Routing(wire) => routing(&mut lines, wire, tech.scale)?,
@@ -160,8 +168,12 @@ pub fn write(tech: &Technology) -> Result<String, WriteError> {
         }
         fixed_via(&mut lines, via, &tech.layers, tech.scale)?;
     }
+    let mut site_names = HashSet::new();
     for site in &tech.sites {
         let name = checked_name(&site.name)?;
+        if !site_names.insert(name) {
+            return Err(WriteError::DuplicateSite(name.to_owned()));
+        }
         lines.push(format!("SITE {name}"));
         lines.push("  CLASS CORE ;".into());
         if !site.symmetry.is_empty() {

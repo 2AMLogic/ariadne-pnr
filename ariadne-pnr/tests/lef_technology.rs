@@ -896,6 +896,28 @@ fn duplicate_layer_and_site_names_locate_the_repeated_declaration() {
 }
 
 #[test]
+fn writer_rejects_duplicate_site_names() {
+    let mut tech = lef::parse(FIXTURE).unwrap();
+    let mut repeated = tech.sites[0].clone();
+    repeated.size = (2, 1);
+    tech.sites.push(repeated);
+    assert_eq!(
+        lef::write(&tech),
+        Err(WriteError::DuplicateSite("UnitRow".into()))
+    );
+}
+
+#[test]
+fn writer_rejects_duplicate_layer_names() {
+    let mut tech = lef::parse(FIXTURE).unwrap();
+    tech.layers.push(tech.layers[0].clone());
+    assert_eq!(
+        lef::write(&tech),
+        Err(WriteError::DuplicateLayer("Base".into()))
+    );
+}
+
+#[test]
 fn layer_and_site_names_are_case_sensitive_and_independent() {
     let source = "LAYER S TYPE OVERLAP ; END S \
                   LAYER s TYPE OVERLAP ; END s \
@@ -907,6 +929,7 @@ fn layer_and_site_names_are_case_sensitive_and_independent() {
     let sites: Vec<_> = tech.sites.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(layers, ["S", "s"]);
     assert_eq!(sites, ["S", "s"]);
+    assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
 }
 
 #[test]
