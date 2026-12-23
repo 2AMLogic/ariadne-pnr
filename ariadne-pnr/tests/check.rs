@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const FIXTURE: &str = "tests/fixtures/check";
-const FILES: [&str; 7] = [
+const FILES: [&str; 9] = [
     "cells.lib",
     "technology.lef",
     "cells.lef",
+    "bus.lib",
+    "bus.lef",
     "floorplan.def",
     "output.def",
     "input.v",
@@ -47,10 +49,21 @@ fn fixture(name: &str) -> PathBuf {
 
 /// The fixture's request, with `tools` appended as its `tools` object.
 fn request(dir: &Path, tools: &str, max_findings: &str) -> Request {
+    request_from(
+        dir,
+        r#"["technology.lef", "cells.lef"]"#,
+        r#"["cells.lib"]"#,
+        tools,
+        max_findings,
+    )
+}
+
+/// A request of the fixture's files with these `lef` and `liberty` lists.
+fn request_from(dir: &Path, lef: &str, liberty: &str, tools: &str, max_findings: &str) -> Request {
     let text = format!(
         r#"{{ "schema": "ariadne-pnr/check-request/1", "top": "chip",
              "inputs": {{ "netlist": "input.v", "def": "floorplan.def",
-                         "lef": ["technology.lef", "cells.lef"], "liberty": ["cells.lib"] }},
+                         "lef": {lef}, "liberty": {liberty} }},
              "submission": {{ "def": "output.def", "netlist": "output.v" }}
              {tools} {max_findings} }}"#
     );
@@ -63,6 +76,77 @@ fn edit(dir: &Path, file: &str, from: &str, to: &str) {
     let text = std::fs::read_to_string(&path).expect("the fixture file");
     assert!(text.contains(from), "{file} does not contain {from:?}");
     std::fs::write(&path, text.replace(from, to)).expect("the fixture file writes");
+}
+
+/// Both buses of the fixture, renumbered from `[1:0]` to `[left:right]` in
+/// the netlists and in both DEFs. Bit `i` of a bus is then `right + i`, or
+/// `right - i` when the range ascends.
+fn renumber(dir: &Path, left: usize, right: usize) {
+    let number = |bit: usize| {
+        if left < right {
+            right - bit
+        } else {
+            right + bit
+        }
+    };
+    for file in ["input.v", "output.v", "floorplan.def", "output.def"] {
+        let path = dir.join(file);
+        let mut text = std::fs::read_to_string(&path).expect("the fixture file");
+        // Through a placeholder, so that a bit moved to another bit's
+        // index is not moved twice.
+        for bus in ["d", "q"] {
+            for bit in 0..2 {
+                let from = format!("{bus}[{bit}]");
+                assert!(text.contains(&from), "{file} has no {from}");
+                text = text.replace(&from, &format!("{bus}<{bit}>"));
+            }
+        }
+        for bus in ["d", "q"] {
+            for bit in 0..2 {
+                text = text.replace(&format!("{bus}<{bit}>"), &format!("{bus}[{}]", number(bit)));
+            }
+        }
+        std::fs::write(&path, text).expect("the fixture writes");
+    }
+    for file in ["input.v", "output.v"] {
+        edit(dir, file, "[1:0]", &format!("[{left}:{right}]"));
+    }
+}
+
+/// The submitted buffer replaced by `LC_BUSAND_1` of `bus.lib`, whose input
+/// is the bus `A[4:3]`: the netlist ties both bits to `n1` and the DEF names
+/// the pins `names`. The request returns with the cell's two files read
+/// beside the cells.
+fn bus_cell(dir: &Path, names: [&str; 2]) -> Request {
+    edit(
+        dir,
+        "output.v",
+        "LC_BUF_1 u_buf0 (.A(n1), .Y(n2));",
+        "LC_BUSAND_1 u_bus0 (.A({n1, n1}), .Y(n2));",
+    );
+    edit(dir, "output.def", "u_buf0 LC_BUF_1", "u_bus0 LC_BUSAND_1");
+    edit(
+        dir,
+        "output.def",
+        "- n_4 ( u_dff1 Q ) ( u_buf0 A ) ;",
+        &format!(
+            "- n_4 ( u_dff1 Q ) ( u_bus0 {} ) ( u_bus0 {} ) ;",
+            names[0], names[1]
+        ),
+    );
+    edit(
+        dir,
+        "output.def",
+        "- n_5 ( u_buf0 Y ) ( u_inv2 A ) ;",
+        "- n_5 ( u_bus0 Y ) ( u_inv2 A ) ;",
+    );
+    request_from(
+        dir,
+        r#"["technology.lef", "cells.lef", "bus.lef"]"#,
+        r#"["cells.lib", "bus.lib"]"#,
+        "",
+        "",
+    )
 }
 
 fn gate<'a>(report: &'a Report, name: &str) -> &'a Gate {
@@ -492,6 +576,102 @@ fn a_def_that_disagrees_with_the_netlist_fails_agreement() {
     let agree = gate(&report, "def_netlist_agree");
     assert_eq!(agree.status(), Status::Fail);
     assert!(has(agree, Status::Fail, "instance_model_differs", "u_inv2"));
+}
+
+#[test]
+fn a_bus_not_numbered_from_zero_agrees_with_the_def() {
+    if !with_tools() {
+        return;
+    }
+    for [left, right] in [[2, 1], [1, 2]] {
+        let dir = fixture(&format!("bus-{left}-{right}"));
+        renumber(&dir, left, right);
+        let report = check::run(&request(&dir, "", ""));
+        for name in ["inputs_unchanged", "def_netlist_agree", "equivalence"] {
+            let found = gate(&report, name);
+            assert_eq!(
+                found.status(),
+                Status::Pass,
+                "[{left}:{right}] {name}: {:?}",
+                found.checks
+            );
+        }
+    }
+}
+
+#[test]
+fn a_miswired_bit_of_a_renumbered_bus_fails_agreement() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("bus-miswired");
+    renumber(&dir, 2, 1);
+    edit(
+        &dir,
+        "output.def",
+        "- n_3 ( PIN d[2] ) ( u_dff1 D ) ;",
+        "- n_3 ( PIN d[1] ) ( u_dff1 D ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_netlist"), 1);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_def"), 1);
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "n_3"));
+    assert!(has(agree, Status::Fail, "net_missing_from_def", "PIN d[2]"));
+    assert_eq!(
+        gate(&report, "equivalence").status(),
+        Status::Pass,
+        "the netlist alone is unchanged"
+    );
+}
+
+#[test]
+fn a_one_bit_port_declared_as_a_range_agrees_with_the_def() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("one-bit-range");
+    for file in ["input.v", "output.v"] {
+        edit(&dir, file, "input clk;", "input [3:3] clk;");
+    }
+    edit(
+        &dir,
+        "floorplan.def",
+        "- clk + NET clk",
+        "- clk[3] + NET clk",
+    );
+    edit(&dir, "output.def", "- clk + NET clk", "- clk[3] + NET clk");
+    edit(&dir, "output.def", "( PIN clk )", "( PIN clk[3] )");
+    let report = check::run(&request(&dir, "", ""));
+    for name in ["inputs_unchanged", "def_netlist_agree", "equivalence"] {
+        let found = gate(&report, name);
+        assert_eq!(found.status(), Status::Pass, "{name}: {:?}", found.checks);
+    }
+}
+
+/// `klt equiv` proves nothing for a cell with a bus pin, so `equivalence`
+/// is not judged here.
+#[test]
+fn a_bus_pin_on_an_instance_keeps_the_indices_it_declares() {
+    if !with_tools() {
+        return;
+    }
+    let report = check::run(&bus_cell(&fixture("bus-pin"), ["A[4]", "A[3]"]));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Pass, "{:?}", agree.checks);
+    assert_eq!(gate(&report, "inputs_unchanged").status(), Status::Pass);
+
+    let report = check::run(&bus_cell(&fixture("bus-pin-from-zero"), ["A[1]", "A[0]"]));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail);
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "n_4"));
+    assert!(has(
+        agree,
+        Status::Fail,
+        "net_missing_from_def",
+        "u_bus0 A[3]"
+    ));
 }
 
 #[test]

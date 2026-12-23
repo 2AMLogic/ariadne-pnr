@@ -44,8 +44,9 @@
 //! does not model, so a submission that uses another construct is
 //! `unverified`, never `pass`. Equivalence is register-correspondence
 //! equivalence: a latch, a memory or a renamed register is `unverified`.
-//! Power nets, routing, placement legality, timing and signal integrity are
-//! not judged yet.
+//! A port declared `[0:0]` reads as a scalar, so `def_netlist_agree` fails a
+//! correct submission whose DEF names it `name[0]`. Power nets, routing,
+//! placement legality, timing and signal integrity are not judged yet.
 use crate::def;
 use crate::lef;
 use crate::metrics::json::Writer;

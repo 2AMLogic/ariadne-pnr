@@ -1,0 +1,51 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+
+# The abstract of the cell in bus.lib: one pin for each bit of its bus.
+MACRO LC_BUSAND_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY Y ;
+  SITE LCSite ;
+  PIN A[3]
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.1 1.0 0.25 1.15 ;
+    END
+  END A[3]
+  PIN A[4]
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.25 1.0 0.40 1.15 ;
+    END
+  END A[4]
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.7 1.0 0.85 1.15 ;
+    END
+  END Y
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.9 1.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 1.0 0.1 ;
+    END
+  END VGND
+END LC_BUSAND_1
+END LIBRARY

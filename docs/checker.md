@@ -92,6 +92,19 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | `equivalence` | `yosys-sequential` | `klt equiv` proves the submitted netlist equivalent to the input. `equivalent` passes; a `counterexample` that the engine's simulation reproduced fails; a counterexample nobody reproduced, `inconclusive`, a scope error, a timeout or a missing `klt` is `unverified` |
 | `placement_legal`, `nets_routed`, `power_connected`, `drc_clean` | | Reserved for #81: `unverified`, `not_implemented` |
 
+A bus bit is compared by the index its declaration gives it, so a bus that
+is not numbered from 0 is neither a fault nor left unverified. Yosys records
+`offset` on a port whose range does not start at 0 and `upto` on one that
+ascends, and bit `i` of an `n`-bit bus, counting from the least significant,
+is then `offset + i`, or `offset + n - 1 - i` when it ascends. So `d[2:1]`
+names its two bits `d[1]` and `d[2]`, `d[1:2]` names them `d[2]` and `d[1]`,
+and a one-bit port declared `[3:3]` is `d[3]`. The same record on the port of
+a cell's module numbers the pins of its instances: a cell with the bus
+`A[4:3]` has the pins `A[3]` and `A[4]` on an instance, whether the cell is a
+Liberty cell or a Verilog black box. A scalar port is named bare, as before.
+The DEF must use these names; one that numbers the same bits from 0 fails
+`connectivity`.
+
 The nine metrics of #82 are reserved the same way: each is listed with its
 unit, status `unverified` and a `null` value.
 
@@ -116,6 +129,12 @@ installation, is quoted as it is.
   `unverified` before `klt` runs; so is a renamed, retimed or cloned register
   and an opaque macro instance.
 - **Hierarchical netlists** are `unverified`: the checker reads one module.
+- **A port declared `[0:0]`.** Yosys writes it exactly as a scalar, so the
+  checker names it `name` where the DEF names it `name[0]`, and
+  `connectivity` fails a correct submission. Declare a one-bit port as a
+  scalar, or with another index such as `[3:3]`.
+- **A cell with a bus pin** leaves `equivalence` `unverified`: `klt equiv`
+  proves nothing for it. `def_netlist_agree` still holds.
 - **Everything reserved above:** routing, placement legality, power, DRC,
   timing, power and signal integrity.
 
@@ -124,7 +143,10 @@ installation, is quoted as it is.
 `cargo test -p ariadne-pnr --test check` seeds one fault per gate into a copy
 of the fixture. The tests that need `yosys` and `klt` print `SKIPPED` and
 return when either is not on `PATH`; CI installs neither, so a skipped run is
-not evidence of a verdict. Recorded locally on 2026-12-23 with Yosys
+not evidence of a verdict. The unit tests of `src/check/netlist.rs` need no
+tool: they read JSON in the form Yosys writes for buses declared `[2:1]`,
+`[1:2]`, `[-1:0]`, `[3:3]` and `[4:3]`, and hold the endpoints to the declared
+indices. Recorded locally on 2026-12-23 with Yosys
 `0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159)` and `klt
 0.10.11.dev670+ge2af956e0845`, on a Linux host with both installed:
 
@@ -137,6 +159,10 @@ not evidence of a verdict. Recorded locally on 2026-12-23 with Yosys
 | `u_dff1` retyped to a flop with a clear | `inputs_unchanged` `fail`, `sequential_instance_retyped` |
 | `u_inv0` made a buffer | `equivalence` `fail`, `not_equivalent`, counterexample confirmed by simulation |
 | a DEF net rewired; a DEF cell changed | `def_netlist_agree` `fail`, `net_missing_from_netlist` and `net_missing_from_def`; `instance_model_differs` |
+| both buses renumbered `[2:1]`; both renumbered `[1:2]`, in the netlists and in both DEFs | `inputs_unchanged`, `def_netlist_agree`, `equivalence` all `pass` |
+| on the `[2:1]` fixture, `n_3` wired to `PIN d[1]` instead of `PIN d[2]` | `def_netlist_agree` `fail`, one `net_missing_from_netlist` and one `net_missing_from_def`; `equivalence` `pass` |
+| the clock declared `[3:3]` and named `clk[3]` in both DEFs | `inputs_unchanged`, `def_netlist_agree`, `equivalence` all `pass` |
+| `u_buf0` replaced by `LC_BUSAND_1` of `bus.lib`, its DEF pins `A[4]` and `A[3]`; then `A[1]` and `A[0]` | `def_netlist_agree` `pass`; then `fail`, `net_missing_from_netlist` and `net_missing_from_def`. `equivalence` is `unverified` both times, because `klt equiv` stops at the bus pin |
 | no `klt`; no `yosys`; a version that differs from its pin | `unverified`, `tool_missing` or `tool_version_mismatch`, never `pass` |
 | reference DEF absent | `unverified`, `input_unreadable` |
 | a latch in both netlists | `equivalence` `unverified`, `unsupported_sequential_cell` |
