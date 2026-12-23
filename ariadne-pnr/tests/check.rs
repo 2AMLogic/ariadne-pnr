@@ -1010,6 +1010,45 @@ fn a_disconnected_power_pin_fails_power() {
 }
 
 #[test]
+fn supply_nets_written_with_a_wildcard_connect_every_pin() {
+    let dir = fixture("power-wildcard");
+    for (pin, port) in [("VPWR", "vdd"), ("VGND", "vss")] {
+        let explicit = [
+            "u_cap0", "u_inv0", "u_dff0", "u_dff1", "u_buf0", "u_inv2", "u_fill0",
+        ]
+        .map(|component| format!("( {component} {pin} )"))
+        .join(" ");
+        edit(
+            &dir,
+            "routed.def",
+            &format!("- {pin} {explicit} ( PIN {port} )"),
+            &format!("- {pin} ( * {pin} ) ( PIN {port} )"),
+        );
+    }
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Pass);
+    assert_eq!(power.checks[0].counts, [("pins", 16), ("connected", 16)]);
+
+    // An outright connection to a signal net is not hidden by the wildcard.
+    edit(
+        &dir,
+        "routed.def",
+        "    - n_6 ( u_inv2 Y ) ( PIN q[1] )\n",
+        "    - n_6 ( u_inv2 Y ) ( PIN q[1] ) ( u_inv2 VPWR )\n",
+    );
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    let power = gate(&report, "power_connected");
+    assert!(has(
+        power,
+        Status::Fail,
+        "power_pin_wrong_use",
+        "u_inv2/VPWR"
+    ));
+    assert_eq!(power.checks[0].counts, [("pins", 16), ("connected", 15)]);
+}
+
+#[test]
 fn a_power_pin_on_a_signal_net_fails_power() {
     let dir = fixture("wrong-use");
     edit(

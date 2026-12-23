@@ -1292,7 +1292,13 @@ impl Run<'_> {
                 "openroad wrote a placement report that is not JSON: {error}"
             ))
         })?;
-        Ok(layout::placement_violations(&document))
+        let found = layout::placement_violations(&document);
+        if found.is_empty() {
+            return Err(ToolError::Unreadable(
+                "openroad found placement violations and its report lists none".to_owned(),
+            ));
+        }
+        Ok(found)
     }
 
     /// `drc_clean`: `klt drc` on the layout the request names, with the deck

@@ -8,8 +8,19 @@
 //! `unverified`, never `pass`, when something it needs is missing.
 use super::json::Value;
 use super::{Finding, Gate, Part, Status};
-use crate::def::{Connection, Use};
+use crate::def::{Connection, Net, Use};
 use crate::lef::PinUse;
+use std::collections::HashMap;
+
+/// The component name of DEF's `( * pinName )`: that pin of every component
+/// that has it.
+const EVERY_COMPONENT: &str = "*";
+
+fn names_every_component(net: &Net) -> bool {
+    net.connections.iter().any(|connection| {
+        matches!(connection, Connection::Component { component, .. } if component == EVERY_COMPONENT)
+    })
+}
 
 /// The codes the placement gate reports an OpenROAD category as.
 fn placement_code(category: &str) -> &'static str {
@@ -99,7 +110,9 @@ fn box_text(violation: &Value) -> String {
 
 /// `nets_routed`: every signal net with two or more connections carries
 /// wiring. A net whose wiring does not reach every pin is not caught here;
-/// that needs `klt lvs` on a layout.
+/// that needs `klt lvs` on a layout. A `( * pinName )` connection may stand
+/// for any number of pins, so a net with one and no wiring is never counted
+/// as joining a single pin.
 pub(crate) fn nets_routed(sides: &super::Sides<'_>, limit: usize) -> Gate {
     let mut gate = Gate::new("nets_routed");
     let mut part = Part::new("wired", limit);
@@ -109,12 +122,20 @@ pub(crate) fn nets_routed(sides: &super::Sides<'_>, limit: usize) -> Gate {
                 part.count("supply", 1);
                 continue;
             }
-            if net.connections.len() < 2 {
+            let wildcard = names_every_component(net);
+            if net.connections.len() < 2 && !wildcard {
                 part.count("single_pin", 1);
                 continue;
             }
             if net.routes.iter().any(|route| !route.segments.is_empty()) {
                 part.count("routed", 1);
+            } else if net.connections.len() < 2 {
+                part.add(Finding::new(
+                    Status::Unverified,
+                    "wildcard_unrouted",
+                    &net.name,
+                    "the net carries no wiring and a ( * pin ) connection, whose pin count this gate does not expand",
+                ));
             } else {
                 part.add(Finding::new(
                     Status::Fail,
@@ -133,7 +154,9 @@ pub(crate) fn nets_routed(sides: &super::Sides<'_>, limit: usize) -> Gate {
 }
 
 /// `power_connected`: every pin the LEF declares `USE POWER` or `USE GROUND`
-/// is named by a net of that use, as is every such top-level pin. A net that
+/// is named by a net of that use, as is every such top-level pin. A net names
+/// a component's pin either outright or as `( * pinName )`; an outright
+/// connection takes precedence. A net that
 /// names a pin but whose wiring does not reach it passes here; that needs
 /// `check_power_grid` or `klt lvs` on a layout.
 pub(crate) fn power_connected(sides: &super::Sides<'_>, limit: usize) -> Gate {
@@ -153,14 +176,23 @@ pub(crate) fn power_connected(sides: &super::Sides<'_>, limit: usize) -> Gate {
         PinUse::Ground => Use::Ground,
         PinUse::Signal | PinUse::Analog | PinUse::Clock => Use::Signal,
     };
-    let net_use = |connection: &Connection| -> Option<Option<Use>> {
-        submission
-            .nets
-            .iter()
-            .chain(&submission.special_nets)
-            .find(|net| net.connections.contains(connection))
-            .map(|net| net.purpose)
-    };
+    // One pass over the nets; the first net to name an endpoint keeps it.
+    let mut component_pins: HashMap<(&str, &str), Option<Use>> = HashMap::new();
+    let mut top_pins: HashMap<&str, Option<Use>> = HashMap::new();
+    for net in submission.nets.iter().chain(&submission.special_nets) {
+        for connection in &net.connections {
+            match connection {
+                Connection::Component { component, pin } => {
+                    component_pins
+                        .entry((component, pin))
+                        .or_insert(net.purpose);
+                }
+                Connection::Pin(name) => {
+                    top_pins.entry(name).or_insert(net.purpose);
+                }
+            }
+        }
+    }
     for component in &submission.components {
         let Some(macro_) = technology.macro_by_name(&component.model) else {
             continue;
@@ -171,12 +203,11 @@ pub(crate) fn power_connected(sides: &super::Sides<'_>, limit: usize) -> Gate {
             .filter(|pin| matches!(pin.purpose, PinUse::Power | PinUse::Ground))
         {
             part.count("pins", 1);
-            let connection = Connection::Component {
-                component: component.name.clone(),
-                pin: pin.name.clone(),
-            };
+            let named = component_pins
+                .get(&(component.name.as_str(), pin.name.as_str()))
+                .or_else(|| component_pins.get(&(EVERY_COMPONENT, pin.name.as_str())));
             let subject = format!("{}/{}", component.name, pin.name);
-            match net_use(&connection) {
+            match named.copied() {
                 None => part.add(Finding::new(
                     Status::Fail,
                     "power_pin_disconnected",
@@ -207,9 +238,8 @@ pub(crate) fn power_connected(sides: &super::Sides<'_>, limit: usize) -> Gate {
         .filter(|pin| matches!(pin.purpose, Some(Use::Power) | Some(Use::Ground)))
     {
         part.count("pins", 1);
-        let connection = Connection::Pin(pin.name.clone());
         let subject = format!("PIN {}", pin.name);
-        match net_use(&connection) {
+        match top_pins.get(pin.name.as_str()).copied() {
             None => part.add(Finding::new(
                 Status::Fail,
                 "power_pin_disconnected",
@@ -288,6 +318,14 @@ pub(crate) fn drc_verdict(report: &Value, limit: usize) -> Part {
                     .unwrap_or(violations.len() as i64)
                     .max(0) as usize,
             );
+            if violations.is_empty() {
+                part.add(Finding::new(
+                    Status::Unverified,
+                    "tool_output_unreadable",
+                    "klt drc report",
+                    "klt drc reported violations and listed none",
+                ));
+            }
             for violation in violations {
                 let rule = violation
                     .get("rule")
@@ -340,7 +378,7 @@ pub(crate) fn drc_verdict(report: &Value, limit: usize) -> Part {
             Status::Unverified,
             "tool_output_unreadable",
             "klt drc report",
-            format!("klt drc reported a status it does not document: {other}"),
+            format!("klt drc reported a status this gate does not judge: {other}"),
         )),
         Err(message) => part.add(Finding::new(
             Status::Unverified,

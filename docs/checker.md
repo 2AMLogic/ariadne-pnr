@@ -142,8 +142,8 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | | `connectivity` | Every regular DEF net joins the same endpoints as a netlist net and the other way round. Net names are not compared |
 | `equivalence` | `yosys-sequential` | `klt equiv` proves the submitted netlist equivalent to the input. `equivalent` passes; a `counterexample` that the engine's simulation reproduced fails; a counterexample nobody reproduced, `inconclusive`, a scope error, a timeout or a missing `klt` is `unverified` |
 | `placement_legal` | `check_placement` | OpenROAD's `check_placement` on the submitted DEF and LEF files finds nothing: no cell unplaced (`unplaced`), off a site (`off_site`), outside the rows (`outside_rows`), overlapping another (`overlap`, naming both cells) or violating its padding (`padding`). A legal placement counts `instances`. Without OpenROAD, or with a version that differs from its pin, `unverified` |
-| `nets_routed` | `wired` | Every regular net with two or more connections carries wiring (`+ ROUTED`, `+ FIXED` or `+ COVER`); one without fails as `net_unrouted`. Nets of one connection are counted `single_pin`, a regular net of `USE POWER` or `GROUND` is left to the power gate and counted `supply`, and a routed net counts `routed` |
-| `power_connected` | `pins` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`, and so is every such top-level pin. A pin no net names fails as `power_pin_disconnected`; one on a net of another use, or of no declared use, as `power_pin_wrong_use`. Each pin counts `pins` and each matched one `connected` |
+| `nets_routed` | `wired` | Every regular net with two or more connections carries wiring (`+ ROUTED`, `+ FIXED` or `+ COVER`); one without fails as `net_unrouted`. Nets of one connection are counted `single_pin` (a lone `( * pinName )` is not one: unwired, it is `unverified` as `wildcard_unrouted`), a regular net of `USE POWER` or `GROUND` is left to the power gate and counted `supply`, and a routed net counts `routed` |
+| `power_connected` | `pins` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`, either outright or as `( * pinName )`, and so is every such top-level pin. An outright connection takes precedence over a wildcard one. A pin no net names fails as `power_pin_disconnected`; one on a net of another use, or of no declared use, as `power_pin_wrong_use`. Each pin counts `pins` and each matched one `connected` |
 | `drc_clean` | `klt_drc` | `klt drc` on `submission.gds` with the request's deck. `status: clean` passes and records the deck's name, content hash, release state, the `klt` and KLayout versions, the rules checked and skipped and the layers in the stream no rule covers; `violations` fails, one `drc_violation` per finding up to `max_findings`, subject the rule, with `violations` counting the deck's own total. `clean_partial` is `coverage_partial`, `coverage_unknown` and `not_checked` are `coverage_unknown`, and a deck that does not run is `tool_failed`: all `unverified`. No deck named is `deck_missing`, no layout `layout_missing`, a layout that cannot be read `input_unreadable`, no `klt` `tool_missing` |
 
 A bus bit is compared by the index its declaration gives it, so a bus that
@@ -232,6 +232,9 @@ installation, is quoted as it is.
   checker names it `name` where the DEF names it `name[0]`, and
   `connectivity` fails a correct submission. Declare a one-bit port as a
   scalar, or with another index such as `[3:3]`.
+- **`( * pinName )` outside the two layout gates.** `def_netlist_agree` and the
+  metrics read the `*` as a component name, so a regular net written that way
+  fails `connectivity` on a correct submission.
 - **A cell with a bus pin** leaves `equivalence` `unverified`: `klt equiv`
   proves nothing for it. `def_netlist_agree` still holds.
 - **Where wiring reaches.** `nets_routed` sees that a net has wiring, not
@@ -266,7 +269,7 @@ b8e7da6f40ae8f552c116bf6c359b07c6533e159)`, `klt 0.10.11.dev938+gcd3c57e858b3`
 with KLayout `0.30.14` (curated sky130 deck content hash
 `sha256:9ed4b5a05d05973cbf151d76ae5b7afc538110d59a448b83aa5c6b73deedb084`,
 156 rules enforced) and OpenROAD `26Q3-1510-g6cb3f2b704`, on an 8-vCPU Linux
-host with all three installed; 33 tests in 145 s with `--test-threads=2`:
+host with all three installed; 34 tests in 150 s with `--test-threads=2`:
 
 | Test | Result |
 |---|---|
@@ -276,6 +279,7 @@ host with all three installed; 33 tests in 145 s with `--test-threads=2`:
 | `u_inv0` at x = 4500, off its site | `placement_legal` `fail`, `off_site`; `routed.def` byte-identical before and after the run and no file added beside it |
 | `u_inv0` at x = 20000, outside the die; `u_inv0` unplaced | `placement_legal` `fail`, `outside_rows`; `unplaced` |
 | the wiring of `n_5` removed | `nets_routed` `fail`, `net_unrouted` on `n_5`; 7 routed |
+| both supply nets written `( * VPWR )` and `( * VGND )` | `power_connected` `pass`, 16 pins of 16 |
 | `u_inv2/VPWR` removed from the `VPWR` net | `power_connected` `fail`, `power_pin_disconnected` on `u_inv2/VPWR`; 15 of 16 connected |
 | `u_inv2 VPWR` added to the signal net `n_6` | `power_connected` `fail`, `power_pin_wrong_use` on `u_inv2/VPWR` |
 | `layout/met1_crowded.gds`, two met1 runs 0.05 µm apart, with deck `sky130` | `drc_clean` `fail`, `drc_violation` on `met1.space.1` at `(1000 0)-(1050 1000)` DBU |
