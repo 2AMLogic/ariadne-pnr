@@ -426,10 +426,7 @@ impl super::Report {
         w.key("supported_layer_entries");
         w.usize(rudy.layer_entries - rudy.unsupported.len() - rudy.unsupported_omitted);
         w.key("deduplication");
-        w.string(match rudy.deduplication {
-            super::Deduplication::Exact => "exact",
-            super::Deduplication::Partial => "partial",
-        });
+        w.string("exact");
         w.key("unsupported");
         w.begin_object();
         w.key("total");
