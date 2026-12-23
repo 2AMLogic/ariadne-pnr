@@ -52,11 +52,13 @@ impl Tool {
         self.version.is_some()
     }
 
-    /// Whether the version equals the pin. `None` when nothing is pinned.
+    /// Whether the version starts with the pin. `None` when nothing is pinned.
     pub(crate) fn matches_pin(&self) -> Option<bool> {
-        self.pin
-            .as_ref()
-            .map(|pin| self.version.as_deref() == Some(pin.as_str()))
+        self.pin.as_ref().map(|pin| {
+            self.version
+                .as_deref()
+                .is_some_and(|version| version.starts_with(pin.as_str()))
+        })
     }
 }
 
@@ -118,18 +120,32 @@ pub(crate) fn run(command: &mut Command, timeout: Duration) -> Result<Run, ToolE
 }
 
 impl Run {
-    /// The text of a stream, UTF-8 lossy and cut to its last 500 characters.
+    /// The text of a stream, UTF-8 lossy. It is whole: [`bounded`] cuts it
+    /// once host paths are out of it.
     pub(crate) fn text(bytes: &[u8]) -> String {
-        let text = String::from_utf8_lossy(bytes).trim().to_owned();
-        if text.chars().count() <= 500 {
-            text
-        } else {
-            let skipped = text.chars().count() - 500;
-            format!(
-                "({skipped} characters omitted) {}",
-                text.chars().skip(skipped).collect::<String>()
-            )
-        }
+        String::from_utf8_lossy(bytes).trim().to_owned()
+    }
+}
+
+/// `text` with each `(path, name)` of `hidden` rewritten from the path to the
+/// name, then cut to its last 500 characters. Rewriting comes first, so what
+/// is kept and the count of what is not do not depend on where the files are.
+pub(crate) fn bounded(text: &str, hidden: &[(String, String)]) -> String {
+    let mut hidden: Vec<_> = hidden.iter().filter(|(path, _)| !path.is_empty()).collect();
+    // The longest first, so a path is not rewritten as a part of another.
+    hidden.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+    let text = hidden.iter().fold(text.to_owned(), |text, (path, name)| {
+        text.replace(path, name)
+    });
+    let length = text.chars().count();
+    if length <= 500 {
+        text
+    } else {
+        let skipped = length - 500;
+        format!(
+            "({skipped} characters omitted) {}",
+            text.chars().skip(skipped).collect::<String>()
+        )
     }
 }
 
@@ -259,5 +275,37 @@ fn write(w: &mut Writer<'_>, value: &Value) {
             }
             w.end_object();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pin_is_a_prefix_of_the_reported_version() {
+        let tool = |version: Option<&str>, pin: Option<&str>| Tool {
+            binary: "yosys".to_owned(),
+            version: version.map(str::to_owned),
+            pin: pin.map(str::to_owned),
+        };
+        let version = Some("Yosys 0.67+post (git sha1 b8e7da6f)");
+        assert_eq!(tool(version, Some("Yosys 0.67")).matches_pin(), Some(true));
+        assert_eq!(tool(version, version).matches_pin(), Some(true));
+        assert_eq!(tool(version, Some("Yosys 0.68")).matches_pin(), Some(false));
+        assert_eq!(tool(version, Some("0.67")).matches_pin(), Some(false));
+        assert_eq!(tool(None, Some("Yosys")).matches_pin(), Some(false));
+        assert_eq!(tool(version, None).matches_pin(), None);
+    }
+
+    #[test]
+    fn a_message_is_rewritten_before_it_is_cut() {
+        let message = |dir: &str| format!("{dir}/input.v: {}", "x".repeat(495));
+        let cut = |dir: &str| {
+            let hidden = [(format!("{dir}/input.v"), "input.v".to_owned())];
+            bounded(&message(dir), &hidden)
+        };
+        assert_eq!(cut("/a"), cut("/a/much/longer/directory"));
+        assert!(cut("/a").starts_with("(4 characters omitted) "));
     }
 }

@@ -153,6 +153,8 @@ pub struct Part {
     pub limit: usize,
     pub findings: Vec<Finding>,
     pub omitted: usize,
+    /// The worst status of every finding added, listed or omitted.
+    worst: Status,
     pub counts: Vec<(&'static str, usize)>,
     pub details: Vec<(&'static str, String)>,
 }
@@ -164,21 +166,20 @@ impl Part {
             limit,
             findings: Vec::new(),
             omitted: 0,
+            worst: Status::Pass,
             counts: Vec::new(),
             details: Vec::new(),
         }
     }
 
-    /// The worst status of its findings; `pass` when it found nothing.
+    /// The worst status of its findings, the omitted ones included; `pass`
+    /// when it found nothing.
     pub fn status(&self) -> Status {
-        self.findings
-            .iter()
-            .map(|finding| finding.status)
-            .max()
-            .unwrap_or(Status::Pass)
+        self.worst
     }
 
     pub(crate) fn add(&mut self, finding: Finding) {
+        self.worst = self.worst.max(finding.status);
         if self.findings.len() < self.limit {
             self.findings.push(finding);
         } else {
@@ -713,12 +714,7 @@ impl Run<'_> {
                 message: format!("the submitted DEF does not read against the LEF: {d}"),
             })
         });
-        let scratch = std::env::temp_dir().join(format!(
-            "ariadne-check-{}-{}",
-            std::process::id(),
-            SCRATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::create_dir_all(&scratch);
+        let scratch = scratch_directory();
         let input = self.netlist(&yosys, &library, "input_netlist", "input", &scratch);
         let output = self.netlist(&yosys, &library, "submission_netlist", "output", &scratch);
         let sides = Sides {
@@ -738,7 +734,9 @@ impl Run<'_> {
                 .iter()
                 .map(|name| gates::reserved(name, limit)),
         );
-        let _ = std::fs::remove_dir_all(&scratch);
+        if let Ok(scratch) = &scratch {
+            let _ = std::fs::remove_dir_all(scratch);
+        }
         Report {
             top: request.top.clone(),
             gates,
@@ -780,7 +778,7 @@ impl Run<'_> {
         library: &Result<liberty::Library, Failure>,
         role: &str,
         name: &str,
-        scratch: &Path,
+        scratch: &Result<PathBuf, Failure>,
     ) -> Result<Netlist, Failure> {
         let _ = self.texts(role);
         if !yosys.available() {
@@ -804,6 +802,7 @@ impl Run<'_> {
         library.as_ref().map_err(|failure| failure.clone())?;
         let liberty = self.absolute_paths("liberty")?;
         let source = self.absolute_path(role)?;
+        let scratch = scratch.as_ref().map_err(|failure| failure.clone())?;
         let output = scratch.join(format!("{name}.json"));
         tools::yosys_netlist(
             yosys,
@@ -813,7 +812,7 @@ impl Run<'_> {
             &output.display().to_string(),
             Duration::from_secs(self.request.yosys_timeout_s),
         )
-        .map_err(|error| tool_failure("yosys", error))?;
+        .map_err(|error| tool_failure("yosys", error, &self.hidden_paths(scratch)))?;
         let text = std::fs::read_to_string(&output).map_err(|error| Failure {
             code: "tool_failed",
             message: format!("yosys wrote no design: {error}"),
@@ -835,9 +834,9 @@ impl Run<'_> {
         self.of_role(role)
             .iter()
             .map(|file| {
-                absolute(&file.path).map_err(|message| Failure {
+                absolute(&file.path).map_err(|error| Failure {
                     code: "input_unreadable",
-                    message,
+                    message: format!("cannot resolve {}: {error}", file.name),
                 })
             })
             .collect()
@@ -848,7 +847,28 @@ impl Run<'_> {
             .map(|mut paths| paths.swap_remove(0))
     }
 
-    fn equivalence(&self, klt: &Tool, scratch: &Path, sides: &Sides<'_>) -> Gate {
+    /// The host paths a tool may name, each with what a report says instead.
+    fn hidden_paths(&self, scratch: &Path) -> Vec<(String, String)> {
+        let mut hidden = Vec::new();
+        let mut hide = |path: &Path, name: &str| {
+            hidden.push((path.display().to_string(), name.to_owned()));
+            if let Ok(resolved) = absolute(path) {
+                hidden.push((resolved, name.to_owned()));
+            }
+        };
+        for file in &self.request.files {
+            hide(&file.path, &file.name);
+        }
+        hide(scratch, "<scratch>");
+        hidden
+    }
+
+    fn equivalence(
+        &self,
+        klt: &Tool,
+        scratch: &Result<PathBuf, Failure>,
+        sides: &Sides<'_>,
+    ) -> Gate {
         let mut gate = Gate::new("equivalence");
         let mut part = Part::new("yosys-sequential", self.request.max_findings);
         let stop =
@@ -882,12 +902,18 @@ impl Run<'_> {
                 format!("{instance}: {message}, which the engine does not check"),
             ));
         } else {
-            match self.klt_equiv(klt, scratch) {
-                Ok(report) => part = gates::equivalence_verdict(&report, self.request.max_findings),
-                Err(error) => {
-                    let failure = tool_failure("klt equiv", error);
-                    part.add(stop(failure.code, failure.message));
-                }
+            match scratch {
+                Err(failure) => part.add(stop(failure.code, failure.message.clone())),
+                Ok(scratch) => match self.klt_equiv(klt, scratch) {
+                    Ok(report) => {
+                        part = gates::equivalence_verdict(&report, self.request.max_findings)
+                    }
+                    Err(error) => {
+                        let hidden = self.hidden_paths(scratch);
+                        let failure = tool_failure("klt equiv", error, &hidden);
+                        part.add(stop(failure.code, failure.message));
+                    }
+                },
             }
         }
         gate.check(part);
@@ -955,7 +981,7 @@ impl Run<'_> {
 }
 
 /// The finding for a tool run that gave no result.
-fn tool_failure(tool: &str, error: ToolError) -> Failure {
+fn tool_failure(tool: &str, error: ToolError, hidden: &[(String, String)]) -> Failure {
     let (code, message) = match error {
         ToolError::Missing => ("tool_missing", "the program did not start".to_owned()),
         ToolError::TimedOut => (
@@ -967,13 +993,50 @@ fn tool_failure(tool: &str, error: ToolError) -> Failure {
     };
     Failure {
         code,
-        message: format!("{tool}: {message}"),
+        message: format!("{tool}: {}", tools::bounded(&message, hidden)),
     }
 }
 
-/// An absolute path without symbolic links, or the reason it has none.
-fn absolute(path: &Path) -> Result<String, String> {
-    std::fs::canonicalize(path)
-        .map(|path| path.display().to_string())
-        .map_err(|error| format!("cannot resolve {}: {error}", path.display()))
+/// An absolute path without symbolic links, or why it has none.
+fn absolute(path: &Path) -> std::io::Result<String> {
+    std::fs::canonicalize(path).map(|path| path.display().to_string())
+}
+
+/// A new directory for one run's intermediate files, which on Unix only its
+/// owner can enter. A name that already exists is never reused: its contents
+/// would be someone else's to choose.
+fn scratch_directory() -> Result<PathBuf, Failure> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let mut last = None;
+    for _ in 0..100 {
+        let path = std::env::temp_dir().join(format!(
+            "ariadne-check-{}-{}",
+            std::process::id(),
+            SCRATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) => last = Some(error.kind()),
+        }
+    }
+    Err(Failure {
+        code: "tool_failed",
+        message: format!("no scratch directory could be made: {last:?}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_omitted_finding_still_sets_the_status() {
+        let mut part = Part::new("part", 1);
+        part.add(Finding::new(Status::Unverified, "first", "a", "listed"));
+        part.add(Finding::new(Status::Fail, "second", "b", "omitted"));
+        assert_eq!((part.findings.len(), part.omitted), (1, 1));
+        assert_eq!(part.status(), Status::Fail);
+    }
 }

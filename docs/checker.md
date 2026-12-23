@@ -99,6 +99,11 @@ A tool whose reported version does not start with the `version` the request
 pins leaves every gate that needs it `unverified`. The report records each
 tool's binary name, reported version and pin under `tools`.
 
+A failed tool's message is quoted in its finding, with the paths of the input
+files and of the scratch directory rewritten to the names the request uses and
+`<scratch>`. Any other path a tool prints, such as one into its own
+installation, is quoted as it is.
+
 ## What the verdict does not cover
 
 - **DEF outside the reader's subset.** OpenROAD writes statements this reader

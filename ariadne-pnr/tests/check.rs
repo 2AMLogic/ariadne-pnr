@@ -214,18 +214,51 @@ fn reserved_entries_stay_unverified_and_bound_the_verdict() {
 #[test]
 fn a_missing_input_is_unverified_never_a_pass() {
     let dir = fixture("missing-input");
+    // No Yosys, whatever the host has: the netlist checks stop before they
+    // reach the DEF, so `die` and `fixed_instances` report the missing file.
     let text = std::fs::read_to_string(format!("{FIXTURE}/request.json"))
         .expect("the request")
         .replace("floorplan.def", "absent.def");
+    let text = with(
+        &text,
+        r#""tools": {"yosys": {"binary": "ariadne-no-yosys"}}"#,
+    );
     let report = check::run(&check::parse_request(&text, &dir).expect("the request reads"));
     let inputs = gate(&report, "inputs_unchanged");
     assert_eq!(inputs.status(), Status::Unverified);
-    assert_eq!(codes(inputs, Status::Unverified, "input_unreadable"), 3);
+    assert_eq!(codes(inputs, Status::Unverified, "input_unreadable"), 2);
     assert_eq!(codes(inputs, Status::Fail, "input_unreadable"), 0);
     assert!(report
         .files
         .iter()
         .any(|file| file.path.ends_with("absent.def") && file.sha256.is_none()));
+}
+
+/// A tool that fails and names the files it was given, as Yosys does on a
+/// netlist it cannot read.
+#[cfg(unix)]
+#[test]
+fn a_tool_failure_puts_no_host_path_in_the_report() {
+    let script = Path::new(FIXTURE)
+        .canonicalize()
+        .expect("the fixtures")
+        .join("failing-yosys.sh");
+    let tools = format!(
+        r#", "tools": {{"yosys": {{"binary": "{}"}}, "klt": {{"binary": "ariadne-no-klt"}}}} "#,
+        script.display()
+    );
+    let [first, second] = ["paths", "paths-in-a-longer-directory-name"].map(|name| {
+        let dir = fixture(name);
+        let report = check::run(&request(&dir, &tools, ""));
+        let agree = gate(&report, "def_netlist_agree");
+        assert!(codes(agree, Status::Unverified, "tool_failed") > 0);
+        let json = report.to_json();
+        assert!(json.contains("input.v:1: ERROR"), "{json}");
+        assert!(!json.contains(&dir.display().to_string()), "{json}");
+        assert!(!json.contains("ariadne-check-"), "{json}");
+        json
+    });
+    assert_eq!(first, second);
 }
 
 #[test]
