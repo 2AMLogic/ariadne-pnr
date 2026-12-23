@@ -67,10 +67,12 @@
 //! does not model, so a submission that uses another construct is
 //! `unverified`, never `pass`. Equivalence is register-correspondence
 //! equivalence: a latch, a memory or a renamed register is `unverified`.
-//! Power nets, routing, placement legality and signal integrity are not
-//! judged yet. `klt sta` reads the LEF and Liberty of a PDK it resolves by
-//! `cell_library` and `corner`, not the files of the request; the deck it
-//! timed against is recorded in each metric's basis.
+//! A port declared `[0:0]` reads as a scalar, so `def_netlist_agree` fails a
+//! correct submission whose DEF names it `name[0]`. Power nets, routing,
+//! placement legality and signal integrity are not judged yet. `klt sta`
+//! reads the LEF and Liberty of a PDK it resolves by `cell_library` and
+//! `corner`, not the files of the request; the deck it timed against is
+//! recorded in each metric's basis.
 use crate::def;
 use crate::lef;
 use crate::metrics::json::Writer;
