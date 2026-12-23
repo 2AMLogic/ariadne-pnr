@@ -1,7 +1,8 @@
 //! Running the checker's external tools and recording their versions. A tool
 //! is run as a program, never linked: Yosys reads each netlist into the
-//! structural model of [`super::netlist`] and `klt equiv` proves or refutes
-//! equivalence. Every run has a wall-clock bound and a bounded amount of
+//! structural model of [`super::netlist`], `klt equiv` proves or refutes
+//! equivalence, OpenROAD's `check_placement` judges placement and `klt drc`
+//! runs a deck. Every run has a wall-clock bound and a bounded amount of
 //! captured output, and every failure is a [`ToolError`] that the gate
 //! reports, never a verdict of its own.
 use super::json::{self, Value};
@@ -243,6 +244,139 @@ fn word(text: &str) -> Result<String, ToolError> {
     } else {
         Ok(text.to_owned())
     }
+}
+
+/// A path as one brace-quoted word of a Tcl script, which keeps a path with
+/// spaces one word. A brace or a line break has no spelling there.
+fn tcl_path(text: &str) -> Result<String, ToolError> {
+    if text.is_empty() || text.chars().any(|c| matches!(c, '{' | '}' | '\n' | '\r')) {
+        Err(ToolError::Failed(format!(
+            "cannot pass {text:?} to openroad: it needs a plain path"
+        )))
+    } else {
+        Ok(format!("{{{text}}}"))
+    }
+}
+
+/// What `check_placement` returned: the caught status, 0 when every check
+/// passed, and OpenROAD's message otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlacementRun {
+    pub caught: i32,
+    pub message: String,
+}
+
+/// The prefix of the two lines the script prints for the checker.
+const SENTINEL: &str = "ARIADNE_";
+
+/// Reads each LEF and the DEF into OpenROAD and runs `check_placement`,
+/// writing its violations to `report`. The script prints the command's
+/// caught status and message between two `ARIADNE_` lines; a run that
+/// prints none did not reach the check.
+pub(crate) fn openroad_check_placement(
+    openroad: &Tool,
+    lef: &[String],
+    def: &str,
+    report: &str,
+    directory: &Path,
+    timeout: Duration,
+) -> Result<PlacementRun, ToolError> {
+    let mut script = String::new();
+    for file in lef {
+        script.push_str(&format!("read_lef {}\n", tcl_path(file)?));
+    }
+    script.push_str(&format!(
+        "read_def {}\nset rc [catch {{check_placement -report_file_name {}}} msg]\n",
+        tcl_path(def)?,
+        tcl_path(report)?
+    ));
+    script.push_str(
+        "puts \"ARIADNE_RC $rc\"\nif {[info exists msg]} { puts \"ARIADNE_MSG [string map [list \\n { }] $msg]\" }\nexit\n",
+    );
+    let path = directory.join("placement.tcl");
+    std::fs::write(&path, script)
+        .map_err(|error| ToolError::Failed(format!("cannot write the script: {error}")))?;
+    let run = run(
+        Command::new(&openroad.binary)
+            .args(["-no_init", "-exit"])
+            .arg(&path),
+        timeout,
+    )?;
+    let text = format!("{}\n{}", Run::text(&run.stdout), Run::text(&run.stderr));
+    let mut status = None;
+    let mut message = String::new();
+    for line in text.lines().filter(|line| line.starts_with(SENTINEL)) {
+        if let Some(value) = line.strip_prefix("ARIADNE_RC ") {
+            status = value.trim().parse::<i32>().ok();
+        } else if let Some(value) = line.strip_prefix("ARIADNE_MSG ") {
+            message = value.trim().to_owned();
+        }
+    }
+    match status {
+        Some(caught) => Ok(PlacementRun { caught, message }),
+        None => {
+            let lines: Vec<&str> = text
+                .lines()
+                .filter(|line| !line.starts_with("[INFO"))
+                .collect();
+            Err(ToolError::Failed(format!(
+                "openroad did not reach check_placement: {}",
+                lines.last().unwrap_or(&"(no output)").trim()
+            )))
+        }
+    }
+}
+
+/// Runs `klt drc` on `layout` with `deck`, and returns its report when the
+/// run carries one. As in `klt`, exit 0, 3 and 4 carry a report and the
+/// `status` inside it decides; exit 1 and 2 are failures.
+pub(crate) fn klt_drc(
+    klt: &Tool,
+    layout: &str,
+    deck: &super::layout::Deck,
+    top: Option<&str>,
+    timeout: Duration,
+) -> Result<Value, ToolError> {
+    let mut command = Command::new(&klt.binary);
+    command.arg("drc").arg(layout).args(["--format", "json"]);
+    match deck {
+        super::layout::Deck::Curated(name) => {
+            command.args(["--deck", name]);
+        }
+        super::layout::Deck::Native { path, .. } => {
+            command.args(["--engine", "klayout", "--deck-file", path]);
+        }
+    }
+    if let Some(top) = top {
+        command.args(["--top", top]);
+    }
+    let run = run(&mut command, timeout)?;
+    let code = run.status.code().unwrap_or(-1);
+    if !matches!(code, 0 | 3 | 4) {
+        let detail = if run.stderr.is_empty() {
+            &run.stdout
+        } else {
+            &run.stderr
+        };
+        let text = Run::text(detail);
+        // A failure the verb documents is a JSON envelope with one message;
+        // anything else is quoted as the tool printed it.
+        let message = json::parse(&text)
+            .ok()
+            .and_then(|envelope| {
+                envelope
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or(text);
+        return Err(ToolError::Failed(format!("exited with {code}: {message}")));
+    }
+    let stdout = String::from_utf8(run.stdout)
+        .map_err(|_| ToolError::Unreadable("klt drc wrote no UTF-8".to_owned()))?;
+    json::parse(&stdout)
+        .map_err(|error| ToolError::Unreadable(format!("klt drc wrote no JSON report: {error}")))
 }
 
 impl Value {

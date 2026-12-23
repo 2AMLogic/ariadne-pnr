@@ -20,10 +20,15 @@ pub(crate) struct Sides<'a> {
     pub submission: Result<&'a Design, &'a Failure>,
     pub input: Result<&'a Netlist, &'a Failure>,
     pub output: Result<&'a Netlist, &'a Failure>,
+    pub technology: Result<&'a crate::lef::Technology, &'a Failure>,
 }
 
 /// The part's input `role`, or `None` after recording that it was not read.
-fn load<'a, T>(part: &mut Part, role: &str, result: &'a Result<T, &'a Failure>) -> Option<&'a T> {
+pub(crate) fn load<'a, T>(
+    part: &mut Part,
+    role: &str,
+    result: &'a Result<T, &'a Failure>,
+) -> Option<&'a T> {
     match result {
         Ok(value) => Some(value),
         Err(failure) => {
@@ -614,18 +619,4 @@ pub(crate) fn equivalence_verdict(report: &Value, limit: usize) -> Part {
         Err(message) => part.add(Finding::new(Status::Unverified, "tool_output_unreadable", "klt equiv report", message)),
     }
     part
-}
-
-/// A gate that a sibling issue has not implemented yet.
-pub(crate) fn reserved(name: &'static str, limit: usize) -> Gate {
-    let mut gate = Gate::new(name);
-    let mut part = Part::new(name, limit);
-    part.add(Finding::new(
-        Status::Unverified,
-        "not_implemented",
-        name,
-        "this gate is reserved and judges nothing yet",
-    ));
-    gate.check(part);
-    gate
 }

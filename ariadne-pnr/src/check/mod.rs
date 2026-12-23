@@ -13,18 +13,21 @@
 //!   "top": "chip",
 //!   "inputs": { "netlist": "input.v", "def": "floorplan.def",
 //!               "lef": ["technology.lef", "cells.lef"], "liberty": ["cells.lib"] },
-//!   "submission": { "def": "output.def", "netlist": "output.v" },
+//!   "submission": { "def": "output.def", "netlist": "output.v", "gds": "output.gds" },
 //!   "tools": { "yosys": { "binary": "yosys", "version": "Yosys 0.67", "timeout_s": 120 },
-//!              "klt": { "binary": "klt", "version": "klt 0.10.11" } },
+//!              "klt": { "binary": "klt", "version": "klt 0.10.11" },
+//!              "openroad": { "binary": "openroad", "version": "26Q3", "timeout_s": 120 } },
 //!   "equiv": { "timeout_s": 600, "induction_depth": 4 },
+//!   "drc": { "deck": "sky130", "top": "chip", "timeout_s": 300 },
 //!   "max_findings": 100
 //! }
 //! ```
 //!
-//! Every path is relative to the request file. `tools` and `equiv` may be
-//! omitted. A tool's `version` is the prefix its reported version must have;
-//! another version leaves the gates that need the tool `unverified`.
-//! `max_findings` bounds each diagnostic list, 1 to 1000.
+//! Every path is relative to the request file. `tools`, `equiv`, `drc` and
+//! `submission.gds` may be omitted. A tool's `version` is the prefix its
+//! reported version must have; another version leaves the gates that need
+//! the tool `unverified`. `max_findings` bounds each diagnostic list, 1 to
+//! 1000.
 //!
 //! # Gates
 //!
@@ -33,10 +36,13 @@
 //! | `inputs_unchanged` | Die, ports, the instances the reference DEF holds `FIXED` or `COVER` (its macros and pads), and every sequential cell by instance. A sequential cell may change drive strength, never function. | DEF reader, Yosys, Liberty |
 //! | `def_netlist_agree` | The submitted DEF and netlist name the same instances with the same cells, except physical-only cells, and join the same endpoints. | DEF reader, Yosys, Liberty |
 //! | `equivalence` | The submitted netlist is logically equivalent to the input, by `klt equiv` with `engine: "yosys-sequential"`. | `klt`, Yosys |
-//! | `placement_legal`, `nets_routed`, `power_connected`, `drc_clean` | Reserved for the layout gates. | — |
+//! | `placement_legal` | OpenROAD's `check_placement` finds no cell unplaced, off a site, outside the rows or overlapping another. The DEF and LEF files are given to OpenROAD as the request names them. | OpenROAD |
+//! | `nets_routed` | Every signal net with two or more connections carries wiring. | DEF reader |
+//! | `power_connected` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`. | DEF reader, LEF reader |
+//! | `drc_clean` | `klt drc` on `submission.gds` reports `clean` with the request's deck. | `klt`, a layout, a deck |
 //!
-//! The metrics are reserved the same way: each is `unverified` with a `null`
-//! value until a sibling issue measures it.
+//! The metrics are reserved: each is `unverified` with a `null` value until
+//! a sibling issue measures it.
 //!
 //! # What the verdict does not cover
 //!
@@ -44,8 +50,9 @@
 //! does not model, so a submission that uses another construct is
 //! `unverified`, never `pass`. Equivalence is register-correspondence
 //! equivalence: a latch, a memory or a renamed register is `unverified`.
-//! Power nets, routing, placement legality, timing and signal integrity are
-//! not judged yet.
+//! `nets_routed` sees wiring, not where it reaches: a net wired up to an
+//! open passes, and so does a supply net that names a pin its wiring never
+//! reaches. Timing and signal integrity are not judged yet.
 use crate::def;
 use crate::lef;
 use crate::metrics::json::Writer;
@@ -55,6 +62,7 @@ use std::time::Duration;
 
 mod gates;
 mod json;
+mod layout;
 mod liberty;
 mod netlist;
 mod sha256;
@@ -62,6 +70,7 @@ mod tools;
 
 use gates::Sides;
 use json::Value;
+pub use layout::Deck;
 use netlist::Netlist;
 use tools::{Tool, ToolError};
 
@@ -74,13 +83,6 @@ const REQUEST_SCHEMA: &str = "ariadne-pnr/check-request/1";
 pub const DEFAULT_MAX_FINDINGS: usize = 100;
 /// The largest `max_findings` a request may name.
 pub const MAX_FINDINGS: usize = 1000;
-/// The layout gates that sibling issues implement.
-pub const RESERVED_GATES: [&str; 4] = [
-    "placement_legal",
-    "nets_routed",
-    "power_connected",
-    "drc_clean",
-];
 /// The metrics a sibling issue measures, with their unit.
 pub const RESERVED_METRICS: [(&str, &str); 9] = [
     ("setup_wns_s", "s"),
@@ -408,13 +410,22 @@ fn optional(w: &mut Writer<'_>, value: &Option<String>) {
 /// An input file of a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Input {
-    /// `input_netlist`, `reference_def`, `lef`, `liberty`, `submission_def`
-    /// or `submission_netlist`.
+    /// `input_netlist`, `reference_def`, `lef`, `liberty`, `submission_def`,
+    /// `submission_netlist`, `submission_gds` or `drc_deck`.
     pub role: &'static str,
     /// The file, resolved against the request file.
     pub path: PathBuf,
     /// The path as the request names it.
     pub name: String,
+}
+
+/// The DRC deck a request names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drc {
+    pub deck: Deck,
+    /// The top cell to check, when the stream has more than one.
+    pub top: Option<String>,
+    pub timeout_s: u64,
 }
 
 /// A parsed request.
@@ -427,6 +438,13 @@ pub struct Request {
     pub yosys_timeout_s: u64,
     pub klt: Option<String>,
     pub klt_pin: Option<String>,
+    pub openroad: Option<String>,
+    pub openroad_pin: Option<String>,
+    pub openroad_timeout_s: u64,
+    /// The layout `drc_clean` runs on, when the request names one.
+    pub gds: Option<Input>,
+    /// The deck `drc_clean` runs, when the request names one.
+    pub drc: Option<Drc>,
     pub equiv_timeout_s: u64,
     pub induction_depth: u64,
     pub max_findings: usize,
@@ -449,6 +467,7 @@ pub fn parse_request(text: &str, base: &Path) -> Result<Request, String> {
             "submission",
             "tools",
             "equiv",
+            "drc",
             "max_findings",
         ],
         "request",
@@ -461,7 +480,7 @@ pub fn parse_request(text: &str, base: &Path) -> Result<Request, String> {
     let submission = document
         .get("submission")
         .ok_or("request: submission is required")?;
-    keys(submission, &["def", "netlist"], "submission")?;
+    keys(submission, &["def", "netlist", "gds"], "submission")?;
     let mut files = vec![
         input("input_netlist", inputs, "netlist", base)?,
         input("reference_def", inputs, "def", base)?,
@@ -470,17 +489,59 @@ pub fn parse_request(text: &str, base: &Path) -> Result<Request, String> {
     files.extend(inputs_of("liberty", inputs, "liberty", base)?);
     files.push(input("submission_def", submission, "def", base)?);
     files.push(input("submission_netlist", submission, "netlist", base)?);
+    let gds = match submission.get("gds") {
+        None | Some(Value::Null) => None,
+        Some(_) => {
+            let gds = input("submission_gds", submission, "gds", base)?;
+            files.push(gds.clone());
+            Some(gds)
+        }
+    };
     let none = Value::Null;
     let tools = document.get("tools").unwrap_or(&none);
     if !tools.is_null() {
-        keys(tools, &["yosys", "klt"], "tools")?;
+        keys(tools, &["yosys", "klt", "openroad"], "tools")?;
     }
     let yosys = tool(tools.get("yosys"), "tools.yosys")?;
     let klt = tool(tools.get("klt"), "tools.klt")?;
+    let openroad = tool(tools.get("openroad"), "tools.openroad")?;
     let equiv = document.get("equiv").unwrap_or(&none);
     if !equiv.is_null() {
         keys(equiv, &["timeout_s", "induction_depth"], "equiv")?;
     }
+    let drc = document.get("drc").unwrap_or(&none);
+    let drc = if drc.is_null() {
+        None
+    } else {
+        keys(drc, &["deck", "deck_file", "top", "timeout_s"], "drc")?;
+        let deck = match (drc.get("deck"), drc.get("deck_file")) {
+            (Some(Value::String(name)), None | Some(Value::Null)) if !name.is_empty() => {
+                Deck::Curated(name.to_owned())
+            }
+            (None | Some(Value::Null), Some(_)) => {
+                let file = input("drc_deck", drc, "deck_file", base)?;
+                files.push(file.clone());
+                Deck::Native {
+                    path: file.path.display().to_string(),
+                    name: file.name,
+                }
+            }
+            (Some(_), Some(_)) => {
+                return Err("drc: name a curated deck or a deck file, not both".to_owned())
+            }
+            _ => return Err("drc: deck must be a name or deck_file a file".to_owned()),
+        };
+        let top = match drc.get("top") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(top)) if !top.is_empty() => Some(top.to_owned()),
+            Some(_) => return Err("drc: top must be a non-empty string".to_owned()),
+        };
+        Some(Drc {
+            deck,
+            top,
+            timeout_s: positive(drc, "timeout_s", 300)?,
+        })
+    };
     let max_findings = match document.get("max_findings") {
         Some(value) => value
             .as_int()
@@ -496,6 +557,11 @@ pub fn parse_request(text: &str, base: &Path) -> Result<Request, String> {
         yosys_timeout_s: yosys.timeout_s.unwrap_or(120),
         klt: klt.binary,
         klt_pin: klt.pin,
+        openroad: openroad.binary,
+        openroad_pin: openroad.pin,
+        openroad_timeout_s: openroad.timeout_s.unwrap_or(120),
+        gds,
+        drc,
         equiv_timeout_s: positive(equiv, "timeout_s", 600)?,
         induction_depth: positive(equiv, "induction_depth", 4)?,
         max_findings: max_findings as usize,
@@ -627,6 +693,23 @@ impl Run<'_> {
             .collect()
     }
 
+    /// The bytes of a file, recording its digest, or that it is missing.
+    fn bytes(&mut self, file: &Input) -> Result<Vec<u8>, Failure> {
+        let unreadable = |message: String| Failure {
+            code: "input_unreadable",
+            message,
+        };
+        let shown = file.name.as_str();
+        let bytes =
+            std::fs::read(&file.path).map_err(|error| format!("cannot read {shown}: {error}"));
+        self.files.push(FileRecord {
+            role: file.role.to_owned(),
+            path: shown.to_owned(),
+            sha256: bytes.as_ref().ok().map(|bytes| sha256::hex(bytes)),
+        });
+        bytes.map_err(unreadable)
+    }
+
     /// The text of a file, recording its digest or that it is missing.
     fn read(&mut self, file: &Input) -> Result<String, Failure> {
         let unreadable = |message: String| Failure {
@@ -634,26 +717,10 @@ impl Run<'_> {
             message,
         };
         let shown = file.name.as_str();
-        let path = file.path.as_path();
-        let bytes = std::fs::read(path)
-            .map_err(|error| format!("cannot read {shown}: {error}"))
-            .and_then(|bytes| {
-                self.files.push(FileRecord {
-                    role: file.role.to_owned(),
-                    path: shown.to_owned(),
-                    sha256: Some(sha256::hex(&bytes)),
-                });
-                String::from_utf8(bytes)
-                    .map_err(|error| format!("{shown} is not UTF-8 text: {error}"))
-            });
-        if bytes.is_err() && !self.files.iter().any(|file| file.path == shown) {
-            self.files.push(FileRecord {
-                role: file.role.to_owned(),
-                path: shown.to_owned(),
-                sha256: None,
-            });
-        }
-        bytes.map_err(unreadable)
+        self.bytes(file).and_then(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|error| unreadable(format!("{shown} is not UTF-8 text: {error}")))
+        })
     }
 
     /// Every file of `role`, read in order.
@@ -676,6 +743,12 @@ impl Run<'_> {
             request.klt_pin.as_deref(),
             "klt",
             "--version",
+        );
+        let openroad = Tool::new(
+            request.openroad.as_deref(),
+            request.openroad_pin.as_deref(),
+            "openroad",
+            "-version",
         );
         let unreadable = |message: String| Failure {
             code: "input_unreadable",
@@ -715,6 +788,11 @@ impl Run<'_> {
             })
         });
         let scratch = scratch_directory();
+        let layout_file = self
+            .of_role("submission_gds")
+            .into_iter()
+            .try_for_each(|file| self.bytes(&file).map(|_| ()));
+        let _ = self.texts("drc_deck");
         let input = self.netlist(&yosys, &library, "input_netlist", "input", &scratch);
         let output = self.netlist(&yosys, &library, "submission_netlist", "output", &scratch);
         let sides = Sides {
@@ -723,17 +801,17 @@ impl Run<'_> {
             submission: submission.as_ref(),
             input: input.as_ref(),
             output: output.as_ref(),
+            technology: lef.as_ref(),
         };
-        let mut gates = vec![
+        let gates = vec![
             gates::inputs_unchanged(&sides, limit),
             gates::def_netlist_agree(&sides, limit),
             self.equivalence(&klt, &scratch, &sides),
+            self.placement_legal(&openroad, &scratch, &sides),
+            layout::nets_routed(&sides, limit),
+            layout::power_connected(&sides, limit),
+            self.drc_clean(&klt, &scratch, &layout_file),
         ];
-        gates.extend(
-            RESERVED_GATES
-                .iter()
-                .map(|name| gates::reserved(name, limit)),
-        );
         if let Ok(scratch) = &scratch {
             let _ = std::fs::remove_dir_all(scratch);
         }
@@ -765,6 +843,14 @@ impl Run<'_> {
                         binary: klt.binary.clone(),
                         version: klt.version.clone(),
                         pin: klt.pin.clone(),
+                    },
+                ),
+                (
+                    "openroad",
+                    ToolRecord {
+                        binary: openroad.binary.clone(),
+                        version: openroad.version.clone(),
+                        pin: openroad.pin.clone(),
                     },
                 ),
             ]),
@@ -914,6 +1000,203 @@ impl Run<'_> {
                         part.add(stop(failure.code, failure.message));
                     }
                 },
+            }
+        }
+        gate.check(part);
+        gate
+    }
+
+    /// `placement_legal`: OpenROAD's `check_placement` on the submitted DEF
+    /// and the LEF files, each given to OpenROAD by the path the request
+    /// names, so nothing here rewrites the submission before it is judged.
+    fn placement_legal(
+        &self,
+        openroad: &Tool,
+        scratch: &Result<PathBuf, Failure>,
+        sides: &Sides<'_>,
+    ) -> Gate {
+        let mut gate = Gate::new("placement_legal");
+        let mut part = Part::new("check_placement", self.request.max_findings);
+        let stop = |code, message: &str| {
+            Finding::new(
+                Status::Unverified,
+                code,
+                "check_placement",
+                message.to_owned(),
+            )
+        };
+        let from_failure = |failure: &Failure| stop(failure.code, &failure.message);
+        if !openroad.available() {
+            part.add(stop(
+                "tool_missing",
+                &format!("`{} -version` did not run", openroad.binary),
+            ));
+        } else if openroad.matches_pin() == Some(false) {
+            part.add(stop(
+                "tool_version_mismatch",
+                &format!(
+                    "openroad reports {:?} and the request pins {:?}",
+                    openroad.version, openroad.pin
+                ),
+            ));
+        } else if let Err(failure) = &sides.submission {
+            part.add(from_failure(failure));
+        } else if let Err(failure) = &sides.technology {
+            part.add(from_failure(failure));
+        } else {
+            match scratch {
+                Err(failure) => part.add(from_failure(failure)),
+                Ok(scratch) => {
+                    let hidden = self.hidden_paths(scratch);
+                    match self.openroad_check_placement(openroad, scratch) {
+                        Ok(violations) => {
+                            for (code, subject, message) in violations {
+                                part.add(Finding::new(
+                                    Status::Fail,
+                                    code,
+                                    subject,
+                                    tools::bounded(&message, &hidden),
+                                ));
+                            }
+                            part.count(
+                                "instances",
+                                sides.submission.map_or(0, |design| design.components.len()),
+                            );
+                        }
+                        Err(error) => {
+                            let failure = tool_failure("check_placement", error, &hidden);
+                            part.add(stop(failure.code, &failure.message));
+                        }
+                    }
+                }
+            }
+        }
+        gate.check(part);
+        gate
+    }
+
+    /// Runs OpenROAD on the submission and reads the report it leaves in
+    /// `scratch`: every violation it found, or none when the placement is
+    /// legal. A report that is missing or unreadable after a failing check
+    /// is an error, never an empty list.
+    fn openroad_check_placement(
+        &self,
+        openroad: &Tool,
+        scratch: &Path,
+    ) -> Result<Vec<(&'static str, String, String)>, ToolError> {
+        let unreadable = |message: String| ToolError::Failed(message);
+        let lef = self
+            .absolute_paths("lef")
+            .map_err(|f| unreadable(f.message))?;
+        let def = self
+            .absolute_path("submission_def")
+            .map_err(|f| unreadable(f.message))?;
+        let report = scratch.join("placement.json");
+        let run = tools::openroad_check_placement(
+            openroad,
+            &lef,
+            &def,
+            &report.display().to_string(),
+            scratch,
+            Duration::from_secs(self.request.openroad_timeout_s),
+        )?;
+        if run.caught == 0 {
+            return Ok(Vec::new());
+        }
+        if !run.message.contains("DPL-0033") {
+            return Err(ToolError::Failed(run.message));
+        }
+        let text = std::fs::read_to_string(&report).map_err(|error| {
+            ToolError::Unreadable(format!("openroad wrote no placement report: {error}"))
+        })?;
+        let document = json::parse(&text).map_err(|error| {
+            ToolError::Unreadable(format!(
+                "openroad wrote a placement report that is not JSON: {error}"
+            ))
+        })?;
+        Ok(layout::placement_violations(&document))
+    }
+
+    /// `drc_clean`: `klt drc` on the layout the request names, with the deck
+    /// the request names. No layout or no deck leaves the gate `unverified`.
+    /// `layout` is the layout file as it was read, for its digest.
+    fn drc_clean(
+        &self,
+        klt: &Tool,
+        scratch: &Result<PathBuf, Failure>,
+        layout: &Result<(), Failure>,
+    ) -> Gate {
+        let mut gate = Gate::new("drc_clean");
+        let mut part = Part::new("klt_drc", self.request.max_findings);
+        let stop = |code, message: &str| {
+            Finding::new(Status::Unverified, code, "klt drc", message.to_owned())
+        };
+        let from_failure = |failure: &Failure| stop(failure.code, &failure.message);
+        let ready = match (&self.request.drc, &self.request.gds) {
+            (None, _) => {
+                part.add(stop(
+                    "deck_missing",
+                    "the request names no deck, so no rule was run",
+                ));
+                None
+            }
+            (Some(_), None) => {
+                part.add(stop(
+                    "layout_missing",
+                    "the request names no GDS or OASIS layout to check",
+                ));
+                None
+            }
+            (Some(deck), Some(_)) => match layout {
+                Err(unreadable) => {
+                    part.add(from_failure(unreadable));
+                    None
+                }
+                Ok(()) => Some(deck),
+            },
+        };
+        if let Some(deck) = ready {
+            if !klt.available() {
+                part.add(stop(
+                    "tool_missing",
+                    &format!("`{} --version` did not run", klt.binary),
+                ));
+            } else if klt.matches_pin() == Some(false) {
+                part.add(stop(
+                    "tool_version_mismatch",
+                    &format!(
+                        "klt reports {:?} and the request pins {:?}",
+                        klt.version, klt.pin
+                    ),
+                ));
+            } else {
+                match scratch {
+                    Err(failure) => part.add(from_failure(failure)),
+                    Ok(scratch) => {
+                        let hidden = self.hidden_paths(scratch);
+                        let run = self
+                            .absolute_path("submission_gds")
+                            .map_err(|f| ToolError::Failed(f.message))
+                            .and_then(|layout| {
+                                tools::klt_drc(
+                                    klt,
+                                    &layout,
+                                    &deck.deck,
+                                    deck.top.as_deref(),
+                                    Duration::from_secs(deck.timeout_s),
+                                )
+                            });
+                        match run {
+                            Ok(report) => {
+                                part = layout::drc_verdict(&report, self.request.max_findings)
+                            }
+                            Err(error) => {
+                                let failure = tool_failure("klt drc", error, &hidden);
+                                part.add(stop(failure.code, &failure.message));
+                            }
+                        }
+                    }
+                }
             }
         }
         gate.check(part);
