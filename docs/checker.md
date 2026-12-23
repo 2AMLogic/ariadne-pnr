@@ -2,8 +2,8 @@
 
 `ariadne-check` judges a finished place-and-route submission against the
 design inputs it came from, whatever tool made the submission. It is the
-command, report and first three gates of #78 (#80). The layout gates and the
-metrics (#81, #82) extend the same report.
+command, the report, the first three gates (#80) and the metrics (#82) of
+#78. The layout gates (#81) extend the same report.
 
 ```
 cargo run -p ariadne-pnr --bin ariadne-check -- tests/fixtures/check/request.json
@@ -70,10 +70,37 @@ relative to the request file.
 | `inputs.def` | `reference_def`: the floorplan, with die, ports and fixed macros |
 | `inputs.lef[]` | `lef`: the technology LEF, then cell LEFs |
 | `inputs.liberty[]` | `liberty` |
-| `submission.def`, `submission.netlist` | `submission_def`, `submission_netlist` |
+| `submission.def`, `submission.netlist`, `submission.spef` | `submission_def`, `submission_netlist`, `spef` |
 
 Every file is recorded in the report under `inputs` by role, by the path the
-request names and by the SHA-256 of its content.
+request names and by the SHA-256 of its content. `submission.spef` is the
+parasitics of the submission, extracted by whatever the request's
+`metrics.extractor` names; a SPEF without an extractor is a request error,
+since the report must say what produced the parasitics it timed.
+
+The metrics that need a timing run are asked for by `metrics.sta`, and a
+request without it leaves them `unverified`:
+
+```json
+"tools": { "klt": { "version": "klt 0.10.11" }, "openroad": { "version": "26Q3-1510" } },
+"metrics": {
+  "extractor": "OpenROAD OpenRCX 26Q3-1510",
+  "sta": { "cell_library": "sky130_fd_sc_hd", "corner": "tt_025C_1v80",
+           "clock_port": "clk", "clock_period_ns": 10.0,
+           "input_delay_ns": 0.0, "output_delay_ns": 0.0,
+           "propagated_clock": true, "activity": 0.1, "duty": 0.5 }
+}
+```
+
+`cell_library`, `corner`, `clock_port` and `clock_period_ns` are required;
+they name a library and a corner of an installed PDK, which is how `klt sta`
+finds the LEF and the Liberty it times with. The I/O delays constrain the
+ports; without them a design whose paths all begin or end at a port is
+unconstrained. `propagated_clock` is for a post-CTS DEF: the clock is ideal
+otherwise, and hold leaves out the clock tree. `activity` and `duty` are
+OpenSTA's global switching activity; without them the power is estimated
+under the engine's own default, and the report says so. `tools.openroad`
+pins the engine `klt sta` reports, which `klt` runs from `PATH`.
 
 ## Gates
 
@@ -92,12 +119,48 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | `equivalence` | `yosys-sequential` | `klt equiv` proves the submitted netlist equivalent to the input. `equivalent` passes; a `counterexample` that the engine's simulation reproduced fails; a counterexample nobody reproduced, `inconclusive`, a scope error, a timeout or a missing `klt` is `unverified` |
 | `placement_legal`, `nets_routed`, `power_connected`, `drc_clean` | | Reserved for #81: `unverified`, `not_implemented` |
 
-The nine metrics of #82 are reserved the same way: each is listed with its
-unit, status `unverified` and a `null` value.
+## Metrics
+
+Each metric is `measured`, with a value and the basis it holds under, or
+`unverified`, with a `null` value, the reason and no basis. A measured
+metric is never a fault of its own; an `unverified` one holds the verdict at
+`unverified` as an `unverified` gate does.
+
+| Metric | Unit | Measured from | Basis |
+|---|---|---|---|
+| `setup_wns_s`, `setup_tns_s`, `hold_wns_s`, `hold_tns_s` | s | `klt sta` on the submitted DEF with the SPEF | corner, deck digest, extractor, `parasitics`, `clock_mode`, `clock_period_ns` |
+| `power_w` | W | the same run's `estimated_power_mw` | the same and `activity_source`, with `activity` and `duty` when the request stated them |
+| `cell_area_um2` | um^2 | the LEF `SIZE` of every component with a signal, analog or clock pin | `components`, `physical_only`, `unplaced` |
+| `routed_wirelength_um` | um | every wire of the regular nets | `nets`, `special_nets` |
+| `max_capacitance_violations`, `max_transition_violations` | count | the same run's electrical limit checks | corner, deck digest, extractor, `parasitics` |
+
+- **Cell area** leaves out a macro whose LEF pins are all power or ground, or
+  that has none: a filler, a decap or a tap. With them the number would be
+  the core area of the die whatever the design. An unplaced component counts,
+  since its cell has its area wherever it goes.
+- **Routed wirelength** is the sum of the axis-aligned wires of the `NETS`
+  section, vias excluded; the `SPECIALNETS` are counted and left out. A wire
+  that runs diagonally leaves the metric `unverified` rather than measured
+  longer than it is.
+- **Timing, power and the electrical checks** come from one `klt sta` run at
+  the request's corner. Its report is read as `klt`'s own `sta.md` documents
+  it, and these leave every one of the seven `unverified`: no `klt sta`, a
+  `klt` or OpenROAD of another version than its pin, a submitted DEF or SPEF
+  that does not read, a run that fails, a report that names no deck, or
+  `spef_annotation.annotation_complete` being `false` or absent.
+- **Timing** is further read only when `timing_status` is `constrained`,
+  `constraint_completeness.status` is `complete` and the Liberty reader
+  discarded no model. An unconstrained design reports OpenSTA's positive
+  sentinel as its worst slack, so the status is what is checked, never the
+  sign of the number. **Power** needs `power_basis.activity_source`, and an
+  electrical check is read only when `parasitics_source` is `spef` and its
+  own `coverage` is `checked`: a check that did not run is `unverified`
+  alone, and the others stay measured.
 
 A tool whose reported version does not start with the `version` the request
-pins leaves every gate that needs it `unverified`. The report records each
-tool's binary name, reported version and pin under `tools`.
+pins leaves every gate and metric that needs it `unverified`. The report
+records each tool's binary name, reported version and pin under `tools`;
+`openroad`'s version is the one `klt sta` reported, `null` when no run did.
 
 A failed tool's message is quoted in its finding, with the paths of the input
 files and of the scratch directory rewritten to the names the request uses and
@@ -116,8 +179,16 @@ installation, is quoted as it is.
   `unverified` before `klt` runs; so is a renamed, retimed or cloned register
   and an opaque macro instance.
 - **Hierarchical netlists** are `unverified`: the checker reads one module.
-- **Everything reserved above:** routing, placement legality, power, DRC,
-  timing, power and signal integrity.
+- **Everything reserved above:** routing, placement legality, power and DRC.
+- **Timing at other corners.** The report times one corner, the one the
+  request names, with the clock and the activity the request states.
+- **Signal integrity**, and the parasitics themselves: the checker reads the
+  SPEF it is given and records who extracted it; it does not extract.
+- **A PDK's own LEF and Liberty.** `klt sta` resolves them from
+  `cell_library` and `corner` of an installed PDK, not from the request's
+  `lef` and `liberty`. The deck it timed against is in each metric's basis
+  by name and digest, so a request whose Liberty differs from the deck is
+  visible, not silent.
 
 ## Tests and evidence
 
@@ -147,3 +218,39 @@ fixture: its counterexample search starts from an all-zero state and its
 simulation did not reproduce the trace. The checker reports that
 `unverified`. The changed-logic fixture puts the change before a register,
 where `klt equiv` returns a confirmed `counterexample`.
+
+### The metrics
+
+`cargo test -p ariadne-pnr --test check_metrics` needs no tool. Its `sta`
+runs are answered by `tests/fixtures/check/sta-klt.sh`, a stand-in that
+replays `sta-report.json` from beside the DEF it is asked to time. That
+report is a real one: `klt 0.10.11.dev670+ge2af956e0845` on OpenROAD
+`26Q3-1510-g6cb3f2b704`, 2026-12-23, on a five-cell `sky130_fd_sc_hd` design
+at `tt_025C_1v80` with a 0.3 ns clock, a propagated clock, a SPEF and global
+activity 0.1 at duty 0.5, trimmed to the fields the checker reads. So these
+tests are evidence for how the checker reads a report and when it refuses
+to, and the stand-in is no evidence about `klt` itself.
+
+| Test | Result |
+|---|---|
+| the fixture with two routed nets and the recorded report | all nine metrics `measured`; the report's numbers in seconds, watts and counts; area 10 um^2 (five cells of 1.0 by 2.0, the capacitor and the filler left out); wirelength 5.5 um; corner, deck digest, extractor, clock and activity in the basis |
+| two runs, from two directories | byte-identical reports |
+| no SPEF; no `metrics.sta`; a SPEF that does not read | the seven `sta` metrics `unverified`, `spef_missing`, `sta_not_requested`, `input_unreadable`; area and wirelength measured |
+| `timing_status: unconstrained` with the `1e+39` sentinel; constraints `incomplete`; a discarded Liberty model | the four slack metrics `unverified`; power and the electrical checks measured |
+| `annotation_complete: false` | the seven `sta` metrics `unverified`, quoting the report's own warning |
+| `max_transition` `coverage: not_run`; `parasitics_source: none`; a `null` count | that metric `unverified` alone, the other check and the rest measured |
+| a run that fails; no `klt`; a `klt` or OpenROAD of another version than its pin | `unverified`, `tool_failed`, `tool_missing`, `tool_version_mismatch`; no host path in the report |
+| a diagonal wire; a special net; a macro without `SIZE` | `wire_not_axis_aligned`; the special net counted and left out; `macro_without_size` |
+
+The real run behind the recorded report, with the same tools on a Linux host:
+`ariadne-check` on that design's request, with the PDK's LEF and Liberty as
+its inputs, measured all nine metrics from the real `klt sta` (WNS
+-4.26591 ns, TNS -4.41743 ns, hold WNS 0.02652 ns, power 0.6458 mW, area
+51.2992 um^2, one max-capacitance and two max-transition violations), and two
+runs were byte-identical. The same request with a SPEF naming one net of
+eight, which `klt sta` still reports finite slack for, left the seven `sta`
+metrics `unverified`, `spef_annotation_incomplete`; without I/O delays it
+left the four slack metrics `unverified`, `timing_unconstrained`. Reproduce
+it with a request like the `metrics` block above on any small placed design
+of an installed PDK. Not verified live: a submission written by a
+place-and-route tool, and a routed DEF at a real PDK, which #83 supplies.

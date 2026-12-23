@@ -13,18 +13,26 @@
 //!   "top": "chip",
 //!   "inputs": { "netlist": "input.v", "def": "floorplan.def",
 //!               "lef": ["technology.lef", "cells.lef"], "liberty": ["cells.lib"] },
-//!   "submission": { "def": "output.def", "netlist": "output.v" },
+//!   "submission": { "def": "output.def", "netlist": "output.v", "spef": "output.spef" },
 //!   "tools": { "yosys": { "binary": "yosys", "version": "Yosys 0.67", "timeout_s": 120 },
-//!              "klt": { "binary": "klt", "version": "klt 0.10.11" } },
+//!              "klt": { "binary": "klt", "version": "klt 0.10.11" },
+//!              "openroad": { "version": "26Q3-1510" } },
 //!   "equiv": { "timeout_s": 600, "induction_depth": 4 },
+//!   "metrics": { "extractor": "OpenROAD OpenRCX 26Q3-1510",
+//!                "sta": { "cell_library": "sky130_fd_sc_hd", "corner": "tt_025C_1v80",
+//!                         "clock_port": "clk", "clock_period_ns": 10.0,
+//!                         "input_delay_ns": 0.0, "output_delay_ns": 0.0,
+//!                         "propagated_clock": true, "activity": 0.1, "duty": 0.5 } },
 //!   "max_findings": 100
 //! }
 //! ```
 //!
-//! Every path is relative to the request file. `tools` and `equiv` may be
-//! omitted. A tool's `version` is the prefix its reported version must have;
-//! another version leaves the gates that need the tool `unverified`.
-//! `max_findings` bounds each diagnostic list, 1 to 1000.
+//! Every path is relative to the request file. `tools`, `equiv`, `metrics`
+//! and `submission.spef` may be omitted. A tool's `version` is the prefix
+//! its reported version must have; another version leaves the gates that
+//! need the tool `unverified`. `tools.openroad` pins the engine that `klt
+//! sta` reports; `klt` finds `openroad` on `PATH` itself, so it has no
+//! `binary`. `max_findings` bounds each diagnostic list, 1 to 1000.
 //!
 //! # Gates
 //!
@@ -35,8 +43,23 @@
 //! | `equivalence` | The submitted netlist is logically equivalent to the input, by `klt equiv` with `engine: "yosys-sequential"`. | `klt`, Yosys |
 //! | `placement_legal`, `nets_routed`, `power_connected`, `drc_clean` | Reserved for the layout gates. | — |
 //!
-//! The metrics are reserved the same way: each is `unverified` with a `null`
-//! value until a sibling issue measures it.
+//! # Metrics
+//!
+//! | Metric | Unit | From | Needs |
+//! |---|---|---|---|
+//! | `setup_wns_s`, `setup_tns_s`, `hold_wns_s`, `hold_tns_s` | s | `klt sta` on the submission with its SPEF | `klt`, OpenROAD, a PDK corner |
+//! | `power_w` | W | the same run, under the activity the request states | the same |
+//! | `cell_area_um2` | um^2 | the LEF `SIZE` of every component of the submission with a signal pin | DEF reader, LEF |
+//! | `routed_wirelength_um` | um | the axis-aligned wires of the submission's regular nets | DEF reader |
+//! | `max_capacitance_violations`, `max_transition_violations` | count | the same run's electrical limit checks | the same as timing |
+//!
+//! A metric is `measured`, with a value and the basis it holds under
+//! (corner, extractor, clock and activity), or `unverified` with a `null`
+//! value and the reason. Timing is read only when the design is constrained
+//! and the SPEF annotated completely; a missing SPEF, a failed run or an
+//! electrical check that did not run leaves its metrics `unverified`, never
+//! a number. An `unverified` metric keeps the verdict from `pass`, as an
+//! `unverified` gate does; a measured one is never a fault of its own.
 //!
 //! # What the verdict does not cover
 //!
@@ -44,8 +67,10 @@
 //! does not model, so a submission that uses another construct is
 //! `unverified`, never `pass`. Equivalence is register-correspondence
 //! equivalence: a latch, a memory or a renamed register is `unverified`.
-//! Power nets, routing, placement legality, timing and signal integrity are
-//! not judged yet.
+//! Power nets, routing, placement legality and signal integrity are not
+//! judged yet. `klt sta` reads the LEF and Liberty of a PDK it resolves by
+//! `cell_library` and `corner`, not the files of the request; the deck it
+//! timed against is recorded in each metric's basis.
 use crate::def;
 use crate::lef;
 use crate::metrics::json::Writer;
@@ -56,12 +81,14 @@ use std::time::Duration;
 mod gates;
 mod json;
 mod liberty;
+mod metrics;
 mod netlist;
 mod sha256;
 mod tools;
 
 use gates::Sides;
 use json::Value;
+pub use metrics::Sta;
 use netlist::Netlist;
 use tools::{Tool, ToolError};
 
@@ -81,8 +108,8 @@ pub const RESERVED_GATES: [&str; 4] = [
     "power_connected",
     "drc_clean",
 ];
-/// The metrics a sibling issue measures, with their unit.
-pub const RESERVED_METRICS: [(&str, &str); 9] = [
+/// The metrics of the report, in its order, with their unit.
+pub const METRICS: [(&str, &str); 9] = [
     ("setup_wns_s", "s"),
     ("setup_tns_s", "s"),
     ("hold_wns_s", "s"),
@@ -284,13 +311,114 @@ impl Gate {
     }
 }
 
-/// One metric: its value, or `None` while it is `unverified`.
+/// One metric: its value once it is measured, or `None` while it is
+/// `unverified`; what the value holds under, and why there is none.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Metric {
     pub name: &'static str,
     pub unit: &'static str,
-    pub status: Status,
     pub value: Option<f64>,
+    /// What the value holds under, as `(name, value)` pairs in a fixed
+    /// order. Empty while the metric is `unverified`.
+    pub basis: Vec<(&'static str, String)>,
+    /// Why the metric is `unverified`. Empty once it is measured.
+    pub findings: Vec<Finding>,
+}
+
+impl Metric {
+    /// A metric measured to `value` under `basis`.
+    pub(crate) fn measured(
+        name: &'static str,
+        unit: &'static str,
+        value: f64,
+        basis: Vec<(&'static str, String)>,
+    ) -> Self {
+        Self {
+            name,
+            unit,
+            value: Some(value),
+            basis,
+            findings: Vec::new(),
+        }
+    }
+
+    /// A metric left `unverified` for `failure`, found at `subject`.
+    pub(crate) fn unverified(
+        name: &'static str,
+        unit: &'static str,
+        subject: impl Into<String>,
+        failure: &Failure,
+    ) -> Self {
+        Self {
+            name,
+            unit,
+            value: None,
+            basis: Vec::new(),
+            findings: vec![Finding::new(
+                Status::Unverified,
+                failure.code,
+                subject,
+                failure.message.clone(),
+            )],
+        }
+    }
+
+    pub fn is_measured(&self) -> bool {
+        self.value.is_some()
+    }
+
+    /// What the metric lends to the verdict: `unverified` while it has no
+    /// value, and `pass` once measured, since a measurement is never a
+    /// fault of its own.
+    pub fn verdict(&self) -> Status {
+        if self.is_measured() {
+            Status::Pass
+        } else {
+            Status::Unverified
+        }
+    }
+
+    fn write(&self, w: &mut Writer<'_>) {
+        w.begin_object();
+        w.key("name");
+        w.string(self.name);
+        w.key("unit");
+        w.string(self.unit);
+        w.key("status");
+        w.string(if self.is_measured() {
+            "measured"
+        } else {
+            "unverified"
+        });
+        w.key("value");
+        match self.value {
+            Some(value) => w.float(value),
+            None => w.null(),
+        }
+        w.key("basis");
+        w.begin_object();
+        for (name, value) in &self.basis {
+            w.key(name);
+            w.string(value);
+        }
+        w.end_object();
+        w.key("findings");
+        w.begin_array();
+        for finding in &self.findings {
+            w.begin_object();
+            w.key("status");
+            w.string(finding.status.as_str());
+            w.key("code");
+            w.string(finding.code);
+            w.key("subject");
+            w.string(&finding.subject);
+            w.key("message");
+            w.string(&finding.message);
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+    }
 }
 
 /// An input file of the request, pinned by the SHA-256 of its content.
@@ -320,13 +448,13 @@ pub struct Report {
 }
 
 impl Report {
-    /// `fail` when a gate fails, else `unverified` when one is unverified,
-    /// else `pass`.
+    /// `fail` when a gate fails, else `unverified` when a gate or a metric
+    /// is unverified, else `pass`.
     pub fn verdict(&self) -> Status {
         self.gates
             .iter()
             .map(Gate::status)
-            .chain(self.metrics.iter().map(|metric| metric.status))
+            .chain(self.metrics.iter().map(Metric::verdict))
             .max()
             .unwrap_or(Status::Pass)
     }
@@ -351,19 +479,7 @@ impl Report {
         w.key("metrics");
         w.begin_array();
         for metric in &self.metrics {
-            w.begin_object();
-            w.key("name");
-            w.string(metric.name);
-            w.key("unit");
-            w.string(metric.unit);
-            w.key("status");
-            w.string(metric.status.as_str());
-            w.key("value");
-            match metric.value {
-                Some(value) => w.float(value),
-                None => w.null(),
-            }
-            w.end_object();
+            metric.write(&mut w);
         }
         w.end_array();
         w.key("tools");
@@ -408,8 +524,8 @@ fn optional(w: &mut Writer<'_>, value: &Option<String>) {
 /// An input file of a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Input {
-    /// `input_netlist`, `reference_def`, `lef`, `liberty`, `submission_def`
-    /// or `submission_netlist`.
+    /// `input_netlist`, `reference_def`, `lef`, `liberty`, `submission_def`,
+    /// `submission_netlist` or `spef`.
     pub role: &'static str,
     /// The file, resolved against the request file.
     pub path: PathBuf,
@@ -427,9 +543,15 @@ pub struct Request {
     pub yosys_timeout_s: u64,
     pub klt: Option<String>,
     pub klt_pin: Option<String>,
+    /// The version `klt sta`'s engine must report, when one is pinned.
+    pub openroad_pin: Option<String>,
     pub equiv_timeout_s: u64,
     pub induction_depth: u64,
     pub max_findings: usize,
+    /// What produced the submission's SPEF, as the request states it.
+    pub extractor: Option<String>,
+    /// The corner and clock to time the submission at, when it is timed.
+    pub sta: Option<Sta>,
 }
 
 /// Reads a request document whose paths are relative to `base`.
@@ -449,6 +571,7 @@ pub fn parse_request(text: &str, base: &Path) -> Result<Request, String> {
             "submission",
             "tools",
             "equiv",
+            "metrics",
             "max_findings",
         ],
         "request",
@@ -461,7 +584,7 @@ pub fn parse_request(text: &str, base: &Path) -> Result<Request, String> {
     let submission = document
         .get("submission")
         .ok_or("request: submission is required")?;
-    keys(submission, &["def", "netlist"], "submission")?;
+    keys(submission, &["def", "netlist", "spef"], "submission")?;
     let mut files = vec![
         input("input_netlist", inputs, "netlist", base)?,
         input("reference_def", inputs, "def", base)?,
@@ -470,13 +593,29 @@ pub fn parse_request(text: &str, base: &Path) -> Result<Request, String> {
     files.extend(inputs_of("liberty", inputs, "liberty", base)?);
     files.push(input("submission_def", submission, "def", base)?);
     files.push(input("submission_netlist", submission, "netlist", base)?);
+    if submission.get("spef").is_some_and(|value| !value.is_null()) {
+        files.push(input("spef", submission, "spef", base)?);
+    }
     let none = Value::Null;
     let tools = document.get("tools").unwrap_or(&none);
     if !tools.is_null() {
-        keys(tools, &["yosys", "klt"], "tools")?;
+        keys(tools, &["yosys", "klt", "openroad"], "tools")?;
     }
     let yosys = tool(tools.get("yosys"), "tools.yosys")?;
     let klt = tool(tools.get("klt"), "tools.klt")?;
+    let openroad = tools.get("openroad").unwrap_or(&none);
+    if !openroad.is_null() {
+        keys(openroad, &["version"], "tools.openroad")?;
+    }
+    let openroad_pin = match openroad.get("version") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("tools.openroad: version must be a string")?,
+        ),
+    };
     let equiv = document.get("equiv").unwrap_or(&none);
     if !equiv.is_null() {
         keys(equiv, &["timeout_s", "induction_depth"], "equiv")?;
@@ -488,6 +627,29 @@ pub fn parse_request(text: &str, base: &Path) -> Result<Request, String> {
             .ok_or("request: max_findings must be an integer from 1 to 1000")?,
         None => DEFAULT_MAX_FINDINGS as i64,
     };
+    let metrics = document.get("metrics").unwrap_or(&none);
+    let (extractor, sta) = if metrics.is_null() {
+        (None, None)
+    } else {
+        keys(metrics, &["extractor", "sta"], "metrics")?;
+        let extractor = match metrics.get("extractor") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+                    .ok_or("metrics: extractor must be a non-empty string")?,
+            ),
+        };
+        (extractor, metrics::parse_sta(metrics.get("sta"))?)
+    };
+    if files.iter().any(|file| file.role == "spef") && extractor.is_none() {
+        return Err(
+            "submission.spef needs metrics.extractor: the report must name what produced the SPEF"
+                .to_owned(),
+        );
+    }
     Ok(Request {
         top,
         files,
@@ -496,9 +658,12 @@ pub fn parse_request(text: &str, base: &Path) -> Result<Request, String> {
         yosys_timeout_s: yosys.timeout_s.unwrap_or(120),
         klt: klt.binary,
         klt_pin: klt.pin,
+        openroad_pin,
         equiv_timeout_s: positive(equiv, "timeout_s", 600)?,
         induction_depth: positive(equiv, "induction_depth", 4)?,
         max_findings: max_findings as usize,
+        extractor,
+        sta,
     })
 }
 
@@ -544,7 +709,7 @@ fn tool(value: Option<&Value>, role: &str) -> Result<ToolRequest, String> {
     })
 }
 
-fn positive(value: &Value, key: &str, default: u64) -> Result<u64, String> {
+pub(crate) fn positive(value: &Value, key: &str, default: u64) -> Result<u64, String> {
     match value.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Int(count)) if *count > 0 => Ok(*count as u64),
@@ -552,7 +717,7 @@ fn positive(value: &Value, key: &str, default: u64) -> Result<u64, String> {
     }
 }
 
-fn keys(value: &Value, allowed: &[&str], role: &str) -> Result<(), String> {
+pub(crate) fn keys(value: &Value, allowed: &[&str], role: &str) -> Result<(), String> {
     for (name, _) in value
         .as_object()
         .ok_or_else(|| format!("{role} must be an object"))?
@@ -734,21 +899,39 @@ impl Run<'_> {
                 .iter()
                 .map(|name| gates::reserved(name, limit)),
         );
+        let spef = self.texts("spef");
+        let sta = self.sta_metrics(&klt, &scratch, submission.as_ref(), spef.as_deref());
+        let layout = |failure: &Failure| {
+            [
+                Metric::unverified("cell_area_um2", "um^2", "submission_def", failure),
+                Metric::unverified("routed_wirelength_um", "um", "submission_def", failure),
+            ]
+        };
+        let [area, wirelength] = match (&submission, &lef) {
+            (Ok(design), Ok(technology)) => [
+                metrics::cell_area(design, technology),
+                metrics::routed_wirelength(design),
+            ],
+            (Err(failure), _) | (_, Err(failure)) => layout(failure),
+        };
+        let metrics = [
+            sta.setup_wns,
+            sta.setup_tns,
+            sta.hold_wns,
+            sta.hold_tns,
+            sta.power,
+            area,
+            wirelength,
+            sta.max_capacitance,
+            sta.max_transition,
+        ];
         if let Ok(scratch) = &scratch {
             let _ = std::fs::remove_dir_all(scratch);
         }
         Report {
             top: request.top.clone(),
             gates,
-            metrics: RESERVED_METRICS
-                .iter()
-                .map(|&(name, unit)| Metric {
-                    name,
-                    unit,
-                    status: Status::Unverified,
-                    value: None,
-                })
-                .collect(),
+            metrics: metrics.into(),
             files: self.files.clone(),
             tools: BTreeMap::from([
                 (
@@ -765,6 +948,14 @@ impl Run<'_> {
                         binary: klt.binary.clone(),
                         version: klt.version.clone(),
                         pin: klt.pin.clone(),
+                    },
+                ),
+                (
+                    "openroad",
+                    ToolRecord {
+                        binary: "openroad".to_owned(),
+                        version: sta.openroad,
+                        pin: request.openroad_pin.clone(),
                     },
                 ),
             ]),
@@ -977,6 +1168,128 @@ impl Run<'_> {
             scratch,
             Duration::from_secs(3 * self.request.equiv_timeout_s + 60),
         )
+    }
+
+    /// The seven metrics that need `klt sta`, and the engine version it
+    /// reported. Every one of them is `unverified` whenever the run gives
+    /// nothing to read: no corner, no SPEF, a tool that did not run, or a
+    /// report that does not read.
+    fn sta_metrics(
+        &mut self,
+        klt: &Tool,
+        scratch: &Result<PathBuf, Failure>,
+        submission: Result<&def::Design, &Failure>,
+        spef: Result<&[String], &Failure>,
+    ) -> metrics::StaMetrics {
+        let request = self.request;
+        let stop = |code, message: String| Failure { code, message };
+        let Some(sta) = &request.sta else {
+            return metrics::StaMetrics::unverified(
+                "metrics.sta",
+                &stop(
+                    "sta_not_requested",
+                    "the request names no corner to time the submission at".to_owned(),
+                ),
+            );
+        };
+        if !klt.available() {
+            return metrics::StaMetrics::unverified(
+                "klt sta",
+                &stop(
+                    "tool_missing",
+                    format!(
+                        "`{} --version` did not run, so the submission cannot be timed",
+                        klt.binary
+                    ),
+                ),
+            );
+        }
+        if klt.matches_pin() == Some(false) {
+            return metrics::StaMetrics::unverified(
+                "klt sta",
+                &stop(
+                    "tool_version_mismatch",
+                    format!(
+                        "klt reports {:?} and the request pins {:?}",
+                        klt.version, klt.pin
+                    ),
+                ),
+            );
+        }
+        if let Err(failure) = submission {
+            return metrics::StaMetrics::unverified("submission_def", failure);
+        }
+        if self.of_role("spef").is_empty() {
+            return metrics::StaMetrics::unverified(
+                "spef",
+                &stop(
+                    "spef_missing",
+                    "the request names no SPEF, so the submission has no extracted parasitics to be timed with".to_owned(),
+                ),
+            );
+        }
+        if let Err(failure) = spef {
+            return metrics::StaMetrics::unverified("spef", failure);
+        }
+        let Some(extractor) = &request.extractor else {
+            return metrics::StaMetrics::unverified(
+                "metrics.extractor",
+                &stop(
+                    "extractor_unstated",
+                    "the request names no extractor for the SPEF".to_owned(),
+                ),
+            );
+        };
+        let scratch = match scratch {
+            Ok(scratch) => scratch,
+            Err(failure) => return metrics::StaMetrics::unverified("klt sta", failure),
+        };
+        let (def, spef) = match (
+            self.absolute_path("submission_def"),
+            self.absolute_path("spef"),
+        ) {
+            (Ok(def), Ok(spef)) => (def, spef),
+            (Err(failure), _) | (_, Err(failure)) => {
+                return metrics::StaMetrics::unverified("input", &failure)
+            }
+        };
+        let sta_request = metrics::sta_request(sta, &request.top, &def, &spef);
+        let report = match tools::klt_sta(
+            klt,
+            &sta_request,
+            scratch,
+            Duration::from_secs(sta.timeout_s),
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                let hidden = self.hidden_paths(scratch);
+                let failure = tool_failure("klt sta", error, &hidden);
+                return metrics::StaMetrics::unverified("klt sta", &failure);
+            }
+        };
+        let mut metrics = metrics::sta_metrics(&report, sta, extractor);
+        if let Some(pin) = &request.openroad_pin {
+            if !metrics
+                .openroad
+                .as_deref()
+                .is_some_and(|version| version.starts_with(pin.as_str()))
+            {
+                let found = match &metrics.openroad {
+                    Some(version) => format!("klt sta ran on openroad {version:?}"),
+                    None => "klt sta named no OpenROAD version".to_owned(),
+                };
+                let openroad = metrics.openroad.clone();
+                metrics = metrics::StaMetrics::unverified(
+                    "klt sta",
+                    &stop(
+                        "tool_version_mismatch",
+                        format!("{found} and the request pins {pin:?}"),
+                    ),
+                );
+                metrics.openroad = openroad;
+            }
+        }
+        metrics
     }
 }
 

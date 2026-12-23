@@ -1,0 +1,161 @@
+{
+  "_comment": "Recorded from klt sta 0.10.11.dev670+ge2af956e0845 on OpenROAD 26Q3-1510-g6cb3f2b704 on 2026-12-23: a five-cell sky130_fd_sc_hd design at tt_025C_1v80, a 0.3 ns clock, propagated clock timing, a SPEF and global activity 0.1 duty 0.5. Trimmed to the fields the checker reads; paths and the top renamed to this fixture.",
+  "schema_version": 2,
+  "engine": "openroad",
+  "engine_version": "26Q3-1510-g6cb3f2b704",
+  "hdl_toplevel": "chip",
+  "status": "ok",
+  "def_path": {
+    "path": "output.def",
+    "scope": "repo"
+  },
+  "geometry_source": "routed",
+  "clock_mode": "propagated",
+  "clock_targets": {
+    "clocks": [
+      {
+        "port": "clk",
+        "period_ns": 0.3
+      }
+    ],
+    "clock_groups": []
+  },
+  "spef_path": {
+    "path": "output.spef",
+    "scope": "repo"
+  },
+  "spef_content_hash": "sha256:dcebd379447c3d5a6c1ef78c70939c96a29fa88fa5f579a5a512cff4ab2292cc",
+  "worst_slack_ns": -4.26591,
+  "total_negative_slack_ns": -4.41743,
+  "worst_hold_slack_ns": 0.02652,
+  "total_negative_hold_slack_ns": 0,
+  "timing_status": "constrained",
+  "constraint_completeness": {
+    "status": "complete",
+    "unconstrained_endpoints": {
+      "status": "ok",
+      "count": 0,
+      "sample": [],
+      "truncated": false,
+      "reason": null
+    },
+    "unclocked_registers": {
+      "status": "ok",
+      "count": 0,
+      "sample": [],
+      "truncated": false,
+      "reason": null
+    },
+    "sample_limit": 20
+  },
+  "liberty_warnings": {
+    "count": 0,
+    "by_code": {
+      "STA-1253": 0,
+      "STA-1311": 0
+    },
+    "sample": [],
+    "sample_limit": 5,
+    "truncated": false
+  },
+  "setup_violation_count": 2,
+  "hold_violation_count": 0,
+  "estimated_power_mw": 0.6458,
+  "provenance": {
+    "klt_version": "0.10.11.dev670+ge2af956e0845",
+    "deck": {
+      "name": "sky130_fd_sc_hd__tt_025C_1v80",
+      "content_hash": "sha256:8e78e14442062dba34d414fca6490b2f6b96038d4510d1438ca44fee31487135",
+      "released": false,
+      "path": {
+        "path": null,
+        "scope": "external"
+      }
+    },
+    "input": {
+      "content_hash": "sha256:d3f9ff7d8860397af2a58e4dad29fdc48ceacb63207afe68cbee75d144a9a915",
+      "role": "layout"
+    }
+  },
+  "power_basis": {
+    "activity_source": "global",
+    "activity": 0.1,
+    "duty": 0.5,
+    "parasitics": "spef_annotated"
+  },
+  "spef_annotation": {
+    "nets_annotated": 8,
+    "nets_total": 8,
+    "design_nets_annotated": 8,
+    "design_nets_total": 8,
+    "design_nets_missing_sample": [],
+    "reader_warning_count": 0,
+    "reader_warning_sample": [],
+    "unannotated_driver_count": 0,
+    "partially_unannotated_driver_count": 0,
+    "floating_driver_count": 0,
+    "floating_driver_sample": [],
+    "unannotated_driver_sample": [],
+    "unannotated_driver_detail": [],
+    "partially_unannotated_driver_sample": [],
+    "delay_changed": true,
+    "annotation_complete": true,
+    "annotation_warning": null
+  },
+  "clock_propagation": {
+    "clock": "clk",
+    "clock_sinks": 2,
+    "max_network_latency_ns": 0.001037,
+    "clock_sinks_sample": [
+      "u_dff0/CLK",
+      "u_dff1/CLK"
+    ],
+    "by_clock": {
+      "clk": {
+        "clock_sinks": 2,
+        "max_network_latency_ns": 0.001037,
+        "clock_sinks_sample": [
+          "u_dff0/CLK",
+          "u_dff1/CLK"
+        ]
+      }
+    }
+  },
+  "electrical_checks": {
+    "parasitics_source": "spef",
+    "max_transition": {
+      "coverage": "checked",
+      "limit_source": "liberty",
+      "unit": "ns",
+      "violation_count": 2,
+      "net_count": 1,
+      "worst_excess": 4.22097,
+      "worst_pin": "u_dff0/Q"
+    },
+    "max_capacitance": {
+      "coverage": "checked",
+      "limit_source": "liberty",
+      "unit": "pF",
+      "violation_count": 1,
+      "net_count": 1,
+      "worst_excess": 0.46023,
+      "worst_pin": "u_dff0/Q"
+    },
+    "min_pulse_width": {
+      "coverage": "checked",
+      "limit_source": "liberty",
+      "unit": "ns",
+      "violation_count": 4,
+      "worst_slack_ns": -0.04806,
+      "worst_pin": "u_dff1/CLK"
+    },
+    "min_period": {
+      "coverage": "checked",
+      "limit_source": "liberty",
+      "unit": "ns",
+      "violation_count": 0,
+      "worst_slack_ns": null,
+      "worst_pin": null
+    }
+  }
+}

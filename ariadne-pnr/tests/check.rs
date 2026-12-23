@@ -200,10 +200,19 @@ fn reserved_entries_stay_unverified_and_bound_the_verdict() {
         assert_eq!(codes(gate(&report, name), Status::Fail, "tool_missing"), 0);
     }
     assert_eq!(report.metrics.len(), 9);
-    assert!(report
-        .metrics
-        .iter()
-        .all(|metric| metric.status == Status::Unverified && metric.value.is_none()));
+    for metric in &report.metrics {
+        // Area and wirelength need the DEF and LEF only; the rest need a
+        // `klt sta` run the request does not ask for.
+        if matches!(metric.name, "cell_area_um2" | "routed_wirelength_um") {
+            assert!(metric.is_measured(), "{}", metric.name);
+        } else {
+            assert!(
+                !metric.is_measured() && metric.value.is_none(),
+                "{}",
+                metric.name
+            );
+        }
+    }
     assert_eq!(report.tools["yosys"].version, None);
     assert_eq!(report.files.len(), 7);
     assert!(report.files.iter().all(|file| file.sha256.is_some()));
