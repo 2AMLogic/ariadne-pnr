@@ -1,0 +1,24 @@
+{
+ "schema_version": 1,
+ "recorded_on": "2026-12-23",
+ "container_image": {
+  "reference": "openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b",
+  "created": "2026-08-24T15:20:28.996968879Z"
+ },
+ "tools_in_image": {
+  "openroad": "26Q3-1510-g6cb3f2b704",
+  "yosys": "Yosys 0.68+post (git sha1 UNKNOWN, Release, GNU /usr/local/bin/wrapped-cc/g++ 11.4.0)",
+  "klayout": "KLayout 0.30.7"
+ },
+ "openroad_flow_scripts_in_image": {
+  "commit": "205191eb2258fba7f674fe64c984e8e2ac40e5ba",
+  "committed": "2026-08-24T15:11:59Z",
+  "basis": "newest commit on the first-parent history of master whose blobs are identical for 351 files under flow/scripts, flow/util, flow/Makefile, flow/settings.mk, flow/designs/nangate45 and flow/designs/asap7; the image carries no git metadata",
+  "command": "scripts/agentic-eda/orfs_tree_commit.py --tree <exported flow dir> --repo <OpenROAD-flow-scripts clone> --ref refs/remotes/origin/master"
+ },
+ "openroad_flow_scripts_master_at_curation": {
+  "commit": "80323dca82c74b3491422aa1ca861bceeaa412b8",
+  "committed": "2026-12-23T20:36:47Z",
+  "note": "cited by the issue; its bp_fe_top configuration differs from the image's: clock period 1.62 ns and CORE_UTILIZATION 50 instead of 1.8 ns and DIE_AREA 0 0 800 600"
+ }
+}

@@ -1,0 +1,549 @@
+{
+ "designs": {
+  "asap7-ariane133": {
+   "config": "/OpenROAD-flow-scripts/flow/designs/asap7/ariane133/config.mk",
+   "rtl": [],
+   "sdc": null,
+   "status": "no configuration in the pinned flow"
+  },
+  "asap7-ariane136": {
+   "config": "/OpenROAD-flow-scripts/flow/designs/asap7/ariane136/config.mk",
+   "rtl": [],
+   "sdc": null,
+   "status": "no configuration in the pinned flow"
+  },
+  "asap7-black_parrot": {
+   "config": "/OpenROAD-flow-scripts/flow/designs/asap7/black_parrot/config.mk",
+   "rtl": [],
+   "sdc": null,
+   "status": "no configuration in the pinned flow"
+  },
+  "asap7-bp_be": {
+   "config": "/OpenROAD-flow-scripts/flow/designs/asap7/bp_be_top/config.mk",
+   "rtl": [],
+   "sdc": null,
+   "status": "no configuration in the pinned flow"
+  },
+  "asap7-bp_fe": {
+   "config": "/OpenROAD-flow-scripts/flow/designs/asap7/bp_fe_top/config.mk",
+   "rtl": [],
+   "sdc": null,
+   "status": "no configuration in the pinned flow"
+  },
+  "asap7-bp_multi": {
+   "config": "/OpenROAD-flow-scripts/flow/designs/asap7/bp_multi_top/config.mk",
+   "rtl": [],
+   "sdc": null,
+   "status": "no configuration in the pinned flow"
+  },
+  "asap7-swerv_wrapper": {
+   "config": {
+    "bytes": 1827,
+    "path": "/OpenROAD-flow-scripts/flow/designs/asap7/swerv_wrapper/config.mk",
+    "sha256": "02b630178b5d8ffb1f3212ea3f716d066bc998e776873b066c907d55c0df66c4"
+   },
+   "macro_models": [
+    "$(sort",
+    "$(wildcard",
+    "*.lef))"
+   ],
+   "rtl": [
+    {
+     "bytes": 6338695,
+     "path": "/OpenROAD-flow-scripts/flow/designs/src/swerv/swerv_wrapper.sv2v.v",
+     "sha256": "1e62c5d7bb63b63af45509a8f55961a49eaf817f2ffbc2656f6d759ea59146cd"
+    },
+    {
+     "bytes": 1133,
+     "path": "/OpenROAD-flow-scripts/flow/designs/asap7/swerv_wrapper/macros.v",
+     "sha256": "739ab0cfafe433ea1a0e75610bb512385823f91495d7d6347faad3e374f4171a"
+    },
+    {
+     "path": "/OpenROAD-flow-scripts/flow/",
+     "status": "missing"
+    }
+   ],
+   "sdc": {
+    "bytes": 454,
+    "clock_period_as_written": "1600",
+    "path": "/OpenROAD-flow-scripts/flow/designs/asap7/swerv_wrapper/constraint.sdc",
+    "sha256": "c6fec1489eb6db3e83bc491d723188eabef400d7a1f5330d7ac243bd3826846d"
+   },
+   "settings": {
+    "CORE_UTILIZATION": "30",
+    "DESIGN_NAME": "swerv_wrapper",
+    "GPL_RANDOM_SEED": "2",
+    "PLACE_DENSITY_LB_ADDON": "0.20",
+    "PLATFORM": "asap7"
+   },
+   "status": "configured"
+  },
+  "ng45-ariane133": {
+   "config": {
+    "bytes": 883,
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/ariane133/config.mk",
+    "sha256": "72dd8c9fdc587066d4b7846c9ef8588e8f1938fe073205615db6a44eecc9628f"
+   },
+   "macro_models": [
+    "fakeram45_256x16.lef"
+   ],
+   "rtl": [
+    {
+     "bytes": 9514473,
+     "path": "/OpenROAD-flow-scripts/flow/designs/src/ariane133/ariane.sv2v.v",
+     "sha256": "7a0c8d8c23ff6bd534d6695fd5c0b2336cf66cc72dfda7e3268eea8434429d27"
+    },
+    {
+     "bytes": 5687,
+     "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/ariane133/macros.v",
+     "sha256": "049a4be808d186b6c1993071903ac0fcace9e6088300c6f4b6b94df65441de4e"
+    }
+   ],
+   "sdc": {
+    "bytes": 654,
+    "clock_period_as_written": "3.0",
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/ariane133/ariane.sdc",
+    "sha256": "06b41fa0bf5a169a31b9c7d5e4246811c8b3662d7d6001386304c74e46920914"
+   },
+   "settings": {
+    "CORE_UTILIZATION": "50",
+    "DESIGN_NAME": "ariane",
+    "DESIGN_NICKNAME": "ariane133",
+    "GPL_RANDOM_SEED": "3",
+    "MACRO_PLACE_HALO": "8 8",
+    "PLATFORM": "nangate45",
+    "SYNTH_HIERARCHICAL": "1"
+   },
+   "status": "configured"
+  },
+  "ng45-ariane136": {
+   "config": {
+    "bytes": 742,
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/ariane136/config.mk",
+    "sha256": "0c50d896b88b28a13eb4e9a1194a187910eb54c60e400c42bb77f9f040c9a1ee"
+   },
+   "macro_models": [
+    "fakeram45_256x16.lef"
+   ],
+   "rtl": [
+    {
+     "bytes": 9514463,
+     "path": "/OpenROAD-flow-scripts/flow/designs/src/ariane136/ariane.sv2v.v",
+     "sha256": "672c0c75d4e1a1269f391b684b8ad0332ecfa7944fa8a5a6660cd0ed23c8129d"
+    },
+    {
+     "bytes": 5651,
+     "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/ariane136/macros.v",
+     "sha256": "d1c72ba968b39bc726c428184d74bd2ededc8938efad019474753233b9e4a37d"
+    }
+   ],
+   "sdc": {
+    "bytes": 29490,
+    "clock_period_as_written": "6",
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/ariane136/constraint.sdc",
+    "sha256": "45bc2b00f78042e83c9ae709c78e0d23c3b0e9f6d0cc16a6192a94e8e8a1e5fc"
+   },
+   "settings": {
+    "CORE_AREA": "10 12 1448 1448",
+    "DESIGN_NAME": "ariane",
+    "DESIGN_NICKNAME": "ariane136",
+    "DIE_AREA": "0 0 1500 1500",
+    "MACRO_PLACE_HALO": "12 12",
+    "PLACE_DENSITY": "0.35",
+    "PLATFORM": "nangate45",
+    "SYNTH_HIERARCHICAL": "1"
+   },
+   "status": "configured"
+  },
+  "ng45-black_parrot": {
+   "config": {
+    "bytes": 1429,
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/black_parrot/config.mk",
+    "sha256": "4a0a3f5fe801a8e2b71b2712b5f6436ac917c822d5efbd6dcea8643f496efc59"
+   },
+   "macro_models": [
+    "fakeram45_512x64.lef",
+    "fakeram45_256x95.lef",
+    "fakeram45_64x7.lef",
+    "fakeram45_64x15.lef",
+    "fakeram45_64x96.lef"
+   ],
+   "rtl": [
+    {
+     "bytes": 6065823,
+     "path": "/OpenROAD-flow-scripts/flow/designs/src/black_parrot/pickled.v",
+     "sha256": "f4e9a3edf1b1b4c330a815fb7531c74156e61e67ca104836f4c29ed0a68b9f22"
+    },
+    {
+     "bytes": 3603,
+     "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/black_parrot/macros.v",
+     "sha256": "ac6ce7410f9ad8812af5c6b1298e65eb283dbb6d6e9b7fff30f2118888b4bc7a"
+    }
+   ],
+   "sdc": {
+    "bytes": 202395,
+    "clock_period_as_written": "6.0",
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/black_parrot/constraint.sdc",
+    "sha256": "6577224d7eb8b376bd2c82c1231fe794a89a79618c417b89aed725233d450ad6"
+   },
+   "settings": {
+    "ABC_AREA": "1",
+    "CORE_AREA": "10.07 11.2 1340 1290",
+    "DESIGN_NAME": "black_parrot",
+    "DESIGN_NICKNAME": "bp",
+    "DIE_AREA": "0 0 1350 1300",
+    "MACRO_PLACE_HALO": "15 15",
+    "PLACE_DENSITY_LB_ADDON": "0.05",
+    "PLATFORM": "nangate45",
+    "SYNTH_HIERARCHICAL": "1"
+   },
+   "status": "configured"
+  },
+  "ng45-bp_be": {
+   "config": {
+    "bytes": 1187,
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/bp_be_top/config.mk",
+    "sha256": "3833fc7ae2bb0597fad57f9e80df414ff22d2af25b22a9cd36937e2020c7e0c5"
+   },
+   "macro_models": [
+    "fakeram45_512x64.lef",
+    "fakeram45_64x15.lef",
+    "fakeram45_64x96.lef"
+   ],
+   "rtl": [
+    {
+     "bytes": 1123978,
+     "path": "/OpenROAD-flow-scripts/flow/designs/src/bp_be_top/pickled.v",
+     "sha256": "1af180cd6ca32bce62c300b467ff65c058e487f0f9eb6f1e9e04045c8c972b5b"
+    },
+    {
+     "bytes": 2012,
+     "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/bp_be_top/macros.v",
+     "sha256": "238d0436a62fd55c6d136c7706e053dd00eed3d51f0113c9167be98e5a822ccf"
+    }
+   ],
+   "sdc": {
+    "bytes": 433374,
+    "clock_period_as_written": "2.6",
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/bp_be_top/constraint.sdc",
+    "sha256": "9a747d6faef2c9b04b0d40c0bd88634dc96e270a92eee752f7328cbd2efe3e31"
+   },
+   "settings": {
+    "CORE_AREA": "10.07 11.2 790 690",
+    "DESIGN_NAME": "bp_be_top",
+    "DESIGN_NICKNAME": "bp_be",
+    "DIE_AREA": "0 0 800 700",
+    "MACRO_PLACE_HALO": "10 10",
+    "PLACE_DENSITY_LB_ADDON": "0.10",
+    "PLATFORM": "nangate45",
+    "SYNTH_HIERARCHICAL": "1"
+   },
+   "status": "configured"
+  },
+  "ng45-bp_fe": {
+   "config": {
+    "bytes": 1145,
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/bp_fe_top/config.mk",
+    "sha256": "bf942c390b0688fcea08696836993439c29d3aad5ea3223f734c7e769ec8b977"
+   },
+   "macro_models": [
+    "fakeram45_512x64.lef",
+    "fakeram45_64x7.lef",
+    "fakeram45_64x96.lef"
+   ],
+   "rtl": [
+    {
+     "bytes": 620985,
+     "path": "/OpenROAD-flow-scripts/flow/designs/src/bp_fe_top/pickled.v",
+     "sha256": "c8e7e01d1fedf8648ea3cd1840367b53678cf4d9f3f027a0cde733e7ed3ac0c8"
+    },
+    {
+     "bytes": 2525,
+     "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/bp_fe_top/macros.v",
+     "sha256": "4534bb9a57e6f2ceb03f802f5db6baad92a46b0c9eac79223dd3df882e0a900a"
+    }
+   ],
+   "sdc": {
+    "bytes": 2319,
+    "clock_period_as_written": "1.8",
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/bp_fe_top/constraint.sdc",
+    "sha256": "a7e722df2f868245fe21584d7cd26b13b5cd83d5ba31ecccb48cb9d2a15e8e82"
+   },
+   "settings": {
+    "CORE_AREA": "10 10 790 590",
+    "DESIGN_NAME": "bp_fe_top",
+    "DESIGN_NICKNAME": "bp_fe",
+    "DIE_AREA": "0 0 800 600",
+    "GPL_KEEP_OVERFLOW": "0",
+    "MACRO_PLACE_HALO": "10 10",
+    "PLACE_DENSITY_LB_ADDON": "0.11",
+    "PLATFORM": "nangate45",
+    "SYNTH_HIERARCHICAL": "1"
+   },
+   "status": "configured"
+  },
+  "ng45-bp_multi": {
+   "config": {
+    "bytes": 1508,
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/bp_multi_top/config.mk",
+    "sha256": "5056590e4aab8f33ca54bb680c830eeca6d20efcc875176e2f75437d0d3a8248"
+   },
+   "macro_models": [
+    "fakeram45_512x64.lef",
+    "fakeram45_256x96.lef",
+    "fakeram45_32x64.lef",
+    "fakeram45_64x7.lef",
+    "fakeram45_64x15.lef",
+    "fakeram45_64x96.lef"
+   ],
+   "rtl": [
+    {
+     "bytes": 3025828,
+     "path": "/OpenROAD-flow-scripts/flow/designs/src/bp_multi_top/pickled.v",
+     "sha256": "e4b8df14329842205e1f3d55d6991ddec4f4fd1ae5db78d736bc8326fad9486f"
+    },
+    {
+     "bytes": 4439,
+     "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/bp_multi_top/macros.v",
+     "sha256": "a7df98ad234bbce2d2f5b506f91bf37caa20a90b18459c996bca599847e3e2cb"
+    }
+   ],
+   "sdc": {
+    "bytes": 214274,
+    "clock_period_as_written": "3.4",
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/bp_multi_top/constraint.sdc",
+    "sha256": "567d1c0f81e4f3d61b4802e3a06d10387cbfe4d6b2b0ec678d7ac098c1d485cb"
+   },
+   "settings": {
+    "ABC_AREA": "1",
+    "CORE_AREA": "10.07 9.8 1090 1090",
+    "DESIGN_NAME": "bp_multi_top",
+    "DESIGN_NICKNAME": "bp_multi",
+    "DIE_AREA": "0 0 1100 1100",
+    "MACRO_PLACE_HALO": "20 20",
+    "PLACE_DENSITY_LB_ADDON": "0.05",
+    "PLATFORM": "nangate45",
+    "SYNTH_HIERARCHICAL": "1"
+   },
+   "status": "configured"
+  },
+  "ng45-swerv_wrapper": {
+   "config": {
+    "bytes": 1012,
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/swerv_wrapper/config.mk",
+    "sha256": "d7f575ce8d974eca9a4b9f4d85a1c329ae22b2233c7eb92962a5615a6cdec8cd"
+   },
+   "macro_models": [
+    "fakeram45_2048x39.lef",
+    "fakeram45_256x34.lef",
+    "fakeram45_64x21.lef"
+   ],
+   "rtl": [
+    {
+     "bytes": 6338695,
+     "path": "/OpenROAD-flow-scripts/flow/designs/src/swerv/swerv_wrapper.sv2v.v",
+     "sha256": "1e62c5d7bb63b63af45509a8f55961a49eaf817f2ffbc2656f6d759ea59146cd"
+    },
+    {
+     "bytes": 1214,
+     "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/swerv/macros.v",
+     "sha256": "60707ad55af8ef57b93cda8a21557d81e27f73ae481f8ab48d1b28f931f8cfe2"
+    }
+   ],
+   "sdc": {
+    "bytes": 613,
+    "clock_period_as_written": "2.0",
+    "path": "/OpenROAD-flow-scripts/flow/designs/nangate45/swerv_wrapper/constraint.sdc",
+    "sha256": "fe2695ec733c6e671b1dba748deea6a12d2f430bee830c1552432b3799fd6e4d"
+   },
+   "settings": {
+    "CORE_AREA": "10.07 11.2 1090 990",
+    "DESIGN_NAME": "swerv_wrapper",
+    "DIE_AREA": "0 0 1100 1000",
+    "MACRO_PLACE_HALO": "12 12",
+    "PLACE_DENSITY_LB_ADDON": "0.08",
+    "PLATFORM": "nangate45"
+   },
+   "status": "configured"
+  }
+ },
+ "flow_root": "/OpenROAD-flow-scripts/flow",
+ "platforms": {
+  "asap7": {
+   "config": {
+    "bytes": 10149,
+    "path": "/OpenROAD-flow-scripts/flow/platforms/asap7/config.mk",
+    "sha256": "c5c868f35c7c04365a074aef2d81c72641441a8070a117bcb1a35b696942507c"
+   },
+   "files": {
+    "KLAYOUT_DRC_FILE": [
+     {
+      "bytes": 52767,
+      "path": "/OpenROAD-flow-scripts/flow/platforms/asap7/drc/asap7.lydrc",
+      "sha256": "dc78ccd8b2b30498f25ef885c2c28a9c2a565c38cb30a87460282c8a36c7765d"
+     }
+    ],
+    "LIB_FILES": [
+     {
+      "path": "/OpenROAD-flow-scripts/flow/%VT,",
+      "status": "missing"
+     },
+     {
+      "path": "/OpenROAD-flow-scripts/flow/%,",
+      "status": "missing"
+     },
+     {
+      "path": "/OpenROAD-flow-scripts/flow/1,",
+      "status": "missing"
+     },
+     {
+      "path": "/OpenROAD-flow-scripts/flow/),",
+      "status": "missing"
+     },
+     {
+      "path": "/OpenROAD-flow-scripts/flow/,",
+      "status": "missing"
+     },
+     {
+      "path": "/OpenROAD-flow-scripts/flow/RVT))))VT__nldm_FAKE.lib",
+      "status": "missing"
+     },
+     {
+      "path": "/OpenROAD-flow-scripts/flow/%VT,",
+      "status": "missing"
+     },
+     {
+      "path": "/OpenROAD-flow-scripts/flow/%,",
+      "status": "missing"
+     },
+     {
+      "path": "/OpenROAD-flow-scripts/flow/1,",
+      "status": "missing"
+     },
+     {
+      "path": "/OpenROAD-flow-scripts/flow/),",
+      "status": "missing"
+     },
+     {
+      "path": "/OpenROAD-flow-scripts/flow/,",
+      "status": "missing"
+     },
+     {
+      "path": "/OpenROAD-flow-scripts/flow/RVT))))VT__nldm_FAKE.lib",
+      "status": "missing"
+     }
+    ],
+    "RCX_RULES": [
+     {
+      "bytes": 117122,
+      "path": "/OpenROAD-flow-scripts/flow/platforms/asap7/rcx_patterns.rules",
+      "sha256": "32a117e5e866d3de1406e8f18d65b6f1857781f156638941a4769e25ef5252cc"
+     }
+    ],
+    "TECH_LEF": [
+     {
+      "bytes": 20141,
+      "path": "/OpenROAD-flow-scripts/flow/platforms/asap7/lef/asap7_tech_1x_201209.lef",
+      "sha256": "7694bf4f8ef2f9745e4579f454788a0cf048e8605320f32d1d83ec540ed4ca41"
+     }
+    ]
+   },
+   "macro_lef_present": [
+    "256x128",
+    "256x64",
+    "32x46",
+    "512x8",
+    "64x20",
+    "64x22",
+    "_128x64",
+    "_2048x39",
+    "_256x256",
+    "_256x32",
+    "_256x34",
+    "_64x21",
+    "_64x25",
+    "_64x256",
+    "_64x28"
+   ]
+  },
+  "nangate45": {
+   "config": {
+    "bytes": 3628,
+    "path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/config.mk",
+    "sha256": "1d8e639ccc138e72b5fe02dc0130e167455aee1c53b5aa3ee50ff442dc47d6cc"
+   },
+   "files": {
+    "GDS_FILES": [
+     {
+      "path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/gds/*.gds))",
+      "status": "missing"
+     }
+    ],
+    "KLAYOUT_DRC_FILE": [
+     {
+      "bytes": 24376,
+      "path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/drc/FreePDK45.lydrc",
+      "sha256": "4e35cad6786f21c6e233fb606bea59bb44e1a12713008cf7367d65a1a3de2147"
+     }
+    ],
+    "LIB_FILES": [
+     {
+      "bytes": 6692032,
+      "path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib",
+      "sha256": "8d540a4d4cf6d09d27c87ad067857a9c0c2eeb023ab7a56e058cd3113db4e9b1"
+     }
+    ],
+    "RCX_RULES": [
+     {
+      "bytes": 134186,
+      "path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/rcx_patterns.rules",
+      "sha256": "2f65fafbe2c704b378563c53a680b93cef080c2799997019d43df7d1e5a563e9"
+     }
+    ],
+    "SC_LEF": [
+     {
+      "bytes": 255903,
+      "path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lef/NangateOpenCellLibrary.macro.mod.lef",
+      "sha256": "a43aea339f12a57a63497783e508ba16f3da2dc056d3247dec7d99707c2dedef"
+     }
+    ],
+    "TECH_LEF": [
+     {
+      "bytes": 19485,
+      "path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lef/NangateOpenCellLibrary.tech.lef",
+      "sha256": "834a79295054cd4209178d1bade67c353863c47bb4b3c22ee38b862b7cec37f2"
+     }
+    ]
+   },
+   "macro_lef_present": [
+    "5_1024x32",
+    "5_128x116",
+    "5_128x256",
+    "5_128x32",
+    "5_128x64",
+    "5_2048x39",
+    "5_256x16",
+    "5_256x32",
+    "5_256x34",
+    "5_256x48",
+    "5_256x95",
+    "5_256x96",
+    "5_32x32",
+    "5_32x64",
+    "5_512x64",
+    "5_64x124",
+    "5_64x15",
+    "5_64x21",
+    "5_64x25",
+    "5_64x256",
+    "5_64x28",
+    "5_64x32",
+    "5_64x62",
+    "5_64x64",
+    "5_64x7",
+    "5_64x96"
+   ]
+  }
+ },
+ "schema_version": 1
+}
