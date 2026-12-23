@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #89**: fix(check): number bus bits as the netlist declares them
+- **PR #84**: feat: add ariadne-check, the place-and-route submission checker
+- **Issue #87** (closed): Checker: a bus not numbered from 0 turns a correct submission into a fail
+- **Issue #80** (closed): Checker: command, JSON report, and input, netlist and equivalence gates
 - **PR #75**: refactor: remove the redundant RUDY deduplication mode
 - **PR #72**: refactor: share one Orientation type between LEF and DEF front ends
 - **PR #71**: fix: reject duplicate LEF names in writing and metrics
