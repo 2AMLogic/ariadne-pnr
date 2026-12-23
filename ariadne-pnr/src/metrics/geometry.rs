@@ -248,7 +248,10 @@ impl<'a> Library<'a> {
     ) -> Self {
         let mut source_macros = HashMap::with_capacity(technology.macros.len());
         for macro_ in &technology.macros {
-            source_macros.entry(macro_.name.as_str()).or_insert(macro_);
+            source_macros
+                .entry(macro_.name.as_str())
+                .and_modify(|unique| *unique = None)
+                .or_insert(Some(macro_));
         }
         let mut models: Vec<&'a str> = design
             .components
@@ -259,16 +262,19 @@ impl<'a> Library<'a> {
         models.dedup();
         let mut this = Self::default();
         for model in models {
-            let geometry = source_macros
-                .get(model)
-                .ok_or_else(|| {
-                    MetricDiagnostic::new(
-                        Code::UnknownMacro,
-                        model.to_owned(),
-                        "the LEF library declares no macro of this name",
-                    )
-                })
-                .and_then(|macro_| scale.macro_geometry(macro_));
+            let geometry = match source_macros.get(model) {
+                Some(Some(macro_)) => scale.macro_geometry(macro_),
+                Some(None) => Err(MetricDiagnostic::new(
+                    Code::DuplicateMacro,
+                    model.to_owned(),
+                    "the LEF library declares multiple macros of this name",
+                )),
+                None => Err(MetricDiagnostic::new(
+                    Code::UnknownMacro,
+                    model.to_owned(),
+                    "the LEF library declares no macro of this name",
+                )),
+            };
             match geometry {
                 Ok(geometry) => {
                     this.macros.insert(model, geometry);
