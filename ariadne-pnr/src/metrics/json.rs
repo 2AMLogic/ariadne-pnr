@@ -90,6 +90,11 @@ impl<'a> Writer<'a> {
         self.out.push_str("null");
     }
 
+    pub fn boolean(&mut self, value: bool) {
+        self.separate();
+        self.out.push_str(if value { "true" } else { "false" });
+    }
+
     pub fn int(&mut self, value: impl Into<i128>) {
         self.separate();
         write!(self.out, "{}", value.into()).expect("a String takes writes");

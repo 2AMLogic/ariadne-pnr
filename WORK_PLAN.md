@@ -8,12 +8,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T21:35:32Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T22:49:43Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#67**: feat: add Abacus row legalization and an independent placement verifier *(held: champion critical-file hold)*
 
 ## Very Important
 
@@ -44,6 +44,9 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#38**: Implement Abacus row/site standard-cell legalization and independent placement verifier
+- **#77**: Score the 14 published Agentic-EDA layouts with open tools
+- **#81**: Checker: placement, routing, power and DRC gates on a finished DEF
+- **#82**: Checker: timing, power, area, wirelength and electrical metrics
 
 ## PRs Awaiting Review
 
@@ -55,17 +58,26 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#67**: feat: add Abacus row legalization and an independent placement verifier — closes #38 *(held: champion critical-file hold)*
+- **#90**: feat: add placement, routing, power and DRC gates to the checker
+- **#91**: feat(check): fill the checker's nine metrics from DEF, LEF and klt sta — closes #82
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
 - **#38**: Implement Abacus row/site standard-cell legalization and independent placement verifier *(curated)*
+- **#77**: Score the 14 published Agentic-EDA layouts with open tools *(curated)*
+- **#79**: Trial: one agent builds an end-to-end place-and-route flow against the independent checker *(curated)* *(held)*
+- **#81**: Checker: placement, routing, power and DRC gates on a finished DEF *(curated)*
+- **#82**: Checker: timing, power, area, wirelength and electrical metrics *(curated)*
+- **#83**: Checker: pinned designs, OpenROAD baselines, seeded faults and coverage limits *(curated)* *(held)*
+- **#86**: Checker: a DEF bus-bit or power-net convention turns a correct submission into a fail *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-_None._
+- **#74**: Nest DEF Row step inside its DO repetition: the type allows partial STEP records that every reader must refuse *(hermit)* *(held)*
+- **#76**: Remove the Omissions kind cap and unlisted(): the statement table already bounds the record, so the overflow cannot happen *(hermit)* *(held)*
 
 ## Epics
 
@@ -75,15 +87,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
+| Operator merge-risk holds | 1 |
 | Very important | 1 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 1 |
-| Held, no other bucket | 2 |
+| In Progress (`loom:building`) | 4 |
+| Held, no other bucket | 4 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 0 |
-| Curated | 1 |
-| Architect / Hermit proposals | 0 |
+| Approved PRs awaiting merge | 3 |
+| Curated | 7 |
+| Architect / Hermit proposals | 2 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

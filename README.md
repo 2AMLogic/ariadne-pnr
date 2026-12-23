@@ -13,6 +13,12 @@ bounded, deterministic JSON. The placement
 library also provides a weighted-average wirelength objective and analytical
 gradients for continuous cell coordinates.
 
+The `ariadne-check` command judges a finished place-and-route submission
+from any tool against its design inputs: die, ports, macros and sequential
+cells unchanged, DEF and netlist in agreement, and netlist equivalence by
+`klt equiv`, each gate `pass`, `fail` or `unverified` in one deterministic
+JSON report ([`docs/checker.md`](docs/checker.md)).
+
 ## Why build this
 
 With [chronos](https://github.com/2AMLogic/chronos) handling static timing analysis, [pex](https://github.com/2AMLogic/pex) extracting parasitic RC networks, and [klayout-tools](https://github.com/2AMLogic/klayout-tools) running physical DRC/LVS, place-and-route is the remaining opaque C++/Tcl bottleneck in the RTL-to-GDS loop. `ariadne-pnr` builds a clean-room, multi-threaded Rust physical implementation engine whose placement density, RUDY congestion, wirelength, timing slack, and DRC violations are inspectable and steerable as structured JSON at every stage.

@@ -1,0 +1,377 @@
+//! A reader for the Liberty facts the checker needs from a cell library:
+//! which cells exist, which of their pins carry signals and in which
+//! direction, and which cells hold state. The grammar is the group and
+//! attribute syntax of the *Liberty Reference Manual*, version 3.0 or later:
+//! `name ( argument ) { body }` for a group, `name : value ;` for an attribute.
+//! A `/* */` or `//` comment and a quoted string may contain any character.
+//!
+//! A cell holds state when it has an `ff`, `latch`, `memory` or `statetable`
+//! group. Its state is identified by that group's kind and by its attributes
+//! with every space removed, so that two drive strengths of one function read
+//! alike and a flip-flop with a clear reads differently from one without.
+//! Every other group and attribute is read through its terminator and kept
+//! out of the model. A document that ends inside a group, a string or a
+//! comment is an error, never a shorter library.
+use std::collections::BTreeMap;
+
+/// One `cell` group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Cell {
+    pub name: String,
+    /// Each signal `pin` with its `direction`, lowercased.
+    pub pins: Vec<(String, String)>,
+    /// The kind of the state group and its attributes, by name.
+    pub state: Option<(&'static str, BTreeMap<String, String>)>,
+}
+
+impl Cell {
+    /// Whether the cell has no signal pin, so a netlist never instantiates
+    /// it and a placed design may add or drop it freely.
+    pub(crate) fn physical_only(&self) -> bool {
+        self.pins.is_empty()
+    }
+}
+
+/// The cells of every Liberty file of a request, in file and declaration order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Library {
+    pub cells: Vec<Cell>,
+}
+
+impl Library {
+    pub(crate) fn get(&self, name: &str) -> Option<&Cell> {
+        self.cells.iter().find(|cell| cell.name == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    Punct(char),
+    Word(String),
+    Str(String),
+}
+
+const STATE_KINDS: [&str; 4] = ["ff", "latch", "memory", "statetable"];
+
+pub(crate) fn parse(source: &str) -> Result<Library, String> {
+    let tokens = lex(source)?;
+    let mut reader = Reader::new(&tokens);
+    let mut cells = Vec::new();
+    while !reader.done() {
+        let (name, _, body) = reader.group()?;
+        if name.eq_ignore_ascii_case("library") {
+            cells.extend(read_library(&body)?);
+        }
+    }
+    Ok(Library { cells })
+}
+
+/// The cells of one `library` group. A `cell` anywhere else is not read.
+fn read_library(body: &[Token]) -> Result<Vec<Cell>, String> {
+    let mut reader = Reader::new(body);
+    let mut cells = Vec::new();
+    while !reader.done() {
+        let (name, argument, body) = reader.group()?;
+        if name.eq_ignore_ascii_case("cell") {
+            cells.push(read_cell(argument.trim(), &body)?);
+        }
+    }
+    Ok(cells)
+}
+
+fn read_cell(name: &str, body: &[Token]) -> Result<Cell, String> {
+    let mut reader = Reader::new(body);
+    let mut pins = Vec::new();
+    let mut state = None;
+    while !reader.done() {
+        let (keyword, argument, body) = reader.group()?;
+        if keyword.eq_ignore_ascii_case("pin") {
+            // A pin whose direction does not parse is kept with an empty
+            // one, so that it never makes its cell look physical-only.
+            let direction = attribute(&body, "direction")?.unwrap_or_default();
+            pins.push((argument.trim().to_owned(), direction));
+        } else if let Some(kind) = STATE_KINDS
+            .iter()
+            .copied()
+            .find(|kind| keyword.eq_ignore_ascii_case(kind))
+        {
+            state = Some((kind, attributes(&body)?));
+        }
+    }
+    Ok(Cell {
+        name: name.to_owned(),
+        pins,
+        state,
+    })
+}
+
+/// The value of the attribute `wanted` among a group's direct statements.
+fn attribute(body: &[Token], wanted: &str) -> Result<Option<String>, String> {
+    let mut reader = Reader::new(body);
+    while !reader.done() {
+        let (name, _, Statement::Attribute(value)) = reader.statement()? else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case(wanted) {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+/// The attributes of a state group, by lowercased name. A complex attribute
+/// keeps its argument list in place of a value.
+fn attributes(body: &[Token]) -> Result<BTreeMap<String, String>, String> {
+    let mut reader = Reader::new(body);
+    let mut map = BTreeMap::new();
+    while !reader.done() {
+        let (name, argument, statement) = reader.statement()?;
+        if let Statement::Attribute(value) = statement {
+            map.insert(
+                name.to_ascii_lowercase(),
+                if value.is_empty() { argument } else { value },
+            );
+        }
+    }
+    Ok(map)
+}
+
+enum Statement {
+    /// An attribute and its value: everything between `:` and `;`.
+    Attribute(String),
+    /// The tokens between a group's braces.
+    Group(Vec<Token>),
+}
+
+struct Reader<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(tokens: &'a [Token]) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    fn done(&self) -> bool {
+        self.pos >= self.tokens.len()
+    }
+
+    fn next(&mut self) -> Result<&Token, String> {
+        let token = self
+            .tokens
+            .get(self.pos)
+            .ok_or("unexpected end of the library")?;
+        self.pos += 1;
+        Ok(token)
+    }
+
+    fn at(&self, punct: char) -> bool {
+        matches!(self.tokens.get(self.pos), Some(Token::Punct(c)) if *c == punct)
+    }
+
+    fn eat(&mut self, punct: char) -> bool {
+        let found = self.at(punct);
+        if found {
+            self.pos += 1;
+        }
+        found
+    }
+
+    /// A group statement: its name, its `(...)` argument and its body. An
+    /// attribute has an empty body.
+    fn group(&mut self) -> Result<(String, String, Vec<Token>), String> {
+        let (name, argument, statement) = self.statement()?;
+        let body = match statement {
+            Statement::Group(body) => body,
+            Statement::Attribute(_) => Vec::new(),
+        };
+        Ok((name, argument, body))
+    }
+
+    /// `name`, its `(...)` argument and then the attribute value or the
+    /// group body that follows it.
+    fn statement(&mut self) -> Result<(String, String, Statement), String> {
+        let mut argument = String::new();
+        let head = match self.next()? {
+            Token::Punct(c) => return Err(format!("expected a statement name, found {c}")),
+            other => text(other.clone()),
+        };
+        if self.eat('(') {
+            loop {
+                match self.next()? {
+                    Token::Punct(')') => break,
+                    other => argument.push_str(&text(other.clone())),
+                }
+            }
+        }
+        let statement = if self.eat(':') {
+            let mut value = String::new();
+            loop {
+                match self.next()? {
+                    Token::Punct(';') => break,
+                    other => value.push_str(&text(other.clone())),
+                }
+            }
+            Statement::Attribute(value)
+        } else if self.eat('{') {
+            let start = self.pos;
+            let mut depth = 1;
+            while depth > 0 {
+                match self.next()? {
+                    Token::Punct('{') => depth += 1,
+                    Token::Punct('}') => depth -= 1,
+                    _ => {}
+                }
+            }
+            Statement::Group(self.tokens[start..self.pos - 1].to_vec())
+        } else {
+            self.eat(';');
+            Statement::Attribute(String::new())
+        };
+        Ok((head, argument, statement))
+    }
+}
+
+fn text(token: Token) -> String {
+    match token {
+        Token::Punct(c) => c.to_string(),
+        Token::Word(word) => word,
+        Token::Str(string) => string,
+    }
+}
+
+fn lex(source: &str) -> Result<Vec<Token>, String> {
+    let mut tokens = Vec::new();
+    let mut rest = source;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let offset = source.len() - rest.len();
+        let Some(first) = rest.chars().next() else {
+            return Ok(tokens);
+        };
+        if rest.starts_with("/*") || rest.starts_with("//") {
+            let end = comment_end(rest)
+                .ok_or_else(|| format!("unterminated comment at byte {offset}"))?;
+            rest = &rest[end..];
+            continue;
+        }
+        let (token, len) = match first {
+            '"' => {
+                let end = string_end(rest)
+                    .ok_or_else(|| format!("unterminated string at byte {offset}"))?;
+                (Token::Str(unescape(&rest[1..end])), end + 1)
+            }
+            '{' | '}' | '(' | ')' | ':' | ';' | ',' => (Token::Punct(first), 1),
+            _ => {
+                let len = rest
+                    .find(|c: char| {
+                        c.is_ascii_whitespace()
+                            || matches!(c, '{' | '}' | '(' | ')' | ':' | ';' | ',' | '"')
+                    })
+                    .unwrap_or(rest.len());
+                (Token::Word(rest[..len].to_owned()), len)
+            }
+        };
+        rest = &rest[len..];
+        tokens.push(token);
+    }
+}
+
+/// The length of a comment that starts at `rest`, or `None` when it never ends.
+fn comment_end(rest: &str) -> Option<usize> {
+    if rest.starts_with("/*") {
+        rest.strip_prefix("/*")
+            .and_then(|rest| rest.find("*/"))
+            .map(|at| at + 4)
+    } else {
+        Some(rest.find('\n').unwrap_or(rest.len()))
+    }
+}
+
+/// The offset of the quote that closes the string starting at `rest`.
+fn string_end(rest: &str) -> Option<usize> {
+    let mut chars = rest[1..].char_indices();
+    while let Some((offset, c)) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '"' => return Some(offset + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The text between quotes, with each escape reduced to its character.
+fn unescape(body: &str) -> String {
+    let mut out = String::new();
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            out.extend(chars.next());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_cells_pins_and_state() {
+        let library = parse(
+            "library (L) {\n\
+             cell (INV) { area : 1.0; pin (A) { direction : input; } pin (Y) { direction : output; function : \"A'\"; } }\n\
+             cell (\"DFF_1\") { ff (IQ,IQN) { clocked_on : \"CK\"; next_state : D; }\n\
+               pin (CK) { direction : input; timing () { related_pin : \"D\"; values( \"1 2\" ); } } }\n\
+             cell (FILL) { /* none */ pg_pin (VPWR) { pg_type : primary_power; } }\n\
+             cell (LATCH) { latch (IQ, IQN) { enable : \"EN\"; data_in : \"D\"; } pin (Q) { direction : output; } }\n\
+             } // trailing comment\n",
+        )
+        .unwrap();
+        assert_eq!(library.cells.len(), 4);
+        let inv = library.get("INV").unwrap();
+        assert_eq!(
+            inv.pins,
+            [
+                ("A".to_owned(), "input".to_owned()),
+                ("Y".to_owned(), "output".to_owned())
+            ]
+        );
+        let dff = library.get("DFF_1").unwrap();
+        let (kind, attributes) = dff.state.as_ref().unwrap();
+        assert_eq!(*kind, "ff");
+        assert_eq!(attributes["clocked_on"], "CK");
+        assert_eq!(attributes["next_state"], "D");
+        assert!(library.get("FILL").unwrap().physical_only());
+        assert_eq!(
+            library.get("LATCH").unwrap().state.as_ref().unwrap().0,
+            "latch"
+        );
+        assert!(!dff.physical_only());
+        assert!(parse("cell (OUTSIDE) { }").unwrap().cells.is_empty());
+    }
+
+    #[test]
+    fn rejects_truncated_input() {
+        for text in [
+            "library (L) {",
+            "cell (A) { pin (Y) { direction : \"ou",
+            "/* open",
+            "library (L) { cell (A) { : ; } }",
+        ] {
+            assert!(parse(text).is_err(), "{text:?}");
+        }
+        let library = parse("library (L) { cell (A) { pin (Y) { direction input; } } }").unwrap();
+        assert_eq!(
+            library.get("A").unwrap().pins,
+            [("Y".to_owned(), String::new())]
+        );
+        assert!(!library.get("A").unwrap().physical_only());
+    }
+}

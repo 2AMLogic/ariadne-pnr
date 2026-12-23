@@ -104,7 +104,7 @@ use std::fmt;
 mod density;
 mod geometry;
 pub mod grid;
-mod json;
+pub(crate) mod json;
 mod rudy;
 pub mod steiner;
 
