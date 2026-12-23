@@ -35,3 +35,19 @@ DEF 5.8 and LEF 5.8 allow `POLYGON` shapes, which this crate reads and writes. O
 | `+ POLYGON` on a DEF pin | Refuses the file: `[WARNING ODB-0126] error: polygons in pins are not supported`, then `[WARNING ODB-0003] ERROR (DEFPARS-6010)` and `[ERROR ODB-0421]` | `tests/def_connectivity.rs`, and the GF180-like and ASAP7-like sets |
 
 The import check reads the fixture as committed and rewrites nothing. The GF180-like and ASAP7-like sets carry DEF pin polygons, so OpenROAD stops in their `PINS` section; they are not import references yet.
+
+## Checker
+
+`ariadne-check REQUEST` judges a finished place-and-route submission against
+the design inputs it came from and writes one deterministic JSON report; see
+[`docs/checker.md`](../docs/checker.md) and the `ariadne_pnr::check` module
+documentation. It needs `yosys` to read the netlists and `klt` to prove
+equivalence; without either the gates that need it are `unverified`. The
+fixture under `tests/fixtures/check` runs with:
+
+```
+cargo run -p ariadne-pnr --bin ariadne-check -- tests/fixtures/check/request.json
+```
+
+The exit status is 0 for `pass`, 1 for `fail`, 3 for `unverified`, 2 for a
+request that does not read and 4 for a report that could not be written.

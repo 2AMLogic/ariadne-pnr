@@ -14,3 +14,7 @@ categories = ["science", "algorithms"]
 [[bin]]
 name = "ariadne-metrics"
 path = "src/bin/metrics.rs"
+
+[[bin]]
+name = "ariadne-check"
+path = "src/bin/check.rs"

@@ -1,0 +1,397 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+
+MACRO LC_INV_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY Y ;
+  SITE LCSite ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.1 1.0 0.25 1.15 ;
+    END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.7 1.0 0.85 1.15 ;
+    END
+  END Y
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.9 1.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 1.0 0.1 ;
+    END
+  END VGND
+END LC_INV_1
+
+MACRO LC_INV_2
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY Y ;
+  SITE LCSite ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.1 1.0 0.25 1.15 ;
+    END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.7 1.0 0.85 1.15 ;
+    END
+  END Y
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.9 1.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 1.0 0.1 ;
+    END
+  END VGND
+END LC_INV_2
+
+MACRO LC_BUF_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY Y ;
+  SITE LCSite ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.1 1.0 0.25 1.15 ;
+    END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.7 1.0 0.85 1.15 ;
+    END
+  END Y
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.9 1.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 1.0 0.1 ;
+    END
+  END VGND
+END LC_BUF_1
+
+MACRO LC_NAND2_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY Y ;
+  SITE LCSite ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.1 1.0 0.25 1.15 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.25 1.0 0.40 1.15 ;
+    END
+  END B
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.7 1.0 0.85 1.15 ;
+    END
+  END Y
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.9 1.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 1.0 0.1 ;
+    END
+  END VGND
+END LC_NAND2_1
+
+MACRO LC_DFF_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY Y ;
+  SITE LCSite ;
+  PIN D
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.1 1.0 0.25 1.15 ;
+    END
+  END D
+  PIN CLK
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.25 1.0 0.40 1.15 ;
+    END
+  END CLK
+  PIN Q
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.7 1.0 0.85 1.15 ;
+    END
+  END Q
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.9 1.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 1.0 0.1 ;
+    END
+  END VGND
+END LC_DFF_1
+
+MACRO LC_DFF_2
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY Y ;
+  SITE LCSite ;
+  PIN D
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.1 1.0 0.25 1.15 ;
+    END
+  END D
+  PIN CLK
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.25 1.0 0.40 1.15 ;
+    END
+  END CLK
+  PIN Q
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.7 1.0 0.85 1.15 ;
+    END
+  END Q
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.9 1.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 1.0 0.1 ;
+    END
+  END VGND
+END LC_DFF_2
+
+MACRO LC_DFFR_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY Y ;
+  SITE LCSite ;
+  PIN D
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.1 1.0 0.25 1.15 ;
+    END
+  END D
+  PIN CLK
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.25 1.0 0.40 1.15 ;
+    END
+  END CLK
+  PIN RST_B
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.40 1.0 0.55 1.15 ;
+    END
+  END RST_B
+  PIN Q
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.7 1.0 0.85 1.15 ;
+    END
+  END Q
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.9 1.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 1.0 0.1 ;
+    END
+  END VGND
+END LC_DFFR_1
+
+MACRO LC_LAT_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY Y ;
+  SITE LCSite ;
+  PIN D
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.1 1.0 0.25 1.15 ;
+    END
+  END D
+  PIN EN
+    DIRECTION INPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.25 1.0 0.40 1.15 ;
+    END
+  END EN
+  PIN Q
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.7 1.0 0.85 1.15 ;
+    END
+  END Q
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.9 1.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 1.0 0.1 ;
+    END
+  END VGND
+END LC_LAT_1
+
+MACRO LC_FILL_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY Y ;
+  SITE LCSite ;
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.9 1.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 1.0 0.1 ;
+    END
+  END VGND
+END LC_FILL_1
+
+MACRO LC_CAP
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 4.0 BY 8.0 ;
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 7.9 4.0 8.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 4.0 0.1 ;
+    END
+  END VGND
+END LC_CAP
+END LIBRARY

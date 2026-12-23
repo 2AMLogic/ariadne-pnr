@@ -1,0 +1,14 @@
+{
+  "schema": "ariadne-pnr/check-request/1",
+  "top": "chip",
+  "inputs": {
+    "netlist": "input.v",
+    "def": "floorplan.def",
+    "lef": ["technology.lef", "cells.lef"],
+    "liberty": ["cells.lib"]
+  },
+  "submission": {
+    "def": "output.def",
+    "netlist": "output.v"
+  }
+}
