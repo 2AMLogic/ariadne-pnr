@@ -429,6 +429,8 @@ fn diagnostics_locate_the_offending_token_or_eof() {
     assert_eq!(overflow.message, "integer exceeds the signed 64-bit range");
     let non_integer = def::parse(&format!("{HEADER}DIEAREA ( 0 0 ) ( 1.5 1 ) ;")).unwrap_err();
     assert_eq!(non_integer.message, "expected a 64-bit integer");
+    let orientation = def::parse(&format!("{HEADER}ROW r s 0 0 X ;")).unwrap_err();
+    assert_eq!(orientation.message, "expected N, S, W, E, FN, FS, FE or FW");
     let scale = def::parse("UNITS DISTANCE MICRONS 0 ;").unwrap_err();
     assert!(scale.message.contains("must be one of"), "{scale}");
     let count = def::parse(&format!(

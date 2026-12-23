@@ -454,17 +454,7 @@ fn macro_abstract(lines: &mut Vec<String>, mac: &Macro, scale: DbuScale) -> Resu
         if let Some((x, y)) = foreign.origin {
             line.push_str(&format!(" {} {}", decimal(x)?, decimal(y)?));
             if let Some(orientation) = foreign.orientation {
-                let keyword = match orientation {
-                    Orientation::N => "N",
-                    Orientation::W => "W",
-                    Orientation::S => "S",
-                    Orientation::E => "E",
-                    Orientation::Fn => "FN",
-                    Orientation::Fw => "FW",
-                    Orientation::Fs => "FS",
-                    Orientation::Fe => "FE",
-                };
-                line.push_str(&format!(" {keyword}"));
+                line.push_str(&format!(" {}", orientation.keyword()));
             }
         }
         line.push_str(" ;");
