@@ -320,17 +320,8 @@ impl<'a> Parser<'a> {
 
     fn orientation(&mut self) -> Result<Orientation> {
         let token = self.tokens.next();
-        match token.text.to_ascii_uppercase().as_str() {
-            "N" => Ok(Orientation::N),
-            "S" => Ok(Orientation::S),
-            "W" => Ok(Orientation::W),
-            "E" => Ok(Orientation::E),
-            "FN" => Ok(Orientation::FN),
-            "FS" => Ok(Orientation::FS),
-            "FE" => Ok(Orientation::FE),
-            "FW" => Ok(Orientation::FW),
-            _ => Err(token.span.error("expected N, S, W, E, FN, FS, FE or FW")),
-        }
+        Orientation::from_keyword(token.text)
+            .ok_or_else(|| token.span.error("expected N, S, W, E, FN, FS, FE or FW"))
     }
 
     fn position(&mut self) -> Result<Position> {
@@ -789,10 +780,7 @@ impl<'a> Parser<'a> {
     }
 
     fn optional_orientation(&mut self) -> Result<Option<Orientation>> {
-        if matches!(
-            self.tokens.peek().text.to_ascii_uppercase().as_str(),
-            "N" | "S" | "W" | "E" | "FN" | "FS" | "FE" | "FW"
-        ) {
+        if Orientation::from_keyword(self.tokens.peek().text).is_some() {
             Ok(Some(self.orientation()?))
         } else {
             Ok(None)

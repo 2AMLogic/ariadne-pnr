@@ -122,3 +122,47 @@ impl DbuScale {
         Ok(out)
     }
 }
+
+/// The eight orientations, mirrored (`F`) and rotated about the origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Orientation {
+    N,
+    S,
+    W,
+    E,
+    FN,
+    FS,
+    FE,
+    FW,
+}
+
+impl Orientation {
+    /// The orientation a LEF or DEF keyword names, in any ASCII case.
+    pub(crate) fn from_keyword(keyword: &str) -> Option<Self> {
+        match keyword.to_ascii_uppercase().as_str() {
+            "N" => Some(Self::N),
+            "S" => Some(Self::S),
+            "W" => Some(Self::W),
+            "E" => Some(Self::E),
+            "FN" => Some(Self::FN),
+            "FS" => Some(Self::FS),
+            "FE" => Some(Self::FE),
+            "FW" => Some(Self::FW),
+            _ => None,
+        }
+    }
+
+    /// The uppercase keyword both writers emit.
+    pub(crate) fn keyword(self) -> &'static str {
+        match self {
+            Self::N => "N",
+            Self::S => "S",
+            Self::W => "W",
+            Self::E => "E",
+            Self::FN => "FN",
+            Self::FS => "FS",
+            Self::FE => "FE",
+            Self::FW => "FW",
+        }
+    }
+}

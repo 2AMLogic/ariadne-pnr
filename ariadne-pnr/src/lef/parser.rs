@@ -483,17 +483,8 @@ impl<'a> Parser<'a> {
 
     fn orientation(&mut self) -> Result<Orientation> {
         let token = self.tokens.next();
-        match token.text.to_ascii_uppercase().as_str() {
-            "N" => Ok(Orientation::N),
-            "W" => Ok(Orientation::W),
-            "S" => Ok(Orientation::S),
-            "E" => Ok(Orientation::E),
-            "FN" => Ok(Orientation::Fn),
-            "FW" => Ok(Orientation::Fw),
-            "FS" => Ok(Orientation::Fs),
-            "FE" => Ok(Orientation::Fe),
-            _ => Err(token.span.error("unsupported orientation")),
-        }
+        Orientation::from_keyword(token.text)
+            .ok_or_else(|| token.span.error("unsupported orientation"))
     }
 
     fn pin(&mut self, name: Token<'a>) -> Result<Pin> {

@@ -203,7 +203,7 @@ fn macro_abstracts_round_trip_in_exact_dbus() {
         [foreign(
             "Mem_Block_Gate",
             Some((-500, 0)),
-            Some(Orientation::Fw)
+            Some(Orientation::FW)
         )]
     );
     assert_eq!(block.size, Some((7000, 5500)));
@@ -522,10 +522,10 @@ fn every_supported_keyword_round_trips() {
         ("W", Orientation::W),
         ("S", Orientation::S),
         ("E", Orientation::E),
-        ("FN", Orientation::Fn),
-        ("FW", Orientation::Fw),
-        ("FS", Orientation::Fs),
-        ("FE", Orientation::Fe),
+        ("FN", Orientation::FN),
+        ("FW", Orientation::FW),
+        ("FS", Orientation::FS),
+        ("FE", Orientation::FE),
     ];
     let directions = [
         ("INPUT", PinDirection::Input),

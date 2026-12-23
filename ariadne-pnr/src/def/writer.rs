@@ -128,7 +128,7 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
             "ROW {} {} {x} {y} {}",
             checked_name(&row.name)?,
             checked_name(&row.site)?,
-            orientation(row.orientation)
+            row.orientation.keyword()
         );
         if let Some((sites_x, sites_y)) = row.count {
             check_row_counts(sites_x, sites_y)?;
@@ -385,7 +385,7 @@ fn segment_text(section: &str, segment: &RouteSegment) -> Result<String, WriteEr
             text.push_str(checked_identifier(&via.name)?);
             if let Some(via_orientation) = via.orientation {
                 text.push(' ');
-                text.push_str(orientation(via_orientation));
+                text.push_str(via_orientation.keyword());
             }
         }
     }
@@ -414,19 +414,6 @@ fn checked_identifier(name: &str) -> Result<&str, WriteError> {
     checked_name(name)
 }
 
-fn orientation(orientation: Orientation) -> &'static str {
-    match orientation {
-        Orientation::N => "N",
-        Orientation::S => "S",
-        Orientation::W => "W",
-        Orientation::E => "E",
-        Orientation::FN => "FN",
-        Orientation::FS => "FS",
-        Orientation::FE => "FE",
-        Orientation::FW => "FW",
-    }
-}
-
 fn placement(placement: Placement) -> String {
     let (status, position) = match placement {
         Placement::Unplaced => return String::new(),
@@ -435,10 +422,7 @@ fn placement(placement: Placement) -> String {
         Placement::Cover(position) => ("COVER", position),
     };
     let (x, y) = position.location;
-    format!(
-        " + {status} ( {x} {y} ) {}",
-        orientation(position.orientation)
-    )
+    format!(" + {status} ( {x} {y} ) {}", position.orientation.keyword())
 }
 
 fn pin_direction(direction: PinDirection) -> &'static str {

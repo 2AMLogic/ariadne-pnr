@@ -661,6 +661,13 @@ fn check_net_wiring(set: &Set, design: &def::Design, library: &lef::Technology, 
 }
 
 #[test]
+fn orientation_is_one_type_across_both_front_ends() {
+    let foreign: lef::Orientation = ariadne_pnr::geometry::Orientation::FS;
+    let component: def::Orientation = foreign;
+    assert_eq!(component, Orientation::FS);
+}
+
+#[test]
 fn sky130_like_connections_name_pins_their_macros_declare() {
     let set = &SETS[0];
     let library = library(set);
