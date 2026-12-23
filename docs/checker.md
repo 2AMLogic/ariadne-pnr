@@ -88,7 +88,7 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | | `fixed_instances` | Every component the reference DEF holds `FIXED` or `COVER`, which is how a floorplan holds its macros and pads, is in the submission with the same cell, place and orientation |
 | | `sequential_cells` | Every instance of a cell with an `ff`, `latch`, `memory` or `statetable` group is in the submitted netlist with a cell of the same state: the same kind, the same attributes and the same signal pins. Another drive strength of the same function passes and is counted as `resized`; a removed instance or another function fails |
 | `def_netlist_agree` | `instances` | Every netlist instance is a DEF component with the same name and cell. A DEF component the netlist does not instantiate fails unless its Liberty cell has no signal pin (`physical_only`); a cell the Liberty files do not describe is `unverified` |
-| | `connectivity` | Every regular DEF net joins the same endpoints as a netlist net and the other way round. Net names are not compared |
+| | `connectivity` | Every regular DEF net joins the same endpoints as a netlist net and the other way round, except a net declared `USE POWER` or `USE GROUND` that no netlist net joins, which is set aside and counted as `supply_nets_set_aside`. Net names are not compared |
 | `equivalence` | `yosys-sequential` | `klt equiv` proves the submitted netlist equivalent to the input. `equivalent` passes; a `counterexample` that the engine's simulation reproduced fails; a counterexample nobody reproduced, `inconclusive`, a scope error, a timeout or a missing `klt` is `unverified` |
 | `placement_legal`, `nets_routed`, `power_connected`, `drc_clean` | | Reserved for #81: `unverified`, `not_implemented` |
 
@@ -104,6 +104,21 @@ a cell's module numbers the pins of its instances: a cell with the bus
 Liberty cell or a Verilog black box. A scalar port is named bare, as before.
 The DEF must use these names; one that numbers the same bits from 0 fails
 `connectivity`.
+
+A DEF pin name, and the pin of a component in a net, is read with the bus
+bit characters its own file declares: a bit written `d<0>` in a DEF whose
+`BUSBITCHARS` is `<>` is compared as `d[0]`, in `ports` and in `connectivity`
+alike. The reference DEF and the submitted DEF may declare different pairs.
+A DEF that omits `BUSBITCHARS` uses `[]`.
+
+A net under `NETS` declared `+ USE POWER` or `+ USE GROUND` is a supply. A
+Liberty `pg_pin` is not a signal pin, so Yosys puts none of them in a
+netlist and no netlist net joins the supply: such a net is set aside rather
+than failed, and `connectivity` counts how many in `supply_nets_set_aside`.
+Only a net that no netlist net joins is set aside. A supply the netlist does
+carry, because its Liberty declares the pin as a signal pin, is compared
+like any other net and passes or fails on its endpoints; so does every net
+whose `USE` is not `POWER` or `GROUND`, whatever its name.
 
 The nine metrics of #82 are reserved the same way: each is listed with its
 unit, status `unverified` and a `null` value.
@@ -135,6 +150,12 @@ installation, is quoted as it is.
   scalar, or with another index such as `[3:3]`.
 - **A cell with a bus pin** leaves `equivalence` `unverified`: `klt equiv`
   proves nothing for it. `def_netlist_agree` still holds.
+- **Supply nets.** The wiring of a supply is not judged here, and a DEF
+  supply that the netlist does not carry is set aside at `connectivity`. The
+  checker cannot tell a supply net in the netlist, so a netlist that
+  connects power pins is held to the DEF for them: one whose DEF nets them
+  as `SPECIALNETS` fails `connectivity` with `net_missing_from_def` for
+  each.
 - **Everything reserved above:** routing, placement legality, power, DRC,
   timing, power and signal integrity.
 
@@ -146,7 +167,9 @@ return when either is not on `PATH`; CI installs neither, so a skipped run is
 not evidence of a verdict. The unit tests of `src/check/netlist.rs` need no
 tool: they read JSON in the form Yosys writes for buses declared `[2:1]`,
 `[1:2]`, `[-1:0]`, `[3:3]` and `[4:3]`, and hold the endpoints to the declared
-indices. Recorded locally on 2026-12-23 with Yosys
+indices. Those of `src/check/gates.rs` read a DEF that declares `<>` and
+`{}`, and hold that a bus bit is compared as `name[i]` whichever pair its
+file declares. Recorded locally on 2026-12-23 with Yosys
 `0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159)` and `klt
 0.10.11.dev670+ge2af956e0845`, on a Linux host with both installed:
 
@@ -163,6 +186,11 @@ indices. Recorded locally on 2026-12-23 with Yosys
 | on the `[2:1]` fixture, `n_3` wired to `PIN d[1]` instead of `PIN d[2]` | `def_netlist_agree` `fail`, one `net_missing_from_netlist` and one `net_missing_from_def`; `equivalence` `pass` |
 | the clock declared `[3:3]` and named `clk[3]` in both DEFs | `inputs_unchanged`, `def_netlist_agree`, `equivalence` all `pass` |
 | `u_buf0` replaced by `LC_BUSAND_1` of `bus.lib`, its DEF pins `A[4]` and `A[3]`; then `A[1]` and `A[0]` | `def_netlist_agree` `pass`; then `fail`, `net_missing_from_netlist` and `net_missing_from_def`. `equivalence` is `unverified` both times, because `klt equiv` stops at the bus pin |
+| the submitted DEF rewritten with `BUSBITCHARS "<>"`, every `d[i]` and `q[i]` in it `d<i>` and `q<i>`; then the reference DEF `<>` and the submitted `[]` | `inputs_unchanged`, `def_netlist_agree`, `equivalence` all `pass` both times |
+| on the `<>` DEF, `q<1>` moved; separately, the two bits of `d` swapped between `n_0` and `n_3` | `inputs_unchanged` `fail`, `port_moved` `q[1]`; `def_netlist_agree` `fail`, two `net_missing_from_netlist` and two `net_missing_from_def` |
+| `VPWR` and `VGND` under `NETS` with `+ USE POWER` and `+ USE GROUND` | `def_netlist_agree` `pass`; `connectivity` counts `supply_nets_set_aside: 2` beside `def_nets: 10` and `netlist_nets: 8` |
+| the same supplies, with `n_5` rewired; separately, a net named `VPWR` with no `USE` | `def_netlist_agree` `fail`, one `net_missing_from_netlist` and one `net_missing_from_def`, the two supplies still set aside; then `fail`, `net_missing_from_netlist`, and nothing set aside |
+| a powered netlist: `VPWR` and `VGND` declared signal pins of every cell that has one, ports of both netlists, connected on every instance, and netted under `NETS` in the DEF; then `PIN VPWR` dropped from the DEF net | `def_netlist_agree` `pass`, no net set aside; then `fail`, `net_missing_from_def` on `PIN VPWR` and the DEF supply set aside |
 | no `klt`; no `yosys`; a version that differs from its pin | `unverified`, `tool_missing` or `tool_version_mismatch`, never `pass` |
 | reference DEF absent | `unverified`, `input_unreadable` |
 | a latch in both netlists | `equivalence` `unverified`, `unsupported_sequential_cell` |

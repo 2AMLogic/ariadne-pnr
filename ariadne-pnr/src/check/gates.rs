@@ -6,10 +6,11 @@
 //! which every DEF conversion factor divides.
 use super::json::Value;
 use super::liberty::Library;
-use super::netlist::Netlist;
+use super::netlist::{Netlist, Port};
 use super::{Failure, Finding, Gate, Part, Status};
-use crate::def::{Connection, Design, Placement};
+use crate::def::{Connection, Design, Net, Placement, Use};
 use crate::geometry::{Dbu, Orientation};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The design inputs and the submission, each as it was read or the reason
@@ -131,6 +132,36 @@ fn port_of(pin: &str) -> &str {
     pin.split_once('[').map_or(pin, |(name, _)| name)
 }
 
+/// A pin name of a DEF as the checker compares it with a netlist bit or with
+/// a pin of another DEF: a bus bit is `name[i]`, whichever pair of bus bit
+/// characters its own file declares (DEF 5.8, “Bus Bit Characters”). A file
+/// that keeps the default pair, or a name without the opening character, is
+/// returned as it is.
+fn bit_name<'a>(design: &Design, name: &'a str) -> Cow<'a, str> {
+    let (open, close) = design.busbit_chars;
+    if (open, close) == ('[', ']') {
+        return Cow::Borrowed(name);
+    }
+    match name.split_once(open) {
+        None => Cow::Borrowed(name),
+        Some((stem, index)) => Cow::Owned(format!(
+            "{stem}[{}]",
+            index.strip_suffix(close).unwrap_or(index)
+        )),
+    }
+}
+
+/// Whether a DEF pin is a bit of the netlist `port`, by the bus bit
+/// characters of the DEF it is read from.
+fn is_bit_of(design: &Design, pin: &crate::def::Pin, port: &Port) -> bool {
+    port_of(&bit_name(design, &pin.name)) == port.name
+}
+
+/// Whether a regular DEF net is a supply: `USE POWER` or `USE GROUND`.
+fn is_supply(net: &Net) -> bool {
+    matches!(net.purpose, Some(Use::Power | Use::Ground))
+}
+
 fn ports(sides: &Sides<'_>, limit: usize) -> Part {
     let mut part = Part::new("ports", limit);
     let (Some(input), Some(output)) = (
@@ -188,9 +219,16 @@ fn ports(sides: &Sides<'_>, limit: usize) -> Part {
         return part;
     };
     for port in &input.ports {
-        let belongs = |pin: &&crate::def::Pin| port_of(&pin.name) == port.name;
-        let expected: Vec<_> = reference.pins.iter().filter(belongs).collect();
-        let found: Vec<_> = submission.pins.iter().filter(belongs).collect();
+        let expected: Vec<_> = reference
+            .pins
+            .iter()
+            .filter(|pin| is_bit_of(reference, pin, port))
+            .collect();
+        let found: Vec<_> = submission
+            .pins
+            .iter()
+            .filter(|pin| is_bit_of(submission, pin, port))
+            .collect();
         if found.is_empty() {
             part.add(Finding::new(
                 Status::Fail,
@@ -241,10 +279,9 @@ fn ports(sides: &Sides<'_>, limit: usize) -> Part {
             continue;
         }
         for pin in &expected {
-            let found_pin = submission
-                .pins
-                .iter()
-                .find(|candidate| candidate.name == pin.name);
+            let found_pin = submission.pins.iter().find(|candidate| {
+                bit_name(submission, &candidate.name) == bit_name(reference, &pin.name)
+            });
             let expected_at = at(reference, pin_placement(pin));
             let found_at = found_pin.and_then(|pin| at(submission, pin_placement(pin)));
             if expected_at.is_some() && expected_at == found_at {
@@ -483,21 +520,29 @@ fn connectivity(sides: &Sides<'_>, limit: usize) -> Part {
     };
     part.count("def_nets", submission.nets.len());
     part.count("netlist_nets", output.nets().len());
-    let mut def: BTreeMap<Vec<String>, &str> = BTreeMap::new();
+    let mut def: BTreeMap<Vec<String>, &Net> = BTreeMap::new();
     for net in &submission.nets {
-        def.entry(def_endpoints(net))
-            .or_insert_with(|| net.name.as_str());
+        def.entry(def_endpoints(submission, net)).or_insert(net);
     }
     let netlist: BTreeSet<Vec<String>> = output.nets().into_values().collect();
-    for (endpoints, name) in &def {
-        if !netlist.contains(endpoints) {
-            part.add(Finding::new(
-                Status::Fail,
-                "net_missing_from_netlist",
-                *name,
-                format!("the DEF net joins {endpoints:?} and no netlist net does"),
-            ));
+    let mut set_aside = 0;
+    for (endpoints, net) in &def {
+        if netlist.contains(endpoints) {
+            continue;
         }
+        if is_supply(net) {
+            set_aside += 1;
+            continue;
+        }
+        part.add(Finding::new(
+            Status::Fail,
+            "net_missing_from_netlist",
+            &net.name,
+            format!("the DEF net joins {endpoints:?} and no netlist net does"),
+        ));
+    }
+    if set_aside > 0 {
+        part.count("supply_nets_set_aside", set_aside);
     }
     for endpoints in &netlist {
         if !def.contains_key(endpoints) {
@@ -520,14 +565,17 @@ fn connectivity(sides: &Sides<'_>, limit: usize) -> Part {
     part
 }
 
-/// A regular DEF net as the sorted endpoints it joins.
-fn def_endpoints(net: &crate::def::Net) -> Vec<String> {
+/// A regular DEF net as the sorted endpoints it joins, each of its pins by
+/// the bus bit characters of its file.
+fn def_endpoints(design: &Design, net: &Net) -> Vec<String> {
     let mut endpoints: Vec<String> = net
         .connections
         .iter()
         .map(|connection| match connection {
-            Connection::Component { component, pin } => format!("{component} {pin}"),
-            Connection::Pin(name) => format!("PIN {name}"),
+            Connection::Component { component, pin } => {
+                format!("{component} {}", bit_name(design, pin))
+            }
+            Connection::Pin(name) => format!("PIN {}", bit_name(design, name)),
         })
         .collect();
     endpoints.sort();
@@ -628,4 +676,43 @@ pub(crate) fn reserved(name: &'static str, limit: usize) -> Gate {
     ));
     gate.check(part);
     gate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty design that declares `busbit_chars`.
+    fn design(busbit_chars: &str) -> Design {
+        crate::def::parse(&format!(
+            "VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS {busbit_chars} ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nEND DESIGN\n"
+        ))
+        .expect("the design reads")
+    }
+
+    #[test]
+    fn a_bus_bit_is_read_with_the_bus_bit_characters_of_its_file() {
+        let bracketed = design("\"[]\"");
+        assert_eq!(bit_name(&bracketed, "d[0]"), "d[0]");
+        assert_eq!(
+            bit_name(&bracketed, "d<0>"),
+            "d<0>",
+            "the default pair rewrites nothing"
+        );
+        assert_eq!(bit_name(&design("\"<>\""), "d<0>"), "d[0]");
+        assert_eq!(bit_name(&design("\"{}\""), "u_inv0"), "u_inv0");
+        assert_eq!(bit_name(&design("\"{}\""), "q{1}"), "q[1]");
+        assert_eq!(bit_name(&design("\"<>\""), "A<4>"), "A[4]");
+        assert_eq!(port_of(&bit_name(&design("\"<>\""), "d<3>")), "d");
+    }
+
+    #[test]
+    fn an_omitted_bus_bit_declaration_is_the_default_pair() {
+        let design = crate::def::parse(
+            "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nEND DESIGN\n",
+        )
+        .expect("the design reads");
+        assert_eq!(design.busbit_chars, ('[', ']'));
+        assert_eq!(bit_name(&design, "d<0>"), "d<0>");
+    }
 }
