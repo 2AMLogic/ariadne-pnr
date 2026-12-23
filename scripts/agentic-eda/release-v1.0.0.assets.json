@@ -1,0 +1,170 @@
+{
+ "repository": "lamda-bbo/Agentic-EDA",
+ "tag": "v1.0.0",
+ "release_id": 487739783,
+ "published_at": "2026-12-18T10:40:11Z",
+ "asset_url": "https://github.com/lamda-bbo/Agentic-EDA/releases/download/v1.0.0/{name}",
+ "digest_source": "GitHub REST API release asset `digest` field (sha256), read 2026-12-23",
+ "assets": [
+  {
+   "name": "Agentic-EDA.pdf",
+   "size": 17225852,
+   "sha256": "d07ed333847870c88304ef14d997a7bc6603029b365970f12173c7516cd9dfa4"
+  },
+  {
+   "name": "asap7-ariane133.def.gz",
+   "size": 21174719,
+   "sha256": "923b478ebfc0aacb8bdb8d750159829ea0ea03c557bafb995bc6cf6f6be189b6"
+  },
+  {
+   "name": "asap7-ariane133.v.gz",
+   "size": 2280624,
+   "sha256": "3683d08cc17844e78384185b201e1b46bcd57890add30ffa23a63988afe05d89"
+  },
+  {
+   "name": "asap7-ariane136.def.gz",
+   "size": 23734319,
+   "sha256": "1d6d22a574bdeca7831e74c8c895ecd044ffd75977b0f7989807672a87f9bc97"
+  },
+  {
+   "name": "asap7-ariane136.v.gz",
+   "size": 2150196,
+   "sha256": "6eae27c549be7cb2e4a017d87424e064db737185c132b6fb41bdfc3e096408d8"
+  },
+  {
+   "name": "asap7-black_parrot.def.gz",
+   "size": 18194592,
+   "sha256": "9b6eae3493693e49137ed08a75849f2e2148e8463a6a3db677a923e81db5e05d"
+  },
+  {
+   "name": "asap7-black_parrot.v.gz",
+   "size": 1805155,
+   "sha256": "fc94aec7f3c98e3c1f22d77308860760f89e97d57ee3f7f674039efbaa3e16ca"
+  },
+  {
+   "name": "asap7-bp_be.def.gz",
+   "size": 5632654,
+   "sha256": "de8f812a03afdd610599de5aafb7d82ae1e9121a8f9223e1466d43db47c44049"
+  },
+  {
+   "name": "asap7-bp_be.v.gz",
+   "size": 607854,
+   "sha256": "3daa6d6b4f37cb14207d5f6b673c46eb1abf3f40bb4500f3ec714e4ad171193a"
+  },
+  {
+   "name": "asap7-bp_fe.def.gz",
+   "size": 3469869,
+   "sha256": "e4c4cd1fd51335ce489353408fb3ccad0c57f5e83661423defe19e9718d0e38c"
+  },
+  {
+   "name": "asap7-bp_fe.v.gz",
+   "size": 292332,
+   "sha256": "e7027381fb61804f75aaecc128ea85cae3b712942e27f746222ebda4f7539e17"
+  },
+  {
+   "name": "asap7-bp_multi.def.gz",
+   "size": 11393538,
+   "sha256": "638967970791c80e107f5a75a8c23d386fdb697a6b674b6b697fb9a4de228969"
+  },
+  {
+   "name": "asap7-bp_multi.v.gz",
+   "size": 1211615,
+   "sha256": "df2fd8c15ecc463ccd63fbc6cfc4e5595d6d2767e817985d7464f37028cebd23"
+  },
+  {
+   "name": "asap7-swerv_wrapper.def.gz",
+   "size": 15588462,
+   "sha256": "8f1130b3eb438abd8eda70cea1eb5e6a1bf6ccd9ed513f2fe48d3cf45ffa3770"
+  },
+  {
+   "name": "asap7-swerv_wrapper.v.gz",
+   "size": 1387518,
+   "sha256": "4a96aeecd0ab4397653efc09eb6f2b2497e2a13ea6b3e88503b32ee7387f6e08"
+  },
+  {
+   "name": "manifest.json",
+   "size": 14021,
+   "sha256": "bd970c17005a86b6e53224dd5c7bf699ce31ca4b3b93d5e9e7038e6b62bd4b8b"
+  },
+  {
+   "name": "ng45-ariane133.def.gz",
+   "size": 20663048,
+   "sha256": "d0be835a8621e1fe7062b872617c1d1a842c9ef66285dcb7e25be5a47e4a115b"
+  },
+  {
+   "name": "ng45-ariane133.v.gz",
+   "size": 2457522,
+   "sha256": "c1d97426367298f3d7f7441f531781986863d445a6fbd182075ab9c790515da9"
+  },
+  {
+   "name": "ng45-ariane136.def.gz",
+   "size": 22270126,
+   "sha256": "f23bb74f962830f79c980364c5c80daa03632b34e10b1a7ae0d6c2731f3c4320"
+  },
+  {
+   "name": "ng45-ariane136.v.gz",
+   "size": 2548505,
+   "sha256": "202c4d121c7a839216127e61bf30fd4a8eee9c94cea235ea519ba840ed8836d6"
+  },
+  {
+   "name": "ng45-black_parrot.def.gz",
+   "size": 18209226,
+   "sha256": "de624932bec69fb9d6fc0dd5c957d2c0afc61b5cc6c0135161dd95f3454be3f1"
+  },
+  {
+   "name": "ng45-black_parrot.v.gz",
+   "size": 2109618,
+   "sha256": "75c1b7dc50af833848b66556f629265eb1fbf8af28a698ea0fdd21e17ceefe2f"
+  },
+  {
+   "name": "ng45-bp_be.def.gz",
+   "size": 5971710,
+   "sha256": "61278f22ea3d854f87fa8e9ab998bd25d90073cafc720ee964790269437f0c08"
+  },
+  {
+   "name": "ng45-bp_be.v.gz",
+   "size": 708597,
+   "sha256": "a65e9c641ebba5a99dbccd4fa7a1cdfa7585b366a355ca2d0d6e2c29044af6c0"
+  },
+  {
+   "name": "ng45-bp_fe.def.gz",
+   "size": 3382257,
+   "sha256": "18bd5990589828357bd104b547f4bdf96aaa3a04564826e4e5ac3e677570f7b0"
+  },
+  {
+   "name": "ng45-bp_fe.v.gz",
+   "size": 368960,
+   "sha256": "e6ea279ca3f93609a608718a143fbbfe72a5e01a1cb3d122637974f0d7daed85"
+  },
+  {
+   "name": "ng45-bp_multi.def.gz",
+   "size": 12360662,
+   "sha256": "438c12379add9f293b90d1f5806a6cb3a780b54cd1cb738ef305cae6c2324ad3"
+  },
+  {
+   "name": "ng45-bp_multi.v.gz",
+   "size": 1699468,
+   "sha256": "09bfdc272cba7ea9858155655cbd47d50ad3c051efd47c9966d609d95e53c854"
+  },
+  {
+   "name": "ng45-swerv_wrapper.def.gz",
+   "size": 15195238,
+   "sha256": "ce3588e57b176e77193bf544467773d716bdbb139b707dc1aec9f2554682a42b"
+  },
+  {
+   "name": "ng45-swerv_wrapper.v.gz",
+   "size": 1661054,
+   "sha256": "66eec34af91520a6d6fc403d9d18c36333f0219a67933d926df2f6acd96f12b8"
+  },
+  {
+   "name": "SHA256SUMS",
+   "size": 2442,
+   "sha256": "233a3391c21392beda0557d88e8e604e1cf5ad702073213a25fe835a2786c59b"
+  },
+  {
+   "name": "SHA256SUMS.raw",
+   "size": 2358,
+   "sha256": "13226e30c0b8e8b4c0da844bc22c260a90941f2771f4a5555ebb16519c2a96a3"
+  }
+ ]
+}

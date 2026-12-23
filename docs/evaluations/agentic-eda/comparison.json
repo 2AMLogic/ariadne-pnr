@@ -1,0 +1,488 @@
+{
+ "absolute_tolerances": {
+  "hold_ns": 0.05,
+  "max_capacitance_violations": 0,
+  "max_transition_violations": 0,
+  "setup_ns": 0.05
+ },
+ "layouts": {
+  "asap7-bp_fe": {
+   "gates": {
+    "ariadne_check": {},
+    "def_verilog_agreement": {
+     "concatenated_pins": {
+      "bit_order_or_member_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "checked_in_bit_order": 33
+     },
+     "instances": {
+      "def": 20489,
+      "master_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_def": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_def_by_master": {},
+      "only_in_verilog": {
+       "count": 0,
+       "examples": []
+      },
+      "verilog": 20489
+     },
+     "module_matches_design": true,
+     "nets": {
+      "connections_differ": {
+       "count": 0,
+       "examples": []
+      },
+      "def": 22393,
+      "only_in_def": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_verilog": {
+       "count": 0,
+       "examples": []
+      },
+      "verilog": 22393
+     },
+     "ports": {
+      "def_power_ground": 0,
+      "def_signal": 2511,
+      "direction_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_def": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_verilog": {
+       "count": 0,
+       "examples": []
+      },
+      "verilog": 2511
+     },
+     "status": "verified"
+    },
+    "drc": {
+     "reason": "the pinned flow has no asap7 configuration for this design, so its library GDS and DRC deck cannot be applied",
+     "status": "unverified"
+    },
+    "placement_violations": {
+     "macro_origin_not_on_a_row": {
+      "count": 0,
+      "examples": []
+     },
+     "macro_origin_not_on_a_site_step": {
+      "count": 0,
+      "examples": []
+     },
+     "note": "origins only; cell sizes, overlaps and keep-outs need the LEF library",
+     "origin_not_on_a_row": {
+      "count": 0,
+      "examples": []
+     },
+     "origin_not_on_a_site_step": {
+      "count": 0,
+      "examples": []
+     },
+     "outside_die": {
+      "count": 0,
+      "examples": []
+     },
+     "placed_instances": 20489,
+     "row_pitch_um": [
+      1.08
+     ],
+     "status": "verified"
+    }
+   },
+   "metrics": {
+    "area_um2": {
+     "reason": "cell area needs the LEF of fakeram7_512x64, fakeram7_64x7, fakeram7_64x96, which the pinned platform lacks",
+     "status": "unverified",
+     "table3": 15471,
+     "verdict": "unverified"
+    },
+    "clock_period_ns": {
+     "table3": 1.8
+    },
+    "hold_ns": {
+     "reason": "the pinned platform cannot supply fakeram7_512x64, fakeram7_64x7, fakeram7_64x96, and the library the layout was built against is not released",
+     "status": "unverified",
+     "table3": 0.042,
+     "verdict": "unverified"
+    },
+    "max_capacitance_violations": {
+     "reason": "the pinned platform cannot supply fakeram7_512x64, fakeram7_64x7, fakeram7_64x96, and the library the layout was built against is not released",
+     "status": "unverified",
+     "table3": 0,
+     "verdict": "unverified"
+    },
+    "max_transition_violations": {
+     "reason": "the pinned platform cannot supply fakeram7_512x64, fakeram7_64x7, fakeram7_64x96, and the library the layout was built against is not released",
+     "status": "unverified",
+     "table3": 0,
+     "verdict": "unverified"
+    },
+    "power_mw": {
+     "reason": "the pinned platform cannot supply fakeram7_512x64, fakeram7_64x7, fakeram7_64x96, and the library the layout was built against is not released",
+     "status": "unverified",
+     "table3": 23.87,
+     "verdict": "unverified"
+    },
+    "routed_wirelength_mm": {
+     "def_unit_um": 0.25,
+     "def_unit_value_mm": 1438.1840479999998,
+     "table3": 359.5,
+     "value": 359.54601199999996,
+     "verdict": "consistent"
+    },
+    "setup_ns": {
+     "reason": "the pinned platform cannot supply fakeram7_512x64, fakeram7_64x7, fakeram7_64x96, and the library the layout was built against is not released",
+     "status": "unverified",
+     "table3": 0.816,
+     "verdict": "unverified"
+    }
+   },
+   "source": "release",
+   "table3_row": "ours"
+  },
+  "baseline-ng45-bp_fe": {
+   "gates": {
+    "ariadne_check": {
+     "def_netlist_agree": "unverified",
+     "drc_clean": "unverified",
+     "equivalence": "unverified",
+     "inputs_unchanged": "unverified",
+     "nets_routed": "unverified",
+     "placement_legal": "unverified",
+     "power_connected": "unverified"
+    },
+    "def_verilog_agreement": {
+     "concatenated_pins": {
+      "bit_order_or_member_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "checked_in_bit_order": 44
+     },
+     "instances": {
+      "def": 110798,
+      "master_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_def": {
+       "count": 75938,
+       "examples": [
+        "FILLER_0_1001",
+        "FILLER_0_1004",
+        "FILLER_0_1007",
+        "FILLER_0_1010",
+        "FILLER_0_1013",
+        "FILLER_0_1016",
+        "FILLER_0_1019",
+        "FILLER_0_102",
+        "FILLER_0_1022",
+        "FILLER_0_1025",
+        "FILLER_0_1028",
+        "FILLER_0_1031",
+        "FILLER_0_1034",
+        "FILLER_0_1037",
+        "FILLER_0_1042",
+        "FILLER_0_1045",
+        "FILLER_0_1048",
+        "FILLER_0_105",
+        "FILLER_0_1051",
+        "FILLER_0_1054"
+       ]
+      },
+      "only_in_def_by_master": {
+       "FILLCELL_X1": 13868,
+       "FILLCELL_X16": 8299,
+       "FILLCELL_X2": 12512,
+       "FILLCELL_X32": 16764,
+       "FILLCELL_X4": 11567,
+       "FILLCELL_X8": 10037,
+       "TAPCELL_X1": 2891
+      },
+      "only_in_verilog": {
+       "count": 0,
+       "examples": []
+      },
+      "verilog": 34860
+     },
+     "module_matches_design": true,
+     "nets": {
+      "connections_differ": {
+       "count": 0,
+       "examples": []
+      },
+      "def": 40588,
+      "only_in_def": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_verilog": {
+       "count": 0,
+       "examples": []
+      },
+      "verilog": 40588
+     },
+     "ports": {
+      "def_power_ground": 2,
+      "def_signal": 2511,
+      "direction_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_def": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_verilog": {
+       "count": 0,
+       "examples": []
+      },
+      "verilog": 2511
+     },
+     "status": "verified"
+    },
+    "drc": {
+     "merge_exit_status": 0,
+     "merged_gds_sha256": "318500643f0bf8cb209ad15ac0ccb7d961408405442548476d4a4b0b271684f7",
+     "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
+     "status": "unverified"
+    },
+    "placement_violations": {
+     "report": "placement_violations.rpt",
+     "status": "verified",
+     "tool_message": "",
+     "violations": 0
+    }
+   },
+   "metrics": {
+    "area_um2": {
+     "includes_tap_and_filler_cells": 440553.19000002363,
+     "table3": 211032,
+     "value": 217757.17600000184,
+     "verdict": "differs"
+    },
+    "clock_period_ns": {
+     "table3": 1.8
+    },
+    "hold_ns": {
+     "ideal_clock_value": 0.075366,
+     "table3": -0.062,
+     "value": 0.07953,
+     "verdict": "differs",
+     "wns": 0.0
+    },
+    "max_capacitance_violations": {
+     "table3": 144,
+     "value": 0,
+     "verdict": "differs"
+    },
+    "max_transition_violations": {
+     "table3": 768,
+     "value": 0,
+     "verdict": "differs"
+    },
+    "power_mw": {
+     "input_activity": 0.2,
+     "table3": 129.37,
+     "value": 146.0,
+     "verdict": "differs"
+    },
+    "routed_wirelength_mm": {
+     "def_unit_um": 1.0,
+     "def_unit_value_mm": 1579.50097,
+     "table3": 1738.1,
+     "value": 1579.50097,
+     "verdict": "differs"
+    },
+    "setup_ns": {
+     "ideal_clock_value": 0.196603,
+     "table3": -1.138,
+     "value": 0.206809,
+     "verdict": "differs",
+     "wns": 0.0
+    }
+   },
+   "source": "baseline",
+   "table3_row": "openroad"
+  },
+  "ng45-bp_fe": {
+   "gates": {
+    "ariadne_check": {
+     "def_netlist_agree": "unverified",
+     "drc_clean": "unverified",
+     "equivalence": "unverified",
+     "inputs_unchanged": "unverified",
+     "nets_routed": "unverified",
+     "placement_legal": "unverified",
+     "power_connected": "unverified"
+    },
+    "def_verilog_agreement": {
+     "concatenated_pins": {
+      "bit_order_or_member_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "checked_in_bit_order": 44
+     },
+     "instances": {
+      "def": 27277,
+      "master_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_def": {
+       "count": 3424,
+       "examples": [
+        "Tap0",
+        "Tap1",
+        "Tap10",
+        "Tap100",
+        "Tap1000",
+        "Tap1001",
+        "Tap1002",
+        "Tap1003",
+        "Tap1004",
+        "Tap1005",
+        "Tap1006",
+        "Tap1007",
+        "Tap1008",
+        "Tap1009",
+        "Tap101",
+        "Tap1010",
+        "Tap1011",
+        "Tap1012",
+        "Tap1013",
+        "Tap1014"
+       ]
+      },
+      "only_in_def_by_master": {
+       "TAPCELL_X1": 3424
+      },
+      "only_in_verilog": {
+       "count": 0,
+       "examples": []
+      },
+      "verilog": 23853
+     },
+     "module_matches_design": true,
+     "nets": {
+      "connections_differ": {
+       "count": 0,
+       "examples": []
+      },
+      "def": 30148,
+      "only_in_def": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_verilog": {
+       "count": 0,
+       "examples": []
+      },
+      "verilog": 30148
+     },
+     "ports": {
+      "def_power_ground": 2,
+      "def_signal": 2511,
+      "direction_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_def": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_verilog": {
+       "count": 0,
+       "examples": []
+      },
+      "verilog": 2511
+     },
+     "status": "verified"
+    },
+    "drc": {
+     "merge_exit_status": 0,
+     "merged_gds_sha256": "090bb45f0a02a57005a0ad60285b9c3cc30beb5d9a6ce9ce35da32689e4e09b5",
+     "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
+     "status": "unverified"
+    },
+    "placement_violations": {
+     "report": "placement_violations.rpt",
+     "status": "verified",
+     "tool_message": "",
+     "violations": 0
+    }
+   },
+   "metrics": {
+    "area_um2": {
+     "includes_tap_and_filler_cells": 205628.90600000194,
+     "table3": 204718,
+     "value": 204718.12200000198,
+     "verdict": "consistent"
+    },
+    "clock_period_ns": {
+     "table3": 1.8
+    },
+    "hold_ns": {
+     "ideal_clock_value": 0.081566,
+     "table3": 0.089,
+     "value": 0.058306,
+     "verdict": "consistent",
+     "wns": 0.0
+    },
+    "max_capacitance_violations": {
+     "table3": 0,
+     "value": 0,
+     "verdict": "consistent"
+    },
+    "max_transition_violations": {
+     "table3": 0,
+     "value": 0,
+     "verdict": "consistent"
+    },
+    "power_mw": {
+     "input_activity": 0.2,
+     "table3": 113.99,
+     "value": 113.0,
+     "verdict": "consistent"
+    },
+    "routed_wirelength_mm": {
+     "def_unit_um": 1.0,
+     "def_unit_value_mm": 1406.03489,
+     "table3": 1406.0,
+     "value": 1406.03489,
+     "verdict": "consistent"
+    },
+    "setup_ns": {
+     "ideal_clock_value": 0.180255,
+     "table3": 0.143,
+     "value": 0.13045,
+     "verdict": "consistent",
+     "wns": 0.0
+    }
+   },
+   "source": "release",
+   "table3_row": "ours"
+  }
+ },
+ "relative_tolerances": {
+  "area_um2": 0.0005,
+  "power_mw": 0.01,
+  "routed_wirelength_mm": 0.0005
+ },
+ "schema_version": 1
+}

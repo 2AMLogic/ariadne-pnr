@@ -1,0 +1,539 @@
+{
+ "columns": {
+  "area_um2": "cell area",
+  "double_cec": "formal equivalence claimed",
+  "drc": "DRC violations",
+  "hold_ns": "worst hold slack",
+  "max_cap": "max-capacitance violations",
+  "max_tran": "max-transition violations",
+  "power_mw": "power",
+  "rwl_mm": "routed wirelength",
+  "setup_ns": "worst setup slack"
+ },
+ "nodes": [
+  {
+   "designs": [
+    {
+     "commercial_ref": {
+      "area_um2": 206345,
+      "drc": 0,
+      "hold_ns": 0.079,
+      "max_cap": 2,
+      "max_tran": 0,
+      "power_mw": 116.89,
+      "rwl_mm": 1409.1,
+      "setup_ns": 0.015
+     },
+     "design": "bp_fe",
+     "macros": 11,
+     "openroad": {
+      "area_um2": 211032,
+      "drc": 0,
+      "hold_ns": -0.062,
+      "max_cap": 144,
+      "max_tran": 768,
+      "power_mw": 129.37,
+      "rwl_mm": 1738.1,
+      "setup_ns": -1.138
+     },
+     "ours": {
+      "area_um2": 204718,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.089,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 113.99,
+      "rwl_mm": 1406.0,
+      "setup_ns": 0.143
+     },
+     "t_clk_ns": 1.8
+    },
+    {
+     "commercial_ref": {
+      "area_um2": 242757,
+      "drc": 0,
+      "hold_ns": 0.051,
+      "max_cap": 3,
+      "max_tran": 0,
+      "power_mw": 116.49,
+      "rwl_mm": 2305.6,
+      "setup_ns": 0.002
+     },
+     "design": "bp_be",
+     "macros": 10,
+     "openroad": {
+      "area_um2": 250914,
+      "drc": 0,
+      "hold_ns": 0.037,
+      "max_cap": 166,
+      "max_tran": 66,
+      "power_mw": 136.05,
+      "rwl_mm": 3155.3,
+      "setup_ns": -1.609
+     },
+     "ours": {
+      "area_um2": 238751,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.064,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 116.09,
+      "rwl_mm": 2254.6,
+      "setup_ns": 0.054
+     },
+     "t_clk_ns": 2.6
+    },
+    {
+     "commercial_ref": {
+      "area_um2": 641905,
+      "drc": 0,
+      "hold_ns": 0.012,
+      "max_cap": 4,
+      "max_tran": 0,
+      "power_mw": 267.31,
+      "rwl_mm": 3119.2,
+      "setup_ns": 0.051
+     },
+     "design": "swerv_wrapper",
+     "macros": 28,
+     "openroad": {
+      "area_um2": 662199,
+      "drc": 0,
+      "hold_ns": -0.14,
+      "max_cap": 258,
+      "max_tran": 520,
+      "power_mw": 313.84,
+      "rwl_mm": 4686.4,
+      "setup_ns": -0.793
+     },
+     "ours": {
+      "area_um2": 641835,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.051,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 265.71,
+      "rwl_mm": 3068.7,
+      "setup_ns": 0.228
+     },
+     "t_clk_ns": 2.0
+    },
+    {
+     "commercial_ref": {
+      "area_um2": 597535,
+      "drc": 0,
+      "hold_ns": 0.02,
+      "max_cap": 26,
+      "max_tran": 0,
+      "power_mw": 361.77,
+      "rwl_mm": 3636.6,
+      "setup_ns": -0.016
+     },
+     "design": "black_parrot",
+     "macros": 24,
+     "openroad": {
+      "area_um2": 622267,
+      "drc": 0,
+      "hold_ns": 0.041,
+      "max_cap": 148,
+      "max_tran": 1256,
+      "power_mw": 427.57,
+      "rwl_mm": 5750.0,
+      "setup_ns": -12.499
+     },
+     "ours": {
+      "area_um2": 589058,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.079,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 358.92,
+      "rwl_mm": 3458.1,
+      "setup_ns": 0.428
+     },
+     "t_clk_ns": 2.0
+    },
+    {
+     "commercial_ref": {
+      "area_um2": 543057,
+      "drc": 0,
+      "hold_ns": 0.025,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 743.15,
+      "rwl_mm": 3025.3,
+      "setup_ns": -0.69
+     },
+     "design": "bp_multi",
+     "macros": 26,
+     "openroad": {
+      "area_um2": 550704,
+      "drc": 0,
+      "hold_ns": -0.533,
+      "max_cap": 12,
+      "max_tran": 14,
+      "power_mw": 828.27,
+      "rwl_mm": 4374.1,
+      "setup_ns": -2.323
+     },
+     "ours": {
+      "area_um2": 535729,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.058,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 741.14,
+      "rwl_mm": 3020.0,
+      "setup_ns": -0.254
+     },
+     "t_clk_ns": 0.8
+    },
+    {
+     "commercial_ref": {
+      "area_um2": 737650,
+      "drc": 0,
+      "hold_ns": -0.033,
+      "max_cap": 2,
+      "max_tran": 0,
+      "power_mw": 214.72,
+      "rwl_mm": 4289.5,
+      "setup_ns": 0.207
+     },
+     "design": "ariane133",
+     "macros": 133,
+     "openroad": {
+      "area_um2": 756225,
+      "drc": 0,
+      "hold_ns": -0.819,
+      "max_cap": 409,
+      "max_tran": 17969,
+      "power_mw": 237.84,
+      "rwl_mm": 6822.7,
+      "setup_ns": -1.055
+     },
+     "ours": {
+      "area_um2": 710033,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.021,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 212.56,
+      "rwl_mm": 3922.7,
+      "setup_ns": 0.781
+     },
+     "t_clk_ns": 4.0
+    },
+    {
+     "commercial_ref": {
+      "area_um2": 748011,
+      "drc": 0,
+      "hold_ns": -0.042,
+      "max_cap": 8,
+      "max_tran": 0,
+      "power_mw": 280.51,
+      "rwl_mm": 4337.7,
+      "setup_ns": -0.108
+     },
+     "design": "ariane136",
+     "macros": 136,
+     "openroad": {
+      "area_um2": 780836,
+      "drc": 0,
+      "hold_ns": -0.032,
+      "max_cap": 323,
+      "max_tran": 6305,
+      "power_mw": 318.18,
+      "rwl_mm": 7456.9,
+      "setup_ns": -2.085
+     },
+     "ours": {
+      "area_um2": 717189,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.091,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 272.94,
+      "rwl_mm": 4012.7,
+      "setup_ns": 0.789
+     },
+     "t_clk_ns": 3.0
+    }
+   ],
+   "file": "tool_comparison_ng45.json",
+   "id": "ng45",
+   "node": "45nm Planar (Nangate45)",
+   "sha256": "88327d7fc300bfa622e70345695c7122f20cbb490e7d280519c34e062080a822",
+   "table": "Table 3 (45nm Planar Nangate45)"
+  },
+  {
+   "designs": [
+    {
+     "commercial_ref": {
+      "area_um2": 15737,
+      "drc": 0,
+      "hold_ns": 0.022,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 25.51,
+      "rwl_mm": 392.9,
+      "setup_ns": 0.007
+     },
+     "design": "bp_fe",
+     "macros": 11,
+     "openroad": {
+      "area_um2": 16237,
+      "drc": 1720,
+      "hold_ns": 0.035,
+      "max_cap": 0,
+      "max_tran": 31,
+      "power_mw": 27.88,
+      "rwl_mm": 458.6,
+      "setup_ns": 0.057
+     },
+     "ours": {
+      "area_um2": 15471,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.042,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 23.87,
+      "rwl_mm": 359.5,
+      "setup_ns": 0.816
+     },
+     "t_clk_ns": 1.8
+    },
+    {
+     "commercial_ref": {
+      "area_um2": 16768,
+      "drc": 0,
+      "hold_ns": 0.022,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 19.61,
+      "rwl_mm": 588.2,
+      "setup_ns": 0.003
+     },
+     "design": "bp_be",
+     "macros": 10,
+     "openroad": {
+      "area_um2": 17549,
+      "drc": 2909,
+      "hold_ns": -0.035,
+      "max_cap": 0,
+      "max_tran": 73,
+      "power_mw": 22.32,
+      "rwl_mm": 716.7,
+      "setup_ns": -0.202
+     },
+     "ours": {
+      "area_um2": 16567,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.03,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 19.42,
+      "rwl_mm": 557.5,
+      "setup_ns": 0.651
+     },
+     "t_clk_ns": 2.6
+    },
+    {
+     "commercial_ref": {
+      "area_um2": 44891,
+      "drc": 0,
+      "hold_ns": 0.0,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 53.51,
+      "rwl_mm": 982.8,
+      "setup_ns": 0.007
+     },
+     "design": "swerv_wrapper",
+     "macros": 28,
+     "openroad": {
+      "area_um2": 46666,
+      "drc": 6828,
+      "hold_ns": -0.026,
+      "max_cap": 0,
+      "max_tran": 534,
+      "power_mw": 59.23,
+      "rwl_mm": 1258.0,
+      "setup_ns": -0.022
+     },
+     "ours": {
+      "area_um2": 44888,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.034,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 53.19,
+      "rwl_mm": 906.8,
+      "setup_ns": 0.693
+     },
+     "t_clk_ns": 2.0
+    },
+    {
+     "commercial_ref": {
+      "area_um2": 41546,
+      "drc": 0,
+      "hold_ns": 0.004,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 62.48,
+      "rwl_mm": 1044.8,
+      "setup_ns": 0.004
+     },
+     "design": "black_parrot",
+     "macros": 24,
+     "openroad": {
+      "area_um2": 43090,
+      "drc": 8460,
+      "hold_ns": -0.016,
+      "max_cap": 0,
+      "max_tran": 104,
+      "power_mw": 71.46,
+      "rwl_mm": 1257.7,
+      "setup_ns": -0.17
+     },
+     "ours": {
+      "area_um2": 41267,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.032,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 61.68,
+      "rwl_mm": 922.2,
+      "setup_ns": 0.447
+     },
+     "t_clk_ns": 2.0
+    },
+    {
+     "commercial_ref": {
+      "area_um2": 35713,
+      "drc": 0,
+      "hold_ns": 0.0,
+      "max_cap": 0,
+      "max_tran": 2,
+      "power_mw": 134.42,
+      "rwl_mm": 884.0,
+      "setup_ns": -0.172
+     },
+     "design": "bp_multi",
+     "macros": 26,
+     "openroad": {
+      "area_um2": 37396,
+      "drc": 4424,
+      "hold_ns": -0.468,
+      "max_cap": 0,
+      "max_tran": 164,
+      "power_mw": 150.85,
+      "rwl_mm": 1104.4,
+      "setup_ns": -0.91
+     },
+     "ours": {
+      "area_um2": 35634,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.017,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 134.05,
+      "rwl_mm": 808.6,
+      "setup_ns": -0.017
+     },
+     "t_clk_ns": 0.8
+    },
+    {
+     "commercial_ref": {
+      "area_um2": 37892,
+      "drc": 0,
+      "hold_ns": 0.0,
+      "max_cap": 0,
+      "max_tran": 1,
+      "power_mw": 117.99,
+      "rwl_mm": 1135.8,
+      "setup_ns": 0.076
+     },
+     "design": "ariane133",
+     "macros": 133,
+     "openroad": {
+      "area_um2": 41429,
+      "drc": 10862,
+      "hold_ns": -0.226,
+      "max_cap": 100,
+      "max_tran": 16270,
+      "power_mw": 122.71,
+      "rwl_mm": 1581.1,
+      "setup_ns": -0.093
+     },
+     "ours": {
+      "area_um2": 37490,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.037,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 117.83,
+      "rwl_mm": 995.2,
+      "setup_ns": 1.678
+     },
+     "t_clk_ns": 4.0
+    },
+    {
+     "commercial_ref": {
+      "area_um2": 37012,
+      "drc": 0,
+      "hold_ns": 0.0,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 155.73,
+      "rwl_mm": 1079.9,
+      "setup_ns": 0.009
+     },
+     "design": "ariane136",
+     "macros": 136,
+     "openroad": {
+      "area_um2": 39296,
+      "drc": 9476,
+      "hold_ns": -0.061,
+      "max_cap": 0,
+      "max_tran": 579,
+      "power_mw": 161.3,
+      "rwl_mm": 1433.9,
+      "setup_ns": -0.381
+     },
+     "ours": {
+      "area_um2": 36557,
+      "double_cec": true,
+      "drc": 0,
+      "hold_ns": 0.034,
+      "max_cap": 0,
+      "max_tran": 0,
+      "power_mw": 155.53,
+      "rwl_mm": 1016.2,
+      "setup_ns": 1.241
+     },
+     "t_clk_ns": 3.0
+    }
+   ],
+   "file": "tool_comparison_asap7.json",
+   "id": "asap7",
+   "node": "7nm FinFET (ASAP7)",
+   "sha256": "9b0cd120d59f185d8f09ad1880f4eb50ff536cbb5fbed0a77c1a97e106f28ecb",
+   "table": "Table 3 (7nm FinFET ASAP7)"
+  }
+ ],
+ "schema_version": 1,
+ "source": "results/tool_comparison_ng45.json and results/tool_comparison_asap7.json in lamda-bbo/Agentic-EDA at tag v1.0.0, fetched 2026-12-23; the paper's Table 3 as published by its authors"
+}
