@@ -784,6 +784,137 @@ fn targets_cover_the_signed_range_and_stop_before_its_end() {
 }
 
 #[test]
+fn a_name_the_library_declares_twice_is_a_typed_error() {
+    // One row of four one-DBU sites. `held` is a fixed `B` on the first site
+    // and `u` a movable cell on the second.
+    let cells = vec![fixed("held", "B", 0, 0, N), placed("u", "W1", 1, 0, N)];
+    let (input, unit) = unit_grid(0, 0, 4, 1, cells);
+    let none = Targets::new();
+    let refused = |design: &Design, library: &Technology, error: &LegalizeError, case: &str| {
+        let each = [error.clone(), error.clone(), error.clone()];
+        assert_eq!(refusals(design, library), each, "{case}");
+        assert!(!error.to_string().is_empty());
+    };
+    // The library with one macro `B` for each width, in that order.
+    let blocks = |widths: &[i64]| {
+        let mut library = unit.clone();
+        for &width in widths {
+            let mut block = unit.macros[0].clone();
+            block.name = "B".into();
+            block.size = Some((width, 1));
+            library.macros.push(block);
+        }
+        library
+    };
+    let free = |library: &Technology| -> Vec<(i64, i64)> {
+        let runs = site_intervals(&input, library).unwrap();
+        runs.iter().map(|run| (run.x, run.sites)).collect()
+    };
+
+    // Declared once, the width of `B` decides which sites are free, where
+    // `u` goes and whether the input is legal.
+    let narrow = blocks(&[1]);
+    assert_eq!(free(&narrow), [(1, 3)]);
+    assert_eq!(legalize(&input, &narrow, &none).unwrap().design, input);
+    assert!(verify(&input, &narrow).unwrap().is_legal());
+    let wide = blocks(&[2]);
+    assert_eq!(free(&wide), [(2, 2)]);
+    let legal = legalize(&input, &wide, &none).unwrap();
+    assert_eq!(location(&legal.design, "u"), at(2, 0, N));
+    let found = verify(&input, &wide).unwrap().violations;
+    let found: Vec<_> = found.iter().map(|v| (v.kind, v.other.as_deref())).collect();
+    assert_eq!(found, [(ViolationKind::Overlap, Some("u"))]);
+
+    // Declared twice, neither order of the declarations says which one
+    // `held` is. The LEF writer refuses the library, and so does every
+    // placement API, also when the two declarations agree.
+    let error = LegalizeError::DuplicateMacro { model: "B".into() };
+    for widths in [[1, 2], [2, 1], [1, 1]] {
+        let twice = blocks(&widths);
+        let written = lef::write(&twice);
+        assert_eq!(written, Err(lef::WriteError::DuplicateMacro("B".into())));
+        let case = format!("B of widths {widths:?}");
+        refused(&input, &twice, &error, &case);
+    }
+
+    // The site of the row, one for each width. The row's `STEP` is one DBU,
+    // which only the narrow site fits.
+    let sites = |widths: &[i64]| {
+        let mut library = narrow.clone();
+        library.sites.clear();
+        for &width in widths {
+            let mut site = unit.sites[0].clone();
+            site.size = (width, 1);
+            library.sites.push(site);
+        }
+        library
+    };
+    assert_eq!(sites(&[1]), narrow);
+    let step = LegalizeError::UnsupportedRow {
+        row: "r0".into(),
+        defect: RowDefect::StepNotSiteWidth,
+    };
+    refused(&input, &sites(&[2]), &step, "a wide site");
+    // The LEF reader refuses a second declaration of a site, so only a
+    // library built in memory has one.
+    let repeated = "UNITS DATABASE MICRONS 1000 ; END UNITS
+        SITE unit CLASS CORE ; SIZE 0.001 BY 0.001 ; END unit
+        SITE unit CLASS CORE ; SIZE 0.002 BY 0.001 ; END unit END LIBRARY";
+    let refusal = lef::parse(repeated).unwrap_err().to_string();
+    assert!(refusal.contains("duplicate SITE unit"), "{refusal}");
+    let error = LegalizeError::DuplicateSite {
+        site: "unit".into(),
+    };
+    for widths in [[1, 2], [2, 1], [1, 1]] {
+        let case = format!("unit of widths {widths:?}");
+        refused(&input, &sites(&widths), &error, &case);
+    }
+
+    // A site that no row uses, named by the macro of `held`. Declared once
+    // it changes nothing here. Declared twice it is refused, whether `held`
+    // is a blocker or movable.
+    let named = |widths: &[i64]| {
+        let mut library = narrow.clone();
+        library.macros[1].site = Some("other".into());
+        for &width in widths {
+            let mut site = unit.sites[0].clone();
+            site.name = "other".into();
+            site.size = (width, 1);
+            library.sites.push(site);
+        }
+        library
+    };
+    assert_eq!(free(&named(&[1])), [(1, 3)]);
+    assert!(verify(&input, &named(&[1])).unwrap().is_legal());
+    let error = LegalizeError::DuplicateSite {
+        site: "other".into(),
+    };
+    for widths in [[1, 2], [2, 1]] {
+        let (blocker, movable) = (Placement::Fixed, Placement::Placed);
+        for held in [blocker(at(0, 0, N)), movable(at(0, 0, N))] {
+            let design = with(input.clone(), "held", |c| c.placement = held);
+            let case = format!("other of widths {widths:?} under {held:?}");
+            refused(&design, &named(&widths), &error, &case);
+        }
+    }
+
+    // A repeated name that the design does not use is not read. Without
+    // `held`, no component is a `B`, and nothing names the site `other`.
+    let mut unused = input.clone();
+    unused.components.remove(0);
+    let mut twice = named(&[1, 2]);
+    twice.macros.push(twice.macros[1].clone());
+    assert_eq!(
+        site_intervals(&unused, &twice),
+        site_intervals(&unused, &unit)
+    );
+    let kept = legalize(&unused, &twice, &none).unwrap();
+    assert_eq!(kept, legalize(&unused, &unit, &none).unwrap());
+    assert_eq!(kept.design, unused);
+    assert!(verify(&unused, &twice).unwrap().is_legal());
+}
+
+#[test]
 fn cells_take_the_orientation_their_row_and_macro_allow() {
     let cells = ["plain0", "plain1", "plain2", "plain3", "only_n", "turned"];
     let models = ["W2", "W2", "W2", "W2", "ONLYN", "TURN"];

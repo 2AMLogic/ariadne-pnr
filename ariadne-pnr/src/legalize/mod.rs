@@ -45,6 +45,15 @@
 //! If two immutable footprints overlap, [`legalize`] returns
 //! [`LegalizeError::OverlappingObstacles`] with both component names.
 //!
+//! A component names its macro, and a row or a macro names its site. The
+//! LEF reader refuses a second declaration of either name, but a library
+//! built in memory can hold one, and the two may differ in size. A macro
+//! that a component uses, or a site that a row or such a macro uses, is
+//! therefore [`LegalizeError::DuplicateMacro`] or
+//! [`LegalizeError::DuplicateSite`] when the library declares it more than
+//! once, whatever the order of the declarations. A repeated name that
+//! nothing in the design uses is not read.
+//!
 //! # Orientation
 //!
 //! A macro may take the orientations that its `SYMMETRY` generates from `N`:
@@ -213,6 +222,11 @@ pub enum LegalizeError {
         row: String,
         site: String,
     },
+    /// The library declares the site more than once, and a row or the macro
+    /// of a component uses it.
+    DuplicateSite {
+        site: String,
+    },
     /// The site has no area.
     EmptySite {
         site: String,
@@ -227,6 +241,11 @@ pub enum LegalizeError {
     },
     UnknownMacro {
         component: String,
+        model: String,
+    },
+    /// The library declares the macro more than once, and a component uses
+    /// it.
+    DuplicateMacro {
         model: String,
     },
     /// The macro declares no `SIZE`.
@@ -303,6 +322,9 @@ impl fmt::Display for LegalizeError {
                 write!(f, "geometry of {subject} leaves the signed 64-bit range")
             }
             Self::UnknownSite { row, site } => write!(f, "row {row} uses unknown site {site}"),
+            Self::DuplicateSite { site } => {
+                write!(f, "the library declares site {site} more than once")
+            }
             Self::EmptySite { site } => write!(f, "site {site} has no area"),
             Self::UnsupportedRow { row, defect } => {
                 let reason = match defect {
@@ -320,6 +342,9 @@ impl fmt::Display for LegalizeError {
             }
             Self::UnknownMacro { component, model } => {
                 write!(f, "component {component} uses unknown macro {model}")
+            }
+            Self::DuplicateMacro { model } => {
+                write!(f, "the library declares macro {model} more than once")
             }
             Self::MissingSize { model } => write!(f, "macro {model} declares no SIZE"),
             Self::NegativeSize { model } => write!(f, "macro {model} has a negative SIZE"),
@@ -491,9 +516,14 @@ impl<'a> Model<'a> {
             });
         }
 
-        let mut macros: HashMap<&str, &Macro> = HashMap::with_capacity(technology.macros.len());
+        // The one macro of each name, or `None` for a name declared again.
+        let mut macros: HashMap<&str, Option<&Macro>> =
+            HashMap::with_capacity(technology.macros.len());
         for macro_ in &technology.macros {
-            macros.entry(macro_.name.as_str()).or_insert(macro_);
+            macros
+                .entry(macro_.name.as_str())
+                .and_modify(|unique| *unique = None)
+                .or_insert(Some(macro_));
         }
         let mut names = HashSet::with_capacity(design.components.len());
         let mut converted: HashMap<&str, Cell> = HashMap::new();
@@ -507,12 +537,15 @@ impl<'a> Model<'a> {
             let cell = match converted.get(model_name) {
                 Some(&cell) => cell,
                 None => {
-                    let macro_ = macros.get(model_name).copied().ok_or_else(|| {
-                        LegalizeError::UnknownMacro {
+                    let macro_ = macros
+                        .get(model_name)
+                        .ok_or_else(|| LegalizeError::UnknownMacro {
                             component: component.name.clone(),
                             model: component.model.clone(),
-                        }
-                    })?;
+                        })?
+                        .ok_or_else(|| LegalizeError::DuplicateMacro {
+                            model: component.model.clone(),
+                        })?;
                     let cell = model.cell(macro_, technology, scale)?;
                     converted.insert(model_name, cell);
                     cell
@@ -523,7 +556,8 @@ impl<'a> Model<'a> {
         Ok(model)
     }
 
-    /// The index of site `name`, converted on first use, if the library has it.
+    /// The index of site `name`, converted on first use, if the library has
+    /// it. A name the library declares more than once is an error.
     fn site(
         &mut self,
         name: &str,
@@ -533,9 +567,15 @@ impl<'a> Model<'a> {
         if let Some(index) = self.site_names.iter().position(|&known| known == name) {
             return Ok(Some(index));
         }
-        let Some(site) = technology.sites.iter().find(|site| site.name == name) else {
+        let mut declared = technology.sites.iter().filter(|site| site.name == name);
+        let Some(site) = declared.next() else {
             return Ok(None);
         };
+        if declared.next().is_some() {
+            return Err(LegalizeError::DuplicateSite {
+                site: site.name.clone(),
+            });
+        }
         let width = scale.convert(site.size.0, &site.name)?;
         let height = scale.convert(site.size.1, &site.name)?;
         if width <= 0 || height <= 0 {
