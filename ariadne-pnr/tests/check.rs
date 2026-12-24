@@ -1624,3 +1624,44 @@ fn the_command_exit_status_follows_the_verdict() {
             && stdout.contains(r#""verdict":"unverified""#)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_missing_scratch_directory_is_reported_in_prose() {
+    let dir = fixture("no-scratch");
+    let scripts = Path::new(FIXTURE)
+        .canonicalize()
+        .expect("the fixtures")
+        .display()
+        .to_string();
+    std::fs::write(
+        dir.join("request.json"),
+        format!(
+            r#"{{ "schema": "ariadne-pnr/check-request/1", "top": "chip",
+                 "inputs": {{ "netlist": "input.v", "def": "floorplan.def",
+                             "lef": ["technology.lef", "cells.lef"], "liberty": ["cells.lib"] }},
+                 "submission": {{ "def": "output.def", "netlist": "output.v" }}
+                 , "tools": {{"yosys": {{"binary": "{scripts}/failing-yosys.sh"}},
+                              "klt": {{"binary": "ariadne-no-klt"}}}} }}"#
+        ),
+    )
+    .expect("the request writes");
+    let output = Command::new(env!("CARGO_BIN_EXE_ariadne-check"))
+        .arg(dir.join("request.json"))
+        .env("TMPDIR", dir.join("no-such-temporary-directory"))
+        .output()
+        .expect("the command runs");
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "no scratch directory leaves the verdict unverified"
+    );
+    let stdout = String::from_utf8(output.stdout).expect("the report is UTF-8");
+    for role in ["input_netlist", "submission_netlist"] {
+        let finding = format!(
+            r#"{{"status":"unverified","code":"tool_failed","subject":"{role}","message":"no scratch directory could be made: No such file or directory (os error 2)"}}"#
+        );
+        assert!(stdout.contains(&finding), "{stdout}");
+    }
+    assert!(!stdout.contains("Some("), "{stdout}");
+}
