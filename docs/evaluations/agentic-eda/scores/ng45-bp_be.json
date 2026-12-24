@@ -321,12 +321,13 @@
    }
   },
   "wiring": {
-   "definition": "sum over signal nets of each drawn segment's longer side; vias excluded",
+   "definition": "sum over signal nets of each drawn segment's longer side; vias and rectangles excluded",
    "non_rectilinear_segments": 0,
+   "points_with_an_extension": 0,
    "rectangle_extensions": 0,
    "signal_nets": 55551,
    "signal_nets_with_fewer_than_two_connections": 10883,
-   "signal_via_placements": 517045,
+   "signal_via_placements": 491320,
    "signal_wire_um": {
     "metal10": 20269.2,
     "metal2": 150364.495,
@@ -351,7 +352,7 @@
     "count": 0,
     "examples": []
    },
-   "via_placements": 542165
+   "via_placements": 516440
   }
  },
  "node": "ng45",

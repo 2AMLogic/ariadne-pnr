@@ -456,12 +456,13 @@
    }
   },
   "wiring": {
-   "definition": "sum over signal nets of each drawn segment's longer side; vias excluded",
+   "definition": "sum over signal nets of each drawn segment's longer side; vias and rectangles excluded",
    "non_rectilinear_segments": 0,
+   "points_with_an_extension": 0,
    "rectangle_extensions": 0,
    "signal_nets": 87793,
    "signal_nets_with_fewer_than_two_connections": 22,
-   "signal_via_placements": 907785,
+   "signal_via_placements": 820014,
    "signal_wire_um": {
     "M2": 340336.052,
     "M3": 499526.4,
@@ -483,7 +484,7 @@
     "count": 0,
     "examples": []
    },
-   "via_placements": 976303
+   "via_placements": 888532
   }
  },
  "node": "asap7",

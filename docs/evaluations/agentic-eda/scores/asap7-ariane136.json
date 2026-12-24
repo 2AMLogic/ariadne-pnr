@@ -489,8 +489,9 @@
    }
   },
   "wiring": {
-   "definition": "sum over signal nets of each drawn segment's longer side; vias excluded",
+   "definition": "sum over signal nets of each drawn segment's longer side; vias and rectangles excluded",
    "non_rectilinear_segments": 0,
+   "points_with_an_extension": 0,
    "rectangle_extensions": 0,
    "signal_nets": 139777,
    "signal_nets_with_fewer_than_two_connections": 96,

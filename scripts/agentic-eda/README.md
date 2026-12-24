@@ -127,10 +127,19 @@ every placed instance sits on a row origin and a site step, the site the rows
 sit on and the sites the LEF defines, routed length per layer, unrouted nets,
 instance area from the LEF, and whether the DEF and the Verilog name the same
 instances, ports and connections. A routed point may carry a third value,
-which is not measured. The routed length is reported only when the scanner
-read every routed point and a routed net has a segment; otherwise
-`wiring.signal_wire` is `unverified` with the reason, and `compare.py`
-carries it to the wirelength.
+which is not measured. A rectangle in the routing, `RECT ( dx1 dy1 dx2 dy2 )`,
+lies relative to the previous point. It is metal over the wire and not a
+segment: it is counted as `rectangle_extensions` and never measured, and
+that point is the one a following point joins.
+OpenROAD's own `report_wire_length -detailed_route` in the pinned image
+does not measure a rectangle's longer side either: on a one-net DEF at
+1000 units per micron whose path is
+`( 100 0 ) ( 100 500 ) RECT ( 0 0 9000 20 ) ( 600 * )` it reports 9.98 µm,
+the 1.00 µm of the two segments without the rectangle plus the difference
+of the rectangle's sides (OpenROAD 26Q3-1510-g6cb3f2b704, 2026-12-24). The
+routed length is reported only when the scanner read every routed point and
+a routed net has a segment; otherwise `wiring.signal_wire` is `unverified`
+with the reason, and `compare.py` carries it to the wirelength.
 
 `score.tcl` loads the DEF in OpenROAD: `check_placement`, unrouted nets,
 the instance area,

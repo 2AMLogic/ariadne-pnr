@@ -72,6 +72,33 @@ END NETS
 END DESIGN
 """
 
+TWO_NETS = """VERSION 5.8 ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+NETS 2 ;
+   - wired ( PIN a ) ( PIN b ) + USE SIGNAL
+     + ROUTED M2 ( 0 0 ) ( 0 500 ) ;
+   - open ( PIN c ) ( PIN d ) + USE SIGNAL ;
+END NETS
+END DESIGN
+"""
+
+WIRED = """VERSION 5.8 ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+NETS 1 ;
+   - wired ( PIN a ) ( PIN b ) + USE SIGNAL
+     + ROUTED M2 ( 0 0 ) ( 0 500 )%(via)s ;
+END NETS
+SPECIALNETS 1 ;
+   - vdd ( PIN vdd ) + USE POWER
+     + ROUTED M1 200 ( 0 0 ) ( 1000 0 )%(via)s ;
+END SPECIALNETS
+END DESIGN
+"""
+
 
 def stats(def_text, lef_text=None):
     """Run layout_stats.py on the given texts and return what it wrote."""
@@ -91,7 +118,7 @@ def stats(def_text, lef_text=None):
             return json.load(handle)
 
 
-WIRED = DEF.replace(
+EXTENDED = DEF.replace(
     "END COMPONENTS\nEND DESIGN",
     "END COMPONENTS\n"
     "NETS 2 ;\n"
@@ -105,9 +132,9 @@ WIRED = DEF.replace(
 )
 
 
-class WiringTest(unittest.TestCase):
+class ExtendedPointWiringTest(unittest.TestCase):
     def test_a_point_that_states_an_extension_still_has_a_length(self):
-        wiring = stats(WIRED)["wiring"]
+        wiring = stats(EXTENDED)["wiring"]
         self.assertEqual(wiring["status"], "verified")
         self.assertAlmostEqual(wiring["signal_wire_um"]["M2"], 2.0 + 1.0)
         self.assertAlmostEqual(wiring["signal_wire_um"]["M3"], 2.0)
@@ -160,7 +187,7 @@ def routed(points):
     return stats(ROUTED % points)["wiring"]
 
 
-class RoutedPointTest(unittest.TestCase):
+class WireAssertions:
     def assertWire(self, points, total, **fields):
         wiring = routed(points)
         self.assertEqual(wiring["status"], "verified")
@@ -181,6 +208,8 @@ class RoutedPointTest(unittest.TestCase):
             self.assertIn(phrase, reason)
         return wiring
 
+
+class RoutedPointTest(WireAssertions, unittest.TestCase):
     def test_a_third_value_counts_the_length_of_the_same_point_without_it(self):
         for points in (
             "( 100 0 ) ( 100 500 )",
@@ -243,6 +272,95 @@ class RoutedPointTest(unittest.TestCase):
 
     def test_a_def_without_nets_has_no_wire_to_read(self):
         wiring = stats(DEF)["wiring"]
+        self.assertNotIn("signal_wire", wiring)
+        self.assertEqual(wiring["signal_wire_um_total"], 0.0)
+
+
+class RoutedRectangleTest(WireAssertions, unittest.TestCase):
+    def test_an_in_path_rectangle_is_counted_and_never_measured(self):
+        for deltas in ("( -20 -20 20 20 )", "( 0 0 9000 20 )"):
+            with self.subTest(deltas=deltas):
+                wiring = self.assertWire(
+                    "( 100 0 ) ( 100 500 ) RECT %s" % deltas,
+                    0.5,
+                    rectangle_extensions=1,
+                )
+                self.assertEqual(wiring["signal_wire_um"], {"M2": 0.5})
+        plain = self.assertWire("( 100 0 ) ( 100 500 )", 0.5)
+        self.assertEqual(plain["rectangle_extensions"], 0)
+
+    def test_the_point_a_rectangle_is_written_against_joins_the_next_point(self):
+        wiring = self.assertWire(
+            "( 100 0 ) ( 100 500 ) RECT ( -20 -20 20 20 ) ( 600 * )",
+            1.0,
+            rectangle_extensions=1,
+        )
+        self.assertEqual(wiring["unresolved_extension_points"], 0)
+
+    def test_a_rectangle_after_a_via_keeps_the_via_and_the_point(self):
+        self.assertWire(
+            "( 100 0 ) ( 100 500 ) VIA1 RECT ( -20 -20 20 20 ) ( 600 * )",
+            1.0,
+            rectangle_extensions=1,
+            via_placements=1,
+        )
+
+    def test_a_rectangle_alone_is_not_a_wire(self):
+        self.assertRefused("RECT ( 0 0 9000 20 )", "yet no routed segment was read")
+
+    def test_a_four_value_group_that_does_not_follow_rect_is_refused(self):
+        self.assertRefused(
+            "( 100 0 ) ( 100 500 ) ( -20 -20 20 20 )",
+            "1 of 3 routed points on signal nets did not match the point grammar",
+        )
+
+    def test_a_rectangle_that_is_not_four_values_is_refused(self):
+        self.assertRefused(
+            "( 100 0 ) ( 100 500 ) RECT ( -20 -20 20 )",
+            "1 of 3 routed points on signal nets did not match the point grammar",
+        )
+
+    def test_a_rectangle_after_a_directive_is_counted_and_never_measured(self):
+        self.assertWire(
+            "( 100 0 ) ( 100 500 ) + RECT M2 ( 0 0 ) ( 9000 20 )",
+            0.5,
+            rectangle_extensions=1,
+        )
+
+
+class WiringTest(unittest.TestCase):
+    def vias(self, text):
+        wiring = stats(text)["wiring"]
+        return wiring["via_placements"], wiring["signal_via_placements"]
+
+    def test_a_net_without_a_wire_statement_is_unrouted(self):
+        unrouted = stats(TWO_NETS)["wiring"]["unrouted_signal_nets"]
+        self.assertEqual(unrouted, {"count": 1, "examples": ["open"]})
+
+    def test_fixed_and_cover_wires_count_as_routed(self):
+        for keyword in ("FIXED", "COVER"):
+            with self.subTest(keyword=keyword):
+                text = TWO_NETS.replace(
+                    "+ USE SIGNAL ;",
+                    "+ USE SIGNAL + %s M2 ( 0 0 ) ( 0 500 ) ;" % keyword,
+                )
+                unrouted = stats(text)["wiring"]["unrouted_signal_nets"]
+                self.assertEqual(unrouted, {"count": 0, "examples": []})
+
+    def test_the_end_of_an_entry_is_not_a_via(self):
+        self.assertEqual(self.vias(WIRED % {"via": ""}), (0, 0))
+
+    def test_a_via_named_before_the_end_of_an_entry_is_counted(self):
+        self.assertEqual(self.vias(WIRED % {"via": "via1"}), (2, 1))
+
+    def test_a_def_of_unrouted_nets_has_no_wire_to_read(self):
+        text = TWO_NETS.replace(
+            "   - wired ( PIN a ) ( PIN b ) + USE SIGNAL\n"
+            "     + ROUTED M2 ( 0 0 ) ( 0 500 ) ;\n",
+            "   - wired ( PIN a ) ( PIN b ) + USE SIGNAL ;\n",
+        )
+        wiring = stats(text)["wiring"]
+        self.assertEqual(wiring["unrouted_signal_nets"]["count"], 2)
         self.assertNotIn("signal_wire", wiring)
         self.assertEqual(wiring["signal_wire_um_total"], 0.0)
 
