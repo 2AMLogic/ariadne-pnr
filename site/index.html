@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ariadne-pnr · Rust + WASM Physical-Design Workbench · 2AM Logic</title>
+  <meta name="description" content="Interactive WebAssembly workbench for ariadne-pnr: clean-room MIT Rust LEF/DEF 5.8 front end, exact HPWL and rectilinear Steiner wirelength, bin density, directional RUDY congestion, and analytical WA placement gradients.">
+  <meta name="theme-color" content="#0b0e13">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="stylesheet" href="./assets/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-cluster">
+        <a class="wordmark-2am" href="https://2amlogic.com" rel="noopener">2AM LOGIC</a>
+        <span class="brand-sep">/</span>
+        <span class="artifact-name">ariadne-pnr</span>
+        <span class="badge-pill badge-mit">MIT · PURE STD RUST</span>
+      </div>
+      <nav class="topbar-links" aria-label="Project links">
+        <span id="wasm-status" class="status-indicator status-boot">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="wasm-status-text">LOADING WASM</span>
+        </span>
+        <a class="toplink" href="#scope-ledger">Scope &amp; CLI</a>
+        <a class="toplink toplink-accent" href="https://github.com/2AMLogic/ariadne-pnr" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="hero-strip">
+      <div class="hero-copy">
+        <p class="eyebrow">PHYSICAL IMPLEMENTATION ENGINE · IN-BROWSER WASI WEBASSEMBLY</p>
+        <h1 class="hero-title">Deterministic LEF/DEF 5.8 geometry, congestion maps, and smooth placement gradients.</h1>
+        <p class="hero-lead">
+          <code>ariadne-pnr</code> is a from-scratch, MIT-licensed Rust physical-design engine with zero external crate dependencies.
+          Every die map, half-perimeter and rectilinear Steiner tree estimate, closed-form track-supply RUDY ratio, weighted-average
+          wirelength gradient (<code>&part;WA/&part;x, &part;WA/&part;y</code>), and byte-spanned cross-check diagnostic below executes locally
+          inside <code>ariadne-wasm.wasm</code> (<code>wasm32-wasip1</code>).
+        </p>
+      </div>
+      <div class="hero-spec-box">
+        <div class="spec-row">
+          <span class="spec-k">TARGET</span>
+          <span class="spec-v"><code>wasm32-wasip1</code> (zero 3rd-party crates)</span>
+        </div>
+        <div class="spec-row">
+          <span class="spec-k">SCHEMA</span>
+          <span class="spec-v"><code>ariadne-pnr/metrics/2</code></span>
+        </div>
+        <div class="spec-row">
+          <span class="spec-k">GEOMETRY</span>
+          <span class="spec-v">Exact integer DBU + 0.5 DBU pin centers</span>
+        </div>
+        <div class="spec-row">
+          <span class="spec-k">REFEREE</span>
+          <span class="spec-v"><code>ariadne-check</code> gate &amp; STA/DRC auditor</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="control-deck" aria-label="Workbench presets and parameters">
+      <div class="preset-group" role="group" aria-label="Design presets">
+        <span class="control-label">PRESET</span>
+        <div id="preset-buttons" class="preset-buttons"></div>
+      </div>
+
+      <div class="param-group">
+        <div class="segmented-control" role="group" aria-label="Grid bin resolution">
+          <span class="control-label">BINS</span>
+          <button type="button" class="seg-btn" data-bins="4">4&times;4</button>
+          <button type="button" class="seg-btn is-active" data-bins="8">8&times;8</button>
+          <button type="button" class="seg-btn" data-bins="16">16&times;16</button>
+        </div>
+
+        <div class="segmented-control" role="group" aria-label="Weighted-average smoothing gamma">
+          <span class="control-label">WA &gamma; (DBU)</span>
+          <button type="button" class="seg-btn" data-gamma="250">250</button>
+          <button type="button" class="seg-btn is-active" data-gamma="500">500</button>
+          <button type="button" class="seg-btn" data-gamma="1500">1500</button>
+        </div>
+
+        <div class="action-buttons">
+          <button type="button" id="btn-step-wa" class="btn btn-cyan" title="Move PLACED cells one bounded step along -grad(WA) in DEF and re-evaluate in WASM">Step -&nabla;WA</button>
+          <button type="button" id="btn-reset-preset" class="btn btn-ghost" title="Restore unmodified preset LEF and DEF">Reset</button>
+        </div>
+      </div>
+    </section>
+
+    <p id="preset-caption" class="preset-caption"></p>
+
+    <section id="diagnostic-banner" class="diagnostic-banner is-hidden" aria-live="polite"></section>
+
+    <section class="kpi-strip" aria-label="Physical metrics summary">
+      <article class="kpi-card">
+        <span class="kpi-label">TOTAL HPWL</span>
+        <strong id="kpi-hpwl" class="kpi-value">--</strong>
+        <span id="kpi-hpwl-sub" class="kpi-sub">DEF DBU</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">STEINER WL</span>
+        <strong id="kpi-steiner" class="kpi-value">--</strong>
+        <span id="kpi-steiner-sub" class="kpi-sub">Hanan / 1-Steiner</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">PEAK BIN DENSITY</span>
+        <strong id="kpi-density" class="kpi-value">--</strong>
+        <span id="kpi-density-sub" class="kpi-sub">occupied / bin_area</span>
+      </article>
+      <article id="kpi-card-rudy" class="kpi-card">
+        <span class="kpi-label">PEAK RUDY</span>
+        <strong id="kpi-rudy" class="kpi-value">--</strong>
+        <span id="kpi-rudy-sub" class="kpi-sub">demand / track supply</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">CELLS / NETS</span>
+        <strong id="kpi-population" class="kpi-value">--</strong>
+        <span id="kpi-population-sub" class="kpi-sub">placed + fixed</span>
+      </article>
+      <article class="kpi-card">
+        <span class="kpi-label">WALL MS</span>
+        <strong id="kpi-wall" class="kpi-value">--</strong>
+        <span id="kpi-wall-sub" class="kpi-sub">WA obj: --</span>
+      </article>
+    </section>
+
+    <section class="workbench-grid">
+      <div class="panel viewport-panel">
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <h2 class="panel-title">DIE VIEWPORT</h2>
+            <span id="die-dimensions-tag" class="panel-meta">--</span>
+          </div>
+          <div class="zoom-controls" role="group" aria-label="Viewport zoom">
+            <button type="button" id="btn-zoom-in" class="icon-btn" title="Zoom in">+</button>
+            <button type="button" id="btn-zoom-out" class="icon-btn" title="Zoom out">&minus;</button>
+            <button type="button" id="btn-zoom-fit" class="icon-btn icon-btn-wide" title="Reset zoom to fit die">FIT</button>
+          </div>
+        </div>
+
+        <div class="overlay-bar" role="group" aria-label="Die viewport overlays">
+          <label class="toggle-chip">
+            <input type="checkbox" id="ov-cells" checked>
+            <span>Cells &amp; Pins</span>
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="ov-nets" checked>
+            <span>Routed Nets / Flylines</span>
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="ov-density">
+            <span>Bin Density Heatmap</span>
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="ov-rudy" checked>
+            <span>RUDY Congestion Heatmap</span>
+          </label>
+          <label class="toggle-chip">
+            <input type="checkbox" id="ov-wa" checked>
+            <span>WA Gradient Vectors &part;WA/&part;x,y</span>
+          </label>
+        </div>
+
+        <div id="svg-stage" class="svg-stage">
+          <svg id="die-svg" class="die-svg" viewBox="0 0 840 640" role="img" aria-label="Physical die floorplan viewport"></svg>
+        </div>
+
+        <div class="viewport-footer">
+          <div id="inspector-readout" class="inspector-readout">
+            Hover any cell, I/O pin, wire segment, or grid bin to inspect exact DBU coordinates and local forces.
+          </div>
+          <div id="heatmap-legend" class="heatmap-legend"></div>
+        </div>
+      </div>
+
+      <div class="panel editor-panel">
+        <div class="panel-header editor-header">
+          <div class="tab-bar" role="tablist" aria-label="Source and JSON receipt tabs">
+            <button type="button" role="tab" aria-selected="true" class="tab-btn is-active" data-tab="def">DEF 5.8</button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="lef">LEF 5.8</button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="json">JSON Receipt</button>
+          </div>
+          <div class="editor-actions">
+            <button type="button" id="btn-copy-active" class="btn btn-ghost btn-sm">Copy</button>
+            <button type="button" id="btn-evaluate" class="btn btn-primary btn-sm">Evaluate in WASM</button>
+          </div>
+        </div>
+
+        <div class="editor-body">
+          <div id="pane-def" class="tab-pane is-active" role="tabpanel">
+            <div class="pane-meta">
+              <span>Editable DEF 5.8 design buffer (<code>Ctrl/Cmd + Enter</code> re-evaluates)</span>
+              <span id="def-meta-stats">--</span>
+            </div>
+            <textarea id="editor-def" class="code-editor" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+          </div>
+
+          <div id="pane-lef" class="tab-pane" role="tabpanel">
+            <div class="pane-meta">
+              <span>Editable LEF 5.8 technology &amp; cell abstract buffer</span>
+              <span id="lef-meta-stats">--</span>
+            </div>
+            <textarea id="editor-lef" class="code-editor" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+          </div>
+
+          <div id="pane-json" class="tab-pane" role="tabpanel">
+            <div class="pane-meta">
+              <span>Deterministic <code>ariadne-pnr/metrics/2</code> report output</span>
+              <span id="json-meta-stats">--</span>
+            </div>
+            <pre id="json-receipt" class="json-viewer"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="tables-grid" aria-label="Per-net wirelength and directional RUDY breakdown">
+      <div class="panel table-panel">
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <h2 class="panel-title">PER-NET WIRELENGTH</h2>
+            <span id="nets-table-meta" class="panel-meta">Click or hover a net to highlight on die</span>
+          </div>
+          <button type="button" id="btn-clear-net" class="btn btn-ghost btn-sm is-hidden">Clear Highlight</button>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>NET</th>
+                <th class="num">PINS</th>
+                <th class="num">HPWL (DBU)</th>
+                <th class="num">STEINER (DBU)</th>
+                <th>ESTIMATOR</th>
+                <th>WIRING</th>
+              </tr>
+            </thead>
+            <tbody id="nets-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel table-panel">
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <h2 class="panel-title">DIRECTIONAL RUDY HOTSPOTS</h2>
+            <span id="rudy-table-meta" class="panel-meta">Closed-form DEF TRACKS supply</span>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>BIN (X, Y)</th>
+                <th>AXIS</th>
+                <th class="num">DEMAND (DBU)</th>
+                <th class="num">SUPPLY (DBU)</th>
+                <th class="num">RATIO</th>
+              </tr>
+            </thead>
+            <tbody id="rudy-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="scope-ledger" class="ledger-section">
+      <div class="ledger-header">
+        <h2 class="ledger-title">WHAT <code>ariadne-pnr</code> IMPLEMENTS TODAY</h2>
+        <p class="ledger-sub">
+          Clean-room MIT Rust crate and CLI tools tested against analytical closed forms and black-box external verification oracles
+          (OpenROAD, <code>klayout-tools</code> DRC/LVS, and <code>chronos</code> / OpenSTA).
+        </p>
+      </div>
+
+      <div class="ledger-cards">
+        <article class="ledger-card">
+          <span class="ledger-tag ledger-tag-live">SHIPPED IN CRATE</span>
+          <h3>LEF 5.8 &amp; DEF 5.8 Front End</h3>
+          <p>
+            Lossless technology and macro-abstract LEF reader/writer (units, sites, routing/cut layers, fixed vias, generated via rules,
+            multi-port pins, obstructions) and DEF 5.8 floorplan/connectivity reader/writer (die area, rows, tracks, g-cell grids,
+            components, pins, vias, wildcard connections, and routed/fixed/cover wiring) with byte-spanned cross-check diagnostics.
+          </p>
+        </article>
+
+        <article class="ledger-card">
+          <span class="ledger-tag ledger-tag-live">SHIPPED IN CRATE</span>
+          <h3><code>ariadne-metrics</code> Cost Surfaces</h3>
+          <p>
+            Exact integer and half-DBU physical metrics emitted in bounded <code>ariadne-pnr/metrics/2</code> JSON: half-perimeter wirelength,
+            rectilinear Steiner wirelength (exact Hanan-grid solver up to 9 pins, iterated 1-Steiner up to 64, Prim MST above), bin utilization
+            histograms, reference L1 displacement, and inclusion-exclusion track-supply directional RUDY congestion.
+          </p>
+        </article>
+
+        <article class="ledger-card">
+          <span class="ledger-tag ledger-tag-live">SHIPPED IN CRATE</span>
+          <h3>Analytical Placement Kernels</h3>
+          <p>
+            Overflow-safe weighted-average smooth wirelength objective and exact per-cell analytical partial derivatives
+            (<code>&part;WA/&part;x</code>, <code>&part;WA/&part;y</code>) plus ePlace-style 2D DCT/Poisson electrostatic density, zero-mean potential,
+            and smoothed cell density gradients (<code>ariadne_pnr::place</code>).
+          </p>
+        </article>
+
+        <article class="ledger-card">
+          <span class="ledger-tag ledger-tag-live">SHIPPED IN CRATE</span>
+          <h3><code>ariadne-check</code> Submission Referee</h3>
+          <p>
+            Deterministic JSON auditor judging any finished place-and-route submission against its frozen inputs: die/port/macro/FF preservation,
+            DEF-to-Verilog agreement, logic equivalence (<code>klt equiv</code>), placement legality, power connectivity, physical DRC
+            (<code>klt drc</code>), and SPEF-backed STA timing/slew/cap metrics (<code>klt sta</code>).
+          </p>
+        </article>
+      </div>
+
+      <div class="cli-strip">
+        <div class="cli-block">
+          <span class="cli-title">CLI EVALUATION</span>
+          <pre class="cli-code"><code>cargo run --release --bin ariadne-metrics -- \
+  --lef tech_and_cells.lef --def placed.def --grid 16x16
+
+cargo run --release --bin ariadne-check -- submission_request.json</code></pre>
+        </div>
+        <div class="cli-block">
+          <span class="cli-title">NEXT ON ROADMAP</span>
+          <p class="roadmap-note">
+            Active development stages in <a href="https://github.com/2AMLogic/ariadne-pnr/blob/main/ROADMAP.md" target="_blank" rel="noopener"><code>ROADMAP.md</code></a>:
+            row/site Abacus legalizer with macro keepouts, Nesterov global placement loop coupling WA wirelength with electrostatic density,
+            bounded-skew clock-tree synthesis, and negotiated-congestion global + track-assigned A* detailed routing.
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div class="footer-left">
+        <span class="wordmark-2am wordmark-sm">2AM LOGIC</span>
+        <span class="footer-copy">Two AM Logic, Inc. · <code>ariadne-pnr</code> is MIT-licensed clean-room Rust.</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://2amlogic.com" target="_blank" rel="noopener">2amlogic.com</a>
+        <a href="https://github.com/2AMLogic/ariadne-pnr" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/2AMLogic/klayout-tools" target="_blank" rel="noopener">klayout-tools</a>
+        <a href="https://github.com/2AMLogic/chronos" target="_blank" rel="noopener">chronos</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./assets/workbench.js" defer></script>
+</body>
+</html>

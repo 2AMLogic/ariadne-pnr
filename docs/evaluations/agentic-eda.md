@@ -23,13 +23,19 @@ That changed their `klayout` entries and timings, nothing else in
 not been run with the checker of #97. The wirelengths of `asap7-black_parrot`
 and `asap7-swerv_wrapper` in [DEF units on ASAP7](#def-units-on-asap7) were
 read once more on 2026-12-24, after the scanner was taught the third value a
-routed point may carry (#116). Once the scorer put
-`openroad` on the checker's path, `ng45-bp_fe` was scored again, which changed
-its `ariadne_check` entry and timings. The baseline's layout was not scored
-again after the two changes were combined: its record takes the
-`ariadne_check` entry and timing from the run with `openroad` on the path, and
-everything else from the run with the content digest, both on the same DEF and
-netlist in the same image.
+routed point may carry (#116). The `ng45-bp_fe` and `asap7-bp_fe` records
+were then scored once more, after the scanner stopped counting a net's
+closing `;` as a via and started counting a net without a wire statement as
+unrouted (#127). That changed the two via counts of `ng45-bp_fe`, added
+`points_with_an_extension` to both records and changed the timings of
+`ng45-bp_fe`, nothing else (see [`ng45-bp_fe`](#ng45-bp_fe)). Once the scorer
+put `openroad` on the checker's path, `ng45-bp_fe` was scored again, which
+changed its `ariadne_check` entry and timings. The baseline record was not
+scored again after #127 (see [OpenROAD baseline](#openroad-baseline)), nor
+with the content digest and `openroad` on the checker's path together: it takes
+the `ariadne_check` entry and timing from a run with `openroad` on the path,
+and everything else from the run with the content digest, both on the same DEF
+and netlist in the same image.
 
 ## Summary
 
@@ -77,7 +83,7 @@ Every tool that reads a download ran in a container with no network, no
 capabilities, a read-only root filesystem, two CPUs and no credentials.
 Nothing under `solver/` was opened. The commands are in the
 [README](../../scripts/agentic-eda/README.md); on 2026-12-24 scoring
-`ng45-bp_fe` took 23 s in OpenROAD and 2.8 s in `ariadne-check` on a shared
+`ng45-bp_fe` took 38 s in OpenROAD and 4.8 s in `ariadne-check` on a shared
 worker.
 
 Conditions the paper names and whether this run matches them: typical
@@ -183,10 +189,24 @@ Gates Table 3 has no column for:
 | Gate | Result |
 |---|---|
 | Placement (`check_placement`) | 0 violations; every standard-cell origin is on a row and a site step |
-| Routing | 0 unrouted of 30,148 signal nets; 320,694 vias |
+| Routing | 0 unrouted of 30,148 signal nets; 300,064 vias |
 | DEF against Verilog | same 23,853 logical instances with the same masters, same 2,511 signal ports and directions, same 30,148 nets and connections; the DEF adds 3424 `TAPCELL_X1`; 44 concatenated macro bus pins checked bit by bit |
 | Logical equivalence with the input netlist | unverified: the input netlist is not released |
 | `ariadne-check`, the checker of this repository | unverified at `def_netlist_agree`: the checker's DEF reader refuses `+ SHAPE STRIPE` in a `SPECIALNETS` wire of the released DEF |
+
+**Vias and unrouted nets** are counted from the DEF's text. Until #127 the
+scanner took the `;` that ends a net entry for a via name, which added
+20,628 signal and 2 special-net vias here and read 320,694 in all. It also
+took a net for routed whenever anything followed its connections, and
+OpenROAD writes `+ USE SIGNAL` on every one of the 30,148 entries here, so
+the unrouted count could only be 0. A net is now unrouted when it joins two
+pins or more and carries no wire statement (`ROUTED`, `FIXED`, `COVER` or
+`NEW`); the 4,366 nets that join fewer are counted apart, as `score.tcl`
+counts them. OpenROAD counts the same 4,366 apart and finds no unrouted
+net either. Run over all fourteen released DEFs in the pinned image, the
+corrected scanner reads the same via counts on seven, from 20,628 to
+130,965 fewer signal vias on the other seven, and the same wirelength and
+no unrouted net on all of them.
 
 The checker landed on `main` while this pass ran, so it was also run on the
 same two files in the same container
@@ -303,6 +323,12 @@ CPUs, 1739 s for the whole flow; re-run on 2026-12-24 in 1734 s and again in
 2367 s on a loaded worker, each with a byte-identical DEF and Verilog) and
 its result was scored with the same scripts
 ([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.json)).
+
+The record's two via counts were read with the scanner as it was before
+#127, which counts a net's closing `;` as a via. It was not scored again:
+the baseline's DEF is not committed, and the flow, re-run in the pinned
+image for #127, stopped twice at `clock_tree_synthesis` with
+`illegal instruction`.
 
 | Metric | Table 3, OpenROAD row | Pinned flow, this scorer | Pinned flow, its own report |
 |---|---|---|---|
