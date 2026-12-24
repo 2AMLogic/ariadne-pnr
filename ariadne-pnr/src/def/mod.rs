@@ -2,12 +2,15 @@
 //!
 //! Grammar follows the *LEF/DEF 5.8 Language Reference*, “DEF Syntax”: the
 //! header statements “Version”, “Divider Character”, “Bus Bit Characters”,
-//! “Design” and “Units”, then “Die Area”, “Rows”, “Tracks”, the
+//! “Design” and “Units”, then “Die Area”, “Rows”, “Tracks”, “Gcell Grid”, the
 //! “Components”, “Pins”, “Vias”, “Nets” and “Special Nets” sections. Coordinates are
 //! signed DBUs at the file's scale. Keywords are case-insensitive per
 //! “Typographic and Syntax Conventions”. Identifiers retain their spelling.
 //! The writer emits uppercase keywords and uses the bare component entry for
 //! unplaced instances.
+//!
+//! A g-cell grid keeps its axis, start, `DO` count and `STEP`. The writer
+//! emits the statements after the tracks, in declaration order.
 //!
 //! A pin keeps its net, `SPECIAL` flag, direction, use, `LAYER` rectangles
 //! and `POLYGON` points with placement status per `PORT`. The grammar lists
@@ -53,6 +56,8 @@ pub struct Design {
     pub die_area: Option<DieArea>,
     pub rows: Vec<Row>,
     pub tracks: Vec<Tracks>,
+    /// The `GCELLGRID` statements, in declaration order. Empty when absent.
+    pub gcell_grids: Vec<GcellGrid>,
     pub components: Vec<Component>,
     pub pins: Vec<Pin>,
     /// The `VIAS` section, in declaration order. Empty when absent.
@@ -76,6 +81,7 @@ impl Design {
         self.die_area.is_some()
             || !self.rows.is_empty()
             || !self.tracks.is_empty()
+            || !self.gcell_grids.is_empty()
             || self
                 .components
                 .iter()
@@ -146,7 +152,17 @@ pub struct Tracks {
     pub layers: Vec<String>,
 }
 
-/// The axis a `TRACKS` grid runs along.
+/// A `GCELLGRID` statement: the global-routing grid along one axis, without
+/// layers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcellGrid {
+    pub axis: Axis,
+    pub start: Dbu,
+    pub count: i64,
+    pub step: Dbu,
+}
+
+/// The axis a `TRACKS` or `GCELLGRID` grid runs along.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Axis {
     X,

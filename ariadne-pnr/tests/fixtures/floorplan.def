@@ -14,6 +14,10 @@ ROW ROW_right_0 UnitRow 5605 -4960 FW DO 1 BY 2 ;
 TRACKS Y -2400 DO 17 STEP 300 LAYER Wire_A ;
 TRACKS X -5700 DO 20 STEP 600 LAYER Wire_B Wire_C ;
 
+# A g-cell grid of twenty columns by eight rows covers the die exactly.
+GCELLGRID X -5900 DO 20 STEP 590 ;
+GCELLGRID Y -4960 DO 8 STEP 1240 ;
+
 # The positioned instances cover all eight orientations. The last two are unplaced.
 COMPONENTS 10 ;
     - u_inv1 InvX1 + PLACED ( -5900 -2480 ) N ;
