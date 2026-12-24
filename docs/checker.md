@@ -113,7 +113,7 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | `inputs_unchanged` | `die` | The `DIEAREA` equals the reference, compared in a common scale |
 | | `ports` | Every port of the input netlist is in the submitted netlist with the same direction and width and in the DEF with the same direction; a pin the reference DEF places is at the same place and orientation. A pin the reference does not place is `unverified`, since a move cannot be judged |
 | | `fixed_instances` | Every component the reference DEF holds `FIXED` or `COVER`, which is how a floorplan holds its macros and pads, is in the submission with the same cell, place and orientation |
-| | `sequential_cells` | Every instance of a cell with an `ff`, `latch`, `memory` or `statetable` group is in the submitted netlist with a cell of the same state: the same kind, the same attributes and the same signal pins. Another drive strength of the same function passes and is counted as `resized`; a removed instance or another function fails |
+| | `sequential_cells` | Every instance of a cell with an `ff`, `latch`, `memory`, `statetable`, `ff_bank` or `latch_bank` group is in the submitted netlist with a cell of the same state: the same kind, the same attributes and the same signal pins, and for a bank the same width, its third argument. Another drive strength of the same function passes and is counted as `resized`; a removed instance or another function fails |
 | `def_netlist_agree` | `instances` | Every netlist instance is a DEF component with the same name and cell. A DEF component the netlist does not instantiate fails unless its Liberty cell has no signal pin, that is no `pin`, `bus` or `bundle` group (`physical_only`); a cell the Liberty files do not describe is `unverified` |
 | | `connectivity` | Every regular DEF net joins the same endpoints as a netlist net and the other way round. Net names are not compared |
 | `equivalence` | `yosys-sequential` | `klt equiv` proves the submitted netlist equivalent to the input. `equivalent` passes; a `counterexample` that the engine's simulation reproduced fails; a counterexample nobody reproduced, `inconclusive`, a scope error, a timeout or a missing `klt` is `unverified` |
@@ -188,9 +188,10 @@ installation, is quoted as it is.
   `def_netlist_agree` until the reader models them or another program reads
   the DEF.
 - **Sequential equivalence beyond register correspondence.** The engine
-  matches registers by name. A latch, a memory or a `statetable` cell is
-  `unverified` before `klt` runs; so is a renamed, retimed or cloned register
-  and an opaque macro instance.
+  matches registers by name. A latch, a memory, a `statetable` or a bank cell,
+  one with an `ff_bank` or `latch_bank` group, is `unverified` before `klt`
+  runs; so is a renamed, retimed or cloned register and an opaque macro
+  instance.
 - **Hierarchical netlists** are `unverified`: the checker reads one module.
 - **A port declared `[0:0]`.** Yosys writes it exactly as a scalar, so the
   checker names it `name` where the DEF names it `name[0]`, and
@@ -237,6 +238,7 @@ indices. Recorded locally on 2026-12-23 with Yosys
 | no `klt`; no `yosys`; a version that differs from its pin | `unverified`, `tool_missing` or `tool_version_mismatch`, never `pass` |
 | reference DEF absent | `unverified`, `input_unreadable` |
 | a latch in both netlists | `equivalence` `unverified`, `unsupported_sequential_cell` |
+| every `ff` group rewritten as `ff_bank (IQ, IQN, 1)`; separately, `u_dff0` a latch in both netlists and every `latch` group rewritten as `latch_bank (IQ, IQN, 1)`, on 2026-12-24 with the same tools and a stand-in `klt` that refuses `equiv` | `sequential_cells` `pass`, `sequential: 2` and `resized: 1`, and `equivalence` `unverified`, `unsupported_sequential_cell`; `u_dff1` retyped to `LC_DFFR_1` or `LC_DFF_2` made a bank of two bits, and `u_dff0` retyped to a latch bank of the inverted function: `fail`, `sequential_instance_retyped`; either removed from the netlist: `fail`, `sequential_instance_removed` |
 
 A change that only shows after a register, such as an inverter made a buffer
 on a flop's output, came back `inconclusive` from `klt equiv` on this
