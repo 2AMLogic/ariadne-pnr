@@ -72,7 +72,8 @@
 //! The DEF reader of this crate reads a subset of DEF 5.8 and refuses what it
 //! does not model, so a submission that uses another construct is
 //! `unverified`, never `pass`. Equivalence is register-correspondence
-//! equivalence: a latch, a memory or a renamed register is `unverified`.
+//! equivalence: any state group other than `ff`, or a renamed register,
+//! is `unverified`.
 //! `nets_routed` sees wiring, not where it reaches: a net wired up to an
 //! open passes, and so does a supply net that names a pin its wiring never
 //! reaches. A port declared `[0:0]` reads as a scalar, so
@@ -1058,8 +1059,9 @@ impl Run<'_> {
             return Err(Failure {
                 code: "tool_version_mismatch",
                 message: format!(
-                    "yosys reports {:?} and the request pins {:?}",
-                    yosys.version, yosys.pin
+                    "yosys reports {} and the request pins {}",
+                    yosys.reported_version(),
+                    yosys.pinned_version()
                 ),
             });
         }
@@ -1146,8 +1148,9 @@ impl Run<'_> {
             part.add(stop(
                 "tool_version_mismatch",
                 format!(
-                    "klt reports {:?} and the request pins {:?}",
-                    klt.version, klt.pin
+                    "klt reports {} and the request pins {}",
+                    klt.reported_version(),
+                    klt.pinned_version()
                 ),
             ));
         } else if let Some(failure) = [&sides.input, &sides.output]
@@ -1213,8 +1216,9 @@ impl Run<'_> {
             part.add(stop(
                 "tool_version_mismatch",
                 &format!(
-                    "openroad reports {:?} and the request pins {:?}",
-                    openroad.version, openroad.pin
+                    "openroad reports {} and the request pins {}",
+                    openroad.reported_version(),
+                    openroad.pinned_version()
                 ),
             ));
         } else if let Err(failure) = &sides.submission {
@@ -1349,8 +1353,9 @@ impl Run<'_> {
                 part.add(stop(
                     "tool_version_mismatch",
                     &format!(
-                        "klt reports {:?} and the request pins {:?}",
-                        klt.version, klt.pin
+                        "klt reports {} and the request pins {}",
+                        klt.reported_version(),
+                        klt.pinned_version()
                     ),
                 ));
             } else {
@@ -1486,8 +1491,9 @@ impl Run<'_> {
                 &stop(
                     "tool_version_mismatch",
                     format!(
-                        "klt reports {:?} and the request pins {:?}",
-                        klt.version, klt.pin
+                        "klt reports {} and the request pins {}",
+                        klt.reported_version(),
+                        klt.pinned_version()
                     ),
                 ),
             );
@@ -1543,7 +1549,8 @@ impl Run<'_> {
                 return metrics::StaMetrics::unverified("klt sta", &failure);
             }
         };
-        let mut metrics = metrics::sta_metrics(&report, sta, extractor);
+        let hidden = self.hidden_paths(scratch);
+        let mut metrics = metrics::sta_metrics(&report, sta, extractor, &hidden);
         if let Some(pin) = &request.openroad_pin {
             if !metrics
                 .openroad
@@ -1551,7 +1558,10 @@ impl Run<'_> {
                 .is_some_and(|version| version.starts_with(pin.as_str()))
             {
                 let found = match &metrics.openroad {
-                    Some(version) => format!("klt sta ran on openroad {version:?}"),
+                    Some(version) => format!(
+                        "klt sta ran on openroad {:?}",
+                        tools::bounded(version, &hidden)
+                    ),
                     None => "klt sta named no OpenROAD version".to_owned(),
                 };
                 let openroad = metrics.openroad.clone();

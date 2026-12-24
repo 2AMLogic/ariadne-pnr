@@ -62,6 +62,25 @@ impl Tool {
                 .is_some_and(|version| version.starts_with(pin.as_str()))
         })
     }
+
+    /// The version the tool reported, as a finding says it: in quotes, or
+    /// that there is none.
+    pub(crate) fn reported_version(&self) -> String {
+        quoted(self.version.as_deref())
+    }
+
+    /// The version the request pins, as [`Self::reported_version`] says it.
+    pub(crate) fn pinned_version(&self) -> String {
+        quoted(self.pin.as_deref())
+    }
+}
+
+/// A version in quotes, or `no version` when there is none to quote.
+fn quoted(version: Option<&str>) -> String {
+    match version {
+        Some(version) => format!("{version:?}"),
+        None => "no version".to_owned(),
+    }
 }
 
 /// Why a tool run gave no result a gate may use.
@@ -495,6 +514,21 @@ mod tests {
         assert_eq!(tool(version, Some("0.67")).matches_pin(), Some(false));
         assert_eq!(tool(None, Some("Yosys")).matches_pin(), Some(false));
         assert_eq!(tool(version, None).matches_pin(), None);
+    }
+
+    #[test]
+    fn a_version_is_said_in_quotes_or_as_absent() {
+        let tool = |version: Option<&str>, pin: Option<&str>| Tool {
+            binary: "klt".to_owned(),
+            version: version.map(str::to_owned),
+            pin: pin.map(str::to_owned),
+        };
+        let both = tool(Some("klt 0.0 (stand-in)"), Some("klt 9"));
+        assert_eq!(both.reported_version(), "\"klt 0.0 (stand-in)\"");
+        assert_eq!(both.pinned_version(), "\"klt 9\"");
+        let neither = tool(None, None);
+        assert_eq!(neither.reported_version(), "no version");
+        assert_eq!(neither.pinned_version(), "no version");
     }
 
     #[test]

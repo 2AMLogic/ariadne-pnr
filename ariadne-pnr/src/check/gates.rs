@@ -548,11 +548,11 @@ pub(crate) fn unsupported_state(sides: &Sides<'_>) -> Result<(), (String, String
     };
     for netlist in [&sides.input, &sides.output].into_iter().flatten() {
         let unsupported = netlist.instances.iter().find_map(|instance| {
-            let (kind, _) = library.get(&instance.cell)?.state.as_ref()?;
-            (*kind != "ff").then(|| {
+            let state = library.get(&instance.cell)?.state.as_ref()?;
+            (state.kind != "ff").then(|| {
                 (
                     instance.name.clone(),
-                    format!("{} holds a {kind}", instance.cell),
+                    format!("{} holds a {}", instance.cell, state.kind),
                 )
             })
         });
