@@ -122,18 +122,6 @@ const REQUEST_SCHEMA: &str = "ariadne-pnr/check-request/1";
 pub const DEFAULT_MAX_FINDINGS: usize = 100;
 /// The largest `max_findings` a request may name.
 pub const MAX_FINDINGS: usize = 1000;
-/// The metrics of the report, in its order, with their unit.
-pub const METRICS: [(&str, &str); 9] = [
-    ("setup_wns_s", "s"),
-    ("setup_tns_s", "s"),
-    ("hold_wns_s", "s"),
-    ("hold_tns_s", "s"),
-    ("power_w", "W"),
-    ("cell_area_um2", "um^2"),
-    ("routed_wirelength_um", "um"),
-    ("max_capacitance_violations", "count"),
-    ("max_transition_violations", "count"),
-];
 
 /// The outcome of a gate, a check or the whole report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
