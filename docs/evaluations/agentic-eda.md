@@ -36,6 +36,10 @@ matching the SHA-256 in its record, were read once more on 2026-12-24 with the
 corrected `layout_stats.py` alone, on the host and without LEF or Verilog.
 Only the `wiring` entry of each record was replaced: that lowered the two via
 counts on six of them, and changed no wirelength and no unrouted count.
+One of those 12 records, `ng45-black_parrot`, was also written by an earlier
+state of `score.py` than the other 11: its `openroad.clock` entry has no
+`file_time_unit_ns`, the Liberty time unit in ns that the current script
+records. Nothing reads that field, and the record was not scored again.
 
 ## Summary
 
@@ -246,7 +250,7 @@ analysis and coupled RC, which this run does not match.
 ## ASAP7
 
 | Design | Wirelength, mm | Cell area, µm² | Instances | Signal nets | Unrouted | DEF against Verilog |
-|---|---|---|---|---|---|---|---|
+|---|---|---|---|---|---|---|
 | `bp_fe` | 359.5 / 359.55 ✓ | unverified | 20,489 | 22,393 | 0 | same |
 | `bp_be` | 557.5 / 557.55 ✓ | unverified | 44,392 | 46,268 | 0 | same |
 | `swerv_wrapper` | 906.8 / 906.76 ✓ | 44888 / 44887.8 ✓ | 87,419 | 89,412 | 0 | same |
