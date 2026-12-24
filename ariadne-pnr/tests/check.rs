@@ -1727,6 +1727,440 @@ fn drc_judges_the_layout_the_request_names() {
     assert_ne!(report.verdict(), Status::Fail);
 }
 
+/// The four layouts of the routed design, copied into `dir/layout`.
+fn routed_layouts(dir: &Path) {
+    std::fs::create_dir_all(dir.join("layout")).expect("the layout directory");
+    for file in [
+        "routed.gds",
+        "routed_open.gds",
+        "routed_short.gds",
+        "routed_power.gds",
+    ] {
+        std::fs::copy(
+            format!("{FIXTURE}/layout/{file}"),
+            dir.join("layout").join(file),
+        )
+        .expect("the layout copies");
+    }
+}
+
+/// The stack the four layouts of the routed design are drawn in.
+const STACK: &str = r#", "stack": { "conductors": [{"name": "M1", "layer": [1, 0]}, {"name": "M2", "layer": [3, 0]}], "vias": [{"name": "V1", "layer": [2, 0], "between": ["M1", "M2"]}] } "#;
+const LAYOUT: &str = r#", "gds": "layout/routed.gds""#;
+
+/// A request of the fixture's files on `routed.def` with the stack `stack`
+/// and the layout member `gds`, each as JSON text.
+fn stack_request(dir: &Path, gds: &str, tools: &str, stack: &str) -> Request {
+    let text = format!(
+        r#"{{ "schema": "ariadne-pnr/check-request/1", "top": "chip",
+             "inputs": {{ "netlist": "input.v", "def": "floorplan.def",
+                         "lef": ["technology.lef", "cells.lef"], "liberty": ["cells.lib"] }},
+             "submission": {{ "def": "routed.def", "netlist": "output.v"{gds} }}
+             {tools} {stack} }}"#
+    );
+    check::parse_request(&text, dir).expect("the request reads")
+}
+
+#[test]
+fn a_layout_that_reaches_every_pin_passes_routing_and_power() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout");
+    routed_layouts(&dir);
+
+    // With no stack named, the two gates say what the DEF declares.
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_eq!(gate.status(), Status::Pass);
+        assert_eq!(gate.checks.len(), 1, "{name}");
+    }
+
+    let report = check::run(&stack_request(&dir, LAYOUT, NO_OPENROAD, STACK));
+    let routed = gate(&report, "nets_routed");
+    assert_eq!(routed.status(), Status::Pass, "{:?}", routed.checks);
+    assert_eq!(routed.checks.len(), 2);
+    assert_eq!(routed.checks[1].name, "klt_components");
+    assert_eq!(
+        routed.checks[1].counts,
+        [
+            ("components", 10),
+            ("probes", 33),
+            ("found", 33),
+            ("nets", 8)
+        ]
+    );
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Pass, "{:?}", power.checks);
+    assert_eq!(power.checks[1].name, "klt_components");
+    assert_eq!(
+        power.checks[1].counts,
+        [
+            ("components", 10),
+            ("probes", 33),
+            ("found", 33),
+            ("nets", 2),
+            ("pins", 16)
+        ]
+    );
+    assert_ne!(report.verdict(), Status::Fail);
+}
+
+/// The DEF still carries the wiring of `n_4`; only the layout shows that it
+/// stops short of one of its pins.
+#[test]
+fn a_net_wired_up_to_an_open_fails_routing_on_the_layout() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout-open");
+    routed_layouts(&dir);
+    let report = check::run(&stack_request(
+        &dir,
+        r#", "gds": "layout/routed_open.gds""#,
+        NO_OPENROAD,
+        STACK,
+    ));
+    let routed = gate(&report, "nets_routed");
+    assert_eq!(routed.status(), Status::Fail);
+    assert_eq!(routed.checks[0].status(), Status::Pass);
+    assert_eq!(
+        routed.checks[1].counts,
+        [
+            ("components", 11),
+            ("probes", 33),
+            ("found", 33),
+            ("nets", 8),
+            ("open", 1)
+        ]
+    );
+    assert!(has(routed, Status::Fail, "net_open", "n_4"));
+    assert_eq!(codes(routed, Status::Fail, "net_open"), 1);
+    let message = &routed.checks[1].findings[0].message;
+    assert!(message.contains("u_buf0/A on chip:"), "{message}");
+    assert!(message.ends_with(" and 1 on chip:8"), "{message}");
+    assert_eq!(gate(&report, "power_connected").status(), Status::Pass);
+    assert_eq!(report.verdict(), Status::Fail);
+}
+
+#[test]
+fn a_short_between_two_nets_fails_routing_on_the_layout() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout-short");
+    routed_layouts(&dir);
+    let report = check::run(&stack_request(
+        &dir,
+        r#", "gds": "layout/routed_short.gds""#,
+        NO_OPENROAD,
+        STACK,
+    ));
+    let routed = gate(&report, "nets_routed");
+    assert_eq!(routed.status(), Status::Fail);
+    assert!(has(routed, Status::Fail, "net_short", "n_2"));
+    assert!(has(routed, Status::Fail, "net_short", "n_3"));
+    assert_eq!(codes(routed, Status::Fail, "net_short"), 2);
+    assert_eq!(codes(routed, Status::Fail, "net_open"), 0);
+    for (net, other) in [("n_2", "n_3"), ("n_3", "n_2")] {
+        let finding = routed.checks[1]
+            .findings
+            .iter()
+            .find(|finding| finding.subject == net)
+            .expect("a finding per shorted net");
+        assert!(
+            finding.message.contains(other) && finding.message.contains("chip:"),
+            "{}",
+            finding.message
+        );
+    }
+    assert_eq!(
+        routed.checks[1].counts,
+        [
+            ("components", 9),
+            ("probes", 33),
+            ("found", 33),
+            ("nets", 8),
+            ("shorted", 2)
+        ]
+    );
+    assert_eq!(gate(&report, "power_connected").status(), Status::Pass);
+    assert_eq!(report.verdict(), Status::Fail);
+}
+
+/// A net still names `u_buf0`'s `VPWR`; in the layout nothing reaches it.
+#[test]
+fn a_supply_pin_no_wiring_reaches_fails_power_on_the_layout() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout-power");
+    routed_layouts(&dir);
+    let report = check::run(&stack_request(
+        &dir,
+        r#", "gds": "layout/routed_power.gds""#,
+        NO_OPENROAD,
+        STACK,
+    ));
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Fail);
+    assert_eq!(power.checks[0].status(), Status::Pass);
+    assert_eq!(power.checks[0].counts, [("pins", 16), ("connected", 16)]);
+    assert!(has(
+        power,
+        Status::Fail,
+        "power_pin_unreached",
+        "u_buf0/VPWR"
+    ));
+    assert_eq!(codes(power, Status::Fail, "power_pin_unreached"), 1);
+    assert_eq!(
+        power.checks[1].counts,
+        [
+            ("components", 11),
+            ("probes", 33),
+            ("found", 33),
+            ("nets", 2),
+            ("pins", 16),
+            ("unreached", 1)
+        ]
+    );
+    assert_eq!(gate(&report, "nets_routed").status(), Status::Pass);
+    assert_eq!(report.verdict(), Status::Fail);
+}
+
+#[test]
+fn supply_nets_written_with_a_wildcard_are_judged_on_the_layout_too() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout-wildcard");
+    routed_layouts(&dir);
+    for (pin, port) in [("VPWR", "vdd"), ("VGND", "vss")] {
+        let explicit = [
+            "u_cap0", "u_inv0", "u_dff0", "u_dff1", "u_buf0", "u_inv2", "u_fill0",
+        ]
+        .map(|component| format!("( {component} {pin} )"))
+        .join(" ");
+        edit(
+            &dir,
+            "routed.def",
+            &format!("- {pin} {explicit} ( PIN {port} )"),
+            &format!("- {pin} ( * {pin} ) ( PIN {port} )"),
+        );
+    }
+    let report = check::run(&stack_request(&dir, LAYOUT, NO_OPENROAD, STACK));
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Pass, "{:?}", power.checks);
+    assert_eq!(
+        power.checks[1].counts,
+        [
+            ("components", 10),
+            ("probes", 33),
+            ("found", 33),
+            ("nets", 2),
+            ("pins", 16)
+        ]
+    );
+}
+
+#[test]
+fn a_layout_check_without_what_it_needs_is_unverified() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout-unverified");
+    routed_layouts(&dir);
+    let report = check::run(&stack_request(&dir, "", NO_OPENROAD, STACK));
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_eq!(gate.status(), Status::Unverified, "{name}");
+        assert!(has(
+            gate,
+            Status::Unverified,
+            "layout_missing",
+            "klt components"
+        ));
+    }
+    let report = check::run(&stack_request(&dir, LAYOUT, NO_KLT, STACK));
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_eq!(gate.status(), Status::Unverified, "{name}");
+        assert!(has(
+            gate,
+            Status::Unverified,
+            "tool_missing",
+            "klt components"
+        ));
+    }
+    let report = check::run(&stack_request(
+        &dir,
+        LAYOUT,
+        r#", "tools": {"klt": {"version": "klt 0.0"}} "#,
+        STACK,
+    ));
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_eq!(gate.status(), Status::Unverified, "{name}");
+        assert!(has(
+            gate,
+            Status::Unverified,
+            "tool_version_mismatch",
+            "klt components"
+        ));
+    }
+
+    // A pin on a layer the stack does not map is never silently left out.
+    let m2_only = r#", "stack": { "conductors": [{"name": "M2", "layer": [3, 0]}] } "#;
+    let report = check::run(&stack_request(&dir, LAYOUT, NO_OPENROAD, m2_only));
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_ne!(gate.status(), Status::Pass, "{name}");
+        assert!(
+            has(gate, Status::Unverified, "layer_unmapped", "u_inv0/A"),
+            "{name}"
+        );
+    }
+
+    // An unplaced component's pins are at no point to ask about.
+    edit(&dir, "routed.def", INV0, "- u_inv0 LC_INV_2 ;");
+    let report = check::run(&stack_request(&dir, LAYOUT, NO_OPENROAD, STACK));
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_ne!(gate.status(), Status::Pass, "{name}");
+        assert!(
+            has(gate, Status::Unverified, "pin_unplaced", "u_inv0/A"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_layout_is_judged_as_written() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout-as-written");
+    routed_layouts(&dir);
+    let before = std::fs::read(dir.join("layout/routed.gds")).expect("the layout");
+    let report = check::run(&stack_request(&dir, LAYOUT, NO_OPENROAD, STACK));
+    let after = std::fs::read(dir.join("layout/routed.gds")).expect("the layout");
+    assert_eq!(before, after, "the checker altered the layout");
+    let written: Vec<_> = std::fs::read_dir(dir.join("layout"))
+        .expect("the layout directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(written.len(), 4, "the checker left a file: {written:?}");
+    assert!(report
+        .files
+        .iter()
+        .any(|file| file.role == "submission_gds" && file.sha256.is_some()));
+}
+
+#[test]
+fn the_stack_is_validated() {
+    let dir = Path::new(".");
+    let full = std::fs::read_to_string(format!("{FIXTURE}/request.json")).expect("the request");
+    let m1 = r#"{"name": "M1", "layer": [1, 0]}"#;
+    let parsed = check::parse_request(
+        &with(
+            &full,
+            r#""stack": {"conductors": [{"name": "M1", "layer": [1, 0]}, {"name": "M2", "layer": [3, 0]}], "vias": [{"name": "V1", "layer": [2, 0], "between": ["M1", "M2"]}], "top": "chip", "timeout_s": 10}"#,
+        ),
+        Path::new("/base"),
+    )
+    .expect("the request reads");
+    let stack = parsed.stack.as_ref().expect("the stack");
+    assert_eq!(stack.conductors.len(), 2);
+    assert_eq!(stack.conductors[1].name, "M2");
+    assert_eq!(stack.conductors[1].layer, [3, 0]);
+    assert_eq!(stack.vias[0].between, ["M1".to_owned(), "M2".to_owned()]);
+    assert_eq!(stack.vias[0].layer, [2, 0]);
+    assert_eq!((stack.top.as_deref(), stack.timeout_s), (Some("chip"), 10));
+    assert_eq!(
+        check::parse_request(&full, dir)
+            .expect("the request reads")
+            .stack,
+        None
+    );
+    for (text, complaint) in [
+        (
+            with(&full, r#""stack": {"conductors": []}"#),
+            "at least one layer",
+        ),
+        (
+            with(&full, r#""stack": {"vias": []}"#),
+            "at least one layer",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "M1", "layer": 1}]}"#,
+            ),
+            "layer and a datatype",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "M1", "layer": [1, 70000]}]}"#,
+            ),
+            "0 to 65535",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "M1", "layer": [1, 0]}, {"name": "M1", "layer": [3, 0]}]}"#,
+            ),
+            "named twice",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "M1", "layer": [1, 0]}], "vias": [{"name": "V1", "layer": [2, 0], "between": ["M1", "M3"]}]}"#,
+            ),
+            "no conductor is named",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "M1", "layer": [1, 0]}], "vias": [{"name": "V1", "layer": [2, 0], "between": ["M1", "M1"]}]}"#,
+            ),
+            "to itself",
+        ),
+        (
+            with(
+                &full,
+                &format!(r#""stack": {{"conductors": [{m1}], "deck": "x"}}"#),
+            ),
+            "unknown key",
+        ),
+        (
+            with(
+                &full,
+                &format!(r#""stack": {{"conductors": [{m1}], "timeout_s": 0}}"#),
+            ),
+            "timeout_s",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "M,1", "layer": [1, 0]}]}"#,
+            ),
+            "no comma",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "", "layer": [1, 0]}]}"#,
+            ),
+            "non-empty string",
+        ),
+    ] {
+        let error = check::parse_request(&text, dir).expect_err(complaint);
+        assert!(error.contains(complaint), "{error}");
+    }
+}
+
 /// Whether `klt` and a standalone `klayout` answer their version flags, after
 /// [`with_tools`]: a deck named by file runs through the application.
 fn with_klayout() -> bool {

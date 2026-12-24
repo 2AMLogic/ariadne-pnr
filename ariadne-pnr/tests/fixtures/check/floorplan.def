@@ -20,19 +20,19 @@ END COMPONENTS
 
 PINS 5 ;
     - clk + NET clk + DIRECTION INPUT + USE SIGNAL
-      + LAYER M2 ( 475 -100 ) ( 525 100 )
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
       + FIXED ( 500 0 ) N ;
     - d[0] + NET d_0 + DIRECTION INPUT + USE SIGNAL
-      + LAYER M2 ( 1475 -100 ) ( 1525 100 )
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
       + PLACED ( 1500 0 ) N ;
     - d[1] + NET d_1 + DIRECTION INPUT + USE SIGNAL
-      + LAYER M2 ( 2475 -100 ) ( 2525 100 )
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
       + PLACED ( 2500 0 ) N ;
     - q[0] + NET q_0 + DIRECTION OUTPUT + USE SIGNAL
-      + LAYER M2 ( 1475 7900 ) ( 1525 8100 )
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
       + PLACED ( 1500 8000 ) FS ;
     - q[1] + NET q_1 + DIRECTION OUTPUT + USE SIGNAL
-      + LAYER M2 ( 2475 7900 ) ( 2525 8100 )
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
       + PLACED ( 2500 8000 ) FS ;
 END PINS
 

@@ -2,7 +2,9 @@
 //! is run as a program, never linked: Yosys reads each netlist into the
 //! structural model of [`super::netlist`], `klt equiv` proves or refutes
 //! equivalence, OpenROAD's `check_placement` judges placement, `klt drc`
-//! runs a deck and `klt sta` times the submission with its parasitics. Every
+//! runs a deck, `klt components` says which component of a layout each
+//! probed pin lies on and `klt sta` times the submission with its
+//! parasitics. Every
 //! run has a wall-clock bound and a bounded amount of captured output, and
 //! every failure is a [`ToolError`] that the gate or the metric reports,
 //! never a verdict of its own.
@@ -286,6 +288,86 @@ pub(crate) fn klt_sta(
         .map_err(|_| ToolError::Unreadable("klt sta wrote no UTF-8".to_owned()))?;
     json::parse(&stdout)
         .map_err(|error| ToolError::Unreadable(format!("klt sta wrote no JSON report: {error}")))
+}
+
+/// Runs `klt components` on `layout` with the conductor and via mappings,
+/// asking about `probes` in chunks that fit a command line, and returns one
+/// report whose `probes` are in the order asked. A component's id is stable
+/// across runs of one layout, so the answers of several runs are one answer.
+pub(crate) fn klt_components(
+    klt: &Tool,
+    layout: &str,
+    conductors: &str,
+    vias: Option<&str>,
+    top: &str,
+    probes: &[String],
+    timeout: Duration,
+) -> Result<Value, ToolError> {
+    let mut merged: Option<Value> = None;
+    for chunk in probes.chunks(super::layout::PROBES_PER_RUN) {
+        let mut command = Command::new(&klt.binary);
+        command
+            .arg("components")
+            .arg(layout)
+            .arg("--conductors")
+            .arg(conductors)
+            .arg("--top")
+            .arg(top)
+            .args(["--format", "json"]);
+        if let Some(vias) = vias {
+            command.arg("--vias").arg(vias);
+        }
+        for probe in chunk {
+            command.arg("--probe").arg(probe);
+        }
+        let run = run(&mut command, timeout)?;
+        let code = run.status.code().unwrap_or(-1);
+        if code != 0 {
+            return Err(ToolError::Failed(format!(
+                "klt components exited with {code}: {}",
+                klt_error(&run)
+            )));
+        }
+        let stdout = String::from_utf8(run.stdout)
+            .map_err(|_| ToolError::Unreadable("klt components wrote no UTF-8".to_owned()))?;
+        let report = json::parse(&stdout).map_err(|error| {
+            ToolError::Unreadable(format!("klt components wrote no JSON report: {error}"))
+        })?;
+        merged = Some(match merged {
+            None => report,
+            Some(mut merged) => {
+                if merged.get("component_count") != report.get("component_count") {
+                    return Err(ToolError::Unreadable(
+                        "klt components reported different components of one layout across its runs"
+                            .to_owned(),
+                    ));
+                }
+                let answered = report
+                    .get("probes")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        ToolError::Unreadable("klt components listed no probes".to_owned())
+                    })?
+                    .to_vec();
+                let Value::Object(entries) = &mut merged else {
+                    return Err(ToolError::Unreadable(
+                        "klt components wrote no report object".to_owned(),
+                    ));
+                };
+                let Some((_, asked)) = entries.iter_mut().find(|(key, _)| key == "probes") else {
+                    return Err(ToolError::Unreadable(
+                        "klt components listed no probes".to_owned(),
+                    ));
+                };
+                if let Value::Array(asked) = asked {
+                    asked.extend(answered);
+                }
+                merged
+            }
+        });
+    }
+    Ok(merged
+        .unwrap_or_else(|| Value::Object(vec![("probes".to_owned(), Value::Array(Vec::new()))])))
 }
 
 /// What a failed `klt` run said: the `error.message` of the JSON envelope it
