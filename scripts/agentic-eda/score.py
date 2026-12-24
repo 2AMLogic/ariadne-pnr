@@ -490,6 +490,8 @@ def constraints_for(layout, args, mounts, log_dir):
             {"label": "as-written", "file": "sdc-as-written.sdc", "text": None}
         )
     headline = files[0]["label"]
+    # The file the reported slack is from; compare.py reads it.
+    record["headline"] = headline
     for entry in files:
         if entry["text"] is not None:
             with open(

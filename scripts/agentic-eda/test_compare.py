@@ -280,15 +280,65 @@ class MeasuredTest(unittest.TestCase):
         )
         # Under one file only, that file's slack is the value.
         mine["openroad"]["variants"] = {}
-        mine["openroad"]["clock"] = {"retimed": True}
+        mine["openroad"]["clock"] = {"retimed": True, "headline": "table3-period"}
         values = compare.measured(mine)
         self.assertEqual(values["setup_ns"]["constraints"], "table3-period")
         self.assertEqual(values["setup_ns"]["value"], 0.816)
         self.assertNotIn("other_constraints", values["setup_ns"])
-        mine["openroad"]["clock"] = {"retimed": False}
+        mine["openroad"]["clock"] = {"retimed": False, "headline": "as-written"}
         self.assertEqual(
             compare.measured(mine)["setup_ns"]["constraints"], "as the flow wrote them"
         )
+
+    def test_the_constraints_named_are_the_file_read_not_the_one_wanted(self):
+        def labelled(clock):
+            mine = score()
+            stage = {
+                "status": "verified",
+                "slack": {
+                    "setup-worst_slack": 0.1,
+                    "setup-wns": 0.0,
+                    "hold-worst_slack": 0.1,
+                    "hold-wns": 0.0,
+                },
+            }
+            mine["openroad"] = {
+                "status": "verified",
+                "result": {
+                    "timing": {
+                        "status": "verified",
+                        "ideal": stage,
+                        "propagated": stage,
+                    },
+                    "power": {"status": "unverified", "reason": "x"},
+                    "electrical": {"status": "unverified", "reason": "x"},
+                    "area": {"status": "unverified", "reason": "x"},
+                },
+                "clock": clock,
+            }
+            return compare.measured(mine)["setup_ns"]
+
+        # --clock file: retimed, yet the flow's own file is what was read.
+        entry = labelled({"retimed": True, "headline": "as-written"})
+        self.assertEqual(entry["constraints"], "as the flow wrote them")
+        self.assertNotIn("retarget_refused", entry)
+        # A refused rewrite says so.
+        entry = labelled(
+            {
+                "retimed": True,
+                "headline": "as-written",
+                "retarget": {"status": "unverified", "reason": "two clocks"},
+            }
+        )
+        self.assertEqual(entry["constraints"], "as the flow wrote them")
+        self.assertEqual(entry["retarget_refused"], "two clocks")
+        # Records written before `headline` list the files they read.
+        for name, label in (
+            ("as-written", "as the flow wrote them"),
+            ("table3-period", "table3-period"),
+        ):
+            entry = labelled({"retimed": True, "rewritten": {name: {}}})
+            self.assertEqual(entry["constraints"], label)
 
     def test_violator_counts_are_compared_as_they_are(self):
         electrical = {

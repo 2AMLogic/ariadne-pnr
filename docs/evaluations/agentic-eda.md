@@ -132,8 +132,10 @@ released:
 
 The scorer copies the flow's file out of the image and rewrites the copy; the
 flow's own file is never touched, and each score names every file it read with
-a SHA-256 and records the period OpenROAD held, which matches Table 3 on all
-five.
+a SHA-256. Where OpenROAD timed the layout, the score also records the period
+the tool held, which matches Table 3 on the four Nangate45 layouts.
+`asap7-swerv_wrapper` could not be timed, so its record holds no period read
+back from the tool.
 
 The I/O delays are the open question. Two of these files state them as
 numbers written for the longer clock: `bp_multi` an input delay of 1.275 ns,

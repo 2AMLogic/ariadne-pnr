@@ -134,6 +134,19 @@ def derive_unit(sites):
     }
 
 
+def headline_label(clock):
+    """The constraints the headline session read, as the record states them.
+
+    Records written before `headline` list every file they read under
+    `rewritten`. A record with no clock block read the flow's own file.
+    """
+    label = clock.get("headline")
+    if label is None:
+        written = clock.get("rewritten") or {}
+        label = "table3-period" if "table3-period" in written else "as-written"
+    return "as the flow wrote them" if label == "as-written" else label
+
+
 def measured(score):
     """Flatten one score into the metrics Table 3 reports."""
     layout = score["layout"]
@@ -200,12 +213,11 @@ def measured(score):
     # them with the period is judged, and the other is kept alongside.
     variants = score["openroad"].get("variants") or {}
     scaled = variants.get("table3-scaled")
-    chosen = None
+    clock = score["openroad"].get("clock") or {}
     if scaled and scaled.get("status") == "verified":
         chosen, timing = "table3-scaled", scaled["timing"]
     else:
-        retimed = (score["openroad"].get("clock") or {}).get("retimed")
-        chosen = "table3-period" if retimed else "as the flow wrote them"
+        chosen = headline_label(clock)
 
     def worst(under, mode, clock_mode):
         stage = under.get(clock_mode) or {}
@@ -223,6 +235,10 @@ def measured(score):
             else None,
             constraints=chosen,
         )
+        # Table 3's period was wanted and the flow's file could not be
+        # rewritten: the slack is not the retimed one.
+        if "retarget" in clock:
+            values["%s_ns" % mode]["retarget_refused"] = clock["retarget"]["reason"]
     # The periods the tool held, and the slack under the other file.
     clocks = (timing.get("ideal") or {}).get("clocks") or []
     periods = sorted(
