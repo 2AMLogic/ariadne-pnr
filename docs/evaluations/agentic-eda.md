@@ -20,7 +20,10 @@ again once the digest of the merged GDS was taken over the content instead of
 the bytes (see [the digest of the merged GDS](#the-digest-of-the-merged-gds)).
 That changed their `klayout` entries and timings, nothing else in
 `ng45-bp_fe`, and in the baseline also its `ariadne_check` entry, which had
-not been run with the checker of #97.
+not been run with the checker of #97. The wirelengths of `asap7-black_parrot`
+and `asap7-swerv_wrapper` in [DEF units on ASAP7](#def-units-on-asap7) were
+read once more on 2026-12-24, after the scanner was taught the third value a
+routed point may carry (#116).
 
 ## Summary
 
@@ -256,21 +259,27 @@ per micron with a step of 864 and a pitch of 4320, so each declares a
 |---|---|---|---|---|---|---|
 | `asap7-bp_fe` | 566 | 4 × 4 | 0.25 µm | 359.55 mm | 359.5 mm | 0.01 % |
 | `asap7-bp_be` | 604 | 4 × 4 | 0.25 µm | 557.55 mm | 557.5 mm | 0.01 % |
-| `asap7-swerv_wrapper` | 1092 | 4 × 4 | 0.25 µm | 906.23 mm | 906.8 mm | 0.06 % |
-| `asap7-black_parrot` | 976 | 4 × 4 | 0.25 µm | not read | 922.2 mm | |
+| `asap7-swerv_wrapper` | 1092 | 4 × 4 | 0.25 µm | 906.76 mm | 906.8 mm | 0.004 % |
+| `asap7-black_parrot` | 976 | 4 × 4 | 0.25 µm | 922.21 mm | 922.2 mm | 0.001 % |
 | `asap7-bp_multi` | 948 | 4 × 4 | 0.25 µm | 808.58 mm | 808.6 mm | 0.002 % |
 | `asap7-ariane133` | 1024 | 4 × 4 | 0.25 µm | 995.25 mm | 995.2 mm | 0.005 % |
 | `asap7-ariane136` | 1002 | 4 × 4 | 0.25 µm | 1016.22 mm | 1016.2 mm | 0.002 % |
 
 Measured on 2026-12-24 with `score.py --structure-only`, which reads the DEF
 and the platform LEF and runs no tool, then `compare.py`; the six scores
-other than `asap7-bp_fe` are not committed. Five of the wirelengths agree
-with Table 3 within the 0.05 % tolerance and `asap7-swerv_wrapper` misses it
-by 0.06 %; 2,204 of its routed points, 0.07 % of them, carry the third value
-below and are skipped like the others. `asap7-black_parrot` reads 0 mm: the
-ends of its routed segments all carry that third value, which
-`layout_stats.py` does not match, so it counts no segment (see
-[Remaining work](#remaining-work)).
+other than `asap7-bp_fe` are not committed. All seven wirelengths agree with
+Table 3 within the 0.05 % tolerance.
+
+A routed point may carry a third value, `( x y ext )`: 1,816,926 of the
+3,070,466 routed points of `asap7-black_parrot` and 2,204 of the 3,062,772 of
+`asap7-swerv_wrapper` do. Until the scanner read them (#116) it skipped every
+such point, which left the first layout at 0 mm and the second at 906.23 mm,
+0.06 % outside the tolerance. Both were read again after the correction, and
+the corrected scanner, run over all fourteen released DEFs in the pinned
+image, reads the other five the same. The third value is the wire's
+extension past the point and is not part of the length. A routed layout
+whose wire the scanner cannot read is now `unverified` with the reason
+instead of a length of 0.
 
 **What blocks the rest.** The pinned platform has no LEF or Liberty for the
 three macros, and no configuration for `bp_fe`. The 163 standard-cell masters
@@ -320,11 +329,6 @@ the timing agreement above is a consistency check, not a confirmation.
   so far only the structure run behind the table above. The constraints for
   four Nangate45 designs have to come from Table 3's periods, since the
   image's differ.
-- Teach `layout_stats.py` the routed points that carry a third value
-  (`( x y ext )` in the DEF grammar): every segment of `asap7-black_parrot`
-  is written with them and its wirelength reads 0 mm, and 2,204 points of
-  `asap7-swerv_wrapper` are skipped the same way. Until then a wirelength of
-  0 on a routed layout should read `unverified`, not `differs`.
 - Find a DRC that finishes: a deck restricted to the routing metals, or a
   longer budget. Until then "zero DRC" is unconfirmed on both nodes.
 - Establish the ASAP7 macro models before reporting anything beyond the
