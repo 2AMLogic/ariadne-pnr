@@ -1,0 +1,82 @@
+# An original 45 nm-shaped technology in the shape the Nangate45 platform
+# writes: version 5.6, the header statements, a library-level SPACING block
+# after the layers, and a site whose SYMMETRY precedes its CLASS. Every name
+# and value is invented for this fixture.
+VERSION 5.6 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 2000 ;
+END UNITS
+MANUFACTURINGGRID 0.005 ;
+NOWIREEXTENSIONATPIN ON ;
+CLEARANCEMEASURE MAXXY ;
+
+LAYER Lin1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.18 ;
+  WIDTH 0.05 ;
+  SPACING 0.07 ;
+  OFFSET 0.09 ;
+END Lin1
+LAYER Hol1
+  TYPE CUT ;
+  WIDTH 0.06 ;
+  SPACING 0.08 ;
+  ENCLOSURE 0.01 0.015 ;
+END Hol1
+LAYER Lin2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.18 ;
+  WIDTH 0.05 ;
+  SPACING 0.07 ;
+END Lin2
+LAYER Hol2
+  TYPE CUT ;
+  WIDTH 0.06 ;
+  SPACING 0.08 ;
+  SPACING 0.14 CENTERTOCENTER ;
+  ENCLOSURE 0.01 0.015 ;
+END Hol2
+LAYER Lin3
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.36 ;
+  WIDTH 0.10 ;
+  SPACING 0.12 ;
+END Lin3
+LAYER CapZone
+  TYPE OVERLAP ;
+END CapZone
+
+VIARULE Lin2_Hol2_Lin3 GENERATE DEFAULT
+  LAYER Lin2 ;
+    ENCLOSURE 0.02 0.015 ;
+  LAYER Lin3 ;
+    ENCLOSURE 0.02 0.02 ;
+  LAYER Hol2 ;
+    RECT ( -0.03 -0.03 ) ( 0.03 0.03 ) ;
+    SPACING 0.08 BY 0.08 ;
+END Lin2_Hol2_Lin3
+VIA Lin1_Hol1_Lin2 DEFAULT
+  LAYER Lin1 ;
+    RECT ( -0.05 -0.04 ) ( 0.05 0.04 ) ;
+  LAYER Hol1 ;
+    RECT ( -0.03 -0.03 ) ( 0.03 0.03 ) ;
+  LAYER Lin2 ;
+    RECT ( -0.04 -0.05 ) ( 0.04 0.05 ) ;
+END Lin1_Hol1_Lin2
+
+SITE GridRow
+  SYMMETRY y ;
+  CLASS core ;
+  SIZE 0.36 BY 1.08 ;
+END GridRow
+
+SPACING
+  SAMENET Lin1 Lin1 0.07 ;
+  SAMENET Hol1 Hol2 0.0 STACK ;
+END SPACING
+END LIBRARY

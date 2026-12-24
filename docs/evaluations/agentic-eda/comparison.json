@@ -444,7 +444,7 @@
     },
     "drc": {
      "merge_exit_status": 0,
-     "merged_gds_sha256": "ecbeb0ac1eac8da89bf959e138e74d9de51933b8a68d15698b0cf8f836fc76e7",
+     "merged_gds_sha256": "1075194cefd1f0b3776b74407ea4bad0c83cf3eb3d1c7570b6464229f6d6f4b5",
      "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
      "status": "unverified"
     },
