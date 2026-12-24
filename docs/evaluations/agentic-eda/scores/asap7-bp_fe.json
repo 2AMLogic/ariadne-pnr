@@ -317,6 +317,31 @@
    "status": "verified"
   },
   "schema_version": 1,
+  "sites": {
+   "def": {
+    "by_name": {
+     "asap7sc7p5t": {
+      "rows": 566,
+      "step_um": [
+       0.216
+      ]
+     }
+    },
+    "row_pitch_um": [
+     1.08
+    ],
+    "status": "verified"
+   },
+   "library": {
+    "status": "verified",
+    "um": {
+     "asap7sc7p5t": [
+      0.054,
+      0.27
+     ]
+    }
+   }
+  },
   "wiring": {
    "definition": "sum over signal nets of each drawn segment's longer side; vias excluded",
    "non_rectilinear_segments": 0,

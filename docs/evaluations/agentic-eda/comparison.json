@@ -138,8 +138,22 @@
      "verdict": "unverified"
     },
     "routed_wirelength_mm": {
+     "as_declared_mm": 1438.1840479999998,
      "def_unit_um": 0.25,
-     "def_unit_value_mm": 1438.1840479999998,
+     "site_ratio": 4,
+     "sites": {
+      "asap7sc7p5t": {
+       "def_um": [
+        0.216,
+        1.08
+       ],
+       "stock_um": [
+        0.054,
+        0.27
+       ]
+      }
+     },
+     "status": "derived",
      "table3": 359.5,
      "value": 359.54601199999996,
      "verdict": "consistent"
@@ -257,7 +271,7 @@
     },
     "drc": {
      "merge_exit_status": 0,
-     "merged_gds_sha256": "318500643f0bf8cb209ad15ac0ccb7d961408405442548476d4a4b0b271684f7",
+     "merged_gds_sha256": "19a0a1d0b2d799829191dd415c730e367a1e5a36bd01993e161d2092bdda011e",
      "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
      "status": "unverified"
     },
@@ -302,8 +316,22 @@
      "verdict": "differs"
     },
     "routed_wirelength_mm": {
+     "as_declared_mm": 1579.50097,
      "def_unit_um": 1.0,
-     "def_unit_value_mm": 1579.50097,
+     "site_ratio": 1,
+     "sites": {
+      "FreePDK45_38x28_10R_NP_162NW_34O": {
+       "def_um": [
+        0.19,
+        1.4
+       ],
+       "stock_um": [
+        0.19,
+        1.4
+       ]
+      }
+     },
+     "status": "derived",
      "table3": 1738.1,
      "value": 1579.50097,
      "verdict": "differs"
@@ -416,7 +444,7 @@
     },
     "drc": {
      "merge_exit_status": 0,
-     "merged_gds_sha256": "d40f5b4fe2397f496939a00db7840ebd920ba5ecb61d20d66a851f1dab4d70ca",
+     "merged_gds_sha256": "1075194cefd1f0b3776b74407ea4bad0c83cf3eb3d1c7570b6464229f6d6f4b5",
      "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
      "status": "unverified"
     },
@@ -461,8 +489,22 @@
      "verdict": "consistent"
     },
     "routed_wirelength_mm": {
+     "as_declared_mm": 1406.03489,
      "def_unit_um": 1.0,
-     "def_unit_value_mm": 1406.03489,
+     "site_ratio": 1,
+     "sites": {
+      "FreePDK45_38x28_10R_NP_162NW_34O": {
+       "def_um": [
+        0.19,
+        1.4
+       ],
+       "stock_um": [
+        0.19,
+        1.4
+       ]
+      }
+     },
+     "status": "derived",
      "table3": 1406.0,
      "value": 1406.03489,
      "verdict": "consistent"

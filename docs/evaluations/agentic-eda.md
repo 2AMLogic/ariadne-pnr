@@ -3,16 +3,19 @@
 This records what open tools can confirm of the 14 routed layouts that
 [Agentic-EDA](https://github.com/lamda-bbo/Agentic-EDA) released as `v1.0.0`
 and reports in Table 3 of its paper. It is the evidence for issue #77. This
-first pass scores `bp_fe` on both nodes; the other 12 layouts are not scored
-yet (see [Remaining work](#remaining-work)).
+first pass scores `bp_fe` on both nodes. Of the other 12 layouts, the six on
+ASAP7 have their DEF unit derived and their wirelength read at it
+([DEF units on ASAP7](#def-units-on-asap7)); none is scored yet (see
+[Remaining work](#remaining-work)).
 
 Everything here was measured on 2026-12-23 with the scripts in
-[`scripts/agentic-eda/`](../../scripts/agentic-eda/README.md); the raw
-results are under [`agentic-eda/`](agentic-eda/). The layouts themselves are
-not committed. The `ariadne_check` entry of `ng45-bp_fe` was measured again
-on 2026-12-24 (see [`ng45-bp_fe`](#ng45-bp_fe)); apart from that entry, the
-timings and the digest of the merged GDS, the second run wrote the same
-values.
+[`scripts/agentic-eda/`](../../scripts/agentic-eda/README.md) and regenerated
+on 2026-12-24, after the scorer's violator count and DEF unit were corrected;
+the raw results are under [`agentic-eda/`](agentic-eda/). The layouts
+themselves are not committed. The `ng45-bp_fe` record was then scored once
+more on 2026-12-24 with the checker of #97 (see [`ng45-bp_fe`](#ng45-bp_fe));
+apart from its `ariadne_check` entry, its timings and the digest of the merged
+GDS, that run wrote the same values.
 
 ## Summary
 
@@ -20,13 +23,16 @@ values.
 could be measured falls within the stated tolerance. Routed wirelength and
 cell area agree to four and six significant digits, power to within 1 %, and
 setup and hold slack to within 0.04 ns. The placement is legal, no signal
-net is unrouted, there are no max-transition or max-capacitance violators,
-and the released DEF and Verilog describe the same netlist.
+net is unrouted, there are no max-transition or max-capacitance violators
+against limits the tool confirms it applied, and the released DEF and Verilog
+describe the same netlist. The max-fanout check is `unverified`: no fanout
+limit is loaded.
 
-**Consistent under one stated scale** for `asap7-bp_fe`: wirelength is
-4.0005 times the paper's value in the DEF's own units, which is what a DEF
-unit of 0.25 µm gives. The placement sits on its grid, no net is unrouted,
-and the DEF and Verilog agree. Nothing else on this node could be measured.
+**Consistent under one derived scale** for `asap7-bp_fe`: wirelength is
+4.0005 times the paper's value in the microns the DEF declares, and the DEF's
+site is four stock ASAP7 sites in each direction, so one declared micron is
+0.25 µm. The placement sits on its grid, no net is unrouted, and the DEF and
+Verilog agree. Nothing else on this node could be measured.
 
 **Differed**: the paper's OpenROAD row for `bp_fe` is not reproduced by the
 pinned OpenROAD-flow-scripts. Its own run meets 1.8 ns with 0.21 ns of setup
@@ -51,13 +57,13 @@ checks (the library the layout was built against is not released).
 | Liberty | Nangate45 typical only, no derating |
 | Parasitics | OpenRCX, `rcx_patterns.rules`, coupling model 101 |
 | Power | 0.2 activity, 0.5 duty on the inputs |
-| Electrical limits | the Liberty `max_transition` and `max_capacitance` of each cell |
+| Electrical limits | the Liberty `max_transition` and `max_capacitance` of each cell; no fanout limit is loaded |
 
 Every tool that reads a download ran in a container with no network, no
 capabilities, a read-only root filesystem, two CPUs and no credentials.
 Nothing under `solver/` was opened. The commands are in the
-[README](../../scripts/agentic-eda/README.md); scoring `ng45-bp_fe` took
-31 s in OpenROAD, 5 s of text parsing and 4 s in `ariadne-check` on a shared
+[README](../../scripts/agentic-eda/README.md); on 2026-12-24 scoring
+`ng45-bp_fe` took 14 s in OpenROAD and 2 s in `ariadne-check` on a shared
 worker.
 
 Conditions the paper names and whether this run matches them: typical
@@ -122,6 +128,23 @@ both clock modes. The paper's area is the instance area without the 3424
 tap cells; OpenROAD's `report_design_area`, which includes them, prints
 205629 µm².
 
+**Electrical checks.** A violator count is the number of violator rows in the
+tool's report. A report with k violators has k + 3 non-blank lines (a title,
+a column heading and a rule), so the line count the scorer used until
+2026-12-23 would have read three too many. The tool writes nothing both for
+a check that finds no violator and for one that has no limit to compare
+against, so an empty report is now a result only when `report_check_types
+-verbose` names a pin the tool compared with a limit. Here it compares
+`_43614_/ZN` with a 0.2 ns slew limit and `_36065_/ZN` with a 16.02 fF
+capacitance limit, both met. No fanout limit is loaded, because the Nangate45
+library states none and the flow's constraints set none: the earlier
+`max_fanout: 0` was not a result, and the check is `unverified`.
+`scripts/agentic-eda/forced_violations.py` proves both paths: it routes a
+five-gate Nangate45 design in the pinned image and scores it under limits
+the design cannot meet, and the scorer returns the 2 max-transition,
+2 max-capacitance and 1 max-fanout violator its netlist gives, with the
+fanout check `unverified` under the plain constraints.
+
 Gates Table 3 has no column for:
 
 | Gate | Result |
@@ -134,13 +157,13 @@ Gates Table 3 has no column for:
 
 The checker landed on `main` while this pass ran, so it was also run on the
 same two files in the same container
-([`ariadne_check`](agentic-eda/scores/ng45-bp_fe.json)). On 2026-12-23 it
+([`ariadne_check`](agentic-eda/scores/ng45-bp_fe.json)). Before #97 it
 reported every gate `unverified` because the cell LEF declares version 5.6,
 which the LEF reader refused. Since #97 the reader reads that version, the
 library-level `SPACING` block and the macro statement orders the platform
-writes, and the record holds a second run from 2026-12-24 with the checker
-built from the tree that closes #97. The LEF files read. The checker stops
-one statement later, in the DEF: every check that reads the submitted DEF
+writes, and the record holds a run from 2026-12-24 with the checker built
+from the tree that closes #97. The LEF files read. The checker stops one
+statement later, in the DEF: every check that reads the submitted DEF
 reports `expected ( at bytes 2113661..2113662`, the `+ SHAPE STRIPE` of the
 first `SPECIALNETS` wire (#113). The other gates are `unverified` because
 `klt` and `openroad` did not run, the request names no DRC deck, and the
@@ -174,7 +197,7 @@ unconfirmed, not contradicted.
 
 | Metric | Table 3 | Measured | Verdict |
 |---|---|---|---|
-| Routed wirelength | 359.5 mm | 359.55 mm at 0.25 µm per DEF unit; 1438.18 mm as declared | consistent at that scale |
+| Routed wirelength | 359.5 mm | 359.55 mm at 0.25 µm per declared micron; 1438.18 mm as declared | consistent at the derived scale |
 | Placement | | all 20,489 origins on the row and site grid; sizes and overlaps not checked | partly measured |
 | Routing | | 0 unrouted of 22,393 signal nets | measured |
 | DEF against Verilog | | same 20,489 instances, 2,511 ports, 22,393 nets and connections; 33 bus pins checked | measured |
@@ -184,13 +207,46 @@ unconfirmed, not contradicted.
 | Max-transition / max-capacitance | 0 / 0 | | unverified |
 | DRC violations | 0 | | unverified |
 
-**Units.** The DEF declares 4000 database units per micron, but its site is
-0.216 × 1.080 µm in that unit, four times the stock ASAP7 site of
-0.054 × 0.270 µm, and every instance sits on a multiple of that site. Taking
-one declared unit as 0.25 µm gives the stock site and a wirelength that
-matches Table 3 to 0.05 %. The die is then 192.8 × 155.0 µm, not 771 × 620.
-The metal grid is not the stock one (36 nm pitch on M2 and M3 against 40 and
-48 nm), so the stock DRC deck cannot be assumed to apply.
+**Units.** The DEF declares 4000 database units per micron, but its 566 rows
+sit on site `asap7sc7p5t` with a step of 864 units and a pitch of 4320, a
+site of 0.216 × 1.080 µm as declared: four times the stock ASAP7 site of
+0.054 × 0.270 µm in each direction, and every instance sits on a multiple of
+it. A site that spans a whole number of stock sites in both directions means
+the DEF declares every length that number of times too large, so one
+declared micron is 0.25 µm here. `compare.py` derives this from each score's
+`layout.sites` (`step_um`, `row_pitch_um` and the LEF's site sizes), and
+leaves the wirelength `unverified` with the reason for any other shape: a
+ratio that differs in the two directions, is not a whole number, or rests on
+a score that records no site. The die is then 192.8 × 155.0 µm, not 771 ×
+620. The metal grid is not the stock one (36 nm pitch on M2 and M3 against
+40 and 48 nm), so the stock DRC deck cannot be assumed to apply.
+
+### DEF units on ASAP7
+
+The factor is derived per layout, since each layout could sit on another
+site. All seven are on `asap7sc7p5t` (stock 0.054 × 0.270 µm) at 4000 units
+per micron with a step of 864 and a pitch of 4320, so each declares a
+0.216 × 1.080 µm site and gets the same answer by its own measurement:
+
+| Layout | Rows | Stock sites per DEF site | One declared micron | Wirelength at it | Table 3 | Gap |
+|---|---|---|---|---|---|---|
+| `asap7-bp_fe` | 566 | 4 × 4 | 0.25 µm | 359.55 mm | 359.5 mm | 0.01 % |
+| `asap7-bp_be` | 604 | 4 × 4 | 0.25 µm | 557.55 mm | 557.5 mm | 0.01 % |
+| `asap7-swerv_wrapper` | 1092 | 4 × 4 | 0.25 µm | 906.23 mm | 906.8 mm | 0.06 % |
+| `asap7-black_parrot` | 976 | 4 × 4 | 0.25 µm | not read | 922.2 mm | |
+| `asap7-bp_multi` | 948 | 4 × 4 | 0.25 µm | 808.58 mm | 808.6 mm | 0.002 % |
+| `asap7-ariane133` | 1024 | 4 × 4 | 0.25 µm | 995.25 mm | 995.2 mm | 0.005 % |
+| `asap7-ariane136` | 1002 | 4 × 4 | 0.25 µm | 1016.22 mm | 1016.2 mm | 0.002 % |
+
+Measured on 2026-12-24 with `score.py --structure-only`, which reads the DEF
+and the platform LEF and runs no tool, then `compare.py`; the six scores
+other than `asap7-bp_fe` are not committed. Five of the wirelengths agree
+with Table 3 within the 0.05 % tolerance and `asap7-swerv_wrapper` misses it
+by 0.06 %; 2,204 of its routed points, 0.07 % of them, carry the third value
+below and are skipped like the others. `asap7-black_parrot` reads 0 mm: the
+ends of its routed segments all carry that third value, which
+`layout_stats.py` does not match, so it counts no segment (see
+[Remaining work](#remaining-work)).
 
 **What blocks the rest.** The pinned platform has no LEF or Liberty for the
 three macros, and no configuration for `bp_fe`. The 163 standard-cell masters
@@ -200,7 +256,8 @@ the paper's area for 11 macros; whether that is right cannot be checked.
 ## OpenROAD baseline
 
 The flow in the pinned image ran `bp_fe_top` on Nangate45 (`make`, two
-CPUs, 1739 s for the whole flow) and its result was scored with the same
+CPUs, 1739 s for the whole flow; re-run on 2026-12-24 in 1734 s with a
+byte-identical DEF and Verilog) and its result was scored with the same
 scripts ([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.json)).
 
 | Metric | Table 3, OpenROAD row | Pinned flow, this scorer | Pinned flow, its own report |
@@ -214,8 +271,11 @@ scripts ([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.jso
 | Max-capacitance violations | 144 | 0 | |
 
 The repository's checker reports the same `unverified` gates on this
-baseline as on the released layout. That record was not scored again after
-#97: its checker entry is from 2026-12-23.
+baseline as on the released layout, as of the checker before #97. That record
+was not scored again after #97: its checker entry still reports the LEF
+version. The max-fanout check is `unverified` here too: no fanout limit is
+loaded, and the two violator counts above are against limits the tool confirms
+it applied.
 
 The paper's OpenROAD numbers are not reproduced. The pinned flow closes
 timing where the paper's run does not, with fewer wires and no electrical
@@ -231,9 +291,15 @@ the timing agreement above is a consistency check, not a confirmation.
 
 ## Remaining work
 
-- Score the other 12 layouts with the same commands. The constraints for
+- Score the other 12 layouts with the same commands; the six on ASAP7 have
+  so far only the structure run behind the table above. The constraints for
   four Nangate45 designs have to come from Table 3's periods, since the
   image's differ.
+- Teach `layout_stats.py` the routed points that carry a third value
+  (`( x y ext )` in the DEF grammar): every segment of `asap7-black_parrot`
+  is written with them and its wirelength reads 0 mm, and 2,204 points of
+  `asap7-swerv_wrapper` are skipped the same way. Until then a wirelength of
+  0 on a routed layout should read `unverified`, not `differs`.
 - Find a DRC that finishes: a deck restricted to the routing metals, or a
   longer budget. Until then "zero DRC" is unconfirmed on both nodes.
 - Establish the ASAP7 macro models before reporting anything beyond the
