@@ -111,8 +111,9 @@
 //! are read in any order: each states one property on its own, all but
 //! `FOREIGN` at most once, so the order does not change what a macro means.
 //! The Nangate45 platform writes `CLASS ORIGIN FOREIGN SIZE SYMMETRY SITE`
-//! in its standard cells and `FOREIGN SYMMETRY SIZE CLASS` in its memories,
-//! so the reader does not require the one sequence “Macro” lists.
+//! in one of its standard-cell LEFs, `CLASS FOREIGN ORIGIN SYMMETRY SITE
+//! SIZE` in its other two, and `FOREIGN SYMMETRY SIZE CLASS` in its
+//! memories, so the reader does not require the one sequence “Macro” lists.
 //! Its class keeps the subclass of a `CORE` or `ENDCAP` macro. A pin keeps its
 //! direction and use. Each `PORT` keeps `RECT` and `POLYGON` geometry on
 //! explicit layers. Geometry from all `OBS` blocks is kept in declaration

@@ -735,8 +735,8 @@ fn macro_statements_are_read_in_any_order() {
     assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
 
     // The reference order reversed, and the two orders the Nangate45
-    // platform writes, read the same macro.
-    for order in [[5, 4, 3, 2, 1, 0], [0, 2, 1, 3, 4, 5], [1, 3, 4, 0, 2, 5]] {
+    // platform's standard-cell LEFs write, read the same macro.
+    for order in [[5, 4, 3, 2, 1, 0], [0, 2, 1, 3, 4, 5], [0, 1, 2, 4, 5, 3]] {
         let source = format!("{site}MACRO Cell {} END Cell END LIBRARY", body(&order));
         assert_eq!(lef::parse(&source).unwrap(), tech, "{order:?}");
     }
