@@ -264,12 +264,12 @@ not; CI installs none of the three, so a skipped run is not evidence of a
 verdict. The unit tests of `src/check/netlist.rs` need no tool: they read JSON
 in the form Yosys writes for buses declared `[2:1]`, `[1:2]`, `[-1:0]`,
 `[3:3]` and `[4:3]`, and hold the endpoints to the declared indices. Recorded
-locally on 2026-12-23 with Yosys `0.67+post (git sha1
+locally on 2026-12-24 with Yosys `0.67+post (git sha1
 b8e7da6f40ae8f552c116bf6c359b07c6533e159)`, `klt 0.10.11.dev938+gcd3c57e858b3`
 with KLayout `0.30.14` (curated sky130 deck content hash
 `sha256:9ed4b5a05d05973cbf151d76ae5b7afc538110d59a448b83aa5c6b73deedb084`,
 156 rules enforced) and OpenROAD `26Q3-1510-g6cb3f2b704`, on an 8-vCPU Linux
-host with all three installed; 34 tests in 150 s with `--test-threads=2`:
+host with all three installed; 35 tests in 179 s with `--test-threads=2`:
 
 | Test | Result |
 |---|---|

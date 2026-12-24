@@ -808,6 +808,7 @@ fn a_placed_bus_only_cell_the_netlist_lacks_fails_agreement() {
     );
     let report = check::run(&request_from(
         &dir,
+        "output.def",
         r#"["technology.lef", "cells.lef", "bus.lef"]"#,
         r#"["cells.lib", "bus.lib"]"#,
         "",
