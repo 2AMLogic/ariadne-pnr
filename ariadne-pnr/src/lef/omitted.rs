@@ -923,7 +923,7 @@ mod tests {
     #[test]
     fn the_statements_the_reader_recognises_fit_within_the_bound() {
         let kinds: usize = STATEMENTS.iter().map(|row| row.contexts.len()).sum();
-        assert_eq!(kinds, 76);
+        assert_eq!(kinds, 77);
         assert!(kinds <= Omissions::MAX_KINDS);
         for (index, row) in STATEMENTS.iter().enumerate() {
             assert_eq!(row.keyword, row.keyword.to_ascii_uppercase());
