@@ -12,29 +12,6 @@ use crate::lef::{Macro, Shape, Technology};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
-/// The linear map of a DEF orientation, applied about the placement origin:
-/// a rotation by 0, 90, 180 or 270 degrees, composed with an optional mirror.
-pub(crate) fn rotate(orientation: Orientation, x: i128, y: i128) -> (i128, i128) {
-    match orientation {
-        Orientation::N => (x, y),
-        Orientation::S => (-x, -y),
-        Orientation::W => (-y, x),
-        Orientation::E => (y, -x),
-        Orientation::FN => (-x, y),
-        Orientation::FW => (y, x),
-        Orientation::FS => (x, -y),
-        Orientation::FE => (-y, -x),
-    }
-}
-
-/// Whether the orientation swaps the width and the height of a macro.
-fn swaps_axes(orientation: Orientation) -> bool {
-    matches!(
-        orientation,
-        Orientation::W | Orientation::E | Orientation::FW | Orientation::FE
-    )
-}
-
 /// The oriented footprint of a macro of `size` (width, height) placed with
 /// its lower left corner at `location`: the oriented box starts there.
 pub(crate) fn footprint(
@@ -43,26 +20,12 @@ pub(crate) fn footprint(
     size: (i128, i128),
 ) -> [(i128, i128); 2] {
     let (x, y) = (i128::from(location.0), i128::from(location.1));
-    let (w, h) = if swaps_axes(orientation) {
+    let (w, h) = if orientation.swaps_axes() {
         (size.1, size.0)
     } else {
         size
     };
     [(x, y), (x + w, y + h)]
-}
-
-/// Where the origin of a macro's LEF coordinate system lies once the macro
-/// of `size` is oriented with its box's lower left corner at zero.
-pub(crate) fn anchor(orientation: Orientation, (w, h): (i128, i128)) -> (i128, i128) {
-    match orientation {
-        Orientation::N | Orientation::FW => (0, 0),
-        Orientation::S => (w, h),
-        Orientation::W => (h, 0),
-        Orientation::E => (0, w),
-        Orientation::FN => (w, 0),
-        Orientation::FS => (0, h),
-        Orientation::FE => (h, w),
-    }
 }
 
 /// An axis-aligned region in DEF DBU.
@@ -93,8 +56,8 @@ impl Region {
 
     /// The same region after `orientation` about the origin.
     fn rotated(self, orientation: Orientation) -> Self {
-        let (a, b) = rotate(orientation, self.low.0, self.low.1);
-        let (c, d) = rotate(orientation, self.high.0, self.high.1);
+        let (a, b) = orientation.rotate(self.low.0, self.low.1);
+        let (c, d) = orientation.rotate(self.high.0, self.high.1);
         Self {
             low: (a.min(c), b.min(d)),
             high: (a.max(c), b.max(d)),
@@ -136,8 +99,8 @@ impl<'a> MacroGeometry<'a> {
             region.low.0 + region.high.0 + 2 * self.origin.0,
             region.low.1 + region.high.1 + 2 * self.origin.1,
         );
-        let (rx, ry) = rotate(position.orientation, sum_x, sum_y);
-        let (ax, ay) = anchor(position.orientation, self.size);
+        let (rx, ry) = position.orientation.rotate(sum_x, sum_y);
+        let (ax, ay) = position.orientation.anchor(self.size);
         Some((
             2 * (i128::from(position.location.0) + ax) + rx,
             2 * (i128::from(position.location.1) + ay) + ry,

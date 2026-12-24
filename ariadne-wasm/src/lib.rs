@@ -11,7 +11,6 @@ use ariadne_pnr::def::{
     Position, RouteStatus, Use,
 };
 use ariadne_pnr::diagnostic::{Diagnostic, Span};
-use ariadne_pnr::geometry::Orientation;
 use ariadne_pnr::lef::{
     self, AxisValues, Direction as LefDirection, LayerKind, Macro, MacroClass, PinUse as LefPinUse,
     Shape as LefShape, Technology,
@@ -546,7 +545,7 @@ fn extract_layout(design: &Design, library: &Technology, wa_gamma: f64) -> Extra
             .get(row.site.as_str())
             .copied()
             .unwrap_or(default_site);
-        let (site_w, site_h) = if swaps_axes(row.orientation) {
+        let (site_w, site_h) = if row.orientation.swaps_axes() {
             (raw_site.1, raw_site.0)
         } else {
             raw_site
@@ -562,7 +561,7 @@ fn extract_layout(design: &Design, library: &Technology, wa_gamma: f64) -> Extra
         rows.push(RowView {
             name: row.name.clone(),
             site: row.site.clone(),
-            orientation: orientation_str(row.orientation),
+            orientation: row.orientation.keyword(),
             x0: row.origin.0,
             y0: row.origin.1,
             x1: row.origin.0 + span_w,
@@ -613,7 +612,7 @@ fn extract_layout(design: &Design, library: &Technology, wa_gamma: f64) -> Extra
             let unrotated = cmac
                 .and_then(|m| m.size)
                 .unwrap_or(((default_site.0 * 3) as f64, default_site.1 as f64));
-            let (ow, oh) = if swaps_axes(pos.orientation) {
+            let (ow, oh) = if pos.orientation.swaps_axes() {
                 (unrotated.1, unrotated.0)
             } else {
                 unrotated
@@ -652,7 +651,7 @@ fn extract_layout(design: &Design, library: &Technology, wa_gamma: f64) -> Extra
                 model: comp.model.clone(),
                 macro_class,
                 status,
-                orientation: orientation_str(pos.orientation),
+                orientation: pos.orientation.keyword(),
                 known_macro,
                 placed: true,
                 x: pos.location.0,
@@ -943,8 +942,8 @@ fn oriented_pin_offset(
 ) -> (f64, f64) {
     let cx = 0.5 * (bounds[0] + bounds[2]) + origin.0;
     let cy = 0.5 * (bounds[1] + bounds[3]) + origin.1;
-    let (rx, ry) = rotate_f64(pos.orientation, cx, cy);
-    let (ax, ay) = anchor_f64(pos.orientation, size);
+    let (rx, ry) = pos.orientation.rotate(cx, cy);
+    let (ax, ay) = pos.orientation.anchor(size);
     (ax + rx, ay + ry)
 }
 
@@ -979,8 +978,8 @@ fn top_pin_bounds(pin: &def::Pin) -> Option<[i64; 4]> {
             }
         }
         let b = port_box?;
-        let (ax, ay) = rotate_i64(pos.orientation, b[0], b[1]);
-        let (cx, cy) = rotate_i64(pos.orientation, b[2], b[3]);
+        let (ax, ay) = pos.orientation.rotate(b[0], b[1]);
+        let (cx, cy) = pos.orientation.rotate(b[2], b[3]);
         let moved = [
             ax.min(cx) + pos.location.0,
             ay.min(cy) + pos.location.1,
@@ -998,64 +997,6 @@ fn top_pin_bounds(pin: &def::Pin) -> Option<[i64; 4]> {
         });
     }
     union
-}
-
-fn rotate_f64(orientation: Orientation, x: f64, y: f64) -> (f64, f64) {
-    match orientation {
-        Orientation::N => (x, y),
-        Orientation::S => (-x, -y),
-        Orientation::W => (-y, x),
-        Orientation::E => (y, -x),
-        Orientation::FN => (-x, y),
-        Orientation::FW => (y, x),
-        Orientation::FS => (x, -y),
-        Orientation::FE => (-y, -x),
-    }
-}
-
-fn rotate_i64(orientation: Orientation, x: i64, y: i64) -> (i64, i64) {
-    match orientation {
-        Orientation::N => (x, y),
-        Orientation::S => (-x, -y),
-        Orientation::W => (-y, x),
-        Orientation::E => (y, -x),
-        Orientation::FN => (-x, y),
-        Orientation::FW => (y, x),
-        Orientation::FS => (x, -y),
-        Orientation::FE => (-y, -x),
-    }
-}
-
-fn swaps_axes(orientation: Orientation) -> bool {
-    matches!(
-        orientation,
-        Orientation::W | Orientation::E | Orientation::FW | Orientation::FE
-    )
-}
-
-fn anchor_f64(orientation: Orientation, (w, h): (f64, f64)) -> (f64, f64) {
-    match orientation {
-        Orientation::N | Orientation::FW => (0.0, 0.0),
-        Orientation::S => (w, h),
-        Orientation::W => (h, 0.0),
-        Orientation::E => (0.0, w),
-        Orientation::FN => (w, 0.0),
-        Orientation::FS => (0.0, h),
-        Orientation::FE => (h, w),
-    }
-}
-
-fn orientation_str(orientation: Orientation) -> &'static str {
-    match orientation {
-        Orientation::N => "N",
-        Orientation::S => "S",
-        Orientation::W => "W",
-        Orientation::E => "E",
-        Orientation::FN => "FN",
-        Orientation::FS => "FS",
-        Orientation::FE => "FE",
-        Orientation::FW => "FW",
-    }
 }
 
 fn placement_info(placement: Placement) -> (&'static str, Option<Position>) {
