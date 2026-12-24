@@ -64,9 +64,7 @@
   }
  },
  "klayout": {
-  "merge_exit_status": 0,
-  "merged_gds_sha256": "c2d13bd9465624058ce9a247cd4183b71f1857929b6aff93af68c91cf5149969",
-  "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
+  "reason": "merging the DEF into the library GDS failed (exit 2)",
   "status": "unverified"
  },
  "layout": {
@@ -650,6 +648,7 @@
      "sha256": "530aad51be2893ec9f86744ab4ab9eb6780a0d472a8237639a2c508a942ba231"
     }
    ],
+   "headline": "table3-period",
    "period_as_written_ns": 1.6,
    "ratio": 1.25,
    "retimed": true,
@@ -684,8 +683,34 @@
     "ports": 1416
    },
    "electrical": {
-    "reason": "electrical checks need constraints and parasitics",
-    "status": "unverified"
+    "max_capacitance": {
+     "limit_probe": {
+      "limit": 23.04,
+      "pin": "remap139522/Y",
+      "slack": 6.42,
+      "value": 16.62,
+      "verdict": "MET"
+     },
+     "report": "drv_max_capacitance.rpt",
+     "status": "verified",
+     "violators": 0
+    },
+    "max_fanout": {
+     "reason": "no max fanout limit is loaded: the check compared no pin, so its empty report is no result",
+     "status": "unverified"
+    },
+    "max_transition": {
+     "limit_probe": {
+      "limit": 0.32,
+      "pin": "remap188921/A2",
+      "slack": 0.07645,
+      "value": 0.24355000000000002,
+      "verdict": "MET"
+     },
+     "report": "drv_max_transition.rpt",
+     "status": "verified",
+     "violators": 0
+    }
    },
    "floating_nets": {
     "report": "floating_nets.rpt",
@@ -712,8 +737,10 @@
     "violations": 5830
    },
    "power": {
-    "reason": "power needs constraints and parasitics",
-    "status": "unverified"
+    "input_activity": 0.2,
+    "input_duty": 0.5,
+    "report": "{\n  \"Sequential\": {\n    \"internal\": 3.53e-03,\n    \"switching\": 3.11e-04,\n    \"leakage\": 4.15e-06,\n    \"total\": 3.84e-03\n  },\n  \"Combinational\": {\n    \"internal\": 1.20e-03,\n    \"switching\": 2.46e-03,\n    \"leakage\": 2.97e-05,\n    \"total\": 3.69e-03\n  },\n  \"Clock\": {\n    \"internal\": 5.20e-04,\n    \"switching\": 1.34e-03,\n    \"leakage\": 2.83e-06,\n    \"total\": 1.87e-03\n  },\n  \"Macro\": {\n    \"internal\": 3.00e-02,\n    \"switching\": 0.00e+00,\n    \"leakage\": 3.61e-03,\n    \"total\": 3.36e-02\n  },\n  \"Pad\": {\n    \"internal\": 0.00e+00,\n    \"switching\": 0.00e+00,\n    \"leakage\": 0.00e+00,\n    \"total\": 0.00e+00\n  },\n  \"Total\": {\n    \"internal\": 3.53e-02,\n    \"switching\": 4.11e-03,\n    \"leakage\": 3.64e-03,\n    \"total\": 4.30e-02\n  }\n}",
+    "status": "verified"
    },
    "routing": {
     "nets_with_fewer_than_two_connections": 43,
@@ -724,8 +751,76 @@
     "unrouted_signal_nets": 0
    },
    "timing": {
-    "reason": "timing under the constraints as written failed: OpenROAD timed no setup path, so the worst setup slack is infinite",
-    "status": "unverified"
+    "conditions": {
+     "corner": "typical liberty only",
+     "derating": "none: single corner, no variation tables"
+    },
+    "constraint_check": "Warning: There are 533 input ports missing set_input_delay.\nWarning: There are 610 output ports missing set_output_delay.\nWarning: There are 92 unclocked register/latch pins.\nWarning: There are 545 unconstrained endpoints.",
+    "ideal": {
+     "clock": "ideal, as written in the SDC",
+     "clocks": [
+      {
+       "name": "core_clock",
+       "period_ns": 2.0,
+       "propagated": false,
+       "sources": [
+        "clk"
+       ]
+      }
+     ],
+     "reg2reg": {
+      "hold-worst_slack": 0.035003277,
+      "scope": "from a register's clock pin to a register's data pin: no input or output delay",
+      "setup-worst_slack": 0.9070802,
+      "status": "verified",
+      "worst_hold_path_report": "worst_ideal_hold_reg2reg.rpt",
+      "worst_setup_path_report": "worst_ideal_setup_reg2reg.rpt"
+     },
+     "slack": {
+      "hold-tns": 0.0,
+      "hold-wns": 0.0,
+      "hold-worst_slack": 0.035003277,
+      "setup-tns": 0.0,
+      "setup-wns": 0.0,
+      "setup-worst_slack": 0.9070802
+     },
+     "status": "verified",
+     "worst_hold_path_report": "worst_ideal_hold.rpt",
+     "worst_setup_path_report": "worst_ideal_setup.rpt"
+    },
+    "propagated": {
+     "clock": "propagated through the routed tree",
+     "clocks": [
+      {
+       "name": "core_clock",
+       "period_ns": 2.0,
+       "propagated": true,
+       "sources": [
+        "clk"
+       ]
+      }
+     ],
+     "reg2reg": {
+      "hold-worst_slack": 0.005269035,
+      "scope": "from a register's clock pin to a register's data pin: no input or output delay",
+      "setup-worst_slack": 0.911891663,
+      "status": "verified",
+      "worst_hold_path_report": "worst_propagated_hold_reg2reg.rpt",
+      "worst_setup_path_report": "worst_propagated_setup_reg2reg.rpt"
+     },
+     "slack": {
+      "hold-tns": 0.0,
+      "hold-wns": 0.0,
+      "hold-worst_slack": 0.005269035,
+      "setup-tns": 0.0,
+      "setup-wns": 0.0,
+      "setup-worst_slack": 0.911891663
+     },
+     "status": "verified",
+     "worst_hold_path_report": "worst_propagated_hold.rpt",
+     "worst_setup_path_report": "worst_propagated_setup.rpt"
+    },
+    "status": "verified"
    },
    "wire_length": {
     "report": "wire_length_by_layer.rpt",
@@ -737,7 +832,7 @@
  },
  "schema_version": 1,
  "seconds": {
-  "openroad": 110.5
+  "openroad": 220.8
  },
  "source": "release",
  "tools": {

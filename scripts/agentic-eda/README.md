@@ -23,7 +23,9 @@ with no network and no credentials. Each metric is a number or an explicit
 | Record the flow's inputs | `orfs_inputs.py` | container | no |
 | Compare with Table 3 | `compare.py` | host | no (JSON only) |
 | Identify the flow commit | `orfs_tree_commit.py` | host, git | no |
-| Test the parsers, the DEF unit, the two rewrites and the merged-GDS digest | `python3 -m unittest discover -s scripts/agentic-eda -p 'test_*.py'` | host, `tclsh` | no (captured text) |
+| Run the pinned flow on a Nangate45 design, for a baseline | `baseline.py --work DIR [--limit SECONDS] LAYOUT_ID...` | container | no |
+| Write a KLayout deck of the tech LEF's minimum width and spacing | `lef_deck.py --lef tech.lef --lyt klayout.lyt --out deck.drc` | host | no (the image's own files) |
+| Test the parsers, the DEF unit, the rewrites, the deck, the run record, the report reader and the merged-GDS digest | `python3 -m unittest discover -s scripts/agentic-eda -p 'test_*.py'` | host, `tclsh` | no (captured text) |
 | Force a design to violate | `forced_violations.py --work DIR` | container | no |
 
 ```sh
@@ -99,18 +101,24 @@ The script refuses anything else: a coordinate that does not divide, a
 construct it does not know. The released file is never modified.
 
 To calibrate the scorer against the flow itself, run the flow in the same
-image on a writable copy of `flow/`, then score its result with
-`score.py --source baseline`:
+image and score its result with `baseline.py` and `score.py --source
+baseline`. `baseline.py` copies `flow/` out of the image into
+`DIR/baseline-flow/<LAYOUT_ID>/flow`, runs it there on two CPUs, and writes
+`run.json` beside it: the command, the time limit, the exit status, and how
+far the flow got. The flow names each step's log `<step>.log`, and
+`<step>.tmp.log` until the step returns, so a `.tmp.log` is the step a time
+limit cut off, and each log carries the seconds after the start when it was
+last written. When the flow has written `6_final.def` and `6_final.v`, the
+two are linked under `DIR/baseline/<LAYOUT_ID>/`, by relative paths that
+resolve in the container as well:
 
 ```sh
-scripts/agentic-eda/container.sh --rw "$WORK/flow:/OpenROAD-flow-scripts/flow" -- bash -c \
-    'source /OpenROAD-flow-scripts/env.sh && cd flow && NUM_CORES=2 \
-     make DESIGN_CONFIG=designs/nangate45/bp_fe_top/config.mk'
-# link results/<platform>/<design>/base/6_final.def and 6_final.v to
-# $WORK/baseline/ng45-bp_fe/ with relative paths, which resolve in the
-# container as well, then:
+scripts/agentic-eda/baseline.py --work "$WORK" --limit 6900 ng45-bp_fe ng45-bp_be
 scripts/agentic-eda/score.py --work "$WORK" --source baseline ng45-bp_fe
 ```
+
+Four designs at a time is the most a shared 16-core worker should be given;
+the copy is 1.1 GB each. `--limit 0`, the default, gives the flow no limit.
 
 ## Container
 
@@ -161,6 +169,21 @@ pin is recorded as `limit_probe`. Otherwise the check is `unverified`.
 `forced_violations.py` proves both paths on a design with counts known from
 its netlist.
 
+Timing reads the parasitics as OpenRCX holds them in memory, or, with
+`--spef-round-trip`, through a SPEF the session writes and reads back before
+it times, which is what the flow's own final report does. The two differ: on
+the `bp_fe` baseline the in-memory reading gave a setup slack 0.27 ns kinder
+than the flow's own report, and the reading through the SPEF, with
+`--cc-model 10`, reproduced the flow to six digits. `--cc-model` passed to
+the extraction alone changes nothing in memory. Each timing stage also holds
+`reg2reg`, the worst setup and hold slack of the paths from a register's
+clock pin to a register's data pins, which no input or output delay enters;
+`report_worst_slack` selects no paths, so `report_checks` gives that number.
+
+The tool reports a time in the unit of the Liberty it read, a picosecond
+on ASAP7. `score.py` passes that unit to `score.tcl` as `time-scale`, so
+every slack in a record is in nanoseconds on both nodes.
+
 `compare.py` scales each layout's wirelength by a DEF unit derived from its
 own score: rows one stock site wide and high mean the DEF declares real
 microns (1); a site that spans n stock sites in both directions means every
@@ -178,8 +201,35 @@ floorplan, which a release does not carry, are left absent and the checker
 reports them itself.
 
 KLayout merges the DEF into the library GDS through the flow's own targets.
-The flow's DRC deck is off by default (`--drc SECONDS` enables it): it ran
-for over an hour on two cores without finishing on the smallest design.
+Two decks can then run on the merged GDS, each under its own time limit,
+which the container enforces:
+
+- `--drc SECONDS` runs the flow's own deck. It has not finished on any
+  layout: on the smallest it was still in its front-end rules after 85
+  minutes on two cores. KLayout in batch mode (`-b -z`, which the scorer
+  passes) names each statement of a deck as it starts it, with the line it
+  reads, so when the limit cuts a run off the record holds the last statement
+  named (`klayout.drc_progress`) rather than only the fact that it did not
+  finish.
+- `--lef-drc SECONDS` runs a deck that `lef_deck.py` writes from the
+  platform's tech LEF and KLayout technology file, both copied out of the
+  image: on every routing layer, no wire narrower than the LEF's `WIDTH`, and
+  nothing closer than the smallest spacing the LEF states (`SPACING`, or the
+  smallest entry of a `SPACINGTABLE`); on every cut layer, that spacing
+  alone. It is a partial deck and its count is never the flow deck's count:
+  it has no front-end, enclosure, area, off-grid or antenna rule, does not
+  ask for the wider spacing a table requires between wide wires, and, because
+  it merges touching shapes before it measures them, does not report two
+  nets that touch. The numbers are read from the two files each time; none is
+  written in this repository. KLayout takes a plain-text deck only with a
+  `.drc` name: it reads a `.lydrc` as its XML macro format, which is what the
+  flow's deck is.
+
+A zero from that deck is a result only because the deck finds violations
+that are planted. `docs/evaluations/agentic-eda.md` records the control: a
+GDS written by KLayout in the same image with six boxes on one metal layer,
+two of them narrower than the width, two pairs closer than the spacing, and
+the deck reporting exactly those.
 
 The record identifies the merged file by `klayout.merged_gds.content_sha256`,
 the SHA-256 of the file with the two dates of every `BGNLIB` and `BGNSTR`

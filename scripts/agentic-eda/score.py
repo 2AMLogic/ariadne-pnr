@@ -6,7 +6,7 @@ reads a layout runs inside the network-less container (container.sh), and
 only the JSON those steps write is read back here.
 
   scripts/agentic-eda/score.py --work DIR [--results DIR] [--drc SECONDS]
-      [--source release|baseline] [--skip-klayout] LAYOUT_ID...
+      [--lef-drc SECONDS] [--source release|baseline] [--skip-klayout] LAYOUT_ID...
 
 A layout id is <node>-<design>, for example ng45-bp_fe. With --source baseline
 the files <work>/baseline/<LAYOUT_ID>/6_final.def and 6_final.v are scored
@@ -70,10 +70,21 @@ YOSYS = {
 }
 SAFE_TOKEN = re.compile(r"^[A-Za-z0-9_./+$-]+$")
 MACRO_FILE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+DRC_STATEMENT = re.compile(r'^"([^"]+)" in: (\S+):(\d+)\s*$', re.M)
+# The container ends a tool that runs out of time itself; the host-side limit
+# is a backstop for a container that does not.
+GRACE = 120
 GDS_HEADER = struct.Struct(">HBB")
 GDS_BGNLIB, GDS_BGNSTR = 0x01, 0x05
 GDS_DATE_BYTES = 24
 
+ASAP7_NLDM_TT = [
+    "lib/NLDM/asap7sc7p5t_AO_%s_TT_nldm_211120.lib.gz",
+    "lib/NLDM/asap7sc7p5t_INVBUF_%s_TT_nldm_220122.lib.gz",
+    "lib/NLDM/asap7sc7p5t_OA_%s_TT_nldm_211120.lib.gz",
+    "lib/NLDM/asap7sc7p5t_SEQ_%s_TT_nldm_220123.lib",
+    "lib/NLDM/asap7sc7p5t_SIMPLE_%s_TT_nldm_211120.lib.gz",
+]
 NODES = {
     "ng45": {
         "platform": "nangate45",
@@ -84,6 +95,7 @@ NODES = {
         "macro_lib": "lib/{macro}.lib",
         "rcx_rules": "rcx_patterns.rules",
         "drc_deck": "drc/FreePDK45.lydrc",
+        "klayout_tech": "FreePDK45.lyt",
         "has_design_config": True,
         "tech_dbu_per_micron": 2000,
         "liberty_time_unit_ns": 1.0,
@@ -96,15 +108,18 @@ NODES = {
             "lef/asap7sc7p5t_28_L_1x_220121a.lef",
             "lef/asap7sc7p5t_28_SL_1x_220121a.lef",
         ],
+        # The flow's typical-corner NLDM set (TC_NLDM_LIB_FILES) for the
+        # three VT tags of its LEFs: five groups, the sequential one included.
         "liberty": [
-            "lib/NLDM/asap7sc7p5t_AO_RVT_TT_nldm_211120.lib.gz",
-            "lib/NLDM/asap7sc7p5t_AO_LVT_TT_nldm_211120.lib.gz",
-            "lib/NLDM/asap7sc7p5t_AO_SLVT_TT_nldm_211120.lib.gz",
+            template % tag
+            for template in ASAP7_NLDM_TT
+            for tag in ("RVT", "LVT", "SLVT")
         ],
         "macro_lef": "lef/{macro}.lef",
         "macro_lib": None,
         "rcx_rules": "rcx_patterns.rules",
         "drc_deck": "drc/asap7.lydrc",
+        "klayout_tech": "KLayout/asap7.lyt",
         "has_design_config": False,
         "tech_dbu_per_micron": 1000,
         "liberty_time_unit_ns": 0.001,
@@ -360,24 +375,27 @@ def score_openroad(layout, args, mounts, log_dir, variant):
     tag = "" if variant["label"] == variant["headline"] else "-" + variant["label"]
     root = os.path.join(args.work, layout["slug"], "openroad" + tag)
     guest = "/data/work/%s/openroad%s" % (layout["slug"], tag)
-    write_caller(
-        os.path.join(root, "caller.tcl"),
-        {
-            "lef": lefs,
-            "lib": libs,
-            "def": [layout.get("def_scored_guest") or layout["def_guest"]],
-            "out": [guest + "/score.json"],
-            "report-dir": [guest],
-            "sdc": [variant["path"]],
-            "rcx-rules": [
-                os.path.join(
-                    platform_dir(layout["node"]), NODES[layout["node"]]["rcx_rules"]
-                )
-            ],
-            "cc-model": [str(args.cc_model)],
-            "expected-top": [layout["top"]],
-        },
-    )
+    opts = {
+        "lef": lefs,
+        "lib": libs,
+        "def": [layout.get("def_scored_guest") or layout["def_guest"]],
+        "out": [guest + "/score.json"],
+        "report-dir": [guest],
+        "sdc": [variant["path"]],
+        "rcx-rules": [
+            os.path.join(
+                platform_dir(layout["node"]), NODES[layout["node"]]["rcx_rules"]
+            )
+        ],
+        "cc-model": [str(args.cc_model)],
+        "spef-round-trip": [str(int(args.spef_round_trip))],
+        "expected-top": [layout["top"]],
+    }
+    if NODES[layout["node"]]["liberty_time_unit_ns"] != 1.0:
+        # The tool reports in the Liberty's time unit, a picosecond on
+        # ASAP7; the record is in nanoseconds.
+        opts["time-scale"] = [str(NODES[layout["node"]]["liberty_time_unit_ns"])]
+    write_caller(os.path.join(root, "caller.tcl"), opts)
     command = [
         "bash",
         "-c",
@@ -508,6 +526,139 @@ def constraints_for(layout, args, mounts, log_dir):
     return files, record
 
 
+def drc_progress(log_text):
+    """How far a KLayout DRC run got, from what it prints in batch mode.
+
+    Before each statement of a deck KLayout names the operation and the line
+    it reads, so the last one named is where a run that did not finish stopped.
+    """
+    reached = DRC_STATEMENT.findall(log_text)
+    if not reached:
+        return unverified("KLayout named no statement of the deck")
+    operation, deck, line = reached[-1]
+    return {
+        "status": "verified",
+        "deck": deck,
+        "statements": len(reached),
+        "last": {"operation": operation, "line": int(line)},
+    }
+
+
+def read_text(path):
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        return handle.read()
+
+
+def score_lef_drc(layout, args, mounts, log_dir, root, guest):
+    """The tech LEF's minimum width and spacing on the merged GDS.
+
+    lef_deck.py writes the deck from the platform's tech LEF and KLayout
+    technology file, copied out of the image, and KLayout runs it on the
+    merged GDS. The deck holds no front-end, enclosure, area, off-grid or
+    antenna rule, so its count is not the flow deck's count.
+    """
+    platform = platform_dir(layout["node"])
+    table = NODES[layout["node"]]
+    sources = [
+        ("lef", os.path.join(platform, table["tech_lef"])),
+        ("lyt", os.path.join(platform, table["klayout_tech"])),
+    ]
+    exported = {}
+    for kind, container_path in sources:
+        name = os.path.basename(container_path)
+        path = os.path.join(root, name)
+        code = run(
+            container(mounts, ["cp", container_path, guest + "/" + name]),
+            os.path.join(log_dir, "lef-drc-export.log"),
+        )
+        if code != 0 or not os.path.exists(path):
+            return unverified(
+                "%s could not be copied out of the image (exit %s)" % (container_path, code)
+            )
+        exported[kind] = {"container_path": container_path, "sha256": sha256(path)}
+    deck = os.path.join(root, "lef-deck.drc")
+    plan = os.path.join(root, "lef-deck.json")
+    with open(os.path.join(log_dir, "lef-deck.log"), "w", encoding="utf-8") as log:
+        subprocess.call(
+            [
+                sys.executable,
+                os.path.join(HERE, "lef_deck.py"),
+                "--lef",
+                os.path.join(root, os.path.basename(sources[0][1])),
+                "--lyt",
+                os.path.join(root, os.path.basename(sources[1][1])),
+                "--out",
+                deck,
+                "--record",
+                plan,
+                "--threads",
+                "2",
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+    if not os.path.exists(deck) or not os.path.exists(plan):
+        return unverified("lef_deck.py wrote no deck")
+    report = os.path.join(root, "reports", "6_lef_drc.lyrdb")
+    if os.path.exists(report):
+        os.remove(report)
+    drc = (
+        "source /OpenROAD-flow-scripts/env.sh >/dev/null 2>&1 && cd %s && "
+        "timeout -s KILL %d klayout -b -z -rd in_gds=%s/results/6_1_merged.gds "
+        "-rd report_file=%s/reports/6_lef_drc.lyrdb -r %s/lef-deck.drc"
+        % (FLOW, args.lef_drc, guest, guest, guest)
+    )
+    started = time.time()
+    log = os.path.join(log_dir, "klayout-lef-drc.log")
+    code = run(container(mounts, ["bash", "-c", drc]), log, args.lef_drc + GRACE)
+    seconds = round(time.time() - started, 1)
+    if code == "timeout" or not os.path.exists(report):
+        return dict(
+            unverified(
+                "the tech-LEF deck did not finish within %s s (exit %s)"
+                % (args.lef_drc, code)
+            ),
+            seconds=seconds,
+        )
+    summary = os.path.join(root, "lef-drc-summary.json")
+    code = run(
+        container(
+            mounts,
+            [
+                "python3",
+                "/data/scripts/drc_summary.py",
+                "--lyrdb",
+                "%s/reports/6_lef_drc.lyrdb" % guest,
+                "--out",
+                guest + "/lef-drc-summary.json",
+            ],
+        ),
+        os.path.join(log_dir, "klayout-lef-summary.log"),
+    )
+    if code != 0 or not os.path.exists(summary):
+        return unverified("the tech-LEF deck's report could not be read (exit %s)" % code)
+    written = load(plan)
+    summed = load(summary)
+    if not written["checks"] or not summed["categories_checked"]:
+        return unverified(
+            "the deck holds no check: no routing or cut layer of the tech LEF is "
+            "mapped to a GDS layer, so its empty report is no result"
+        )
+    result = dict(
+        summed,
+        seconds=seconds,
+        deck="the tech LEF's WIDTH and smallest SPACING on each routing and cut "
+        "layer, written by lef_deck.py; no front-end, enclosure, area, off-grid "
+        "or antenna rule, and no wider spacing for wide wires",
+        checks=written["checks"],
+        layers_not_checked=written["layers_not_checked"],
+        sources=exported,
+        deck_sha256=sha256(deck),
+        report="6_lef_drc.lyrdb",
+    )
+    return result
+
+
 def score_klayout(layout, args, mounts, log_dir):
     directory = design_dir(layout["node"], layout["design"])
     if directory is None:
@@ -523,6 +674,7 @@ def score_klayout(layout, args, mounts, log_dir):
     merged = os.path.join(root, "results", "6_1_merged.gds")
     report = os.path.join(root, "reports", "6_drc.lyrdb")
     summary = os.path.join(root, "drc-summary.json")
+    deck_log = os.path.join(log_dir, "klayout-drc.log")
     if os.path.exists(merged) and os.path.exists(report):
         # An earlier run left a complete DRC report behind: summarise it.
         code = run(
@@ -570,10 +722,16 @@ def score_klayout(layout, args, mounts, log_dir):
             args.klayout_timeout,
         )
     if code != 0 or not os.path.exists(merged):
+        # The flow's merge writes its file before it counts the cells it
+        # could not fill; a later run must not take that file for a merge.
+        if code != 0 and os.path.exists(merged):
+            os.remove(merged)
         return unverified(
             "merging the DEF into the library GDS failed (exit %s)" % code
         )
     result = {"merged_gds": merged_digest(merged), "merge_exit_status": code}
+    if args.lef_drc:
+        result["lef_drc"] = score_lef_drc(layout, args, mounts, log_dir, root, guest)
     if not args.drc:
         result.update(
             unverified(
@@ -584,19 +742,19 @@ def score_klayout(layout, args, mounts, log_dir):
         return result
     deck = os.path.join(platform_dir(layout["node"]), NODES[layout["node"]]["drc_deck"])
     drc = (
-        "source /OpenROAD-flow-scripts/env.sh >/dev/null 2>&1 && cd %s && klayout -zz "
-        "-rd in_gds=%s/results/6_1_merged.gds -rd report_file=%s/reports/6_drc.lyrdb -r %s"
-        % (FLOW, guest, guest, deck)
+        "source /OpenROAD-flow-scripts/env.sh >/dev/null 2>&1 && cd %s && "
+        "timeout -s KILL %d klayout -b -z -rd in_gds=%s/results/6_1_merged.gds "
+        "-rd report_file=%s/reports/6_drc.lyrdb -r %s"
+        % (FLOW, args.drc, guest, guest, deck)
     )
     started = time.time()
-    code = run(
-        container(mounts, ["bash", "-c", drc]),
-        os.path.join(log_dir, "klayout-drc.log"),
-        args.drc,
-    )
+    code = run(container(mounts, ["bash", "-c", drc]), deck_log, args.drc + GRACE)
     layout["seconds"]["klayout_drc"] = round(time.time() - started, 1)
     if code == "timeout" or not os.path.exists(report):
         result.update(unverified("KLayout DRC did not finish within %s s" % args.drc))
+        # Batch mode names each statement of the deck as it starts it.
+        if os.path.exists(deck_log):
+            result["drc_progress"] = drc_progress(read_text(deck_log))
         return result
     code = run(
         container(
@@ -620,7 +778,6 @@ def score_klayout(layout, args, mounts, log_dir):
     result.update(load(summary))
     result["deck"] = os.path.basename(deck)
     return result
-
 
 def score_ariadne_check(layout, args, mounts, log_dir):
     """Run this repository's checker on the same DEF and netlist.
@@ -986,6 +1143,13 @@ def main():
         default=0,
         help="seconds for the KLayout DRC deck; 0 skips it",
     )
+    parser.add_argument(
+        "--lef-drc",
+        type=int,
+        default=0,
+        help="seconds for a KLayout deck of the tech LEF's minimum width and spacing "
+        "on the merged GDS (lef_deck.py); 0 skips it. It is not the flow's deck",
+    )
     parser.add_argument("--skip-klayout", action="store_true")
     parser.add_argument(
         "--recount",
@@ -1012,6 +1176,13 @@ def main():
         default=101,
         help="OpenRCX coupling model: 101 keeps coupling caps, 10 grounds them (the "
         "flow's default)",
+    )
+    parser.add_argument(
+        "--spef-round-trip",
+        action="store_true",
+        help="write the extracted parasitics to a SPEF and read that back before "
+        "timing, as the flow's own final report does; by default timing reads the "
+        "extraction in memory",
     )
     parser.add_argument(
         "--clock",

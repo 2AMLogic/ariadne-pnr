@@ -158,6 +158,41 @@ class ContentDigestTest(unittest.TestCase):
         self.assertIn(f"byte {len(written) - 4}", entry["reason"])
 
 
+class DrcProgressTest(unittest.TestCase):
+    """The record of a KLayout run the time limit cut off.
+
+    In batch mode KLayout names each statement of a deck as it starts it,
+    with the line it reads; the earlier runs said only that the deck did not
+    finish.
+    """
+
+    LOG = (
+        "FEOL checks\n"
+        '"polygons" in: FreePDK45.lydrc:42\n'
+        "    Elapsed: 0.180s  Memory: 484.00M\n"
+        '"width" in: FreePDK45.lydrc:129\n'
+        "    Edge pairs: 0 (flat)  0 (hierarchical)\n"
+        '"or" in: FreePDK45.lydrc:131\n'
+    )
+
+    def test_the_last_statement_named_is_where_the_run_stopped(self):
+        self.assertEqual(
+            score.drc_progress(self.LOG),
+            {
+                "status": "verified",
+                "deck": "FreePDK45.lydrc",
+                "statements": 3,
+                "last": {"operation": "or", "line": 131},
+            },
+        )
+
+    def test_a_log_without_a_statement_is_unverified(self):
+        for text in ("", "OpenROAD 26Q3\n[WARNING] something\n"):
+            with self.subTest(text=text):
+                entry = score.drc_progress(text)
+                self.assertEqual(entry["status"], "unverified")
+
+
 class KLayoutWritesTest(unittest.TestCase):
     def read(self, name):
         with open(os.path.join(FIXTURES, name + ".gds"), "rb") as handle:

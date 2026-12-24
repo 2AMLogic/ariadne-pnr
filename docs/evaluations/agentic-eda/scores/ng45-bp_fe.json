@@ -218,6 +218,10 @@
  "inputs": {
   "def": {
    "container_path": "/data/work/unpacked/ng45-bp_fe.def",
+   "recounted": {
+    "declared_per_micron": 2000,
+    "status": "not needed"
+   },
    "sha256": "7e29b4531f09518cbc5404af71625ac99feed0e3b8210fceac4f029185a872bb"
   },
   "verilog": {
@@ -226,6 +230,179 @@
   }
  },
  "klayout": {
+  "lef_drc": {
+   "by_category": {},
+   "categories_checked": 29,
+   "checks": [
+    {
+     "layer": "metal1",
+     "limit_um": 0.07,
+     "rule": "width"
+    },
+    {
+     "layer": "metal1",
+     "limit_um": 0.065,
+     "rule": "space"
+    },
+    {
+     "layer": "via1",
+     "limit_um": 0.08,
+     "rule": "space"
+    },
+    {
+     "layer": "metal2",
+     "limit_um": 0.07,
+     "rule": "width"
+    },
+    {
+     "layer": "metal2",
+     "limit_um": 0.07,
+     "rule": "space"
+    },
+    {
+     "layer": "via2",
+     "limit_um": 0.09,
+     "rule": "space"
+    },
+    {
+     "layer": "metal3",
+     "limit_um": 0.07,
+     "rule": "width"
+    },
+    {
+     "layer": "metal3",
+     "limit_um": 0.07,
+     "rule": "space"
+    },
+    {
+     "layer": "via3",
+     "limit_um": 0.09,
+     "rule": "space"
+    },
+    {
+     "layer": "metal4",
+     "limit_um": 0.14,
+     "rule": "width"
+    },
+    {
+     "layer": "metal4",
+     "limit_um": 0.14,
+     "rule": "space"
+    },
+    {
+     "layer": "via4",
+     "limit_um": 0.16,
+     "rule": "space"
+    },
+    {
+     "layer": "metal5",
+     "limit_um": 0.14,
+     "rule": "width"
+    },
+    {
+     "layer": "metal5",
+     "limit_um": 0.14,
+     "rule": "space"
+    },
+    {
+     "layer": "via5",
+     "limit_um": 0.16,
+     "rule": "space"
+    },
+    {
+     "layer": "metal6",
+     "limit_um": 0.14,
+     "rule": "width"
+    },
+    {
+     "layer": "metal6",
+     "limit_um": 0.14,
+     "rule": "space"
+    },
+    {
+     "layer": "via6",
+     "limit_um": 0.16,
+     "rule": "space"
+    },
+    {
+     "layer": "metal7",
+     "limit_um": 0.4,
+     "rule": "width"
+    },
+    {
+     "layer": "metal7",
+     "limit_um": 0.4,
+     "rule": "space"
+    },
+    {
+     "layer": "via7",
+     "limit_um": 0.44,
+     "rule": "space"
+    },
+    {
+     "layer": "metal8",
+     "limit_um": 0.4,
+     "rule": "width"
+    },
+    {
+     "layer": "metal8",
+     "limit_um": 0.4,
+     "rule": "space"
+    },
+    {
+     "layer": "via8",
+     "limit_um": 0.44,
+     "rule": "space"
+    },
+    {
+     "layer": "metal9",
+     "limit_um": 0.8,
+     "rule": "width"
+    },
+    {
+     "layer": "metal9",
+     "limit_um": 0.8,
+     "rule": "space"
+    },
+    {
+     "layer": "via9",
+     "limit_um": 0.88,
+     "rule": "space"
+    },
+    {
+     "layer": "metal10",
+     "limit_um": 0.8,
+     "rule": "width"
+    },
+    {
+     "layer": "metal10",
+     "limit_um": 0.8,
+     "rule": "space"
+    }
+   ],
+   "deck": "the tech LEF's WIDTH and smallest SPACING on each routing and cut layer, written by lef_deck.py; no front-end, enclosure, area, off-grid or antenna rule, and no wider spacing for wide wires",
+   "deck_sha256": "60a81635bc65a837a585aa4c11a9cca4657747e312293a92f226ab0309df8f19",
+   "layers_not_checked": [
+    "OVERLAP",
+    "active",
+    "poly"
+   ],
+   "report": "6_lef_drc.lyrdb",
+   "schema_version": 1,
+   "seconds": 67.6,
+   "sources": {
+    "lef": {
+     "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lef/NangateOpenCellLibrary.tech.lef",
+     "sha256": "834a79295054cd4209178d1bade67c353863c47bb4b3c22ee38b862b7cec37f2"
+    },
+    "lyt": {
+     "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/FreePDK45.lyt",
+     "sha256": "45382e7c1ad2c3727fec79fc0249dceff8ce8fab8ef815017ad5de3350a87a12"
+    }
+   },
+   "status": "verified",
+   "violations": 0
+  },
   "merge_exit_status": 0,
   "merged_gds": {
    "content_sha256": "4ef703bf0fe575ea4f32152fe7847ea71038eee1596aa9f1c5adfe1a994992c0",
@@ -556,6 +733,26 @@
  },
  "node": "ng45",
  "openroad": {
+  "clock": {
+   "file_time_unit_ns": 1.0,
+   "files": [
+    {
+     "container_path": "/OpenROAD-flow-scripts/flow/designs/nangate45/bp_fe_top/constraint.sdc",
+     "file": "sdc-as-written.sdc",
+     "sha256": "a7e722df2f868245fe21584d7cd26b13b5cd83d5ba31ecccb48cb9d2a15e8e82"
+    }
+   ],
+   "headline": "as-written",
+   "period_as_written_ns": 1.8,
+   "retimed": false,
+   "rewritten": {
+    "as-written": {
+     "changes": null,
+     "sha256": "a7e722df2f868245fe21584d7cd26b13b5cd83d5ba31ecccb48cb9d2a15e8e82"
+    }
+   },
+   "table3_period_ns": 1.8
+  },
   "exit_status": 0,
   "result": {
    "area": {
@@ -648,6 +845,30 @@
     "constraint_check": "Warning: There is 1 input port missing set_input_delay.\nWarning: There is 1 unconstrained endpoint.",
     "ideal": {
      "clock": "ideal, as written in the SDC",
+     "clocks": [
+      {
+       "name": "CLK",
+       "period_ns": 1.8,
+       "propagated": false,
+       "sources": [
+        "clk_i"
+       ]
+      },
+      {
+       "name": "vclk",
+       "period_ns": 1.8,
+       "propagated": false,
+       "sources": []
+      }
+     ],
+     "reg2reg": {
+      "hold-worst_slack": 0.081566,
+      "scope": "from a register's clock pin to a register's data pin: no input or output delay",
+      "setup-worst_slack": 0.180255,
+      "status": "verified",
+      "worst_hold_path_report": "worst_ideal_hold_reg2reg.rpt",
+      "worst_setup_path_report": "worst_ideal_setup_reg2reg.rpt"
+     },
      "slack": {
       "hold-tns": 0.0,
       "hold-wns": 0.0,
@@ -662,6 +883,30 @@
     },
     "propagated": {
      "clock": "propagated through the routed tree",
+     "clocks": [
+      {
+       "name": "CLK",
+       "period_ns": 1.8,
+       "propagated": true,
+       "sources": [
+        "clk_i"
+       ]
+      },
+      {
+       "name": "vclk",
+       "period_ns": 1.8,
+       "propagated": false,
+       "sources": []
+      }
+     ],
+     "reg2reg": {
+      "hold-worst_slack": 0.058306,
+      "scope": "from a register's clock pin to a register's data pin: no input or output delay",
+      "setup-worst_slack": 0.32932,
+      "status": "verified",
+      "worst_hold_path_report": "worst_propagated_hold_reg2reg.rpt",
+      "worst_setup_path_report": "worst_propagated_setup_reg2reg.rpt"
+     },
      "slack": {
       "hold-tns": 0.0,
       "hold-wns": 0.0,
@@ -687,7 +932,7 @@
  "schema_version": 1,
  "seconds": {
   "ariadne_check": 4.8,
-  "openroad": 38.2
+  "openroad": 45.4
  },
  "source": "release",
  "tools": {

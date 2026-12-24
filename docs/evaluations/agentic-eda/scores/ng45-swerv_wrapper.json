@@ -25,8 +25,185 @@
   }
  },
  "klayout": {
+  "lef_drc": {
+   "by_category": {},
+   "categories_checked": 29,
+   "checks": [
+    {
+     "layer": "metal1",
+     "limit_um": 0.07,
+     "rule": "width"
+    },
+    {
+     "layer": "metal1",
+     "limit_um": 0.065,
+     "rule": "space"
+    },
+    {
+     "layer": "via1",
+     "limit_um": 0.08,
+     "rule": "space"
+    },
+    {
+     "layer": "metal2",
+     "limit_um": 0.07,
+     "rule": "width"
+    },
+    {
+     "layer": "metal2",
+     "limit_um": 0.07,
+     "rule": "space"
+    },
+    {
+     "layer": "via2",
+     "limit_um": 0.09,
+     "rule": "space"
+    },
+    {
+     "layer": "metal3",
+     "limit_um": 0.07,
+     "rule": "width"
+    },
+    {
+     "layer": "metal3",
+     "limit_um": 0.07,
+     "rule": "space"
+    },
+    {
+     "layer": "via3",
+     "limit_um": 0.09,
+     "rule": "space"
+    },
+    {
+     "layer": "metal4",
+     "limit_um": 0.14,
+     "rule": "width"
+    },
+    {
+     "layer": "metal4",
+     "limit_um": 0.14,
+     "rule": "space"
+    },
+    {
+     "layer": "via4",
+     "limit_um": 0.16,
+     "rule": "space"
+    },
+    {
+     "layer": "metal5",
+     "limit_um": 0.14,
+     "rule": "width"
+    },
+    {
+     "layer": "metal5",
+     "limit_um": 0.14,
+     "rule": "space"
+    },
+    {
+     "layer": "via5",
+     "limit_um": 0.16,
+     "rule": "space"
+    },
+    {
+     "layer": "metal6",
+     "limit_um": 0.14,
+     "rule": "width"
+    },
+    {
+     "layer": "metal6",
+     "limit_um": 0.14,
+     "rule": "space"
+    },
+    {
+     "layer": "via6",
+     "limit_um": 0.16,
+     "rule": "space"
+    },
+    {
+     "layer": "metal7",
+     "limit_um": 0.4,
+     "rule": "width"
+    },
+    {
+     "layer": "metal7",
+     "limit_um": 0.4,
+     "rule": "space"
+    },
+    {
+     "layer": "via7",
+     "limit_um": 0.44,
+     "rule": "space"
+    },
+    {
+     "layer": "metal8",
+     "limit_um": 0.4,
+     "rule": "width"
+    },
+    {
+     "layer": "metal8",
+     "limit_um": 0.4,
+     "rule": "space"
+    },
+    {
+     "layer": "via8",
+     "limit_um": 0.44,
+     "rule": "space"
+    },
+    {
+     "layer": "metal9",
+     "limit_um": 0.8,
+     "rule": "width"
+    },
+    {
+     "layer": "metal9",
+     "limit_um": 0.8,
+     "rule": "space"
+    },
+    {
+     "layer": "via9",
+     "limit_um": 0.88,
+     "rule": "space"
+    },
+    {
+     "layer": "metal10",
+     "limit_um": 0.8,
+     "rule": "width"
+    },
+    {
+     "layer": "metal10",
+     "limit_um": 0.8,
+     "rule": "space"
+    }
+   ],
+   "deck": "the tech LEF's WIDTH and smallest SPACING on each routing and cut layer, written by lef_deck.py; no front-end, enclosure, area, off-grid or antenna rule, and no wider spacing for wide wires",
+   "deck_sha256": "60a81635bc65a837a585aa4c11a9cca4657747e312293a92f226ab0309df8f19",
+   "layers_not_checked": [
+    "OVERLAP",
+    "active",
+    "poly"
+   ],
+   "report": "6_lef_drc.lyrdb",
+   "schema_version": 1,
+   "seconds": 308.3,
+   "sources": {
+    "lef": {
+     "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lef/NangateOpenCellLibrary.tech.lef",
+     "sha256": "834a79295054cd4209178d1bade67c353863c47bb4b3c22ee38b862b7cec37f2"
+    },
+    "lyt": {
+     "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/FreePDK45.lyt",
+     "sha256": "45382e7c1ad2c3727fec79fc0249dceff8ce8fab8ef815017ad5de3350a87a12"
+    }
+   },
+   "status": "verified",
+   "violations": 0
+  },
   "merge_exit_status": 0,
-  "merged_gds_sha256": "abb6a9d6ebef196909ee7cb132a82c3d38ce6e8fc37481fc9cc84403d6abb822",
+  "merged_gds": {
+   "content_sha256": "4da6a4a32e671b0989481905517f790ac5cc3c60abe4d7f5542e9e5d3692f8b8",
+   "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+   "status": "verified"
+  },
   "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
   "status": "unverified"
  },
@@ -380,6 +557,7 @@
      "sha256": "fe2695ec733c6e671b1dba748deea6a12d2f430bee830c1552432b3799fd6e4d"
     }
    ],
+   "headline": "as-written",
    "period_as_written_ns": 2.0,
    "retimed": false,
    "rewritten": {
@@ -498,6 +676,14 @@
        "sources": []
       }
      ],
+     "reg2reg": {
+      "hold-worst_slack": 0.08031,
+      "scope": "from a register's clock pin to a register's data pin: no input or output delay",
+      "setup-worst_slack": 0.294287,
+      "status": "verified",
+      "worst_hold_path_report": "worst_ideal_hold_reg2reg.rpt",
+      "worst_setup_path_report": "worst_ideal_setup_reg2reg.rpt"
+     },
      "slack": {
       "hold-tns": 0.0,
       "hold-wns": 0.0,
@@ -528,6 +714,14 @@
        "sources": []
       }
      ],
+     "reg2reg": {
+      "hold-worst_slack": 0.012356,
+      "scope": "from a register's clock pin to a register's data pin: no input or output delay",
+      "setup-worst_slack": 0.465022,
+      "status": "verified",
+      "worst_hold_path_report": "worst_propagated_hold_reg2reg.rpt",
+      "worst_setup_path_report": "worst_propagated_setup_reg2reg.rpt"
+     },
      "slack": {
       "hold-tns": -1.154665,
       "hold-wns": -0.106517,
@@ -552,7 +746,7 @@
  },
  "schema_version": 1,
  "seconds": {
-  "openroad": 274.2
+  "openroad": 402.8
  },
  "source": "release",
  "tools": {

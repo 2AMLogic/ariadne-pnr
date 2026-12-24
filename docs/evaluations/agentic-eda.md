@@ -15,6 +15,17 @@ their `klayout` entries and timings, nothing else in `ng45-bp_fe`, and in the
 baseline also its `ariadne_check` entry, which had not been run with the
 checker of #97. [Remaining work](#remaining-work) lists what is still open.
 
+On 2026-12-24 the eight layouts whose models the flow holds were scored
+once more for #140. `score.tcl` now times the register-to-register paths of
+every session on their own ([Register to
+register](#register-to-register)); `score.py` can time a layout through a
+SPEF as the flow's own report does, and runs a second, partial DRC deck
+([DRC](#drc)); and its ASAP7 Liberty list is the flow's whole typical-corner
+set, which holds the registers ([ASAP7](#asap7)). The seven Nangate45
+layouts were timed under both parasitic paths; the table under
+[Nangate45](#nangate45) keeps the reading compared so far and
+[Timed as the flow times](#timed-as-the-flow-times) gives the other.
+
 Everything here was measured with the scripts in
 [`scripts/agentic-eda/`](../../scripts/agentic-eda/README.md); the raw results
 are under [`agentic-eda/`](agentic-eda/). The layouts themselves are not
@@ -30,12 +41,11 @@ unrouted (#127). That changed the two via counts of `ng45-bp_fe`, added
 `points_with_an_extension` to both records and changed the timings of
 `ng45-bp_fe`, nothing else (see [`ng45-bp_fe`](#ng45-bp_fe)). Once the scorer
 put `openroad` on the checker's path, `ng45-bp_fe` was scored again, which
-changed its `ariadne_check` entry and timings. The baseline record was not
-scored again after #127 (see [OpenROAD baseline](#openroad-baseline)), nor
-with the content digest and `openroad` on the checker's path together: it takes
-the `ariadne_check` entry and timing from a run with `openroad` on the path,
-and everything else from the run with the content digest, both on the same DEF
-and netlist in the same image. The other 12 layouts were
+changed its `ariadne_check` entry and timings. The baseline record
+(see [OpenROAD baseline](#openroad-baseline)) takes its `ariadne_check` and
+`klayout` entries from those earlier runs and everything else from the run
+of the pass for #140, all on a DEF and netlist of the same bytes. The other
+12 layouts were
 first scored with the scanner as it was before #127, so their DEFs, each
 matching the SHA-256 in its record, were read once more on 2026-12-24 with the
 corrected `layout_stats.py` alone, on the host and without LEF or Verilog.
@@ -44,7 +54,7 @@ counts on six of them, and changed no wirelength and no unrouted count.
 One of those 12 records, `ng45-black_parrot`, was also written by an earlier
 state of `score.py` than the other 11: its `openroad.clock` entry has no
 `file_time_unit_ns`, the Liberty time unit in ns that the current script
-records. Nothing reads that field, and the record was not scored again.
+records until the pass for #140 scored it again.
 
 ## Summary
 
@@ -55,10 +65,12 @@ records. Nothing reads that field, and the record was not scored again.
 - Cell area on the eight layouts whose library the pinned flow holds: all seven
   Nangate45 layouts within 0.0002 %, and `asap7-swerv_wrapper` within
   0.0005 % once its DEF is read in the unit its coordinates are counted in.
-- No max-transition or max-capacitance violator on any Nangate45 layout, where
-  Table 3 reports none.
+- No max-transition or max-capacitance violator on any Nangate45 layout read
+  in memory, where Table 3 reports none.
 - Setup slack within 0.05 ns on `bp_fe` and `ariane136`; hold slack within
-  0.05 ns on `bp_fe`, `bp_be`, `black_parrot` and `ariane133`.
+  0.05 ns on `bp_fe`, `bp_be`, `black_parrot` and `ariane133`. Timing in
+  these two lists is read in memory; the last item under *Differed* gives
+  the reading through a SPEF.
 - Every standard cell of every layout stands on a row origin and a site step;
   no signal net is unrouted; the DEF and the Verilog of every layout name the
   same instances, ports and connections.
@@ -76,14 +88,22 @@ records. Nothing reads that field, and the record was not scored again.
   layouts (`swerv_wrapper` −0.107 ns, `bp_multi` −0.026 ns, `ariane133`
   −0.020 ns, `ariane136` −0.026 ns) where Table 3 reports 0.021 ns to 0.091 ns.
 - The paper's OpenROAD row for `bp_fe`, as before ([OpenROAD baseline](#openroad-baseline)).
+- Read [as the flow times](#timed-as-the-flow-times), through a SPEF, which is
+  the paper's own method: `swerv_wrapper`, `bp_multi` setup and `ariane136`
+  hold come within 0.05 ns of Table 3 where the reading above missed them,
+  `bp_fe` and `ariane136` setup and `bp_multi` hold leave it, and five
+  layouts show one to four max-capacitance violators where Table 3 reports
+  none.
 
 **Could not be checked.**
 
-- DRC on both nodes: the flow's KLayout deck still has not been run to the end.
+- DRC on both nodes: the flow's KLayout deck still has not been run to the
+  end. A deck of the tech LEF's minimum width and spacing found no violation
+  on the seven Nangate45 layouts and nothing else was checked; on ASAP7 no
+  deck ran ([DRC](#drc)).
 - Logical equivalence against the input netlist: the input netlist is not
   released.
-- Timing, power and the electrical checks on ASAP7: the flow's Liberty has no
-  timing for the registers these layouts use, and six of the seven layouts use
+- Timing, power and the electrical checks on six ASAP7 layouts: they use
   macro models the flow does not hold ([ASAP7](#asap7)).
 
 ## How the layouts were scored
@@ -95,8 +115,9 @@ records. Nothing reads that field, and the record was not scored again.
 | KLayout | 0.30.7 |
 | OpenROAD-flow-scripts in the image | tree identical to `205191eb` (2026-08-24), inferred from 351 file hashes |
 | Constraints | the flow's own file for each design, with Table 3's clock period where the file states another |
-| Liberty | Nangate45 typical only, no derating |
-| Parasitics | OpenRCX, `rcx_patterns.rules`, coupling model 101 |
+| Liberty | Nangate45 typical only, no derating; on ASAP7 the flow's typical-corner NLDM set, 15 files, no derating |
+| Parasitics | OpenRCX, `rcx_patterns.rules`; timing on the extraction held in memory, coupling model 101, and again as the flow's own report: written to a SPEF and read back, coupling model 10 |
+| DRC | KLayout 0.30.7 on the merged GDS: the flow's deck, or a deck of the tech LEF's minimum width and spacing |
 | Power | 0.2 activity, 0.5 duty on the inputs |
 | Electrical limits | the Liberty `max_transition` and `max_capacitance` of each cell |
 
@@ -134,8 +155,8 @@ The scorer copies the flow's file out of the image and rewrites the copy; the
 flow's own file is never touched, and each score names every file it read with
 a SHA-256. Where OpenROAD timed the layout, the score also records the period
 the tool held, which matches Table 3 on the four Nangate45 layouts.
-`asap7-swerv_wrapper` could not be timed, so its record holds no period read
-back from the tool.
+`asap7-swerv_wrapper` is timed since its record holds the period read back
+from the tool, 2.0 ns.
 
 The I/O delays are the open question. Two of these files state them as
 numbers written for the longer clock: `bp_multi` an input delay of 1.275 ns,
@@ -167,6 +188,53 @@ which cannot meet a 2.0 ns clock with a 3.42 ns input delay; under the scaled
 file it meets it with 0.20 ns. `bp_multi`'s worst setup path is
 register to register under the scaled file, so its negative slack does not
 depend on the I/O delays.
+
+### Register to register
+
+A path from a register's clock pin to a register's data pin carries no input
+or output delay, so its slack stands on its own. `score.tcl` now times those
+paths in every session (`reg2reg` in each timing stage) with `report_checks
+-from [all_registers -clock_pins] -to [all_registers -data_pins]`, because
+`report_worst_slack` selects no paths. OpenSTA names the memory macros among
+the registers, and in this version the pin set includes the asynchronous set
+and reset pins: on `swerv_wrapper` the worst such setup path is the recovery
+check of an asynchronous reset (0.465 ns propagated; the worst data path is
+1.421 ns). Each record names the path's report. The figure is the same under
+both files of a retimed design, as it has to be.
+
+| Layout | Period, ns | Setup, ideal | Setup, propagated | Hold, ideal | Hold, propagated |
+|---|---|---|---|---|---|
+| `bp_fe` | 1.8 | 0.180 | 0.329 | 0.082 | 0.058 |
+| `bp_be` | 2.6 | 1.096 | 1.069 | 0.076 | 0.065 |
+| `swerv_wrapper` | 2.0 | 0.294 | 0.465 | 0.080 | 0.012 |
+| `bp_multi` | 0.8 | −0.359 | −0.194 | 0.038 | −0.002 |
+| `black_parrot` | 2.0 | 0.481 | 0.612 | 0.060 | 0.038 |
+| `ariane133` | 4.0 | 1.265 | 1.254 | 0.079 | −0.020 |
+| `ariane136` | 3.0 | 0.783 | 0.980 | 0.083 | 0.059 |
+
+Slack in ns under Table 3's period, the flow's file as rewritten above. On
+the four retimed designs the worst such setup path is an ordinary data path.
+This settles what the I/O delays can and cannot explain there:
+
+- **`bp_multi`** fails its 0.8 ns clock on a register-to-register path, by
+  0.194 ns with the clock tree propagated and 0.359 ns with an ideal clock.
+  Table 3's −0.254 ns has its sign and is 0.06 ns away. The unreleased I/O
+  delays change nothing here.
+- **`black_parrot`** meets 2.0 ns register to register with 0.612 ns
+  propagated (0.481 ns ideal). Its worst path under the scaled file, 0.202
+  ns, starts at an input port, so the delays set the figure that is compared
+  with the paper's 0.428 ns.
+- **`ariane133`** meets 4.0 ns register to register with 1.254 ns propagated
+  and 1.265 ns ideal. Its negative ideal-clock slack, −0.210 ns, is on an
+  input path.
+- **`ariane136`** meets 3.0 ns register to register with 0.980 ns propagated
+  and 0.783 ns ideal; its worst path under the period-only file, 0.501 ns, is
+  an I/O path. Its worst register-to-register hold path ends at a memory
+  macro's data pin.
+
+On three of the four, then, the registers have slack to spare at the paper's
+clock and the shortfall against Table 3 is on the I/O paths. `bp_multi` is
+the exception: there the paper's clock is missed inside the logic.
 
 ## Digests
 
@@ -269,8 +337,8 @@ analysis and coupled RC, which this run does not match.
 
 Wirelength is the DEF's own sum divided by four, Table 3 against the
 measurement; see [Units](#units). Timing, power and the electrical checks
-are unverified on all seven, and DRC and logical equivalence as on
-Nangate45.
+are unverified on the six layouts other than `swerv_wrapper`, whose macros
+the flow does not hold; DRC and logical equivalence are as on Nangate45.
 
 ### Units
 
@@ -295,26 +363,67 @@ released file is never modified.
 holds: the design carries LEF and Liberty for `fakeram7_2048x39`,
 `fakeram7_256x34` and `fakeram7_64x21` beside its configuration. Read through
 the re-counted copy, OpenROAD confirms the cell area (44887.8 µm² against the
-paper's 44888) and that no signal net is unrouted. Two results are open:
+paper's 44888) and that no signal net is unrouted. Timing, power and
+the electrical checks are measured since the scorer loads the flow's whole
+typical-corner Liberty set. One result is open:
 
 - *Placement.* `check_placement` flags 5,830 cells under "blocked layers" and
   nothing else. None of them lies inside a macro as the flow's LEF sizes it,
-  and the block holds no placement blockage, so the cause is not established
-  and this is recorded as measured, not as a verdict.
+  the DEF declares no blockage, obstruction or region, and each origin is on
+  a row and a site step, so none of those is the cause. Read from the tool's
+  own report and the DEF, the 5,830 are all placed standard cells of nine
+  masters, spread over 734 rows from one side of the die to the other:
+  5,582 of the 13,986 `DFFASRHQNx1` registers, 115 of the 492 `FAx1` full
+  adders and 133 of the 396 `ICGx1` to `ICGx5` clock gates. No other master
+  is marked, and in the cell LEFs these are the masters whose pins reach
+  above M1, onto M2. What picks 40 % of the registers and 22 % of the full
+  adders is not established: neither the orientation, nor the row, nor the
+  site index changes the fraction, so the cause is narrowed to the masters'
+  M2 pins and something the check reads in the routing or the netlist. This
+  is recorded as measured, not as a verdict.
 - *Timing.* The layout's registers are `DFFASRHQNx1_ASAP7_75t_R`, `_L` and
-  `_SL` (13,986 cells) and one `DFFLQNx1_ASAP7_75t_R`. The flow's three NLDM Liberty files hold 42 cells each and
-  none of these; its CCS sequential library is the fast corner only, and the
-  design's configuration selects CCS. With no timing for its registers,
-  OpenROAD times no path through them, so setup, hold, power and the
-  electrical checks are unverified. The missing input is a typical-corner
-  Liberty with timing for these cells.
+  `_SL` (13,986 cells) and one `DFFLQNx1_ASAP7_75t_R`. An earlier pass
+  found no timing for them because the scorer loaded three of the fifteen
+  typical-corner NLDM Liberty files the flow holds, the AO group alone (42
+  cells each). The flow's `TC_NLDM_LIB_FILES` has five groups for each of
+  the three VT tags, and the SEQ group
+  (`asap7sc7p5t_SEQ_{RVT,LVT,SLVT}_TT_nldm_220123.lib`, 33 cells each) holds
+  every one of these registers. The design's own configuration selects the
+  CCS model, whose sequential library in the image is the fast corner only;
+  the paper's condition is the typical corner, so the scorer now loads the
+  flow's typical-corner NLDM set. Timing, power and the electrical checks
+  on this layout, in ns under Table 3's period (the flow's file is written
+  in picoseconds and states no I/O delay, so it has the one rewrite): setup
+  0.912 propagated and 0.907 ideal, hold 0.005 propagated and 0.035 ideal,
+  register to register the same figures, and no negative slack; the worst
+  setup path starts at an input port. Table 3 has 0.693 and 0.034: hold
+  agrees within 0.05 ns and setup differs by 0.22 ns. Power is 43.0 mW
+  against 53.19 mW (19 % below) at the same 0.2 input activity; there is no
+  max-transition and no max-capacitance violator, as Table 3 reports. The
+  flow's file leaves 533 input ports and 610 output ports without a delay,
+  92 register pins unclocked and 545 endpoints unconstrained. The tool
+  reports this library in picoseconds, which `score.tcl` now scales to
+  nanoseconds (`time-scale`); unscaled, the same slacks read 912 and 5.
 
-**The other six layouts** use macros the flow holds no LEF or Liberty for:
-`bp_fe` (`fakeram7_512x64`, `64x7`, `64x96`), `bp_be` (`512x64`, `64x15`,
-`64x96`), `bp_multi` (`256x96`, `32x64`, `512x64`, `64x15`, `64x7`, `64x96`),
-`black_parrot` (`256x95`, `512x64`, `64x15`, `64x7`, `64x96`), and
-`ariane133` and `ariane136` (`256x16`). Nothing beyond the text measures can
-be scored on them until that library is released.
+**The other six layouts** use macros for which the flow holds neither LEF
+nor Liberty. The platform carries models for `fakeram7_128x64`, `2048x39`,
+`256x256`, `256x32`, `256x34`, `64x21`, `64x25`, `64x256` and `64x28`, and
+six `fakeram_` names without the 7 (`256x128`, `256x64`, `32x46`, `512x8`,
+`64x20`, `64x22`); none of the layouts' macros is among them, so each is
+accounted for by name:
+
+| Layout | Macros the flow does not hold |
+|---|---|
+| `bp_fe` | `fakeram7_512x64`, `fakeram7_64x7`, `fakeram7_64x96` |
+| `bp_be` | `fakeram7_512x64`, `fakeram7_64x15`, `fakeram7_64x96` |
+| `bp_multi` | `fakeram7_256x96`, `fakeram7_32x64`, `fakeram7_512x64`, `fakeram7_64x15`, `fakeram7_64x7`, `fakeram7_64x96` |
+| `black_parrot` | `fakeram7_256x95`, `fakeram7_512x64`, `fakeram7_64x15`, `fakeram7_64x7`, `fakeram7_64x96` |
+| `ariane133` | `fakeram7_256x16` |
+| `ariane136` | `fakeram7_256x16` |
+
+An abstract cannot stand in for a missing model: a LEF needs the macro's
+size and pin geometry, and the release carries neither. Nothing beyond the
+text measures can be scored on them until that library is released.
 
 A routed point may carry a third value, `( x y ext )`: 1,816,926 of the
 3,070,466 routed points of `asap7-black_parrot` and 2,204 of the 3,062,772 of
@@ -324,6 +433,75 @@ layout at 0 mm and the second 0.06 % low. The third value is the wire's
 extension past the point and is not part of the length. A routed layout whose
 wire the scanner cannot read is now `unverified` with the reason instead of a
 length of 0.
+
+## DRC
+
+Table 3 reports no DRC violation on any of its rows. Two KLayout decks were
+brought to the seven Nangate45 layouts' merged GDS; neither gives the count
+the paper means, and neither is taken to. On ASAP7 nothing ran: the six
+layouts without a flow configuration have no library GDS to merge into, and
+on `asap7-swerv_wrapper` the merge did not succeed (below).
+
+**The flow's own deck**, `drc/FreePDK45.lydrc` (383 lines), ran on the merged
+GDS of `ng45-bp_fe` in batch mode on two CPUs under `timeout`:
+
+```sh
+klayout -b -z -rd in_gds=…/6_1_merged.gds -rd report_file=…/6_drc.lyrdb \
+    -r platforms/nangate45/drc/FreePDK45.lydrc
+```
+
+It did not finish. KLayout names each statement of a deck as it starts it,
+with the line it reads, so the run says where it stopped. In 5118 s (85
+minutes) it named 85 statements, the last at 10:37Z, four and a half minutes
+in: an `or` on the active layer, deck line 131 of 383, still among the
+front-end rules. It named no other in the remaining 81 minutes, when the
+limit ended it. A probe cut off after 240 s had stopped at the same
+statement. No count comes from this deck; the ASAP7 deck was not run in
+this pass.
+
+**A deck of the tech LEF's minimum width and spacing** did finish on all
+seven. `lef_deck.py` writes it for each platform from two of the flow's own
+files, the tech LEF and the KLayout technology file that maps LEF layers to
+GDS layers, and it holds no number of its own: on every routing layer,
+nothing narrower than the LEF's `WIDTH` and nothing closer than the smallest
+spacing the LEF states (`SPACING`, or the smallest entry of a
+`SPACINGTABLE`); on every cut layer, that spacing alone. On Nangate45 that is
+29 checks, metal1 to metal10 and via1 to via9. It leaves out everything else
+the flow's deck holds: the front-end rules, via enclosure, min-area, the
+manufacturing grid and the antenna checks, and the wider spacing a table
+asks between wide wires or along a long parallel run; and because it merges
+touching shapes before it measures, it cannot report two nets that touch.
+Its zero is therefore **not** agreement with the paper's zero, and is not
+read as one.
+
+| Layout | Checks | Violations | KLayout, s |
+|---|---|---|---|
+| `ng45-bp_fe` | 29 | 0 | 68 |
+| `ng45-bp_be` | 29 | 0 | 146 |
+| `ng45-swerv_wrapper` | 29 | 0 | 308 |
+| `ng45-bp_multi` | 29 | 0 | 309 |
+| `ng45-black_parrot` | 29 | 0 | 421 |
+| `ng45-ariane133` | 29 | 0 | 465 |
+| `ng45-ariane136` | 29 | 0 | 377 |
+
+The zero is trusted only because the deck finds violations that are
+planted. KLayout in the same image wrote a GDS of six boxes on one metal
+layer (`metal2`, 13/0; the LEF's width and spacing 0.07 µm, database unit
+0.5 nm): one box 0.07 µm wide, one 0.06 µm wide, and two pairs of 0.07 µm
+boxes, 0.07 µm and 0.06 µm apart. The deck reported three items and no
+more: `metal2.width` 1, `metal2.space` 2, the boxes at the LEF's limits
+untouched.
+
+**`asap7-swerv_wrapper` did not merge on this host.** The flow's merge
+(`do-gds-merged`) returned 244: its GDS list holds the RVT library alone,
+and 244 of the layout's LEF cells, of the LVT and SLVT flavours, have no GDS
+there; KLayout wrote the merged file with those cells empty. The earlier
+pass recorded the same merge with exit status 0 and a digest of the merged
+file on the same image and inputs; that difference is not explained, and
+the record now carries the failure. No deck ran on it.
+
+What all this measures is the routing the router was held to. Whether the
+layouts are clean against the deck the paper means is still not known.
 
 ## `ng45-bp_fe`
 
@@ -423,19 +601,82 @@ under [ASAP7](#asap7): the flow holds no model for `fakeram7_512x64`,
 `fakeram7_64x7` and `fakeram7_64x96`. The 163 standard-cell masters sum to
 2603.9 µm² at stock sizes.
 
+## The other baselines
+
+The six other Nangate45 designs were run with the same flow in the same
+image, four at a time on two CPUs each on a shared 16-core worker whose load
+average was 18 to 63 over the hours, each given until 12:08Z. Each run is
+`baseline.py`'s: the image's `flow/` copied to a writable directory, then
+
+```sh
+NUM_CORES=2 timeout -k 60 LIMIT make DESIGN_CONFIG=designs/nangate45/DESIGN/config.mk
+```
+
+inside `container.sh`, which writes each step's tool output under
+`logs/nangate45/DESIGN/base/`. How far each got is read from those logs; the
+flow names a step's log `<step>.tmp.log` until the step returns.
+
+| Design | Started, UTC | Limit, s | Outcome |
+|---|---|---|---|
+| `bp_fe` | 10:11:59 | 6961 | finished in 3339 s; `6_final.def` and `6_final.v` written, scored above |
+| `bp_be` | 10:12:36 | 6924 | finished in 4614 s; `6_final.def` and `6_final.v` written, scored below |
+| `swerv_wrapper` | 10:13:17 | 6883 | cut off after 6883 s in `5_2_route` (detailed routing); the last step to end was `5_1_grt` (global routing), 4034 s after the start; the tool's last line: `elapsed time = 00:01:04, memory = 4617.04 (MB).` |
+| `bp_multi` | 10:13:55 | 6845 | finished in 5590 s; `6_final.def` and `6_final.v` written, scored below |
+| `black_parrot` | 11:08:14 | 3586 | cut off after 3586 s in `5_1_grt` (global routing); the flow's wrapper had closed that step's log when it was terminated, 3421 s after the start; the tool's last line: `[WARNING GRT-0246] No diode with LEF class CORE ANTENNACELL ` |
+| `ariane133` | 11:29:51 | 2289 | cut off after 2289 s in `3_3_place_gp` (global placement); the flow's wrapper had closed that step's log when it was terminated, 2045 s after the start; the tool's last line: `0 | +0.0% | 0 | 0 | 0 | 169937` |
+| `ariane136` | 11:47:29 | 1231 | cut off after 1231 s in `3_3_place_gp` (global placement); the flow's wrapper had closed that step's log when it was terminated, 1163 s after the start; the tool's last line: `0 | +0.0% | 0 | 0 | 0 | 174918` |
+
+Of the six, `bp_be` and `bp_multi` finished; `swerv_wrapper` was cut off in
+detailed routing, `black_parrot` in global routing, and `ariane133` and
+`ariane136` in global placement. The two finished runs were scored like the
+`bp_fe` baseline (`baseline-ng45-bp_be.json`, `baseline-ng45-bp_multi.json`);
+Table 3's OpenROAD row against them, the last column being the flow's own
+reading:
+
+| Metric | Table 3, OpenROAD row | Pinned flow, in memory | Pinned flow, through the SPEF |
+|---|---|---|---|
+| **`bp_be`** | | | |
+| Setup slack | −1.609 ns | 0.452 ns | 0.026 ns |
+| Hold slack | 0.037 ns | 0.064 ns | 0.054 ns |
+| Power | 136.05 mW | 111.0 mW | 137.0 mW |
+| Cell area, no tap or filler cells | 250914 µm² | 240008 µm² | |
+| Routed wirelength | 3155.3 mm | 2240.2 mm | |
+| Max-transition violators | 66 | 0 | 0 |
+| Max-capacitance violators | 166 | 0 | 131 |
+| **`bp_multi`** | | | |
+| Setup slack | −2.323 ns | 0.272 ns | −0.192 ns |
+| Hold slack | −0.533 ns | 0.038 ns | 0.030 ns |
+| Power | 828.27 mW | 155.0 mW | 166.0 mW |
+| Cell area, no tap or filler cells | 550704 µm² | 502233 µm² | |
+| Routed wirelength | 4374.1 mm | 3381.9 mm | |
+| Max-transition violators | 14 | 0 | 0 |
+| Max-capacitance violators | 12 | 0 | 110 |
+
+On `bp_be`, through the SPEF, which is the flow's own reading, hold, power
+and the order of magnitude of the max-capacitance violators agree with
+Table 3 where the in-memory reading does not. On `bp_multi` nothing does:
+the flow's own reading has setup −0.192 ns against −2.323 ns, hold 0.030 ns
+against −0.533 ns and 110 violators against 12. In both the pinned flow
+closes timing where the paper's run fails, on a smaller die of less wire.
+A run that did not finish is a stated reason, not a measurement: no number
+from it is compared with Table 3's OpenROAD row.
+
 ## OpenROAD baseline
 
 The flow in the pinned image ran `bp_fe_top` on Nangate45 (`make`, two
-CPUs, 1739 s for the whole flow; re-run on 2026-12-24 in 1734 s and again in
-2367 s on a loaded worker, each with a byte-identical DEF and Verilog) and
-its result was scored with the same scripts
-([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.json)).
+CPUs, 1739 s for the whole flow; re-run on 2026-12-24 in 1734 s, in 2367 s on
+a loaded worker and in 3339 s in the pass for #140, each with a
+byte-identical DEF and Verilog) and its result was scored with the same
+scripts ([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.json)).
 
-The record's two via counts were read with the scanner as it was before
-#127, which counts a net's closing `;` as a via. It was not scored again:
-the baseline's DEF is not committed, and the flow, re-run in the pinned
-image for #127, stopped twice at `clock_tree_synthesis` with
-`illegal instruction`.
+In the pass for #140 the flow ran once more in the same image and wrote a
+DEF and a Verilog of the same bytes (`5e4525a3…`, `ec347ab1…`), in 3339 s on a
+loaded worker, without the `illegal instruction` that two re-runs for #127
+had stopped on. The record was scored again on that run: its two via counts
+and its timing, power and area did not move, and its routed wirelength did,
+1579.5 to 1639.8 mm, because the corrected scanner (#116, #127) reads the
+4,615 routed points that carry an extension where the earlier one left
+2,669 unresolved.
 
 | Metric | Table 3, OpenROAD row | Pinned flow, this scorer | Pinned flow, its own report |
 |---|---|---|---|
@@ -443,15 +684,53 @@ image for #127, stopped twice at `clock_tree_synthesis` with
 | Hold slack | −0.062 ns | 0.080 ns | |
 | Power | 129.37 mW | 146.0 mW | 142 mW |
 | Cell area, no tap or filler cells | 211032 µm² | 217757 µm² | |
-| Routed wirelength | 1738.1 mm | 1579.5 mm | |
+| Routed wirelength | 1738.1 mm | 1639.8 mm | |
 | Max-transition violations | 768 | 0 | |
 | Max-capacitance violations | 144 | 0 | |
 
 The paper's OpenROAD numbers are not reproduced. The pinned flow closes
 timing where the paper's run does not, with fewer wires and no electrical
-violators. The scorer still disagrees with the flow's own report by 0.27 ns
-of setup slack on this baseline, so the timing numbers above carry that
-calibration gap. No baseline was run for the other designs.
+violators. The timing numbers above are the scorer's, taken in memory; [the
+calibration](#the-timing-calibration) gives the flow's own beside them.
+The baselines for the other designs are in [The other
+baselines](#the-other-baselines).
+
+### The timing calibration
+
+The gap of 0.27 ns is gone, and its cause is named: it is how the parasitics
+reach the timer. The flow's own final report (`final_outputs.tcl`) extracts,
+writes a SPEF, reads that SPEF back and times what it read. The scorer timed
+the extraction as OpenRCX held it in memory. On the same DEF and Verilog
+(byte-identical to the earlier baseline by SHA-256: `5e4525a3…`,
+`ec347ab1…`), on this host in 3339 s:
+
+| Parasitics given to OpenSTA | Setup, propagated | Setup TNS | Hold, propagated | Max-capacitance violators |
+|---|---|---|---|---|
+| extraction in memory, coupling model 101 | 0.207 | 0 | 0.080 | 0 |
+| extraction in memory, coupling model 10 | 0.207 | 0 | 0.080 | 0 |
+| written to a SPEF and read back, coupling model 101 | −0.063 | −1.837 | 0.088 | 112 |
+| written to a SPEF and read back, coupling model 10 | −0.063 | −1.867 | 0.088 | 113 |
+| the flow's own report, `6_report.json` | −0.063 | −1.867 | 0.088 | 113 |
+
+Slack in ns. With `score.py --spef-round-trip --cc-model 10` the scorer
+reproduces the flow's own numbers to six digits: setup −0.063453 against
+−0.0634535, TNS −1.867452 against −1.86745, hold 0.087593 against
+0.0875935, and the 113 violators. The coupling model alone was ruled out
+first: passed to the extraction and timed in memory it changes nothing to
+six digits, and through the SPEF it moves the worst slack by 0.0005 ns.
+Compared and equal before that: the LEF, the Liberty, the constraints and
+the clock mode (propagated both), and the inputs themselves. Power was left
+apart: the flow reports it with its own input activity.
+
+The `bp_be` baseline, run in the same pass, gives the second point. In
+memory it reads 0.452 ns of setup, 0.064 ns of hold and no
+max-capacitance violator; through the SPEF 0.025923 ns, 0.054492 ns and 131
+violators, against the flow's own 0.0259235, 0.0544917 and 131. So the gap
+is not a property of one layout: on setup it is 0.27 ns on `bp_fe` and
+0.43 ns on `bp_be`, and on both it reads in the layout's favour. The other
+Nangate45 layouts were therefore timed again as the flow times them; the
+result is the next section.
+
 
 The repository's checker reports every gate `unverified` on this baseline
 too, here with the checker of #97. Its LEF files read, and every check that
@@ -461,40 +740,87 @@ statement of the header, which that checker's reader does not take
 here too: no fanout limit is loaded, and the two violator counts above are
 against limits the tool confirms it applied.
 
+### Timed as the flow times
+
+The seven Nangate45 layouts, and the two baselines, were scored again with
+`score.py --spef-round-trip --cc-model 10`, the path that reproduces the
+flow's own report, and nothing else changed; the records are under
+[`flow-timing/`](agentic-eda/flow-timing/). Table 3 against the two
+readings, propagated slack in ns, with the ideal-clock value in brackets:
+
+| Layout | Setup, Table 3 | in memory | through the SPEF | Hold, Table 3 | in memory | through the SPEF | Max-capacitance violators, in memory / SPEF |
+|---|---|---|---|---|---|---|---|
+| `bp_fe` | 0.143 | 0.130 (0.180) | 0.080 (0.078) | 0.089 | 0.058 (0.082) | 0.110 (0.090) | 0 / 1 |
+| `bp_be` | 0.054 | 0.819 (0.614) | 0.507 (0.447) | 0.064 | 0.065 (0.076) | 0.079 (0.076) | 0 / 3 |
+| `swerv_wrapper` | 0.228 | 0.279 (0.294) | 0.232 (0.152) | 0.051 | −0.107 (0.043) | 0.049 (0.080) | 0 / 4 |
+| `bp_multi` | −0.254 | −0.194 (−0.359) | −0.237 (−0.486) | 0.058 | −0.026 (0.038) | −0.130 (0.044) | 0 / 0 |
+| `black_parrot` | 0.428 | 0.202 (0.208) | 0.251 (0.118) | 0.079 | 0.038 (0.060) | 0.077 (0.062) | 0 / 1 |
+| `ariane133` | 0.781 | 0.224 (−0.210) | −0.295 (−0.674) | 0.021 | −0.020 (0.079) | 0.043 (0.081) | 0 / 0 |
+| `ariane136` | 0.789 | 0.784 (0.783) | 0.668 (0.621) | 0.091 | −0.026 (0.083) | 0.109 (0.095) | 0 / 4 |
+
+Neither reading reproduces Table 3 on every count, and they move in
+different directions. Through the SPEF, `swerv_wrapper` setup and hold,
+`bp_multi` setup and `ariane136` hold come within 0.05 ns of Table 3 where
+the in-memory reading missed them (0.279 against 0.228, −0.107 against
+0.051, −0.194 against −0.254 and −0.026 against 0.091 ns); `bp_fe` and
+`ariane136` setup leave the tolerance they met in memory (0.080 against
+0.143 and 0.668 against 0.789 ns); `ariane133` setup falls to −0.295 ns, on
+an input path, and `bp_multi` hold to −0.130 ns. Max-capacitance violators
+appear through the SPEF on five layouts, one to four each, where Table 3
+reports none and the in-memory reading found none; max-transition stays at
+0. Power reads 5 % to 18 % higher through the SPEF, which brings `bp_be`
+within 3 % of Table 3 and leaves the others 10 % to 28 % apart. The
+register-to-register figures of [the earlier table](#register-to-register)
+are the in-memory ones.
+
+`comparison.json` is still judged on the in-memory reading, which is what
+the rest of this report quotes; the reading through the SPEF is given beside
+it because it is the one the paper's flow used.
+
 ### The digest of the merged GDS
 
 The `klayout` entry of a record identifies the file that the flow's merge
-wrote. In the two `bp_fe` records it is `merged_gds.content_sha256`, the
+wrote. In the Nangate45 records, the seven layouts and the baseline, it is
+`merged_gds.content_sha256`, the
 SHA-256 of that GDS with the two dates of every `BGNLIB` and `BGNSTR` record
 set to zero: KLayout 0.30.7 puts the time of writing into those records, and
 the flow's `do-gds-merged` ends with a plain `write`, which saves them. Until
 2026-12-24 the entry was `merged_gds_sha256`, the SHA-256 of the file's
-bytes, which changed on every run while the layout did not. The twelve
-records of the second pass still hold that older field, having been written
-before the change landed; scoring them again writes the content digest.
+bytes, which changed on every run while the layout did not. The pass for
+#140 scored seven of the twelve records of the second pass again, the
+Nangate45 ones, which writes the content digest; the six ASAP7 layouts
+without a flow configuration were not scored again and still hold the older
+field, and `asap7-swerv_wrapper`'s merge no longer succeeds ([DRC](#drc)),
+so its record holds no digest.
 
 What differs between two merges was read from the files. `ng45-bp_fe` was
 merged five times on 2026-12-24, each in its own work directory. Every file
 holds the same 3,459,889 records, of the same types and lengths in the same
 order, and they differ in one `BGNLIB` and the 94 `BGNSTR` records alone,
-there only in the time of day. So the five give one digest, `4ef703bf…`, and
-the baseline's merged layout gives another, `e1adf5c2…`. Two records that
+there only in the time of day. So the five give one digest, `4ef703bf…`,
+which the merge of the pass for #140 gave as well, and the baseline's merged
+layout gives another, `e1adf5c2…`. Two records that
 agree in this field hold the same merged layout; a difference in it is
 anywhere but those dates: geometry, cell or library names, or the units.
 
 ## Remaining work
 
-- DRC on both nodes. The flow's KLayout deck ran 85 minutes on the smallest
-  design without finishing; each layout's merged GDS is in place for a deck
-  that does.
-- The timing calibration against the flow's own report (0.27 ns on the
-  baseline above).
-- Register-to-register slack on its own, which does not depend on the
-  unreleased I/O delays; it would settle the four retimed designs.
-- ASAP7: a typical-corner Liberty with timing for `DFFASRHQNx1_ASAP7_75t_*`,
-  the macro models of the six other layouts, and the cause of the 5,830
-  blocked-layer markers on `swerv_wrapper`.
-- The OpenROAD baseline for the other six designs.
+- DRC on both nodes. The flow's KLayout deck did not finish on the smallest
+  design in 85 minutes, or again in this pass: it stops in one front-end
+  statement. A deck of the tech LEF's minimum width and spacing is clean on
+  the eight layouts the flow can merge and checks nothing else
+  ([DRC](#drc)); each of their merged GDS is in place for a deck that does.
+  The six ASAP7 layouts without a flow configuration have no library GDS to
+  merge into.
+- The timing reading. [Timed as the flow
+  times](#timed-as-the-flow-times) reproduces the flow's own report but is
+  not what `compare.py` judges; which reading the comparison should use is
+  an open decision, and the paper's I/O delays stay unreleased either way.
+- ASAP7: the macro models of the six other layouts, and the cause of the
+  5,830 blocked-layer markers on `swerv_wrapper`, narrowed to the masters
+  whose pins reach M2 but not found.
+- The OpenROAD baseline for the designs whose flow run did not finish in
+  this pass ([The other baselines](#the-other-baselines)).
 - `ariadne-check` reading the released Nangate45 DEF. It stops at
   `+ SHAPE STRIPE` in a `SPECIALNETS` wire (#113); the LEF side is done
   (#97). Retire the text comparison in `layout_stats.py` once

@@ -29,6 +29,13 @@ HELPERS = (
     "verified",
     "file_text",
     "count_lines",
+    "tail_number",
+    "write_path_report",
+    "endpoint_slack",
+    "reg2reg",
+    "read_spef_back",
+    "tscale",
+    "slack_metrics",
 )
 PLACEMENT_START = (
     '    set placement_report [file join $report_dir "placement_violations.rpt"]\n'
@@ -146,6 +153,126 @@ class PlacementReportTest(unittest.TestCase):
     def test_a_capped_report_says_so(self):
         entry = self.placement(markers=10000)
         self.assertEqual((entry["violations"], entry["markers_capped"]), (10000, True))
+
+
+@unittest.skipUnless(shutil.which("tclsh"), NEEDS_TCLSH)
+class RegisterToRegisterTest(unittest.TestCase):
+    """The slack of the register-to-register paths alone.
+
+    report_worst_slack selects no paths, so the number is read from what
+    report_checks prints for the two pin sets. These tests stand in for that
+    command with the text OpenROAD writes.
+    """
+
+    def reg2reg(self, setup="0.180255\n", hold="0.081566\n"):
+        prologue = (
+            "set ::time_scale 1.0\n"
+            "proc report_to_variable {args} {\n"
+            "    return [dict get [dict create max {%s} min {%s}] [lindex $args 2]]\n"
+            "}\n"
+            "proc all_registers {args} {\n"
+            "    return [list pin_[string map {- {}} [lindex $args 0]]]\n"
+            "}\n"
+            "proc report_checks {args} {\n"
+            # tclsh passes `> file` to a proc as two words; the tool's command
+            # writes to the file. The stub does what the tool does.
+            "    set redirect [lsearch -exact $args >]\n"
+            "    set handle [open [lindex $args [expr {$redirect + 1}]] w]\n"
+            "    puts $handle [lrange $args 0 [expr {$redirect - 1}]]\n"
+            "    close $handle\n"
+            "}\n" % (setup, hold)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            out = run(prologue + "puts [reg2reg ideal %s]\n" % word(directory))
+            paths = sorted(os.listdir(directory))
+            written = {}
+            for name in paths:
+                with open(os.path.join(directory, name), encoding="utf-8") as handle:
+                    written[name] = handle.read()
+        return json.loads(out), paths, written
+
+    def test_setup_and_hold_are_read_apart_from_the_io_delays(self):
+        entry, paths, written = self.reg2reg()
+        self.assertEqual(
+            entry,
+            {
+                "status": "verified",
+                "scope": "from a register's clock pin to a register's data pin: "
+                "no input or output delay",
+                "setup-worst_slack": 0.180255,
+                "hold-worst_slack": 0.081566,
+                "worst_setup_path_report": "worst_ideal_setup_reg2reg.rpt",
+                "worst_hold_path_report": "worst_ideal_hold_reg2reg.rpt",
+            },
+        )
+        self.assertEqual(paths, ["worst_ideal_hold_reg2reg.rpt", "worst_ideal_setup_reg2reg.rpt"])
+        for corner, tag in (("max", "setup"), ("min", "hold")):
+            self.assertIn("-path_delay %s -from pin_clock_pins -to pin_data_pins" % corner, written["worst_ideal_%s_reg2reg.rpt" % tag])
+
+    def test_no_such_path_is_unverified_with_the_tools_words(self):
+        for silent in ("", "No paths found.\n"):
+            entry, paths, _ = self.reg2reg(setup=silent)
+            self.assertEqual(entry["status"], "unverified")
+            self.assertEqual(
+                entry["reason"],
+                "OpenROAD timed no register-to-register setup path: no number at "
+                "the end of: %s" % silent.rstrip("\n"),
+            )
+            self.assertEqual(paths, [])
+
+    def test_an_infinite_slack_is_unverified(self):
+        entry, paths, _ = self.reg2reg(hold="INF\n")
+        self.assertEqual(entry, {"status": "unverified", "reason": "OpenROAD timed no register-to-register hold path"})
+        self.assertEqual(paths, ["worst_ideal_setup_reg2reg.rpt"])
+
+
+class SpefRoundTripTest(unittest.TestCase):
+    def test_the_file_written_is_the_file_read(self):
+        prologue = (
+            "set ::written {}\n"
+            "set ::read {}\n"
+            "proc write_spef {path} {set ::written $path}\n"
+            "proc read_spef {path} {set ::read $path; return 1}\n"
+        )
+        out = run(prologue + "puts [read_spef_back %s]" % word("/reports/nangate45/base"))
+        self.assertEqual(json.loads(out), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            out = run(prologue + "read_spef_back %s\nputs [list $::written $::read]" % word(directory))
+        self.assertEqual(out.split(), [os.path.join(directory, "parasitics.spef")] * 2)
+
+    def test_a_spef_that_does_not_read_back_raises(self):
+        prologue = "proc write_spef {path} {}\nproc read_spef {path} {error \"no network\"}\n"
+        out = run(
+            prologue
+            + "puts [catch {read_spef_back %s} message]::$message" % word("/reports")
+        )
+        self.assertEqual(out.strip(), "1::no network")
+
+
+class TimeScaleTest(unittest.TestCase):
+    """A Liberty in picoseconds has the tool report in picoseconds."""
+
+    PROLOGUE = (
+        "set ::answers [list 0 -0 911.891663 0 -0 5.269035]\n"
+        "proc report_to_variable {args} {\n"
+        "    set answer [lindex $::answers 0]\n"
+        "    set ::answers [lrange $::answers 1 end]\n"
+        "    return $answer\\n\n"
+        "}\n"
+    )
+
+    def test_slack_is_scaled_into_nanoseconds(self):
+        for scale, setup, hold in ((1.0, 911.891663, 5.269035), (0.001, 0.911891663, 0.005269035)):
+            with self.subTest(scale=scale):
+                out = run(self.PROLOGUE + "set ::time_scale %s\nputs [jobj [slack_metrics]]" % scale)
+                slack = json.loads(out)
+                self.assertAlmostEqual(slack["setup-worst_slack"], setup, places=9)
+                self.assertAlmostEqual(slack["hold-worst_slack"], hold, places=9)
+                self.assertEqual((slack["setup-wns"], slack["hold-tns"]), (0.0, -0.0))
+
+    def test_an_infinite_slack_stays_infinite(self):
+        prologue = "set ::time_scale 0.001\nputs [list [tscale 2] [tscale -Inf]]"
+        self.assertEqual(run(prologue).split(), ["0.002", "-Inf"])
 
 
 if __name__ == "__main__":
