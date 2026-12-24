@@ -701,6 +701,209 @@ fn a_def_that_disagrees_with_the_netlist_fails_agreement() {
 }
 
 #[test]
+fn a_signal_net_written_with_a_wildcard_agrees_with_the_netlist() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("signal-wildcard");
+    edit(
+        &dir,
+        "output.def",
+        "- clk ( PIN clk ) ( u_dff0 CLK ) ( u_dff1 CLK ) ;",
+        "- clk ( PIN clk ) ( * CLK ) ;",
+    );
+    edit(
+        &dir,
+        "output.def",
+        "- n_0 ( PIN d[0] ) ( u_inv0 A ) ;",
+        "- n_0 ( PIN d[0] ) ( * A ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Pass, "{:?}", agree.checks);
+    assert!(findings(agree).is_empty(), "{:?}", agree.checks);
+    assert_eq!(
+        agree.checks[1].counts,
+        [("def_nets", 8), ("netlist_nets", 8)]
+    );
+
+    // A pin the net names outright is not joined twice.
+    edit(
+        &dir,
+        "output.def",
+        "- clk ( PIN clk ) ( * CLK ) ;",
+        "- clk ( PIN clk ) ( u_dff0 CLK ) ( * CLK ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    assert_eq!(gate(&report, "def_netlist_agree").status(), Status::Pass);
+}
+
+#[test]
+fn a_wildcard_net_the_netlist_disagrees_with_fails_agreement() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("wildcard-mismatch");
+    edit(
+        &dir,
+        "output.def",
+        "- clk ( PIN clk ) ( u_dff0 CLK ) ( u_dff1 CLK ) ;",
+        "- clk ( PIN clk ) ( * CLK ) ;",
+    );
+    // The netlist leaves u_dff1's clock off the net: it is a net of its own.
+    edit(&dir, "output.v", "  wire n2;\n", "  wire n2;\n  wire n3;\n");
+    edit(
+        &dir,
+        "output.v",
+        "LC_DFF_2 u_dff1 (.D(d[1]), .CLK(clk), .Q(n1));",
+        "LC_DFF_2 u_dff1 (.D(d[1]), .CLK(n3), .Q(n1));",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail);
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "clk"));
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_netlist"), 1);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_def"), 2);
+    assert!(has(
+        agree,
+        Status::Fail,
+        "net_missing_from_def",
+        "u_dff1 CLK"
+    ));
+}
+
+#[test]
+fn a_pin_another_net_names_outright_is_not_added_by_a_wildcard() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("wildcard-outright");
+    edit(&dir, "output.def", "NETS 8 ;", "NETS 9 ;");
+    edit(
+        &dir,
+        "output.def",
+        "- clk ( PIN clk ) ( u_dff0 CLK ) ( u_dff1 CLK ) ;",
+        "- clk ( PIN clk ) ( * CLK ) ;\n    - n_7 ( u_dff1 CLK ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail);
+    assert_eq!(
+        codes(agree, Status::Fail, "net_missing_from_netlist"),
+        2,
+        "clk without u_dff1, and n_7, which the netlist does not have"
+    );
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "n_7"));
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_def"), 1);
+    assert!(has(agree, Status::Fail, "net_missing_from_def", "PIN clk"));
+    let joined = agree.checks[1]
+        .findings
+        .iter()
+        .find(|finding| finding.code == "net_missing_from_netlist" && finding.subject == "clk")
+        .map(|finding| finding.message.as_str());
+    assert_eq!(
+        joined,
+        Some("the DEF net joins [\"PIN clk\", \"u_dff0 CLK\"] and no netlist net does")
+    );
+}
+
+#[test]
+fn a_wildcard_no_component_has_is_reported() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("wildcard-nothing");
+    edit(
+        &dir,
+        "output.def",
+        "- n_6 ( u_inv2 Y ) ( PIN q[1] ) ;",
+        "- n_6 ( u_inv2 Y ) ( PIN q[1] ) ( * NOPE ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Unverified, "{:?}", agree.checks);
+    assert!(has(
+        agree,
+        Status::Unverified,
+        "wildcard_matches_nothing",
+        "n_6"
+    ));
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_netlist"), 0);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_def"), 0);
+
+    // A mistyped pin is reported the same way, beside the mismatch it causes:
+    // the net is still held to the endpoints it names.
+    edit(
+        &dir,
+        "output.def",
+        "- clk ( PIN clk ) ( u_dff0 CLK ) ( u_dff1 CLK ) ;",
+        "- clk ( PIN clk ) ( * CLCK ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail);
+    assert!(has(
+        agree,
+        Status::Unverified,
+        "wildcard_matches_nothing",
+        "clk"
+    ));
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "clk"));
+    assert!(has(agree, Status::Fail, "net_missing_from_def", "PIN clk"));
+}
+
+#[test]
+fn a_wildcard_over_a_component_of_an_unknown_cell_is_unverified() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("wildcard-unknown-cell");
+    edit(
+        &dir,
+        "cells.lib",
+        "  cell (LC_NAND2_1) {\n    area : 1.5;\n    pin (A) { direction : input; }\n    \
+         pin (B) { direction : input; }\n    pin (Y) { direction : output; function : \"(A B)'\"; }\n    \
+         pg_pin (VPWR) { pg_type : primary_power; }\n    pg_pin (VGND) { pg_type : primary_ground; }\n  }\n",
+        "",
+    );
+    edit(&dir, "output.def", "COMPONENTS 7 ;", "COMPONENTS 8 ;");
+    edit(
+        &dir,
+        "output.def",
+        "    - u_fill0 LC_FILL_1 + PLACED ( 8000 4000 ) N ;\n",
+        "    - u_fill0 LC_FILL_1 + PLACED ( 8000 4000 ) N ;\n    - u_nand0 LC_NAND2_1 + PLACED ( 9000 0 ) N ;\n",
+    );
+    // With the clock written out, only `instances` has anything to say.
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert!(has(agree, Status::Unverified, "cell_unknown", "LC_NAND2_1"));
+    assert_eq!(agree.checks[1].status(), Status::Pass);
+
+    edit(
+        &dir,
+        "output.def",
+        "- clk ( PIN clk ) ( u_dff0 CLK ) ( u_dff1 CLK ) ;",
+        "- clk ( PIN clk ) ( * CLK ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(
+        agree.status(),
+        Status::Unverified,
+        "never a fail on a cell it cannot read: {:?}",
+        agree.checks
+    );
+    assert!(has(
+        agree,
+        Status::Unverified,
+        "wildcard_cell_unknown",
+        "u_nand0"
+    ));
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_netlist"), 0);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_def"), 0);
+}
+
+#[test]
 fn a_bus_not_numbered_from_zero_agrees_with_the_def() {
     if !with_tools() {
         return;

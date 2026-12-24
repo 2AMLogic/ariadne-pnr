@@ -553,6 +553,97 @@ fn empty_singleton_and_invalid_endpoints() {
     assert!(json.ends_with("\"omitted\":200}}"), "{json}");
 }
 
+/// A design of four components for the `( * pin )` checks: `u1` and `u2`
+/// declare `A`, whose center is (1050.5, 2025) on `u1` and (2050, 2050) on
+/// `u2`; `u3` declares `P` and `Q` but not `A`; `u4` declares no pin. Each
+/// other argument is the body of its section, or empty.
+fn wildcard_design(pins: &str, nets: &str, special: &str) -> def::Design {
+    let count = |body: &str| body.lines().filter(|line| !line.trim().is_empty()).count();
+    let components = "- u1 odd + PLACED ( 1000 2000 ) N ;\n- u2 even + PLACED ( 2000 2000 ) N ;\n- u3 asym + PLACED ( 100 100 ) N ;\n- u4 small + PLACED ( 0 0 ) N ;";
+    let body = [
+        die(4000, 4000),
+        components_section(4, components),
+        pins_section(count(pins), pins),
+        nets_section(count(nets), nets),
+        format!(
+            "SPECIALNETS {} ;\n{special}\nEND SPECIALNETS",
+            count(special)
+        ),
+    ]
+    .join("\n");
+    parse_design(1000, &body)
+}
+
+#[test]
+fn a_wildcard_joins_every_component_whose_cell_declares_the_pin() {
+    let library = technology(1000, LIBRARY);
+    let run = |nets: &str, special: &str| {
+        evaluate(
+            &library,
+            &wildcard_design("", nets, special),
+            &grid(1, 1),
+            None,
+        )
+    };
+    let of = |report: &metrics::Report, name: &str| {
+        let net = report
+            .wirelength
+            .nets
+            .iter()
+            .find(|net| net.name == name)
+            .unwrap_or_else(|| panic!("net {name}"));
+        (net.pins, net.hpwl, net.bbox)
+    };
+    let half = |value: i128| metrics::HalfDbu(value);
+    let u1 = Some([2101, 4050, 2101, 4050].map(half));
+    let u2 = Some([4100, 4100, 4100, 4100].map(half));
+    let both = Some([2101, 4050, 4100, 4100].map(half));
+    let spanning = half((4100 - 2101) + (4100 - 4050));
+
+    // The wildcard copy measures as the explicit one: u3 and u4, whose cells
+    // declare no `A`, are not joined.
+    let explicit = run("- n ( u1 A ) ( u2 A ) ;", "").unwrap();
+    let wildcard = run("- n ( * A ) ;", "").unwrap();
+    assert_eq!(wildcard.wirelength, explicit.wirelength);
+    assert_eq!(of(&wildcard, "n"), (2, spanning, both));
+    assert_eq!(wildcard.total_hpwl(), spanning);
+    assert_eq!(wildcard.total_steiner(), explicit.total_steiner());
+
+    // A pin the net names outright is not counted twice.
+    let pin = point_pin("p", "n", 3000, 3000);
+    let mixed = wildcard_design(&pin, "- n ( PIN p ) ( u1 A ) ( * A ) ;", "");
+    let mixed = evaluate(&library, &mixed, &grid(1, 1), None).unwrap();
+    let explicit = wildcard_design(&pin, "- n ( PIN p ) ( u1 A ) ( u2 A ) ;", "");
+    let explicit = evaluate(&library, &explicit, &grid(1, 1), None).unwrap();
+    assert_eq!(mixed.wirelength, explicit.wirelength);
+    assert_eq!(
+        of(&mixed, "n"),
+        (3, half(5849), Some([2101, 4050, 6000, 6000].map(half)))
+    );
+
+    // A pin another net names outright is not added by the wildcard, whether
+    // that net is regular or special.
+    let split = run("- n ( * A ) ;\n- m ( u1 A ) ;", "").unwrap();
+    assert_eq!(of(&split, "n"), (1, half(0), u2));
+    assert_eq!(of(&split, "m"), (1, half(0), u1));
+    let split = run("- n ( * A ) ;", "- v ( u1 A ) ;").unwrap();
+    assert_eq!(of(&split, "n"), (1, half(0), u2));
+
+    // A wildcard that adds nothing, every component that has the pin being
+    // named outright, joins no endpoint and is no error.
+    let redundant = run("- n ( * A ) ;\n- m ( u1 A ) ( u2 A ) ;", "").unwrap();
+    assert_eq!(of(&redundant, "n"), (0, half(0), None));
+
+    // A wildcard no component's cell declares is reported, never dropped.
+    let error = run("- n ( * NOPE ) ;", "").unwrap_err();
+    assert_eq!(code_of(&error), vec![Code::UnknownPin]);
+    assert_eq!(error.diagnostics[0].subject, "net n");
+    assert_eq!(
+        error.diagnostics[0].message,
+        "(* NOPE): no component of the design has this pin"
+    );
+}
+
 /// The design of the density checks: a 20 by 10 DBU die in two 10 by 10 bins.
 fn density_design(extra: &str) -> def::Design {
     let base = "- a small + PLACED ( 0 0 ) N ;\n- b big + PLACED ( 10 0 ) N ;";

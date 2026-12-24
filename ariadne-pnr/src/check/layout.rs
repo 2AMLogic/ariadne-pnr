@@ -8,19 +8,9 @@
 //! `unverified`, never `pass`, when something it needs is missing.
 use super::json::Value;
 use super::{Finding, Gate, Part, Status};
-use crate::def::{Connection, Net, Use};
+use crate::def::{Connection, Use, EVERY_COMPONENT};
 use crate::lef::PinUse;
 use std::collections::HashMap;
-
-/// The component name of DEF's `( * pinName )`: that pin of every component
-/// that has it.
-const EVERY_COMPONENT: &str = "*";
-
-fn names_every_component(net: &Net) -> bool {
-    net.connections.iter().any(|connection| {
-        matches!(connection, Connection::Component { component, .. } if component == EVERY_COMPONENT)
-    })
-}
 
 /// The codes the placement gate reports an OpenROAD category as.
 fn placement_code(category: &str) -> &'static str {
@@ -122,7 +112,7 @@ pub(crate) fn nets_routed(sides: &super::Sides<'_>, limit: usize) -> Gate {
                 part.count("supply", 1);
                 continue;
             }
-            let wildcard = names_every_component(net);
+            let wildcard = net.names_every_component();
             if net.connections.len() < 2 && !wildcard {
                 part.count("single_pin", 1);
                 continue;
