@@ -29,25 +29,25 @@ END COMPONENTS
 
 PINS 7 ;
     - clk + NET clk + DIRECTION INPUT + USE SIGNAL
-      + LAYER M2 ( 475 -100 ) ( 525 100 )
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
       + FIXED ( 500 0 ) N ;
     - d[0] + NET n_0 + DIRECTION INPUT + USE SIGNAL
-      + LAYER M2 ( 1475 -100 ) ( 1525 100 )
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
       + PLACED ( 1500 0 ) N ;
     - d[1] + NET n_3 + DIRECTION INPUT + USE SIGNAL
-      + LAYER M2 ( 2475 -100 ) ( 2525 100 )
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
       + PLACED ( 2500 0 ) N ;
     - q[0] + NET n_2 + DIRECTION OUTPUT + USE SIGNAL
-      + LAYER M2 ( 1475 7900 ) ( 1525 8100 )
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
       + PLACED ( 1500 8000 ) FS ;
     - q[1] + NET n_6 + DIRECTION OUTPUT + USE SIGNAL
-      + LAYER M2 ( 2475 7900 ) ( 2525 8100 )
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
       + PLACED ( 2500 8000 ) FS ;
     - vdd + NET VPWR + SPECIAL + DIRECTION INOUT + USE POWER
-      + LAYER M2 ( 13850 7900 ) ( 13950 8100 )
+      + LAYER M2 ( -50 -100 ) ( 50 100 )
       + FIXED ( 13900 8000 ) N ;
     - vss + NET VGND + SPECIAL + DIRECTION INOUT + USE GROUND
-      + LAYER M2 ( 13850 -100 ) ( 13950 100 )
+      + LAYER M2 ( -50 -100 ) ( 50 100 )
       + FIXED ( 13900 0 ) N ;
 END PINS
 

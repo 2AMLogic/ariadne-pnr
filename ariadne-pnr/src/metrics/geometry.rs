@@ -53,7 +53,7 @@ pub(crate) fn footprint(
 
 /// Where the origin of a macro's LEF coordinate system lies once the macro
 /// of `size` is oriented with its box's lower left corner at zero.
-fn anchor(orientation: Orientation, (w, h): (i128, i128)) -> (i128, i128) {
+pub(crate) fn anchor(orientation: Orientation, (w, h): (i128, i128)) -> (i128, i128) {
     match orientation {
         Orientation::N | Orientation::FW => (0, 0),
         Orientation::S => (w, h),

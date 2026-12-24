@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #121**: feat(check): judge where a layout's wiring reaches with klt components
+- **PR #114**: feat(lef): read version 5.6, the library SPACING block and macros in any statement order
 - **PR #115**: fix: count electrical violators and derive the DEF unit in the scorer
 - **Issue #96** (closed): Fix two latent defects in the Agentic-EDA scorer before scoring the other 12 layouts
 - **PR #111**: fix: expand DEF ( * pin ) connections in the checker and metrics

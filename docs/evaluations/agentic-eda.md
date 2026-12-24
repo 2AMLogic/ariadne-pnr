@@ -15,7 +15,12 @@ the raw results are under [`agentic-eda/`](agentic-eda/). The layouts
 themselves are not committed. The `ng45-bp_fe` record was then scored once
 more on 2026-12-24 with the checker of #97 (see [`ng45-bp_fe`](#ng45-bp_fe));
 apart from its `ariadne_check` entry, its timings and the digest of the merged
-GDS, that run wrote the same values. The wirelengths of `asap7-black_parrot`
+GDS, that run wrote the same values. Both Nangate45 records were then scored
+again once the digest of the merged GDS was taken over the content instead of
+the bytes (see [the digest of the merged GDS](#the-digest-of-the-merged-gds)).
+That changed their `klayout` entries and timings, nothing else in
+`ng45-bp_fe`, and in the baseline also its `ariadne_check` entry, which had
+not been run with the checker of #97. The wirelengths of `asap7-black_parrot`
 and `asap7-swerv_wrapper` in [DEF units on ASAP7](#def-units-on-asap7) were
 read once more on 2026-12-24, after the scanner was taught the third value a
 routed point may carry (#116).
@@ -76,6 +81,25 @@ treats them as grounded); SI/OCV analysis with CPPR, no (one corner, no
 variation tables). Timing is therefore reported twice: under the
 constraints file as written, with an ideal clock, and again with the clock
 tree in the layout propagated. Table 3's numbers sit between the two.
+
+### The digest of the merged GDS
+
+The `klayout` entry of each Nangate45 record identifies the file that the
+flow's merge wrote: `merged_gds.content_sha256` is the SHA-256 of that GDS
+with the two dates of every `BGNLIB` and `BGNSTR` record set to zero.
+KLayout 0.30.7 puts the time of writing into those records, and the flow's
+`do-gds-merged` ends with a plain `write`, which saves them. Until 2026-12-24
+the entry was `merged_gds_sha256`, the SHA-256 of the file's bytes, and it
+changed on every run while the layout did not.
+
+What differs between two merges was read from the files. `ng45-bp_fe` was
+merged five times on 2026-12-24, each in its own work directory. Every file
+holds the same 3,459,889 records, of the same types and lengths in the same
+order, and they differ in one `BGNLIB` and the 94 `BGNSTR` records alone,
+there only in the time of day. So the five give one digest, `4ef703bf…`, and
+the baseline's merged layout gives another, `e1adf5c2…`. Two records that
+agree in this field hold the same merged layout; a difference in it is
+anywhere but those dates: geometry, cell or library names, or the units.
 
 ## Digests
 
@@ -280,11 +304,12 @@ scripts ([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.jso
 | Max-capacitance violations | 144 | 0 | |
 
 The repository's checker reports the same `unverified` gates on this
-baseline as on the released layout, as of the checker before #97. That record
-was not scored again after #97: its checker entry still reports the LEF
-version. The max-fanout check is `unverified` here too: no fanout limit is
-loaded, and the two violator counts above are against limits the tool confirms
-it applied.
+baseline as on the released layout, here with the checker of #97. Its LEF
+files read, and every check that reads the DEF stops earlier than on the
+released layout, at the `GCELLGRID` statement of the header, which the reader
+does not take (bytes 95638..95647). The max-fanout check is `unverified`
+here too: no fanout limit is loaded, and the two violator counts above are
+against limits the tool confirms it applied.
 
 The paper's OpenROAD numbers are not reproduced. The pinned flow closes
 timing where the paper's run does not, with fewer wires and no electrical
