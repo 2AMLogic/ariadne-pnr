@@ -7,6 +7,7 @@
 //! design reports a positive worst slack, and a SPEF that failed to annotate
 //! still reports a finite one.
 use super::json::Value;
+use super::tools;
 use super::{Failure, Metric};
 use crate::def::{Design, Placement};
 use crate::lef::{Macro, PinUse, Technology};
@@ -351,8 +352,15 @@ fn from_result(
 /// Reads the `klt sta` report into the seven metrics. Whatever keeps the
 /// run from being read leaves all of them `unverified`: a run that did not
 /// analyse the design, a report that names no deck, or a SPEF that did not
-/// annotate completely. Each metric then stands on its own.
-pub(crate) fn sta_metrics(report: &Value, sta: &Sta, extractor: &str) -> StaMetrics {
+/// annotate completely. Each metric then stands on its own. Text the report
+/// gives to a finding goes through [`tools::bounded`] with the host paths of
+/// `hidden`, like every other tool text.
+pub(crate) fn sta_metrics(
+    report: &Value,
+    sta: &Sta,
+    extractor: &str,
+    hidden: &[(String, String)],
+) -> StaMetrics {
     let openroad = report
         .get("engine_version")
         .and_then(Value::as_str)
@@ -395,7 +403,10 @@ pub(crate) fn sta_metrics(report: &Value, sta: &Sta, extractor: &str) -> StaMetr
                 .and_then(|annotation| annotation.get("annotation_warning"))
                 .and_then(Value::as_str)
                 .unwrap_or("the SPEF did not annotate the whole design");
-            return all(&stop("spef_annotation_incomplete", warning.to_owned()));
+            return all(&stop(
+                "spef_annotation_incomplete",
+                tools::bounded(warning, hidden),
+            ));
         }
         None => {
             return all(&stop(
@@ -429,30 +440,30 @@ pub(crate) fn sta_metrics(report: &Value, sta: &Sta, extractor: &str) -> StaMetr
         setup_wns: from_result(
             "setup_wns_s",
             "s",
-            slack(report, "worst_slack_ns"),
+            slack(report, "worst_slack_ns", hidden),
             timing_basis(),
         ),
         setup_tns: from_result(
             "setup_tns_s",
             "s",
-            slack(report, "total_negative_slack_ns"),
+            slack(report, "total_negative_slack_ns", hidden),
             timing_basis(),
         ),
         hold_wns: from_result(
             "hold_wns_s",
             "s",
-            slack(report, "worst_hold_slack_ns"),
+            slack(report, "worst_hold_slack_ns", hidden),
             timing_basis(),
         ),
         hold_tns: from_result(
             "hold_tns_s",
             "s",
-            slack(report, "total_negative_hold_slack_ns"),
+            slack(report, "total_negative_hold_slack_ns", hidden),
             timing_basis(),
         ),
         power: power_metric(report, &common()),
-        max_capacitance: limit_metric(report, Limit::Capacitance, &common()),
-        max_transition: limit_metric(report, Limit::Transition, &common()),
+        max_capacitance: limit_metric(report, Limit::Capacitance, &common(), hidden),
+        max_transition: limit_metric(report, Limit::Transition, &common(), hidden),
         openroad,
     }
 }
@@ -470,8 +481,8 @@ fn decimal_shift(value: f64, exponent: i32) -> f64 {
 
 /// One of the four slack numbers, in seconds, once the report shows they
 /// are measurements of the whole design.
-fn slack(report: &Value, key: &str) -> Result<f64, Failure> {
-    timing_ready(report)?;
+fn slack(report: &Value, key: &str, hidden: &[(String, String)]) -> Result<f64, Failure> {
+    timing_ready(report, hidden)?;
     match report.get(key).and_then(Value::as_f64) {
         Some(value) if value.abs() < UNCONSTRAINED => Ok(decimal_shift(value, -9)),
         Some(value) => Err(stop(
@@ -488,15 +499,16 @@ fn slack(report: &Value, key: &str) -> Result<f64, Failure> {
 /// Whether the slack numbers cover the design: a constrained design whose
 /// every endpoint has a constraint, every register a clock and every timing
 /// model its Liberty declared.
-fn timing_ready(report: &Value) -> Result<(), Failure> {
+fn timing_ready(report: &Value, hidden: &[(String, String)]) -> Result<(), Failure> {
     match report.get("timing_status").and_then(Value::as_str) {
         Some("constrained") => {}
         Some(other) => {
             return Err(stop(
                 "timing_unconstrained",
                 format!(
-                "klt sta reports the design {other:?}, so its slack numbers are not measurements"
-            ),
+                    "klt sta reports the design {:?}, so its slack numbers are not measurements",
+                    tools::bounded(other, hidden)
+                ),
             ))
         }
         None => {
@@ -524,7 +536,8 @@ fn timing_ready(report: &Value) -> Result<(), Failure> {
             return Err(stop(
                 "constraints_incomplete",
                 format!(
-                    "klt sta reports the constraints {other:?}: {} unconstrained endpoints and {} unclocked registers, so the slack numbers do not cover the design",
+                    "klt sta reports the constraints {:?}: {} unconstrained endpoints and {} unclocked registers, so the slack numbers do not cover the design",
+                    tools::bounded(other, hidden),
                     gap("unconstrained_endpoints"),
                     gap("unclocked_registers")
                 ),
@@ -619,7 +632,12 @@ impl Limit {
 
 /// One electrical limit check's violation count, once the report shows the
 /// check ran against the SPEF's parasitics.
-fn limit_metric(report: &Value, limit: Limit, common: &[(&'static str, String)]) -> Metric {
+fn limit_metric(
+    report: &Value,
+    limit: Limit,
+    common: &[(&'static str, String)],
+    hidden: &[(String, String)],
+) -> Metric {
     let (check, name) = limit.name();
     const UNIT: &str = "count";
     let unmeasured =
@@ -635,8 +653,8 @@ fn limit_metric(report: &Value, limit: Limit, common: &[(&'static str, String)])
         return unmeasured(
             "parasitics_source_none",
             format!(
-                "klt sta checked the electrical limits against {:?}, not the SPEF",
-                parasitics
+                "klt sta checked the electrical limits against {}, not the SPEF",
+                tools::bounded(parasitics.unwrap_or("nothing"), hidden)
             ),
         );
     }
@@ -651,7 +669,10 @@ fn limit_metric(report: &Value, limit: Limit, common: &[(&'static str, String)])
         Some(other) => {
             return unmeasured(
                 "electrical_check_unchecked",
-                format!("klt sta reports the {check} check as {other:?}"),
+                format!(
+                    "klt sta reports the {check} check as {:?}",
+                    tools::bounded(other, hidden)
+                ),
             )
         }
         None => {
