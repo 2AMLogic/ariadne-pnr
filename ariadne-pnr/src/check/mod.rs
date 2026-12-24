@@ -987,8 +987,9 @@ impl Run<'_> {
             return Err(Failure {
                 code: "tool_version_mismatch",
                 message: format!(
-                    "yosys reports {:?} and the request pins {:?}",
-                    yosys.version, yosys.pin
+                    "yosys reports {} and the request pins {}",
+                    yosys.reported_version(),
+                    yosys.pinned_version()
                 ),
             });
         }
@@ -1075,8 +1076,9 @@ impl Run<'_> {
             part.add(stop(
                 "tool_version_mismatch",
                 format!(
-                    "klt reports {:?} and the request pins {:?}",
-                    klt.version, klt.pin
+                    "klt reports {} and the request pins {}",
+                    klt.reported_version(),
+                    klt.pinned_version()
                 ),
             ));
         } else if let Some(failure) = [&sides.input, &sides.output]
@@ -1212,8 +1214,9 @@ impl Run<'_> {
                 &stop(
                     "tool_version_mismatch",
                     format!(
-                        "klt reports {:?} and the request pins {:?}",
-                        klt.version, klt.pin
+                        "klt reports {} and the request pins {}",
+                        klt.reported_version(),
+                        klt.pinned_version()
                     ),
                 ),
             );
@@ -1269,7 +1272,8 @@ impl Run<'_> {
                 return metrics::StaMetrics::unverified("klt sta", &failure);
             }
         };
-        let mut metrics = metrics::sta_metrics(&report, sta, extractor);
+        let hidden = self.hidden_paths(scratch);
+        let mut metrics = metrics::sta_metrics(&report, sta, extractor, &hidden);
         if let Some(pin) = &request.openroad_pin {
             if !metrics
                 .openroad
@@ -1277,7 +1281,10 @@ impl Run<'_> {
                 .is_some_and(|version| version.starts_with(pin.as_str()))
             {
                 let found = match &metrics.openroad {
-                    Some(version) => format!("klt sta ran on openroad {version:?}"),
+                    Some(version) => format!(
+                        "klt sta ran on openroad {:?}",
+                        tools::bounded(version, &hidden)
+                    ),
                     None => "klt sta named no OpenROAD version".to_owned(),
                 };
                 let openroad = metrics.openroad.clone();

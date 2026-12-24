@@ -384,6 +384,44 @@ fn a_pinned_version_that_differs_is_unverified() {
         .is_some_and(|version| !version.starts_with(klt.pin.as_deref().unwrap_or(""))));
 }
 
+/// A pinned version that differs, in prose: the stand-ins answer their
+/// version flag and refuse all else, so no real tool is needed.
+#[test]
+fn a_version_mismatch_is_reported_in_prose() {
+    let scripts = Path::new(FIXTURE)
+        .canonicalize()
+        .expect("the fixtures")
+        .display()
+        .to_string();
+    let tools = format!(
+        r#", "tools": {{"yosys": {{"binary": "{scripts}/failing-yosys.sh", "version": "Yosys 9"}}, "klt": {{"binary": "{scripts}/sta-klt.sh", "version": "klt 9"}}}} "#
+    );
+    let dir = fixture("pin-prose");
+    let report = check::run(&request(&dir, &tools, ""));
+    let mismatches = |name: &str| -> Vec<&str> {
+        gate(&report, name)
+            .checks
+            .iter()
+            .flat_map(|check| &check.findings)
+            .filter(|finding| finding.code == "tool_version_mismatch")
+            .map(|finding| finding.message.as_str())
+            .collect()
+    };
+    let yosys = "yosys reports \"Yosys 0.0 (stand-in)\" and the request pins \"Yosys 9\"";
+    let klt = "klt reports \"klt 0.0 (stand-in)\" and the request pins \"klt 9\"";
+    for name in ["inputs_unchanged", "def_netlist_agree"] {
+        let messages = mismatches(name);
+        assert!(!messages.is_empty(), "{name}");
+        assert!(
+            messages.iter().all(|message| *message == yosys),
+            "{messages:?}"
+        );
+    }
+    assert_eq!(mismatches("equivalence"), [klt]);
+    let json = report.to_json();
+    assert!(!json.contains("Some("), "{json}");
+}
+
 #[test]
 fn a_clean_submission_passes_every_implemented_gate() {
     if !with_tools() {

@@ -396,6 +396,10 @@ fn an_unconstrained_design_is_unverified_never_a_clean_number() {
     );
     let report = check::run(&request(&dir, true, STA));
     assert_unverified(&report, &TIMING, "timing_unconstrained");
+    assert_eq!(
+        metric(&report, "setup_wns_s").findings[0].message,
+        "klt sta reports the design \"unconstrained\", so its slack numbers are not measurements"
+    );
     assert_measured(
         &report,
         &[
@@ -475,6 +479,184 @@ fn an_incomplete_spef_annotation_is_unverified_for_every_sta_metric() {
         || metric.name == "routed_wirelength_um"));
 }
 
+/// The fixture copy `dir` with its report saying the SPEF annotated the
+/// design only in part, warning as `warning` says.
+fn incomplete_annotation(dir: &Path, warning: &str) {
+    edit(
+        dir,
+        "sta-report.json",
+        r#""annotation_complete": true"#,
+        r#""annotation_complete": false"#,
+    );
+    edit(
+        dir,
+        "sta-report.json",
+        r#""annotation_warning": null"#,
+        &format!(r#""annotation_warning": "{warning}""#),
+    );
+}
+
+/// The run of `dir`, every `klt sta` metric `unverified` for one finding
+/// with the same message, and that message.
+fn incomplete_run(dir: &Path) -> (Report, String) {
+    let report = check::run(&request(dir, true, STA));
+    assert_unverified(&report, &STA_METRICS, "spef_annotation_incomplete");
+    let messages: Vec<String> = STA_METRICS
+        .iter()
+        .map(|name| metric(&report, name).findings[0].message.clone())
+        .collect();
+    assert!(
+        messages.windows(2).all(|pair| pair[0] == pair[1]),
+        "{messages:?}"
+    );
+    (report, messages[0].clone())
+}
+
+#[test]
+fn an_annotation_warning_is_said_whole_or_cut_to_its_end() {
+    // Short: as the report says it.
+    let dir = fixture("annotation-short");
+    let warning = "only 1 of 8 nets in the linked design are named by this SPEF";
+    incomplete_annotation(&dir, warning);
+    assert_eq!(incomplete_run(&dir).1, warning);
+
+    // Over-long: its last 500 characters, behind the count of those cut.
+    let dir = fixture("annotation-long");
+    incomplete_annotation(&dir, &"x".repeat(600));
+    assert_eq!(
+        incomplete_run(&dir).1,
+        format!("(100 characters omitted) {}", "x".repeat(500))
+    );
+}
+
+#[test]
+fn an_annotation_warning_naming_a_path_names_the_request_file() {
+    let [first, second] = [
+        "annotation-path",
+        "annotation-path-in-a-much-longer-directory-name",
+    ]
+    .map(|name| {
+        let dir = fixture(name);
+        let named = |file: &str| {
+            dir.join(file)
+                .canonicalize()
+                .expect("the file")
+                .display()
+                .to_string()
+        };
+        let warning = format!(
+            "{} annotates no net of {}",
+            named("output.spef"),
+            named("output.def")
+        );
+        incomplete_annotation(&dir, &warning);
+        let (report, message) = incomplete_run(&dir);
+        assert_eq!(message, "output.spef annotates no net of output.def");
+        let json = report.to_json();
+        assert!(!json.contains("ariadne-check-"), "{json}");
+        json
+    });
+    assert_eq!(first, second);
+}
+
+#[test]
+fn every_report_string_a_finding_quotes_names_the_request_file() {
+    // The fixture copy `dir` with each `to` of `rewrites`, `<def>` standing
+    // for the submitted DEF's host path, in place of its `from`.
+    let with_paths = |name: &str, rewrites: &[(&str, &str)]| {
+        let dir = fixture(name);
+        let def = dir
+            .join("output.def")
+            .canonicalize()
+            .expect("the DEF")
+            .display()
+            .to_string();
+        for (from, to) in rewrites {
+            edit(&dir, "sta-report.json", from, &to.replace("<def>", &def));
+        }
+        let report = check::run(&request(&dir, true, STA));
+        let json = report.to_json();
+        assert!(!json.contains("ariadne-check-"), "{json}");
+        report
+    };
+    let said = |report: &Report, name: &str| metric(report, name).findings[0].message.clone();
+
+    // The first refusal on each way through the report.
+    let report = with_paths(
+        "report-paths-first",
+        &[
+            (
+                r#""timing_status": "constrained""#,
+                r#""timing_status": "<def>""#,
+            ),
+            (
+                r#""parasitics_source": "spef""#,
+                r#""parasitics_source": "<def>""#,
+            ),
+        ],
+    );
+    assert_unverified(&report, &TIMING, "timing_unconstrained");
+    assert_eq!(
+        said(&report, "setup_wns_s"),
+        "klt sta reports the design \"output.def\", so its slack numbers are not measurements"
+    );
+    assert_eq!(
+        said(&report, "max_capacitance_violations"),
+        "klt sta checked the electrical limits against output.def, not the SPEF"
+    );
+
+    // The next refusal on each way.
+    let report = with_paths(
+        "report-paths-next",
+        &[
+            (r#""status": "complete""#, r#""status": "<def>""#),
+            (r#""coverage": "checked""#, r#""coverage": "<def>""#),
+        ],
+    );
+    assert_unverified(&report, &TIMING, "constraints_incomplete");
+    assert_eq!(
+        said(&report, "setup_wns_s"),
+        "klt sta reports the constraints \"output.def\": 0 unconstrained endpoints and 0 unclocked registers, so the slack numbers do not cover the design"
+    );
+    let limits = ["max_transition_violations", "max_capacitance_violations"];
+    assert_unverified(&report, &limits, "electrical_check_unchecked");
+    assert_eq!(
+        said(&report, "max_transition_violations"),
+        "klt sta reports the max_transition check as \"output.def\""
+    );
+}
+
+#[test]
+fn an_engine_version_naming_a_path_is_quoted_without_the_path() {
+    let dir = fixture("engine-version");
+    let def = dir
+        .join("output.def")
+        .canonicalize()
+        .expect("the DEF")
+        .display()
+        .to_string();
+    edit(
+        &dir,
+        "sta-report.json",
+        r#""engine_version": "26Q3-1510-g6cb3f2b704""#,
+        &format!(r#""engine_version": "{} {def}""#, "v".repeat(600)),
+    );
+    let request = text(
+        r#", "spef": "output.spef""#,
+        &tools("", r#""openroad": { "version": "25Q1" }"#),
+        STA,
+    );
+    let report = check::run(&check::parse_request(&request, &dir).expect("the request reads"));
+    assert_unverified(&report, &STA_METRICS, "tool_version_mismatch");
+    assert_eq!(
+        metric(&report, "setup_wns_s").findings[0].message,
+        format!(
+            "klt sta ran on openroad \"(111 characters omitted) {} output.def\" and the request pins \"25Q1\"",
+            "v".repeat(489)
+        )
+    );
+}
+
 #[test]
 fn an_electrical_check_that_did_not_run_is_unverified_alone() {
     let dir = fixture("check-not-run");
@@ -491,6 +673,10 @@ fn an_electrical_check_that_did_not_run_is_unverified_alone() {
         &["max_transition_violations"],
         "electrical_check_unchecked",
     );
+    assert_eq!(
+        metric(&report, "max_transition_violations").findings[0].message,
+        "klt sta reports the max_transition check as \"not_run\""
+    );
     assert_measured(
         &report,
         &["setup_wns_s", "power_w", "max_capacitance_violations"],
@@ -505,12 +691,31 @@ fn an_electrical_check_that_did_not_run_is_unverified_alone() {
         r#""parasitics_source": "none""#,
     );
     let report = check::run(&request(&dir, true, STA));
-    assert_unverified(
-        &report,
-        &["max_transition_violations", "max_capacitance_violations"],
-        "parasitics_source_none",
-    );
+    let limits = ["max_transition_violations", "max_capacitance_violations"];
+    assert_unverified(&report, &limits, "parasitics_source_none");
+    for name in limits {
+        assert_eq!(
+            metric(&report, name).findings[0].message,
+            "klt sta checked the electrical limits against none, not the SPEF",
+            "{name}"
+        );
+    }
     assert_measured(&report, &["setup_wns_s", "power_w"]);
+
+    // A report that says nothing about its parasitics.
+    let dir = fixture("check-no-parasitics");
+    edit(
+        &dir,
+        "sta-report.json",
+        r#""parasitics_source": "spef","#,
+        "",
+    );
+    let report = check::run(&request(&dir, true, STA));
+    assert_unverified(&report, &limits, "parasitics_source_none");
+    assert_eq!(
+        metric(&report, "max_capacitance_violations").findings[0].message,
+        "klt sta checked the electrical limits against nothing, not the SPEF"
+    );
 
     // A checked count of `null` is not a zero.
     let dir = fixture("check-null-count");
@@ -567,6 +772,10 @@ fn a_failed_run_is_unverified_and_names_no_host_path() {
     let request = text(r#", "spef": "output.spef""#, &tools(&pinned, ""), STA);
     let report = check::run(&check::parse_request(&request, &dir).expect("the request reads"));
     assert_unverified(&report, &STA_METRICS, "tool_version_mismatch");
+    assert_eq!(
+        metric(&report, "setup_wns_s").findings[0].message,
+        "klt reports \"klt 0.0 (stand-in)\" and the request pins \"klt 9\""
+    );
     assert!(
         !dir.join("sta-request-seen.json").exists(),
         "no run for a klt of another version"
@@ -580,6 +789,10 @@ fn a_failed_run_is_unverified_and_names_no_host_path() {
     );
     let report = check::run(&check::parse_request(&request, &dir).expect("the request reads"));
     assert_unverified(&report, &STA_METRICS, "tool_version_mismatch");
+    assert_eq!(
+        metric(&report, "setup_wns_s").findings[0].message,
+        "klt sta ran on openroad \"26Q3-1510-g6cb3f2b704\" and the request pins \"25Q1\""
+    );
     assert_eq!(
         report.tools["openroad"].version.as_deref(),
         Some("26Q3-1510-g6cb3f2b704"),
