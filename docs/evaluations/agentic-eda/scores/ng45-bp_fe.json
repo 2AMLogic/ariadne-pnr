@@ -7,8 +7,8 @@
      {
       "findings": [
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -19,8 +19,8 @@
      {
       "findings": [
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -76,8 +76,8 @@
         "subject": "reference_def"
        },
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -106,8 +106,8 @@
         "subject": "reference_def"
        },
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -135,8 +135,8 @@
      {
       "findings": [
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -169,8 +169,8 @@
      {
       "findings": [
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -182,7 +182,7 @@
     "status": "unverified"
    }
   },
-  "report_sha256": "4934c91b430ee4511f5af0cb5e5230be3af47142e922777fd0b3c78fb72cd3da",
+  "report_sha256": "245d56034618a79468ab2511dd6ef650fbb7bcf674e83dfc96c89295cdc76558",
   "status": "verified",
   "tools": {
    "klt": {
@@ -227,7 +227,11 @@
  },
  "klayout": {
   "merge_exit_status": 0,
-  "merged_gds_sha256": "ecbeb0ac1eac8da89bf959e138e74d9de51933b8a68d15698b0cf8f836fc76e7",
+  "merged_gds": {
+   "content_sha256": "4ef703bf0fe575ea4f32152fe7847ea71038eee1596aa9f1c5adfe1a994992c0",
+   "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+   "status": "verified"
+  },
   "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
   "status": "unverified"
  },
@@ -681,8 +685,8 @@
  },
  "schema_version": 1,
  "seconds": {
-  "ariadne_check": 2.7,
-  "openroad": 20.4
+  "ariadne_check": 4.2,
+  "openroad": 30.0
  },
  "source": "release",
  "tools": {

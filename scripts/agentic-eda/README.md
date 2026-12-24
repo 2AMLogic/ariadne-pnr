@@ -23,7 +23,7 @@ with no network and no credentials. Each metric is a number or an explicit
 | Record the flow's inputs | `orfs_inputs.py` | container | no |
 | Compare with Table 3 | `compare.py` | host | no (JSON only) |
 | Identify the flow commit | `orfs_tree_commit.py` | host, git | no |
-| Test the parsers, the DEF unit and the two rewrites | `python3 -m unittest discover -s scripts/agentic-eda -p 'test_*.py'` | host, `tclsh` | no (captured text) |
+| Test the parsers, the DEF unit, the two rewrites and the merged-GDS digest | `python3 -m unittest discover -s scripts/agentic-eda -p 'test_*.py'` | host, `tclsh` | no (captured text) |
 | Force a design to violate | `forced_violations.py --work DIR` | container | no |
 
 ```sh
@@ -167,6 +167,11 @@ reports them itself.
 KLayout merges the DEF into the library GDS through the flow's own targets.
 The flow's DRC deck is off by default (`--drc SECONDS` enables it): it ran
 for over an hour on two cores without finishing on the smallest design.
+
+The record identifies the merged file by `klayout.merged_gds.content_sha256`,
+the SHA-256 of the file with the two dates of every `BGNLIB` and `BGNSTR`
+record set to zero. KLayout stamps the time of writing into those records, so
+two merges of one layout differ in their bytes and agree in this digest.
 
 ## Licence boundary
 

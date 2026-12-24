@@ -1225,7 +1225,11 @@
     },
     "drc": {
      "merge_exit_status": 0,
-     "merged_gds_sha256": "19a0a1d0b2d799829191dd415c730e367a1e5a36bd01993e161d2092bdda011e",
+     "merged_gds": {
+      "content_sha256": "e1adf5c2559e5fe412fb058530ea4057a14f14a77360160cb21b7b071bc84fd5",
+      "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+      "status": "verified"
+     },
      "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
      "status": "unverified"
     },
@@ -2158,7 +2162,11 @@
     },
     "drc": {
      "merge_exit_status": 0,
-     "merged_gds_sha256": "ecbeb0ac1eac8da89bf959e138e74d9de51933b8a68d15698b0cf8f836fc76e7",
+     "merged_gds": {
+      "content_sha256": "4ef703bf0fe575ea4f32152fe7847ea71038eee1596aa9f1c5adfe1a994992c0",
+      "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+      "status": "verified"
+     },
      "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
      "status": "unverified"
     },

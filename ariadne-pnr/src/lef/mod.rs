@@ -12,10 +12,10 @@
 //!
 //! # Versions
 //!
-//! [`parse`] and [`load_cells`] read a file that declares `VERSION 5.7` or
-//! `VERSION 5.8`, or no version at all. They apply the one grammar described
-//! here to each of them and do not reject a 5.7 file for using a 5.8 addition
-//! such as `MASK`.
+//! [`parse`] and [`load_cells`] read a file that declares `VERSION 5.6`,
+//! `VERSION 5.7` or `VERSION 5.8`, or no version at all. They apply the one
+//! grammar described here to each of them and do not reject a 5.6 or 5.7 file
+//! for using a 5.8 addition such as `MASK`.
 //! Any other version is a diagnostic at the number: reading one needs
 //! fixtures for the grammar that version accepts. [`write`](fn@write) always
 //! emits `VERSION 5.8`.
@@ -28,7 +28,7 @@
 //!
 //! | Block | Statements |
 //! |---|---|
-//! | library | `BUSBITCHARS`, `DIVIDERCHAR`, `CLEARANCEMEASURE`, `NOWIREEXTENSIONATPIN`, `USEMINSPACING`, `PROPERTYDEFINITIONS` |
+//! | library | `BUSBITCHARS`, `DIVIDERCHAR`, `CLEARANCEMEASURE`, `NOWIREEXTENSIONATPIN`, `USEMINSPACING`, `PROPERTYDEFINITIONS`, `SPACING` |
 //! | `UNITS` | `TIME`, `CAPACITANCE`, `RESISTANCE`, `POWER`, `CURRENT`, `VOLTAGE`, `FREQUENCY` |
 //! | routing layer | `SPACING` with a qualifier, `SPACINGTABLE`, `MINWIDTH`, `MAXWIDTH`, `AREA`, `MINENCLOSEDAREA`, `MINIMUMCUT`, `THICKNESS`, `HEIGHT`, `RESISTANCE`, `CAPACITANCE`, `EDGECAPACITANCE`, `MINIMUMDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP`, `FILLACTIVESPACING`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
 //! | cut layer | `SPACING` with a qualifier other than `CENTERTOCENTER` and `SAMENET`, `SPACINGTABLE`, `ARRAYSPACING`, `PREFERENCLOSURE`, `RESISTANCE`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
@@ -42,6 +42,13 @@
 //! take `ANTENNASIDEAREARATIO`, `ANTENNADIFFSIDEAREARATIO`,
 //! `ANTENNACUMSIDEAREARATIO`, `ANTENNACUMDIFFSIDEAREARATIO` and
 //! `ANTENNASIDEAREAFACTOR`.
+//!
+//! The library-level `SPACING` block is read in the form the Nangate45
+//! platform writes: `SAMENET layerName layerName minSpacing [STACK] ;`
+//! entries, closed by `END SPACING`. Other entries the reference may give
+//! the block are not read; a keyword inside it that is not `SAMENET` is a
+//! diagnostic at that keyword. The block counts as one statement whatever
+//! its number of entries.
 //!
 //! A statement in a block the table does not give it, and a keyword outside
 //! both the model and the table, is a diagnostic at that keyword. So is a
@@ -100,6 +107,13 @@
 //! GENERATE produce a diagnostic, as does PROPERTY in a generated rule.
 //!
 //! A macro keeps its class, origin, foreign references, size, symmetry and site.
+//! Its `CLASS`, `FOREIGN`, `ORIGIN`, `SIZE`, `SYMMETRY` and `SITE` statements
+//! are read in any order: each states one property on its own, all but
+//! `FOREIGN` at most once, so the order does not change what a macro means.
+//! The Nangate45 platform writes `CLASS ORIGIN FOREIGN SIZE SYMMETRY SITE`
+//! in one of its standard-cell LEFs, `CLASS FOREIGN ORIGIN SYMMETRY SITE
+//! SIZE` in its other two, and `FOREIGN SYMMETRY SIZE CLASS` in its
+//! memories, so the reader does not require the one sequence “Macro” lists.
 //! Its class keeps the subclass of a `CORE` or `ENDCAP` macro. A pin keeps its
 //! direction and use. Each `PORT` keeps `RECT` and `POLYGON` geometry on
 //! explicit layers. Geometry from all `OBS` blocks is kept in declaration

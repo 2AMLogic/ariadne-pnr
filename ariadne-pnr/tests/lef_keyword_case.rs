@@ -186,11 +186,18 @@ fn identifiers_keep_their_spelling_when_they_spell_a_keyword() {
 }
 
 #[test]
-fn statement_order_is_checked_whatever_the_keyword_case() {
+fn macro_statements_are_read_in_any_order_whatever_the_keyword_case() {
     let source = "MACRO Cell sIzE 1 BY 1 ; origin 0 0 ; END Cell END LIBRARY";
+    let tech = lef::parse(source).unwrap();
+    assert_eq!(tech.macros[0].size, Some((100, 100)));
+    assert_eq!(tech.macros[0].origin, (0, 0));
+
+    // A second statement is still refused, whatever its case: the diagnostic
+    // repeats the spelling the source used.
+    let source = "MACRO Cell CLASS core ; SIZE 1 BY 1 ; cLaSs BLOCK ; END Cell END LIBRARY";
     let error = lef::parse(source).unwrap_err();
-    assert_eq!(error.message, "ORIGIN must occur before SIZE");
-    assert_eq!(&source[error.span.start..error.span.end], "origin");
+    assert_eq!(error.message, "duplicate cLaSs");
+    assert_eq!(&source[error.span.start..error.span.end], "cLaSs");
 }
 
 #[test]

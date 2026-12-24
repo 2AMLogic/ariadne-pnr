@@ -4,8 +4,16 @@ This records what open tools can confirm of the 14 routed layouts that
 [Agentic-EDA](https://github.com/lamda-bbo/Agentic-EDA) released as `v1.0.0`
 and reports in Table 3 of its paper. It is the evidence for issue #77. The two
 `bp_fe` layouts were scored on 2026-12-23; the other 12 on 2026-12-24, in the
-same container with the same conditions. [Remaining work](#remaining-work)
-lists what is still open.
+same container with the same conditions; the `ng45-bp_fe` record was then
+scored once more on 2026-12-24 with the checker of #97 (see
+[`ng45-bp_fe`](#ng45-bp_fe)); apart from its `ariadne_check` entry, its
+timings and the digest of the merged GDS, that run wrote the same values. Both
+Nangate45 records were then scored again once the digest of the merged GDS was
+taken over the content instead of the bytes (see
+[the digest of the merged GDS](#the-digest-of-the-merged-gds)). That changed
+their `klayout` entries and timings, nothing else in `ng45-bp_fe`, and in the
+baseline also its `ariadne_check` entry, which had not been run with the
+checker of #97. [Remaining work](#remaining-work) lists what is still open.
 
 Everything here was measured with the scripts in
 [`scripts/agentic-eda/`](../../scripts/agentic-eda/README.md); the raw results
@@ -287,8 +295,9 @@ as a wirelength of zero for `black_parrot` and 0.06 % low for
 
 ## `ng45-bp_fe`
 
-The first pass scored this layout in detail; the record is unchanged
-([`ng45-bp_fe.json`](agentic-eda/scores/ng45-bp_fe.json)).
+The first pass scored this layout in detail
+([`ng45-bp_fe.json`](agentic-eda/scores/ng45-bp_fe.json)); later runs on
+`main` re-scored it as the intro says.
 
 | Metric | Table 3 | Measured | Verdict |
 |---|---|---|---|
@@ -312,13 +321,38 @@ tap cells; OpenROAD's `report_design_area`, which includes them, prints
 | Routing | 0 unrouted of 30,148 signal nets; 320,694 vias |
 | DEF against Verilog | same 23,853 logical instances with the same masters, same 2,511 signal ports and directions, same 30,148 nets and connections; the DEF adds 3424 `TAPCELL_X1`; 44 concatenated macro bus pins checked bit by bit |
 | Logical equivalence with the input netlist | unverified: the input netlist is not released |
-| `ariadne-check`, the checker of this repository | unverified at `def_netlist_agree`: the platform's cell LEF declares version 5.6, which the checker's LEF reader refuses (#97) |
+| `ariadne-check`, the checker of this repository | unverified at `def_netlist_agree`: the checker's DEF reader refuses `+ SHAPE STRIPE` in a `SPECIALNETS` wire of the released DEF |
 
 Details: 27,277 instances of 88 masters (11 macros), 1398 rows, wirelength
 245.3 / 347.5 / 189.9 / 292.7 / 330.7 mm on metal2 to metal6, power 25.5 mW
 sequential, 18.7 mW combinational, 4.7 mW clock and 64.4 mW macro. One input
 port of the constraints file (`icache_id_i[0]`) does not exist in the
 layout, and one endpoint is unconstrained.
+
+The checker also ran on the same two files in the same container
+([`ariadne_check`](agentic-eda/scores/ng45-bp_fe.json)). Before #97 it
+reported every gate `unverified` because the cell LEF declares version 5.6,
+which the LEF reader refused. Since #97 the reader reads that version, the
+library-level `SPACING` block and the macro statement orders the platform
+writes, and the record holds a run from 2026-12-24 with the checker built
+from the tree that closes #97. The LEF files read. The checker stops one
+statement later, in the DEF: every check that reads the submitted DEF
+reports `expected ( at bytes 2113661..2113662`, the `+ SHAPE STRIPE` of the
+first `SPECIALNETS` wire (#113). The other gates are `unverified` because
+`klt` and `openroad` did not run, the request names no DRC deck, and the
+release has no input netlist or reference floorplan.
+
+**The text comparison stays for now.** The checker's `def_netlist_agree`
+gate has not yet returned a verdict on this layout, so replacing the only
+comparison that runs would leave the row above unmeasured. Once the DEF
+reads, the gate's `instances` and `connectivity` checks cover the instance
+and net comparisons; `connectivity` compares the endpoints each net joins,
+where the text comparison requires the same net names. Two things the text
+comparison reports are not in that gate: the direction of each DEF pin
+against the Verilog port, and the module name against the `DESIGN`. The
+checker's `ports` check compares the input netlist with the submitted one,
+in `inputs_unchanged`. The comparison can give way once the gate reads this
+layout and those two checks have a home.
 
 A re-synthesized netlist cannot stand in for the golden one: the flow's own
 synthesis of `bp_fe_top` in this image names all 4391 of its sequential
@@ -361,6 +395,35 @@ violators. The scorer still disagrees with the flow's own report by 0.27 ns
 of setup slack on this baseline, so the timing numbers above carry that
 calibration gap. No baseline was run for the other designs.
 
+The repository's checker reports the same `unverified` gates on this
+baseline as on the released layout, here with the checker of #97. Its LEF
+files read, and every check that reads the DEF stops earlier than on the
+released layout, at the `GCELLGRID` statement of the header, which the reader
+does not take (bytes 95638..95647). The max-fanout check is `unverified`
+here too: no fanout limit is loaded, and the two violator counts above are
+against limits the tool confirms it applied.
+
+### The digest of the merged GDS
+
+The `klayout` entry of a record identifies the file that the flow's merge
+wrote. In the two `bp_fe` records it is `merged_gds.content_sha256`, the
+SHA-256 of that GDS with the two dates of every `BGNLIB` and `BGNSTR` record
+set to zero: KLayout 0.30.7 puts the time of writing into those records, and
+the flow's `do-gds-merged` ends with a plain `write`, which saves them. Until
+2026-12-24 the entry was `merged_gds_sha256`, the SHA-256 of the file's
+bytes, which changed on every run while the layout did not. The twelve
+records of the second pass still hold that older field, having been written
+before the change landed; scoring them again writes the content digest.
+
+What differs between two merges was read from the files. `ng45-bp_fe` was
+merged five times on 2026-12-24, each in its own work directory. Every file
+holds the same 3,459,889 records, of the same types and lengths in the same
+order, and they differ in one `BGNLIB` and the 94 `BGNSTR` records alone,
+there only in the time of day. So the five give one digest, `4ef703bf…`, and
+the baseline's merged layout gives another, `e1adf5c2…`. Two records that
+agree in this field hold the same merged layout; a difference in it is
+anywhere but those dates: geometry, cell or library names, or the units.
+
 ## Remaining work
 
 - DRC on both nodes. The flow's KLayout deck ran 85 minutes on the smallest
@@ -374,5 +437,9 @@ calibration gap. No baseline was run for the other designs.
   the macro models of the six other layouts, and the cause of the 5,830
   blocked-layer markers on `swerv_wrapper`.
 - The OpenROAD baseline for the other six designs.
-- `ariadne-check` on the 12 layouts scored on 2026-12-24 (#117 removes the
-  harness reason; #97 the LEF one).
+- `ariadne-check` reading the released Nangate45 DEF. It stops at
+  `+ SHAPE STRIPE` in a `SPECIALNETS` wire (#113); the LEF side is done
+  (#97). Retire the text comparison in `layout_stats.py` once
+  `def_netlist_agree` returns a verdict on that layout and its
+  port-direction and module-name checks have a home. The 12 layouts of the
+  second pass were not run through the checker.

@@ -111,6 +111,7 @@ mod rudy;
 pub mod steiner;
 
 pub use density::HISTOGRAM_BUCKETS;
+pub(crate) use geometry::{anchor, rotate};
 
 pub use grid::{Envelope, Grid};
 

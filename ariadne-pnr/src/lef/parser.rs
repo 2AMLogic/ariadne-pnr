@@ -12,10 +12,10 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 /// names are case-sensitive and unique within their own kind. Pin names are unique within their
 /// macro. Reading a partial file would require an explicit opt-in.
 ///
-/// A `VERSION` statement must name 5.7 or 5.8. A standard statement outside the model is read
-/// through its terminator and counted in [`Technology::omitted`], whose spans are byte ranges
-/// of `source`. The module documentation lists those statements. Any other keyword is a
-/// diagnostic.
+/// A `VERSION` statement must name 5.6, 5.7 or 5.8. A standard statement outside the model is
+/// read through its terminator and counted in [`Technology::omitted`], whose spans are byte
+/// ranges of `source`. The module documentation lists those statements. Any other keyword is
+/// a diagnostic.
 pub fn parse(source: &str) -> Result<Technology> {
     parse_library(source, None, OmissionInput::Technology)
 }
@@ -26,7 +26,7 @@ pub fn parse(source: &str) -> Result<Technology> {
 /// with `END LIBRARY`. Distances use the technology's database scale. An explicit
 /// DATABASE MICRONS must match it. SITE and geometry LAYER names must refer to
 /// declarations in the technology. Macro names must be unique across loads.
-/// VERSION must name 5.7 or 5.8, as for [`parse`]. The cell file's header may
+/// VERSION must name 5.6, 5.7 or 5.8, as for [`parse`]. The cell file's header may
 /// carry the library statements the module documentation lists, and its pins
 /// the pin statements there: the reader consumes them through their
 /// terminator, as in a technology file. Any other statement, and any UNITS
@@ -76,10 +76,10 @@ fn parse_library(
             "VERSION" if !version_seen => {
                 version_seen = true;
                 let number = parser.tokens.next();
-                if !["5.7", "5.8"].contains(&number.text) {
+                if !["5.6", "5.7", "5.8"].contains(&number.text) {
                     return Err(number
                         .span
-                        .error("unsupported LEF version: expected 5.7 or 5.8"));
+                        .error("unsupported LEF version: expected 5.6, 5.7 or 5.8"));
                 }
                 parser.tokens.expect(";")?;
             }
@@ -337,24 +337,12 @@ impl<'a> Parser<'a> {
         let mut foreign = Vec::new();
         let mut obstructions = Vec::new();
         let mut pins: Vec<Pin> = Vec::new();
-        // LEF/DEF 5.8, “Macro”: supported statements appear in this order.
-        // FOREIGN, PIN and OBS can repeat at their respective positions.
-        let order = [
-            "CLASS", "FOREIGN", "ORIGIN", "SIZE", "SYMMETRY", "SITE", "PIN", "OBS",
-        ];
-        let mut last = 0;
+        // LEF/DEF 5.8, “Macro”: CLASS, FOREIGN, ORIGIN, SIZE, SYMMETRY and
+        // SITE stand on their own, so the reader takes them in any order. All
+        // but FOREIGN at most once; FOREIGN, PIN and OBS as written.
         loop {
             let key = self.tokens.next();
             let keyword = key.text.to_ascii_uppercase();
-            if let Some(index) = order.iter().position(|candidate| *candidate == keyword) {
-                if index < last {
-                    return Err(key.span.error(format_args!(
-                        "{} must occur before {}",
-                        order[index], order[last]
-                    )));
-                }
-                last = index;
-            }
             match keyword.as_str() {
                 "CLASS" => set_once(&mut class, key, self.macro_class()?)?,
                 "FOREIGN" => foreign.push(self.foreign()?),

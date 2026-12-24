@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -69,6 +70,9 @@ YOSYS = {
 }
 SAFE_TOKEN = re.compile(r"^[A-Za-z0-9_./+$-]+$")
 MACRO_FILE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+GDS_HEADER = struct.Struct(">HBB")
+GDS_BGNLIB, GDS_BGNSTR = 0x01, 0x05
+GDS_DATE_BYTES = 24
 
 NODES = {
     "ng45": {
@@ -142,6 +146,52 @@ def sha256(path):
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def gds_content_sha256(path):
+    """The SHA-256 of a GDS file with the two dates of every BGNLIB and BGNSTR
+    record set to zero, every other byte as written.
+
+    A GDS writer stamps the time of writing into those two records, so two
+    files of one layout written at different times differ there and nowhere
+    else. Raises ValueError when the file is not a sequence of GDS records.
+    """
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        offset = 0
+        while True:
+            head = handle.read(GDS_HEADER.size)
+            if not head:
+                return digest.hexdigest()
+            if len(head) != GDS_HEADER.size:
+                raise ValueError("record at byte %d has no complete header" % offset)
+            length, kind, _ = GDS_HEADER.unpack(head)
+            if length < GDS_HEADER.size:
+                raise ValueError(
+                    "record at byte %d states a length of %d" % (offset, length)
+                )
+            body = handle.read(length - GDS_HEADER.size)
+            if len(body) != length - GDS_HEADER.size:
+                raise ValueError("record at byte %d is truncated" % offset)
+            if kind in (GDS_BGNLIB, GDS_BGNSTR):
+                dates = min(len(body), GDS_DATE_BYTES)
+                body = bytes(dates) + body[dates:]
+            digest.update(head)
+            digest.update(body)
+            offset += length
+
+
+def merged_digest(path):
+    """Identify a merged GDS by its content; see gds_content_sha256."""
+    try:
+        return {
+            "status": "verified",
+            "content_sha256": gds_content_sha256(path),
+            "note": "the file with the dates of its BGNLIB and BGNSTR records set to "
+            "zero: KLayout stamps the time of writing into them",
+        }
+    except ValueError as error:
+        return unverified("the merged GDS cannot be read as GDS records: %s" % error)
 
 
 def load(path):
@@ -491,7 +541,7 @@ def score_klayout(layout, args, mounts, log_dir):
             result = load(summary)
             result.update(
                 {
-                    "merged_gds_sha256": sha256(merged),
+                    "merged_gds": merged_digest(merged),
                     "deck": os.path.basename(
                         os.path.join(
                             platform_dir(layout["node"]),
@@ -521,7 +571,7 @@ def score_klayout(layout, args, mounts, log_dir):
         return unverified(
             "merging the DEF into the library GDS failed (exit %s)" % code
         )
-    result = {"merged_gds_sha256": sha256(merged), "merge_exit_status": code}
+    result = {"merged_gds": merged_digest(merged), "merge_exit_status": code}
     if not args.drc:
         result.update(
             unverified(

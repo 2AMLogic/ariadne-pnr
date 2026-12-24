@@ -20,6 +20,8 @@
 //!              "openroad": { "binary": "openroad", "version": "26Q3-1510", "timeout_s": 120 } },
 //!   "equiv": { "timeout_s": 600, "induction_depth": 4 },
 //!   "drc": { "deck": "sky130", "top": "chip", "timeout_s": 300 },
+//!   "stack": { "conductors": [{"name": "M1", "layer": [1, 0]}, {"name": "M2", "layer": [3, 0]}],
+//!              "vias": [{"name": "V1", "layer": [2, 0], "between": ["M1", "M2"]}] },
 //!   "metrics": { "extractor": "OpenROAD OpenRCX 26Q3-1510",
 //!                "sta": { "cell_library": "sky130_fd_sc_hd", "corner": "tt_025C_1v80",
 //!                         "clock_port": "clk", "clock_period_ns": 10.0,
@@ -30,12 +32,15 @@
 //! ```
 //!
 //! Every path is relative to the request file. `tools`, `equiv`, `drc`,
-//! `metrics`, `submission.gds` and `submission.spef` may be omitted. A tool's
-//! `version` is the prefix its reported version must have; another version
-//! leaves the gates that need the tool `unverified`. `tools.openroad` names
-//! the binary that judges placement, and its pin also binds the engine that
-//! `klt sta` reports; `klt` finds that one on `PATH` itself, so `binary` does
-//! not reach it. `max_findings` bounds each diagnostic list, 1 to 1000.
+//! `stack`, `metrics`, `submission.gds` and `submission.spef` may be
+//! omitted. `stack` names the conductor and via layers of `submission.gds`
+//! in the form `klt components` takes, and with it the checker asks that
+//! program which component each pin's point lies on. A tool's `version` is
+//! the prefix its reported version must have; another version leaves the
+//! gates that need the tool `unverified`. `tools.openroad` names the binary
+//! that judges placement, and its pin also binds the engine that `klt sta`
+//! reports; `klt` finds that one on `PATH` itself, so `binary` does not
+//! reach it. `max_findings` bounds each diagnostic list, 1 to 1000.
 //!
 //! # Gates
 //!
@@ -45,8 +50,8 @@
 //! | `def_netlist_agree` | The submitted DEF and netlist name the same instances with the same cells, except physical-only cells, and join the same endpoints. | DEF reader, Yosys, Liberty |
 //! | `equivalence` | The submitted netlist is logically equivalent to the input, by `klt equiv` with `engine: "yosys-sequential"`. | `klt`, Yosys |
 //! | `placement_legal` | OpenROAD's `check_placement` finds no cell unplaced, off a site, outside the rows or overlapping another. The DEF and LEF files are given to OpenROAD as the request names them. | OpenROAD |
-//! | `nets_routed` | Every signal net with two or more connections carries wiring. | DEF reader |
-//! | `power_connected` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`. | DEF reader, LEF reader |
+//! | `nets_routed` | Every signal net with two or more connections carries wiring. With a `stack`, also that the pins of every signal net lie on one component of `submission.gds` and no other net's pin lies on it. | DEF reader; `klt` and a layout for the second |
+//! | `power_connected` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`. With a `stack`, also that every pin of a supply net lies where the net's other pins lie. | DEF reader, LEF reader; `klt` and a layout for the second |
 //! | `drc_clean` | `klt drc` on `submission.gds` reports `clean` with the request's deck. | `klt`, a layout, a deck |
 //!
 //! # Metrics
@@ -74,10 +79,13 @@
 //! `unverified`, never `pass`. Equivalence is register-correspondence
 //! equivalence: any state group other than `ff`, or a renamed register,
 //! is `unverified`.
-//! `nets_routed` sees wiring, not where it reaches: a net wired up to an
-//! open passes, and so does a supply net that names a pin its wiring never
-//! reaches. A port declared `[0:0]` reads as a scalar, so
-//! `def_netlist_agree` fails a correct submission whose DEF names it
+//! `nets_routed` and `power_connected` judge the DEF's declaration alone
+//! unless the request names a `stack`: then `klt components` judges where
+//! the wiring of `submission.gds` reaches, and a net wired up to an open, a
+//! short and a supply pin that nothing reaches fail there. Nothing compares
+//! the layout's wires with the DEF's routing, and the DEF's wiring itself
+//! is never judged as geometry. A port declared `[0:0]` reads as a scalar,
+//! so `def_netlist_agree` fails a correct submission whose DEF names it
 //! `name[0]`. Signal integrity is not judged yet. `klt sta` reads the LEF and
 //! Liberty of a PDK it resolves by `cell_library` and `corner`, not the files
 //! of the request; the deck it timed against is recorded in each metric's
@@ -100,7 +108,7 @@ mod tools;
 
 use gates::Sides;
 use json::Value;
-pub use layout::Deck;
+pub use layout::{Conductor, Deck, Stack, StackVia};
 pub use metrics::Sta;
 use netlist::Netlist;
 use tools::{Tool, ToolError};
@@ -565,6 +573,9 @@ pub struct Request {
     pub gds: Option<Input>,
     /// The deck `drc_clean` runs, when the request names one.
     pub drc: Option<Drc>,
+    /// The conductor and via layers of the layout, when the request names
+    /// them: where its wiring reaches is judged then.
+    pub stack: Option<Stack>,
     pub equiv_timeout_s: u64,
     pub induction_depth: u64,
     pub max_findings: usize,
@@ -592,6 +603,7 @@ pub fn parse_request(text: &str, base: &Path) -> Result<Request, String> {
             "tools",
             "equiv",
             "drc",
+            "stack",
             "metrics",
             "max_findings",
         ],
@@ -677,6 +689,11 @@ pub fn parse_request(text: &str, base: &Path) -> Result<Request, String> {
             .ok_or("request: max_findings must be an integer from 1 to 1000")?,
         None => DEFAULT_MAX_FINDINGS as i64,
     };
+    let none = Value::Null;
+    let stack = match document.get("stack").unwrap_or(&none) {
+        Value::Null => None,
+        stack => Some(layout::parse_stack(stack).map_err(|message| format!("request: {message}"))?),
+    };
     let metrics = document.get("metrics").unwrap_or(&none);
     let (extractor, sta) = if metrics.is_null() {
         (None, None)
@@ -713,6 +730,7 @@ pub fn parse_request(text: &str, base: &Path) -> Result<Request, String> {
         openroad_timeout_s: openroad.timeout_s.unwrap_or(120),
         gds,
         drc,
+        stack,
         equiv_timeout_s: positive(equiv, "timeout_s", 600)?,
         induction_depth: positive(equiv, "induction_depth", 4)?,
         max_findings: max_findings as usize,
@@ -956,13 +974,14 @@ impl Run<'_> {
             output: output.as_ref(),
             technology: lef.as_ref(),
         };
+        let reach = self.layout_reach(&klt, &scratch, &layout_file, &sides);
         let gates = vec![
             gates::inputs_unchanged(&sides, limit),
             gates::def_netlist_agree(&sides, limit),
             self.equivalence(&klt, &scratch, &sides),
             self.placement_legal(&openroad, &scratch, &sides),
-            layout::nets_routed(&sides, limit),
-            layout::power_connected(&sides, limit),
+            layout::nets_routed(&sides, limit, reach.as_ref()),
+            layout::power_connected(&sides, limit, reach.as_ref()),
             self.drc_clean(&klt, &scratch, &layout_file),
         ];
         let spef = self.texts("spef");
@@ -1390,6 +1409,90 @@ impl Run<'_> {
         }
         gate.check(part);
         gate
+    }
+
+    /// What `klt components` answered about where the layout's wiring
+    /// reaches, when the request names a stack. `None` when it names none:
+    /// the DEF-level checks then say all these gates say.
+    fn layout_reach(
+        &self,
+        klt: &Tool,
+        scratch: &Result<PathBuf, Failure>,
+        layout: &Result<(), Failure>,
+        sides: &Sides<'_>,
+    ) -> Option<layout::Reach> {
+        let stack = self.request.stack.as_ref()?;
+        let limit = self.request.max_findings;
+        let mut reach = layout::Reach {
+            endpoints: Vec::new(),
+            arguments: Vec::new(),
+            unasked: Vec::new(),
+            unasked_beyond: 0,
+            report: Err(Failure {
+                code: "layout_missing",
+                message: "the request names a stack but no GDS or OASIS layout to probe".to_owned(),
+            }),
+        };
+        let probed = match (&sides.submission, &sides.technology) {
+            (Ok(design), Ok(technology)) => {
+                layout::probes(design, technology, stack, &mut reach, limit)
+            }
+            (Err(failure), _) | (_, Err(failure)) => Err((*failure).clone()),
+        };
+        if let Err(failure) = probed {
+            reach.report = Err(failure);
+            return Some(reach);
+        }
+        if let Err(unreadable) = layout {
+            reach.report = Err(unreadable.clone());
+            return Some(reach);
+        }
+        if self.request.gds.is_none() {
+            return Some(reach);
+        }
+        if !klt.available() {
+            reach.report = Err(Failure {
+                code: "tool_missing",
+                message: format!("`{} --version` did not run", klt.binary),
+            });
+            return Some(reach);
+        }
+        if klt.matches_pin() == Some(false) {
+            reach.report = Err(Failure {
+                code: "tool_version_mismatch",
+                message: format!(
+                    "klt reports {} and the request pins {}",
+                    klt.reported_version(),
+                    klt.pinned_version()
+                ),
+            });
+            return Some(reach);
+        }
+        let scratch = match scratch {
+            Ok(scratch) => scratch,
+            Err(failure) => {
+                reach.report = Err(failure.clone());
+                return Some(reach);
+            }
+        };
+        let hidden = self.hidden_paths(scratch);
+        let run = self
+            .absolute_path("submission_gds")
+            .map_err(|failure| ToolError::Failed(failure.message))
+            .and_then(|layout| {
+                let vias = stack.vias_json();
+                tools::klt_components(
+                    klt,
+                    &layout,
+                    &stack.conductors_json(),
+                    vias.as_deref(),
+                    stack.top(&self.request.top),
+                    &reach.arguments,
+                    Duration::from_secs(stack.timeout_s),
+                )
+            });
+        reach.report = run.map_err(|error| tool_failure("klt components", error, &hidden));
+        Some(reach)
     }
 
     /// The `klt equiv` report for the two netlists. The first Liberty file
