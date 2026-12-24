@@ -164,7 +164,7 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | | `fixed_instances` | Every component the reference DEF holds `FIXED` or `COVER`, which is how a floorplan holds its macros and pads, is in the submission with the same cell, place and orientation |
 | | `sequential_cells` | Every instance of a cell with an `ff`, `latch`, `memory`, `statetable`, `ff_bank` or `latch_bank` group is in the submitted netlist with a cell of the same state: the same kind, the same attributes and the same signal pins, and for a bank the same width, its third argument. Another drive strength of the same function passes and is counted as `resized`; a removed instance or another function fails |
 | `def_netlist_agree` | `instances` | Every netlist instance is a DEF component with the same name and cell. A DEF component the netlist does not instantiate fails unless its Liberty cell has no signal pin, that is no `pin`, `bus` or `bundle` group (`physical_only`); a cell the Liberty files do not describe is `unverified` |
-| | `connectivity` | Every regular DEF net joins the same endpoints as a netlist net and the other way round. Net names are not compared. A `( * pinName )` connection stands for that pin of every component whose Liberty cell declares it, except a pin a net names outright, in `NETS` or in `SPECIALNETS`; one whose pin no component's cell declares is `unverified` as `wildcard_matches_nothing`, and a component it may stand for whose Liberty cell is not described is `unverified` as `wildcard_cell_unknown`, with no net failed on it |
+| | `connectivity` | Every regular DEF net joins the same endpoints as a netlist net and the other way round. A net declared `USE POWER` or `USE GROUND` that joins no signal pin is instead set aside and counted as `supply_nets_set_aside`. Net names are not compared. A `( * pinName )` connection stands for that pin of every component whose Liberty cell declares it, except a pin a net names outright, in `NETS` or in `SPECIALNETS`; one whose pin no component's cell declares is `unverified` as `wildcard_matches_nothing`, and a component it may stand for whose Liberty cell is not described is `unverified` as `wildcard_cell_unknown`, with no net failed on it |
 | `equivalence` | `yosys-sequential` | `klt equiv` proves the submitted netlist equivalent to the input. `equivalent` passes; a `counterexample` that the engine's simulation reproduced fails; a counterexample nobody reproduced, `inconclusive`, a scope error, a timeout or a missing `klt` is `unverified` |
 | `placement_legal` | `check_placement` | OpenROAD's `check_placement` on the submitted DEF and LEF files finds nothing: no cell unplaced (`unplaced`), off a site (`off_site`), outside the rows (`outside_rows`), overlapping another (`overlap`, naming both cells) or violating its padding (`padding`). A legal placement counts `instances`. Without OpenROAD, or with a version that differs from its pin, `unverified` |
 | `nets_routed` | `wired` | Every regular net with two or more connections carries wiring (`+ ROUTED`, `+ FIXED` or `+ COVER`); one without fails as `net_unrouted`. Nets of one connection are counted `single_pin` (a lone `( * pinName )` is not one: unwired, it is `unverified` as `wildcard_unrouted`), a regular net of `USE POWER` or `GROUND` is left to the power gate and counted `supply`, and a routed net counts `routed` |
@@ -185,6 +185,25 @@ a cell's module numbers the pins of its instances: a cell with the bus
 Liberty cell or a Verilog black box. A scalar port is named bare, as before.
 The DEF must use these names; one that numbers the same bits from 0 fails
 `connectivity`.
+
+A DEF pin name, and the pin of a component in a net, is read with the bus
+bit characters its own file declares: a bit written `d<0>` in a DEF whose
+`BUSBITCHARS` is `<>` is compared as `d[0]`, in `ports` and in `connectivity`
+alike. The reference DEF and the submitted DEF may declare different pairs.
+A DEF that omits `BUSBITCHARS` uses `[]`.
+
+A net under `NETS` declared `+ USE POWER` or `+ USE GROUND` is a supply. A
+Liberty `pg_pin` is not a signal pin, so Yosys puts none of them in a
+netlist and no netlist net joins the supply: such a net is set aside rather
+than failed, and `connectivity` counts how many in `supply_nets_set_aside`.
+It is set aside only when it joins no signal pin: no endpoint the netlist
+connects or ties, and no pin a component's Liberty cell declares as a signal
+pin, even one the netlist leaves open. A supply net that joins one is
+compared like any other net, so a DEF that ties signal pins to a supply fails
+as `net_missing_from_netlist`, or as `supply_net_short` when it repeats the
+pins of another DEF net. The same comparison applies to a supply that the
+netlist carries, and to every net whose `USE` is not `POWER` or `GROUND`,
+whatever its name.
 
 A curated `clean` is not "zero DRC violations" on its own: the curated
 sky130 deck of `klt 0.10.11` enforces 156 rules and leaves 346 unenforced
@@ -307,6 +326,12 @@ installation, is quoted as it is.
   scalar, or with another index such as `[3:3]`.
 - **A cell with a bus pin** leaves `equivalence` `unverified`: `klt equiv`
   proves nothing for it. `def_netlist_agree` still holds.
+- **Supply nets.** The wiring of a supply is not judged here, and a DEF
+  supply that the netlist does not carry is set aside at `connectivity`. The
+  checker cannot tell a supply net in the netlist, so a netlist that
+  connects power pins is held to the DEF for them: one whose DEF nets them
+  as `SPECIALNETS` fails `connectivity` with `net_missing_from_def` for
+  each.
 - **Where the DEF's wiring reaches.** `nets_routed` sees that a net has
   wiring, not that the wiring joins its pins, and `power_connected` sees
   that a supply net names each supply pin, not that the net's wiring reaches
@@ -346,7 +371,9 @@ one that runs a PDK's deck is skipped again without an installed sky130A. CI
 installs none of these, so a skipped run is not evidence of a
 verdict. The unit tests of `src/check/netlist.rs` need no tool: they read JSON
 in the form Yosys writes for buses declared `[2:1]`, `[1:2]`, `[-1:0]`,
-`[3:3]` and `[4:3]`, and hold the endpoints to the declared indices. Recorded
+`[3:3]` and `[4:3]`, and hold the endpoints to the declared indices. Those of
+`src/check/gates.rs` read a DEF that declares `<>` and `{}`, and hold that a
+bus bit is compared as `name[i]` whichever pair its file declares. Recorded
 locally on 2026-12-24 with Yosys `0.67+post (git sha1
 b8e7da6f40ae8f552c116bf6c359b07c6533e159)`, `klt 0.10.11.dev938+gcd3c57e858b3`
 with KLayout `0.30.14` (curated sky130 deck content hash
@@ -368,7 +395,11 @@ same tools, none skipped. After merging `main` at `7e68c40`, with the
 layouts of the routed design below, the target has 55 tests, which passed in
 146 s with the same command, none skipped, on an 8-vCPU Linux host with
 Yosys as above, `klt 0.10.11.dev1010+ge19c26bd1055`, OpenROAD
-`26Q3-1510-g6cb3f2b704` and the `klayout` application `0.30.12`:
+`26Q3-1510-g6cb3f2b704` and the `klayout` application `0.30.12`. After
+merging `main` at `0badc25`, with the bus bit and supply net tests, the target
+has 64 tests, which passed in 320 s with the same command, none skipped, on a
+16-vCPU Linux host with Yosys and OpenROAD as above, `klt
+0.10.11.dev1159+gdfacaa51dee3` and the `klayout` application `0.30.12`:
 
 | Test | Result |
 |---|---|
@@ -399,6 +430,12 @@ Yosys as above, `klt 0.10.11.dev1010+ge19c26bd1055`, OpenROAD
 | on the `[2:1]` fixture, `n_3` wired to `PIN d[1]` instead of `PIN d[2]` | `def_netlist_agree` `fail`, one `net_missing_from_netlist` and one `net_missing_from_def`; `equivalence` `pass` |
 | the clock declared `[3:3]` and named `clk[3]` in both DEFs | `inputs_unchanged`, `def_netlist_agree`, `equivalence` all `pass` |
 | `u_buf0` replaced by `LC_BUSAND_1` of `bus.lib`, its DEF pins `A[4]` and `A[3]`; then `A[1]` and `A[0]` | `def_netlist_agree` `pass`; then `fail`, `net_missing_from_netlist` and `net_missing_from_def`. `equivalence` is `unverified` both times, because `klt equiv` stops at the bus pin |
+| the submitted DEF rewritten with `BUSBITCHARS "<>"`, every `d[i]` and `q[i]` in it `d<i>` and `q<i>`; then the reference DEF `<>` and the submitted `[]` | `inputs_unchanged`, `def_netlist_agree`, `equivalence` all `pass` both times |
+| on the `<>` DEF, `q<1>` moved; separately, the two bits of `d` swapped between `n_0` and `n_3` | `inputs_unchanged` `fail`, `port_moved` `q[1]`; `def_netlist_agree` `fail`, two `net_missing_from_netlist` and two `net_missing_from_def` |
+| `VPWR` and `VGND` under `NETS` with `+ USE POWER` and `+ USE GROUND` | `def_netlist_agree` `pass`; `connectivity` counts `supply_nets_set_aside: 2` beside `def_nets: 10` and `netlist_nets: 8` |
+| the same supplies, with `n_5` rewired; separately, a net named `VPWR` with no `USE` | `def_netlist_agree` `fail`, one `net_missing_from_netlist` and one `net_missing_from_def`, the two supplies still set aside; then `fail`, `net_missing_from_netlist`, and nothing set aside |
+| a powered netlist: `VPWR` and `VGND` declared signal pins of every cell that has one, ports of both netlists, connected on every instance, and netted under `NETS` in the DEF; then `PIN VPWR` dropped from the DEF net | `def_netlist_agree` `pass`, no net set aside; then `fail`, `net_missing_from_def` on `PIN VPWR` and `net_missing_from_netlist` on `VPWR`, nothing set aside |
+| a `USE GROUND` net added over `u_inv0 A`, `u_inv2 A` and `u_inv0 VGND`; separately, one that repeats the two pins of `n_5` | `def_netlist_agree` `fail`, `net_missing_from_netlist` on `VGND`; then `fail`, `supply_net_short` on `VGND` |
 | no `klt`; no `yosys`; a version that differs from its pin | `unverified`, `tool_missing` or `tool_version_mismatch`, never `pass` |
 | reference DEF absent | `unverified`, `input_unreadable` |
 | a latch in both netlists | `equivalence` `unverified`, `unsupported_sequential_cell` |

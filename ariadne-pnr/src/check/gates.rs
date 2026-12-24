@@ -6,10 +6,12 @@
 //! which every DEF conversion factor divides.
 use super::json::Value;
 use super::liberty::Library;
-use super::netlist::Netlist;
+use super::netlist::{Netlist, Port};
 use super::{Failure, Finding, Gate, Part, Status};
-use crate::def::{Component, Connection, Design, Net, Placement};
+use crate::def::{Component, Connection, Design, Net, Placement, Use};
 use crate::geometry::{Dbu, Orientation};
+use std::borrow::Cow;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The design inputs and the submission, each as it was read or the reason
@@ -136,6 +138,36 @@ fn port_of(pin: &str) -> &str {
     pin.split_once('[').map_or(pin, |(name, _)| name)
 }
 
+/// A pin name of a DEF as the checker compares it with a netlist bit or with
+/// a pin of another DEF: a bus bit is `name[i]`, whichever pair of bus bit
+/// characters its own file declares (DEF 5.8, “Bus Bit Characters”). A file
+/// that keeps the default pair, or a name without the opening character, is
+/// returned as it is.
+fn bit_name<'a>(design: &Design, name: &'a str) -> Cow<'a, str> {
+    let (open, close) = design.busbit_chars;
+    if (open, close) == ('[', ']') {
+        return Cow::Borrowed(name);
+    }
+    match name.split_once(open) {
+        None => Cow::Borrowed(name),
+        Some((stem, index)) => Cow::Owned(format!(
+            "{stem}[{}]",
+            index.strip_suffix(close).unwrap_or(index)
+        )),
+    }
+}
+
+/// Whether a DEF pin is a bit of the netlist `port`, by the bus bit
+/// characters of the DEF it is read from.
+fn is_bit_of(design: &Design, pin: &crate::def::Pin, port: &Port) -> bool {
+    port_of(&bit_name(design, &pin.name)) == port.name
+}
+
+/// Whether a regular DEF net is a supply: `USE POWER` or `USE GROUND`.
+fn is_supply(net: &Net) -> bool {
+    matches!(net.purpose, Some(Use::Power | Use::Ground))
+}
+
 fn ports(sides: &Sides<'_>, limit: usize) -> Part {
     let mut part = Part::new("ports", limit);
     let (Some(input), Some(output)) = (
@@ -193,9 +225,16 @@ fn ports(sides: &Sides<'_>, limit: usize) -> Part {
         return part;
     };
     for port in &input.ports {
-        let belongs = |pin: &&crate::def::Pin| port_of(&pin.name) == port.name;
-        let expected: Vec<_> = reference.pins.iter().filter(belongs).collect();
-        let found: Vec<_> = submission.pins.iter().filter(belongs).collect();
+        let expected: Vec<_> = reference
+            .pins
+            .iter()
+            .filter(|pin| is_bit_of(reference, pin, port))
+            .collect();
+        let found: Vec<_> = submission
+            .pins
+            .iter()
+            .filter(|pin| is_bit_of(submission, pin, port))
+            .collect();
         if found.is_empty() {
             part.add(Finding::new(
                 Status::Fail,
@@ -246,10 +285,9 @@ fn ports(sides: &Sides<'_>, limit: usize) -> Part {
             continue;
         }
         for pin in &expected {
-            let found_pin = submission
-                .pins
-                .iter()
-                .find(|candidate| candidate.name == pin.name);
+            let found_pin = submission.pins.iter().find(|candidate| {
+                bit_name(submission, &candidate.name) == bit_name(reference, &pin.name)
+            });
             let expected_at = at(reference, pin_placement(pin));
             let found_at = found_pin.and_then(|pin| at(submission, pin_placement(pin)));
             if expected_at.is_some() && expected_at == found_at {
@@ -490,11 +528,14 @@ fn connectivity(sides: &Sides<'_>, limit: usize) -> Part {
     part.count("netlist_nets", output.nets().len());
     let mut library = None;
     let mut unknown = Vec::new();
-    if submission.nets.iter().any(Net::names_every_component) {
+    let wildcard = submission.nets.iter().any(Net::names_every_component);
+    if wildcard || submission.nets.iter().any(is_supply) {
         let Some(found) = load(&mut part, "liberty", &sides.library) else {
             return part;
         };
         library = Some(*found);
+    }
+    if let Some(found) = library.filter(|_| wildcard) {
         unknown.extend(
             submission
                 .components
@@ -513,14 +554,34 @@ fn connectivity(sides: &Sides<'_>, limit: usize) -> Part {
             ),
         ));
     }
-    let mut def: BTreeMap<Vec<String>, &str> = BTreeMap::new();
+    let signals = SignalPins::new(submission, output, library);
+    let mut def: BTreeMap<Vec<String>, &Net> = BTreeMap::new();
     for net in &submission.nets {
         if net.names_every_component() && !unknown.is_empty() {
             continue;
         }
         let endpoints = def_endpoints(submission, net, library);
-        def.entry(endpoints.joined)
-            .or_insert_with(|| net.name.as_str());
+        match def.entry(endpoints.joined) {
+            Entry::Vacant(entry) => {
+                entry.insert(net);
+            }
+            // Two nets with the same endpoints compare as one, which would
+            // hide a supply that holds signal pins of another net.
+            Entry::Occupied(entry) => {
+                let supply = is_supply(net) || is_supply(entry.get());
+                if supply && entry.key().iter().any(|end| signals.holds(end)) {
+                    part.add(Finding::new(
+                        Status::Fail,
+                        "supply_net_short",
+                        &net.name,
+                        format!(
+                            "the net and {} join the same signal pins and one of them is a supply",
+                            entry.get().name
+                        ),
+                    ));
+                }
+            }
+        }
         for pin in endpoints.unmatched {
             part.add(Finding::new(
                 Status::Unverified,
@@ -531,15 +592,24 @@ fn connectivity(sides: &Sides<'_>, limit: usize) -> Part {
         }
     }
     let netlist: BTreeSet<Vec<String>> = output.nets().into_values().collect();
-    for (endpoints, name) in &def {
-        if !netlist.contains(endpoints) {
-            part.add(Finding::new(
-                Status::Fail,
-                "net_missing_from_netlist",
-                *name,
-                format!("the DEF net joins {endpoints:?} and no netlist net does"),
-            ));
+    let mut set_aside = 0;
+    for (endpoints, net) in &def {
+        if netlist.contains(endpoints) {
+            continue;
         }
+        if is_supply(net) && !endpoints.iter().any(|end| signals.holds(end)) {
+            set_aside += 1;
+            continue;
+        }
+        part.add(Finding::new(
+            Status::Fail,
+            "net_missing_from_netlist",
+            &net.name,
+            format!("the DEF net joins {endpoints:?} and no netlist net does"),
+        ));
+    }
+    if set_aside > 0 {
+        part.count("supply_nets_set_aside", set_aside);
     }
     if unknown.is_empty() {
         for endpoints in &netlist {
@@ -564,6 +634,49 @@ fn connectivity(sides: &Sides<'_>, limit: usize) -> Part {
     part
 }
 
+/// The endpoints that carry a signal: those the netlist connects or ties, and
+/// every pin of a component that its Liberty cell declares as a signal pin,
+/// which the netlist may leave open.
+struct SignalPins<'a> {
+    netlist: BTreeSet<String>,
+    cells: BTreeMap<&'a str, &'a str>,
+    library: Option<&'a Library>,
+}
+
+impl<'a> SignalPins<'a> {
+    fn new(design: &'a Design, netlist: &Netlist, library: Option<&'a Library>) -> Self {
+        let mut connected: BTreeSet<String> = netlist.nets().into_values().flatten().collect();
+        connected.extend(netlist.constants().into_iter().map(|(end, _)| end));
+        Self {
+            netlist: connected,
+            cells: design
+                .components
+                .iter()
+                .map(|component| (component.name.as_str(), component.model.as_str()))
+                .collect(),
+            library,
+        }
+    }
+
+    fn holds(&self, endpoint: &str) -> bool {
+        if self.netlist.contains(endpoint) {
+            return true;
+        }
+        let Some((component, pin)) = endpoint.split_once(' ') else {
+            return false;
+        };
+        let cell = self
+            .cells
+            .get(component)
+            .and_then(|model| self.library?.get(model));
+        cell.is_some_and(|cell| {
+            cell.pins
+                .iter()
+                .any(|(name, _)| name == pin || name == port_of(pin))
+        })
+    }
+}
+
 /// The endpoints of a regular DEF net: those it joins, sorted, and the pins
 /// of its `( * pin )` connections that no component's Liberty cell declares.
 struct DefEndpoints<'a> {
@@ -573,7 +686,8 @@ struct DefEndpoints<'a> {
 
 /// A regular DEF net as the endpoints it joins. A `( * pin )` connection
 /// stands for that pin of every component whose Liberty cell declares it and
-/// that no net names outright.
+/// that no net names outright. A pin name is read by the bus bit characters of
+/// its file.
 fn def_endpoints<'a>(design: &Design, net: &'a Net, library: Option<&Library>) -> DefEndpoints<'a> {
     let declares = |component: &Component, pin: &str| {
         library.is_some_and(|library| {
@@ -592,15 +706,17 @@ fn def_endpoints<'a>(design: &Design, net: &'a Net, library: Option<&Library>) -
                 Some(found) => endpoints.joined.extend(
                     found
                         .iter()
-                        .map(|component| format!("{} {pin}", component.name)),
+                        .map(|component| format!("{} {}", component.name, bit_name(design, pin))),
                 ),
                 None => endpoints.unmatched.push(pin),
             }
             continue;
         }
         endpoints.joined.push(match connection {
-            Connection::Component { component, pin } => format!("{component} {pin}"),
-            Connection::Pin(name) => format!("PIN {name}"),
+            Connection::Component { component, pin } => {
+                format!("{component} {}", bit_name(design, pin))
+            }
+            Connection::Pin(name) => format!("PIN {}", bit_name(design, name)),
         });
     }
     endpoints.joined.sort();
@@ -687,4 +803,65 @@ pub(crate) fn equivalence_verdict(report: &Value, limit: usize) -> Part {
         Err(message) => part.add(Finding::new(Status::Unverified, "tool_output_unreadable", "klt equiv report", message)),
     }
     part
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty design that declares `busbit_chars`.
+    fn design(busbit_chars: &str) -> Design {
+        crate::def::parse(&format!(
+            "VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS {busbit_chars} ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nEND DESIGN\n"
+        ))
+        .expect("the design reads")
+    }
+
+    #[test]
+    fn a_bus_bit_is_read_with_the_bus_bit_characters_of_its_file() {
+        let bracketed = design("\"[]\"");
+        assert_eq!(bit_name(&bracketed, "d[0]"), "d[0]");
+        assert_eq!(
+            bit_name(&bracketed, "d<0>"),
+            "d<0>",
+            "the default pair rewrites nothing"
+        );
+        assert_eq!(bit_name(&design("\"<>\""), "d<0>"), "d[0]");
+        assert_eq!(bit_name(&design("\"{}\""), "u_inv0"), "u_inv0");
+        assert_eq!(bit_name(&design("\"{}\""), "q{1}"), "q[1]");
+        assert_eq!(bit_name(&design("\"<>\""), "A<4>"), "A[4]");
+        assert_eq!(port_of(&bit_name(&design("\"<>\""), "d<3>")), "d");
+    }
+
+    #[test]
+    fn an_omitted_bus_bit_declaration_is_the_default_pair() {
+        let design = crate::def::parse(
+            "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nEND DESIGN\n",
+        )
+        .expect("the design reads");
+        assert_eq!(design.busbit_chars, ('[', ']'));
+        assert_eq!(bit_name(&design, "d<0>"), "d<0>");
+    }
+
+    #[test]
+    fn a_signal_pin_the_netlist_leaves_open_still_holds_a_signal() {
+        let design = crate::def::parse(
+            "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nCOMPONENTS 1 ;\n- u0 BUF ;\nEND COMPONENTS\nEND DESIGN\n",
+        )
+        .expect("the design reads");
+        let library = crate::check::liberty::parse(
+            "library (l) { cell (BUF) { pg_pin (VGND) { pg_type : primary_ground; } \
+             pin (Y) { direction : output; } bus (D) { direction : input; } } }",
+        )
+        .expect("the library reads");
+        let netlist = Netlist {
+            ports: Vec::new(),
+            instances: Vec::new(),
+        };
+        let signals = SignalPins::new(&design, &netlist, Some(&library));
+        assert!(signals.holds("u0 Y"));
+        assert!(signals.holds("u0 D[1]"));
+        assert!(!signals.holds("u0 VGND"));
+        assert!(!signals.holds("PIN VGND"));
+    }
 }

@@ -180,6 +180,112 @@ fn bus_cell(dir: &Path, names: [&str; 2]) -> Request {
     )
 }
 
+/// A DEF of the fixture rewritten with `open` and `close` as its bus bit
+/// characters: `BUSBITCHARS` and every bus bit of the file, so that `d[0]`
+/// reads `d<0>` for `('<', '>')`.
+fn bus_delims(dir: &Path, file: &str, open: char, close: char) {
+    edit(
+        dir,
+        file,
+        "BUSBITCHARS \"[]\"",
+        &format!("BUSBITCHARS \"{open}{close}\""),
+    );
+    for bus in ["d", "q"] {
+        for bit in 0..2 {
+            edit(
+                dir,
+                file,
+                &format!("{bus}[{bit}]"),
+                &format!("{bus}{open}{bit}{close}"),
+            );
+        }
+    }
+}
+
+/// The submitted DEF with `VPWR` and `VGND` under `NETS`, each declared by
+/// its `USE`.
+fn supplies_under_nets(dir: &Path) {
+    edit(dir, "output.def", "NETS 8 ;", "NETS 10 ;");
+    edit(
+        dir,
+        "output.def",
+        "END NETS",
+        "    - VPWR ( u_inv0 VPWR ) ( u_dff0 VPWR ) + USE POWER ;\n    \
+         - VGND ( u_inv0 VGND ) ( u_dff0 VGND ) + USE GROUND ;\nEND NETS",
+    );
+}
+
+/// The fixture with its supplies in the netlists too: every cell that has a
+/// signal pin declares `VPWR` and `VGND` as signal pins, both netlists
+/// connect them, and both DEFs place the two supply pins. The submitted DEF
+/// nets the supplies as regular nets. The two physical-only cells keep their
+/// `pg_pin`s, or they would no longer be physical-only.
+fn powered(dir: &Path) {
+    let path = dir.join("cells.lib");
+    let mut text = String::new();
+    let mut physical_only = false;
+    for line in std::fs::read_to_string(&path)
+        .expect("the fixture file")
+        .lines()
+    {
+        if let Some(cell) = line.trim().strip_prefix("cell (") {
+            physical_only = cell.starts_with("LC_CAP)") || cell.starts_with("LC_FILL_1)");
+        }
+        let line = if physical_only {
+            line.to_owned()
+        } else {
+            line.replace(
+                "pg_pin (VPWR) { pg_type : primary_power; }",
+                "pin (VPWR) { direction : inout; }",
+            )
+            .replace(
+                "pg_pin (VGND) { pg_type : primary_ground; }",
+                "pin (VGND) { direction : inout; }",
+            )
+        };
+        text.push_str(&line);
+        text.push('\n');
+    }
+    std::fs::write(&path, text).expect("the fixture writes");
+    for file in ["input.v", "output.v"] {
+        edit(
+            dir,
+            file,
+            "module chip (clk, d, q);",
+            "module chip (clk, d, q, VPWR, VGND);",
+        );
+        edit(
+            dir,
+            file,
+            "  output [1:0] q;\n",
+            "  output [1:0] q;\n  inout VPWR;\n  inout VGND;\n",
+        );
+        edit(dir, file, "(.", "(.VPWR(VPWR), .VGND(VGND), .");
+    }
+    for file in ["floorplan.def", "output.def"] {
+        edit(dir, file, "PINS 5 ;", "PINS 7 ;");
+        edit(
+            dir,
+            file,
+            "END PINS",
+            "    - VPWR + NET VPWR + DIRECTION INOUT + USE POWER\n      \
+             + LAYER M2 ( 13775 -100 ) ( 13825 100 )\n      + PLACED ( 13800 0 ) N ;\n    \
+             - VGND + NET VGND + DIRECTION INOUT + USE GROUND\n      \
+             + LAYER M2 ( 12775 -100 ) ( 12825 100 )\n      + PLACED ( 12800 0 ) N ;\nEND PINS",
+        );
+    }
+    edit(dir, "output.def", "NETS 8 ;", "NETS 10 ;");
+    edit(
+        dir,
+        "output.def",
+        "END NETS",
+        "    - VPWR ( PIN VPWR ) ( u_inv0 VPWR ) ( u_dff0 VPWR ) ( u_dff1 VPWR ) \
+         ( u_buf0 VPWR ) ( u_inv2 VPWR ) + USE POWER ;\n    \
+         - VGND ( PIN VGND ) ( u_inv0 VGND ) ( u_dff0 VGND ) ( u_dff1 VGND ) \
+         ( u_buf0 VGND ) ( u_inv2 VGND ) + USE GROUND ;\nEND NETS",
+    );
+}
+
 fn gate<'a>(report: &'a Report, name: &str) -> &'a Gate {
     report
         .gates
@@ -1069,6 +1175,233 @@ fn a_placed_bus_only_cell_the_netlist_lacks_fails_agreement() {
         [("compared", 5), ("physical_only", 2)],
         "the filler and the capacitor alone are physical-only"
     );
+}
+
+#[test]
+fn a_def_with_other_bus_bit_characters_agrees_with_the_netlist() {
+    if !with_tools() {
+        return;
+    }
+    let pairs = [[('[', ']'), ('<', '>')], [('<', '>'), ('[', ']')]];
+    for (case, [reference, submission]) in pairs.into_iter().enumerate() {
+        let dir = fixture(&format!("bus-chars-{case}"));
+        bus_delims(&dir, "floorplan.def", reference.0, reference.1);
+        bus_delims(&dir, "output.def", submission.0, submission.1);
+        let report = check::run(&request(&dir, "", ""));
+        for name in ["inputs_unchanged", "def_netlist_agree", "equivalence"] {
+            let found = gate(&report, name);
+            assert_eq!(
+                found.status(),
+                Status::Pass,
+                "reference {:?}, submission {:?}: {name}: {:?}",
+                reference,
+                submission,
+                found.checks
+            );
+        }
+    }
+}
+
+#[test]
+fn a_moved_bus_port_fails_in_a_def_with_other_bus_bit_characters() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("bus-chars-moved");
+    bus_delims(&dir, "output.def", '<', '>');
+    edit(
+        &dir,
+        "output.def",
+        "+ PLACED ( 2500 8000 ) FS",
+        "+ PLACED ( 3500 8000 ) FS",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let inputs = gate(&report, "inputs_unchanged");
+    assert_eq!(inputs.status(), Status::Fail);
+    assert!(has(inputs, Status::Fail, "port_moved", "q[1]"));
+}
+
+#[test]
+fn a_miswired_bus_bit_fails_in_a_def_with_other_bus_bit_characters() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("bus-chars-miswired");
+    bus_delims(&dir, "output.def", '<', '>');
+    edit(
+        &dir,
+        "output.def",
+        "- n_0 ( PIN d<0> ) ( u_inv0 A ) ;",
+        "- n_0 ( PIN d<1> ) ( u_inv0 A ) ;",
+    );
+    edit(
+        &dir,
+        "output.def",
+        "- n_3 ( PIN d<1> ) ( u_dff1 D ) ;",
+        "- n_3 ( PIN d<0> ) ( u_dff1 D ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_netlist"), 2);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_def"), 2);
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "n_0"));
+    assert!(has(agree, Status::Fail, "net_missing_from_def", "PIN d[0]"));
+}
+
+#[test]
+fn supply_nets_under_nets_are_set_aside() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("supplies");
+    supplies_under_nets(&dir);
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Pass, "{:?}", agree.checks);
+    assert_eq!(
+        agree.checks[1].counts,
+        [
+            ("def_nets", 10),
+            ("netlist_nets", 8),
+            ("supply_nets_set_aside", 2)
+        ],
+        "the report says how many nets were set aside"
+    );
+    let inputs = gate(&report, "inputs_unchanged");
+    assert_eq!(inputs.status(), Status::Pass, "{:?}", inputs.checks);
+}
+
+#[test]
+fn a_signal_net_still_fails_beside_set_aside_supplies() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("supplies-wiring");
+    supplies_under_nets(&dir);
+    edit(
+        &dir,
+        "output.def",
+        "- n_5 ( u_buf0 Y ) ( u_inv2 A ) ;",
+        "- n_5 ( u_buf0 Y ) ( u_inv0 A ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_netlist"), 1);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_def"), 1);
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "n_5"));
+    assert_eq!(
+        agree.checks[1].counts,
+        [
+            ("def_nets", 10),
+            ("netlist_nets", 8),
+            ("supply_nets_set_aside", 2)
+        ]
+    );
+}
+
+#[test]
+fn a_net_is_set_aside_by_its_use_not_its_name() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("supply-unnamed");
+    edit(&dir, "output.def", "NETS 8 ;", "NETS 9 ;");
+    edit(
+        &dir,
+        "output.def",
+        "END NETS",
+        "    - VPWR ( u_inv0 VPWR ) ;\nEND NETS",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail, "no USE declares it a supply");
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "VPWR"));
+    assert_eq!(
+        agree.checks[1].counts,
+        [("def_nets", 9), ("netlist_nets", 8)]
+    );
+}
+
+/// Both halves judge `def_netlist_agree` alone; `equivalence` is not what a
+/// supply net is about.
+#[test]
+fn supplies_the_netlist_carries_too_are_compared() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("powered");
+    powered(&dir);
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Pass, "{:?}", agree.checks);
+    assert_eq!(
+        agree.checks[1].counts,
+        [("def_nets", 10), ("netlist_nets", 10)],
+        "nothing is set aside that the netlist corroborates"
+    );
+
+    let dir = fixture("powered-miswired");
+    powered(&dir);
+    edit(
+        &dir,
+        "output.def",
+        "- VPWR ( PIN VPWR ) ( u_inv0 VPWR )",
+        "- VPWR ( u_inv0 VPWR )",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail, "{:?}", agree.checks);
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "VPWR"));
+    assert!(has(agree, Status::Fail, "net_missing_from_def", "PIN VPWR"));
+    assert_eq!(
+        agree.checks[1].counts,
+        [("def_nets", 10), ("netlist_nets", 10)],
+        "a supply that joins signal pins is compared, not set aside"
+    );
+}
+
+/// The DEF of the fixture with one more net, a `USE GROUND` one over
+/// `connections`.
+fn with_ground_net(name: &str, connections: &str) -> PathBuf {
+    let dir = fixture(name);
+    edit(&dir, "output.def", "NETS 8 ;", "NETS 9 ;");
+    edit(
+        &dir,
+        "output.def",
+        "END NETS",
+        &format!("    - VGND {connections} + USE GROUND ;\nEND NETS"),
+    );
+    dir
+}
+
+#[test]
+fn a_supply_that_shorts_signal_pins_to_ground_fails() {
+    if !with_tools() {
+        return;
+    }
+    let dir = with_ground_net("supply-short", "( u_inv0 A ) ( u_inv2 A ) ( u_inv0 VGND )");
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail, "{:?}", agree.checks);
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "VGND"));
+    assert_eq!(
+        agree.checks[1].counts,
+        [("def_nets", 9), ("netlist_nets", 8)]
+    );
+}
+
+#[test]
+fn a_supply_that_repeats_the_pins_of_a_signal_net_fails() {
+    if !with_tools() {
+        return;
+    }
+    let dir = with_ground_net("supply-repeat", "( u_buf0 Y ) ( u_inv2 A )");
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail, "{:?}", agree.checks);
+    assert!(has(agree, Status::Fail, "supply_net_short", "VGND"));
 }
 
 #[test]
