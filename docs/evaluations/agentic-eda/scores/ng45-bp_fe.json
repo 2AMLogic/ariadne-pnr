@@ -7,8 +7,8 @@
      {
       "findings": [
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -19,8 +19,8 @@
      {
       "findings": [
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -36,13 +36,13 @@
      {
       "findings": [
        {
-        "code": "not_implemented",
-        "message": "this gate is reserved and judges nothing yet",
+        "code": "deck_missing",
+        "message": "the request names no deck, so no rule was run",
         "status": "unverified",
-        "subject": "drc_clean"
+        "subject": "klt drc"
        }
       ],
-      "name": "drc_clean",
+      "name": "klt_drc",
       "status": "unverified"
      }
     ],
@@ -76,8 +76,8 @@
         "subject": "reference_def"
        },
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -106,8 +106,8 @@
         "subject": "reference_def"
        },
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -135,13 +135,13 @@
      {
       "findings": [
        {
-        "code": "not_implemented",
-        "message": "this gate is reserved and judges nothing yet",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
-        "subject": "nets_routed"
+        "subject": "submission_def"
        }
       ],
-      "name": "nets_routed",
+      "name": "wired",
       "status": "unverified"
      }
     ],
@@ -152,13 +152,13 @@
      {
       "findings": [
        {
-        "code": "not_implemented",
-        "message": "this gate is reserved and judges nothing yet",
+        "code": "tool_missing",
+        "message": "`openroad -version` did not run",
         "status": "unverified",
-        "subject": "placement_legal"
+        "subject": "check_placement"
        }
       ],
-      "name": "placement_legal",
+      "name": "check_placement",
       "status": "unverified"
      }
     ],
@@ -169,24 +169,34 @@
      {
       "findings": [
        {
-        "code": "not_implemented",
-        "message": "this gate is reserved and judges nothing yet",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
-        "subject": "power_connected"
+        "subject": "submission_def"
        }
       ],
-      "name": "power_connected",
+      "name": "pins",
       "status": "unverified"
      }
     ],
     "status": "unverified"
    }
   },
-  "report_sha256": "d1ea0aa7a0a4f80f0f6228506463522efd0a57c058bda9e5aad312779023450e",
+  "report_sha256": "245d56034618a79468ab2511dd6ef650fbb7bcf674e83dfc96c89295cdc76558",
   "status": "verified",
   "tools": {
    "klt": {
     "binary": "klt",
+    "pin": null,
+    "version": null
+   },
+   "openroad": {
+    "binary": "openroad",
+    "pin": null,
+    "version": null
+   },
+   "openroad_sta": {
+    "binary": "openroad",
     "pin": null,
     "version": null
    },
@@ -217,7 +227,7 @@
  },
  "klayout": {
   "merge_exit_status": 0,
-  "merged_gds_sha256": "090bb45f0a02a57005a0ad60285b9c3cc30beb5d9a6ce9ce35da32689e4e09b5",
+  "merged_gds_sha256": "d40f5b4fe2397f496939a00db7840ebd920ba5ecb61d20d66a851f1dab4d70ca",
   "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
   "status": "unverified"
  },
@@ -642,8 +652,8 @@
  },
  "schema_version": 1,
  "seconds": {
-  "ariadne_check": 4.2,
-  "openroad": 31.2
+  "ariadne_check": 3.7,
+  "openroad": 26.7
  },
  "source": "release",
  "tools": {

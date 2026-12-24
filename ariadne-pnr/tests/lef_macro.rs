@@ -707,25 +707,8 @@ fn the_writer_emits_the_standard_spelling_of_each_endcap_subclass() {
 }
 
 #[test]
-fn macro_statement_order_is_checked() {
+fn macro_statements_are_read_in_any_order() {
     let site = "SITE UnitRow CLASS CORE ; SIZE 1 BY 1 ; END UnitRow ";
-    let source =
-        format!("{site}MACRO Cell ORIGIN 0 1 ; SIZE 2 BY 2 ; SITE UnitRow ; END Cell END LIBRARY");
-    let tech = lef::parse(&source).unwrap();
-    assert_eq!(tech.macros[0].origin, (0, 100));
-    assert_eq!(tech.macros[0].size, Some((200, 200)));
-    assert_eq!(tech.macros[0].site.as_deref(), Some("UnitRow"));
-    assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
-
-    let (source, span) = unmarked(&format!(
-        "{site}MACRO Cell SIZE 2 BY 2 ; SITE UnitRow ; ⟦ORIGIN⟧ 0 1 ; END Cell END LIBRARY"
-    ));
-    let error = lef::parse(&source).unwrap_err();
-    assert_eq!(error.message, "ORIGIN must occur before SITE");
-    assert_eq!(error.span.start..error.span.end, span);
-
-    // Every adjacent reversal in the supported macro grammar fails at the
-    // misplaced statement, including the repeating statements.
     let statements = [
         ("CLASS", "CORE ;"),
         ("FOREIGN", "A 0 0 N ;"),
@@ -733,21 +716,86 @@ fn macro_statement_order_is_checked() {
         ("SIZE", "2 BY 2 ;"),
         ("SYMMETRY", "X Y ;"),
         ("SITE", "UnitRow ;"),
-        ("PIN", "p PORT LAYER m ; RECT 0 0 1 1 ; END END p"),
-        ("OBS", "LAYER m ; RECT 0 0 1 1 ; END"),
     ];
-    for pair in statements.windows(2) {
-        let [(first, first_body), (second, second_body)] = pair else {
-            unreachable!()
-        };
+    let body = |order: &[usize]| -> String {
+        order
+            .iter()
+            .map(|&index| format!("{} {}", statements[index].0, statements[index].1))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let source = format!(
+        "{site}MACRO Cell {} END Cell END LIBRARY",
+        body(&[0, 1, 2, 3, 4, 5])
+    );
+    let tech = lef::parse(&source).unwrap();
+    assert_eq!(tech.macros[0].origin, (0, 100));
+    assert_eq!(tech.macros[0].size, Some((200, 200)));
+    assert_eq!(tech.macros[0].site.as_deref(), Some("UnitRow"));
+    assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
+
+    // The reference order reversed, and the two orders the Nangate45
+    // platform writes, read the same macro.
+    for order in [[5, 4, 3, 2, 1, 0], [0, 2, 1, 3, 4, 5], [1, 3, 4, 0, 2, 5]] {
+        let source = format!("{site}MACRO Cell {} END Cell END LIBRARY", body(&order));
+        assert_eq!(lef::parse(&source).unwrap(), tech, "{order:?}");
+    }
+    // A memory of that platform names neither an origin nor a site.
+    let source = format!(
+        "{site}MACRO Cell {} END Cell END LIBRARY",
+        body(&[1, 4, 3, 0])
+    );
+    let tech = lef::parse(&source).unwrap();
+    let macro_ = &tech.macros[0];
+    assert_eq!(macro_.origin, (0, 0));
+    assert_eq!(macro_.site, None);
+    assert_eq!(macro_.size, Some((200, 200)));
+    assert_eq!(macro_.symmetry, [Symmetry::X, Symmetry::Y]);
+    assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
+
+    // PIN and OBS statements may stand between the properties.
+    let pin = "PIN p PORT LAYER m ; RECT 0 0 1 1 ; END END p ";
+    let obs = "OBS LAYER m ; RECT 0 0 1 1 ; END ";
+    let together = format!(
+        "{site}MACRO Cell {} {pin}{obs}END Cell END LIBRARY",
+        body(&[0, 1, 2, 3, 4, 5])
+    );
+    let expected = lef::parse(&together).unwrap();
+    assert_eq!(expected.macros[0].pins.len(), 1);
+    assert_eq!(expected.macros[0].obstructions.len(), 1);
+    let apart = format!(
+        "{site}MACRO Cell SIZE 2 BY 2 ; {pin}ORIGIN 0 1 ; {obs}CLASS CORE ; FOREIGN A 0 0 N ; \
+         SITE UnitRow ; SYMMETRY X Y ; END Cell END LIBRARY"
+    );
+    assert_eq!(lef::parse(&apart).unwrap(), expected);
+
+    // Every statement but FOREIGN is refused a second time, wherever it
+    // stands; FOREIGN repeats.
+    for (keyword, text) in statements
+        .iter()
+        .filter(|(keyword, _)| *keyword != "FOREIGN")
+    {
         let marked = format!(
-            "{site}MACRO Cell {second} {second_body} ⟦{first}⟧ {first_body} END Cell END LIBRARY"
+            "{site}MACRO Cell {keyword} {text}⟦{keyword}⟧ {text}SITE UnitRow ; END Cell END LIBRARY"
         );
         let (source, span) = unmarked(&marked);
         let error = lef::parse(&source).unwrap_err();
-        assert_eq!(error.message, format!("{first} must occur before {second}"));
-        assert_eq!(error.span.start..error.span.end, span);
+        assert_eq!(error.message, format!("duplicate {keyword}"));
+        assert_eq!(error.span.start..error.span.end, span, "{keyword}");
     }
+    let source = format!(
+        "{site}MACRO Cell FOREIGN A 0 0 N ; SIZE 2 BY 2 ; FOREIGN B -0.5 0.5 W ; END Cell \
+         END LIBRARY"
+    );
+    let tech = lef::parse(&source).unwrap();
+    assert_eq!(
+        tech.macros[0].foreign,
+        [
+            foreign("A", Some((0, 0)), Some(Orientation::N)),
+            foreign("B", Some((-50, 50)), Some(Orientation::W)),
+        ]
+    );
+    assert_eq!(lef::parse(&lef::write(&tech).unwrap()).unwrap(), tech);
 }
 
 #[test]

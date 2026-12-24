@@ -9,7 +9,10 @@ yet (see [Remaining work](#remaining-work)).
 Everything here was measured on 2026-12-23 with the scripts in
 [`scripts/agentic-eda/`](../../scripts/agentic-eda/README.md); the raw
 results are under [`agentic-eda/`](agentic-eda/). The layouts themselves are
-not committed.
+not committed. The `ariadne_check` entry of `ng45-bp_fe` was measured again
+on 2026-12-24 (see [`ng45-bp_fe`](#ng45-bp_fe)); apart from that entry, the
+timings and the digest of the merged GDS, the second run wrote the same
+values.
 
 ## Summary
 
@@ -127,14 +130,33 @@ Gates Table 3 has no column for:
 | Routing | 0 unrouted of 30,148 signal nets; 320,694 vias |
 | DEF against Verilog | same 23,853 logical instances with the same masters, same 2,511 signal ports and directions, same 30,148 nets and connections; the DEF adds 3424 `TAPCELL_X1`; 44 concatenated macro bus pins checked bit by bit |
 | Logical equivalence with the input netlist | unverified: the input netlist is not released |
-| `ariadne-check`, the checker of this repository | unverified at `def_netlist_agree`: the platform's cell LEF declares version 5.6, which the checker's LEF reader refuses |
+| `ariadne-check`, the checker of this repository | unverified at `def_netlist_agree`: the checker's DEF reader refuses `+ SHAPE STRIPE` in a `SPECIALNETS` wire of the released DEF |
 
 The checker landed on `main` while this pass ran, so it was also run on the
 same two files in the same container
-([`ariadne_check`](agentic-eda/scores/ng45-bp_fe.json)). It reports every
-gate `unverified`: the LEF version above, and no `klt` or input netlist for
-`equivalence`. The text comparison in the table is therefore kept until the
-reader accepts that file; then it should give way to the checker.
+([`ariadne_check`](agentic-eda/scores/ng45-bp_fe.json)). On 2026-12-23 it
+reported every gate `unverified` because the cell LEF declares version 5.6,
+which the LEF reader refused. Since #97 the reader reads that version, the
+library-level `SPACING` block and the macro statement orders the platform
+writes, and the record holds a second run from 2026-12-24 with the checker
+built from the tree that closes #97. The LEF files read. The checker stops
+one statement later, in the DEF: every check that reads the submitted DEF
+reports `expected ( at bytes 2113661..2113662`, the `+ SHAPE STRIPE` of the
+first `SPECIALNETS` wire (#113). The other gates are `unverified` because
+`klt` and `openroad` did not run, the request names no DRC deck, and the
+release has no input netlist or reference floorplan.
+
+**The text comparison stays for now.** The checker's `def_netlist_agree`
+gate has not yet returned a verdict on this layout, so replacing the only
+comparison that runs would leave the row above unmeasured. Once the DEF
+reads, the gate's `instances` and `connectivity` checks cover the instance
+and net comparisons; `connectivity` compares the endpoints each net joins,
+where the text comparison requires the same net names. Two things the text
+comparison reports are not in that gate: the direction of each DEF pin
+against the Verilog port, and the module name against the `DESIGN`. The
+checker's `ports` check compares the input netlist with the submitted one,
+in `inputs_unchanged`. The comparison can give way once the gate reads this
+layout and those two checks have a home.
 
 Details: 27,277 instances of 88 masters (11 macros), 1398 rows, wirelength
 245.3 / 347.5 / 189.9 / 292.7 / 330.7 mm on metal2 to metal6, power 25.5 mW
@@ -192,7 +214,8 @@ scripts ([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.jso
 | Max-capacitance violations | 144 | 0 | |
 
 The repository's checker reports the same `unverified` gates on this
-baseline as on the released layout.
+baseline as on the released layout. That record was not scored again after
+#97: its checker entry is from 2026-12-23.
 
 The paper's OpenROAD numbers are not reproduced. The pinned flow closes
 timing where the paper's run does not, with fewer wires and no electrical
@@ -215,8 +238,11 @@ the timing agreement above is a consistency check, not a confirmation.
   longer budget. Until then "zero DRC" is unconfirmed on both nodes.
 - Establish the ASAP7 macro models before reporting anything beyond the
   structural checks on that node.
-- Let `ariadne-check` read the Nangate45 cell LEF (version 5.6) and retire
-  the text comparison in `layout_stats.py` once it does.
+- Let `ariadne-check` read the released Nangate45 DEF. It stops at
+  `+ SHAPE STRIPE` in a `SPECIALNETS` wire (#113); the LEF side is done
+  (#97). Retire the text comparison in `layout_stats.py` once
+  `def_netlist_agree` returns a verdict on that layout and its
+  port-direction and module-name checks have a home.
 
 ## Out-of-scope notes
 
