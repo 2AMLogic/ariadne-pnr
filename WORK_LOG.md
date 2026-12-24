@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #98**: fix(check): count Liberty bus and bundle pins as signal pins
+- **PR #95**: feat: score Agentic-EDA bp_fe layouts with pinned open tools
+- **PR #91**: feat(check): fill the checker's nine metrics from DEF, LEF and klt sta
+- **Issue #88** (closed): Checker: a Liberty cell with only bus pins reads as physical-only, so a placed one the netlist lacks passes
+- **Issue #82** (closed): Checker: timing, power, area, wirelength and electrical metrics
 - **PR #89**: fix(check): number bus bits as the netlist declares them
 - **PR #84**: feat: add ariadne-check, the place-and-route submission checker
 - **Issue #87** (closed): Checker: a bus not numbered from 0 turns a correct submission into a fail
