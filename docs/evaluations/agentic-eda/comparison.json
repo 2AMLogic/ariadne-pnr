@@ -1043,9 +1043,7 @@
      "status": "verified"
     },
     "drc": {
-     "merge_exit_status": 0,
-     "merged_gds_sha256": "c2d13bd9465624058ce9a247cd4183b71f1857929b6aff93af68c91cf5149969",
-     "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
+     "reason": "merging the DEF into the library GDS failed (exit 2)",
      "status": "unverified"
     },
     "placement_violations": {
@@ -1065,31 +1063,37 @@
      "verdict": "consistent"
     },
     "clock_period_ns": {
+     "openroad": [
+      2.0
+     ],
      "table3": 2.0
     },
     "hold_ns": {
-     "reason": "timing under the constraints as written failed: OpenROAD timed no setup path, so the worst setup slack is infinite",
-     "status": "unverified",
+     "clock_periods_ns": [
+      2.0
+     ],
+     "constraints": "table3-period",
+     "ideal_clock_value": 0.035003277,
      "table3": 0.034,
-     "verdict": "unverified"
+     "value": 0.005269035,
+     "verdict": "consistent",
+     "wns": 0.0
     },
     "max_capacitance_violations": {
-     "reason": "timing under the constraints as written failed: OpenROAD timed no setup path, so the worst setup slack is infinite",
-     "status": "unverified",
      "table3": 0,
-     "verdict": "unverified"
+     "value": 0,
+     "verdict": "consistent"
     },
     "max_transition_violations": {
-     "reason": "timing under the constraints as written failed: OpenROAD timed no setup path, so the worst setup slack is infinite",
-     "status": "unverified",
      "table3": 0,
-     "verdict": "unverified"
+     "value": 0,
+     "verdict": "consistent"
     },
     "power_mw": {
-     "reason": "timing under the constraints as written failed: OpenROAD timed no setup path, so the worst setup slack is infinite",
-     "status": "unverified",
+     "input_activity": 0.2,
      "table3": 53.19,
-     "verdict": "unverified"
+     "value": 43.0,
+     "verdict": "differs"
     },
     "routed_wirelength_mm": {
      "as_declared_mm": 3627.04196,
@@ -1113,14 +1117,205 @@
      "verdict": "consistent"
     },
     "setup_ns": {
-     "reason": "timing under the constraints as written failed: OpenROAD timed no setup path, so the worst setup slack is infinite",
-     "status": "unverified",
+     "clock_periods_ns": [
+      2.0
+     ],
+     "constraints": "table3-period",
+     "ideal_clock_value": 0.9070802,
      "table3": 0.693,
-     "verdict": "unverified"
+     "value": 0.911891663,
+     "verdict": "differs",
+     "wns": 0.0
     }
    },
    "source": "release",
    "table3_row": "ours"
+  },
+  "baseline-ng45-bp_be": {
+   "gates": {
+    "ariadne_check": {},
+    "def_verilog_agreement": {
+     "concatenated_pins": {
+      "bit_order_or_member_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "checked_in_bit_order": 40
+     },
+     "instances": {
+      "def": 158748,
+      "master_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_def": {
+       "count": 105958,
+       "examples": [
+        "FILLER_0_1003",
+        "FILLER_0_1005",
+        "FILLER_0_1009",
+        "FILLER_0_101",
+        "FILLER_0_1020",
+        "FILLER_0_1028",
+        "FILLER_0_1032",
+        "FILLER_0_1060",
+        "FILLER_0_1065",
+        "FILLER_0_109",
+        "FILLER_0_1097",
+        "FILLER_0_1102",
+        "FILLER_0_1110",
+        "FILLER_0_1114",
+        "FILLER_0_1116",
+        "FILLER_0_1120",
+        "FILLER_0_1122",
+        "FILLER_0_1126",
+        "FILLER_0_113",
+        "FILLER_0_1166"
+       ]
+      },
+      "only_in_def_by_master": {
+       "FILLCELL_X1": 20274,
+       "FILLCELL_X16": 11841,
+       "FILLCELL_X2": 19222,
+       "FILLCELL_X32": 19222,
+       "FILLCELL_X4": 17359,
+       "FILLCELL_X8": 14851,
+       "TAPCELL_X1": 3189
+      },
+      "only_in_verilog": {
+       "count": 0,
+       "examples": []
+      },
+      "verilog": 52790
+     },
+     "module_matches_design": true,
+     "nets": {
+      "connections_differ": {
+       "count": 0,
+       "examples": []
+      },
+      "def": 63370,
+      "only_in_def": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_verilog": {
+       "count": 0,
+       "examples": []
+      },
+      "verilog": 63370
+     },
+     "ports": {
+      "def_power_ground": 2,
+      "def_signal": 3029,
+      "direction_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_def": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_verilog": {
+       "count": 0,
+       "examples": []
+      },
+      "verilog": 3029
+     },
+     "status": "verified"
+    },
+    "drc": {
+     "merged_by": "the baseline run's own do-gds-merged",
+     "merged_gds": {
+      "content_sha256": "4084f220557db3c807718a6a3c3c08591dcc20e649724f0d7b0a8ffca1f3915c",
+      "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+      "status": "verified"
+     },
+     "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
+     "status": "unverified"
+    },
+    "placement_violations": {
+     "report": "placement_violations.rpt",
+     "status": "verified",
+     "tool_message": "",
+     "violations": 0
+    }
+   },
+   "metrics": {
+    "area_um2": {
+     "includes_tap_and_filler_cells": 520561.2019999921,
+     "table3": 250914,
+     "value": 240008.07599999872,
+     "verdict": "differs"
+    },
+    "clock_period_ns": {
+     "openroad": [
+      2.6
+     ],
+     "table3": 2.6
+    },
+    "hold_ns": {
+     "clock_periods_ns": [
+      2.6
+     ],
+     "constraints": "as the flow wrote them",
+     "ideal_clock_value": 0.067388,
+     "table3": 0.037,
+     "value": 0.064116,
+     "verdict": "consistent",
+     "wns": 0.0
+    },
+    "max_capacitance_violations": {
+     "table3": 166,
+     "value": 0,
+     "verdict": "differs"
+    },
+    "max_transition_violations": {
+     "table3": 66,
+     "value": 0,
+     "verdict": "differs"
+    },
+    "power_mw": {
+     "input_activity": 0.2,
+     "table3": 136.05,
+     "value": 111.0,
+     "verdict": "differs"
+    },
+    "routed_wirelength_mm": {
+     "as_declared_mm": 2240.194975,
+     "def_unit_um": 1.0,
+     "site_ratio": 1,
+     "sites": {
+      "FreePDK45_38x28_10R_NP_162NW_34O": {
+       "def_um": [
+        0.19,
+        1.4
+       ],
+       "stock_um": [
+        0.19,
+        1.4
+       ]
+      }
+     },
+     "status": "derived",
+     "table3": 3155.3,
+     "value": 2240.194975,
+     "verdict": "differs"
+    },
+    "setup_ns": {
+     "clock_periods_ns": [
+      2.6
+     ],
+     "constraints": "as the flow wrote them",
+     "ideal_clock_value": 0.333783,
+     "table3": -1.609,
+     "value": 0.451936,
+     "verdict": "differs",
+     "wns": 0.0
+    }
+   },
+   "source": "baseline",
+   "table3_row": "openroad"
   },
   "baseline-ng45-bp_fe": {
    "gates": {
@@ -1316,6 +1511,331 @@
    "source": "baseline",
    "table3_row": "openroad"
   },
+  "baseline-ng45-bp_multi": {
+   "gates": {
+    "ariadne_check": {},
+    "def_verilog_agreement": {
+     "concatenated_pins": {
+      "bit_order_or_member_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "checked_in_bit_order": 0
+     },
+     "instances": {
+      "def": 287741,
+      "master_differs": {
+       "count": 2169,
+       "examples": [
+        "_12509_",
+        "_12510_",
+        "_12511_",
+        "_12512_",
+        "_12513_",
+        "_12514_",
+        "_12515_",
+        "_12516_",
+        "_13121_",
+        "_13122_",
+        "_13123_",
+        "_13124_",
+        "_13125_",
+        "_13126_",
+        "_13127_",
+        "_13128_",
+        "_13129_",
+        "_13130_",
+        "_13131_",
+        "_13132_"
+       ]
+      },
+      "only_in_def": {
+       "count": 271886,
+       "examples": [
+        "FILLER_0_1",
+        "FILLER_0_1001",
+        "FILLER_0_1003",
+        "FILLER_0_1007",
+        "FILLER_0_1039",
+        "FILLER_0_1071",
+        "FILLER_0_1087",
+        "FILLER_0_1095",
+        "FILLER_0_1100",
+        "FILLER_0_113",
+        "FILLER_0_1132",
+        "FILLER_0_1140",
+        "FILLER_0_1144",
+        "FILLER_0_1146",
+        "FILLER_0_1150",
+        "FILLER_0_1154",
+        "FILLER_0_1159",
+        "FILLER_0_1167",
+        "FILLER_0_1171",
+        "FILLER_0_1176"
+       ]
+      },
+      "only_in_def_by_master": {
+       "AND2_X1": 3868,
+       "AOI21_X1": 3439,
+       "AOI221_X1": 1409,
+       "AOI22_X1": 1889,
+       "BUF_X1": 1532,
+       "DFF_X1": 12135,
+       "FILLCELL_X1": 33285,
+       "FILLCELL_X16": 23163,
+       "FILLCELL_X2": 32681,
+       "FILLCELL_X32": 50931,
+       "FILLCELL_X4": 29720,
+       "FILLCELL_X8": 26024,
+       "INV_X1": 3733,
+       "LOGIC0_X1": 1156,
+       "MUX2_X1": 21628,
+       "NAND2_X1": 3546,
+       "NOR2_X1": 3430,
+       "OAI21_X1": 3069,
+       "TAPCELL_X1": 5994,
+       "XOR2_X1": 1115
+      },
+      "only_in_verilog": {
+       "count": 32366,
+       "examples": [
+        "_07010_",
+        "_07011_",
+        "_07012_",
+        "_07013_",
+        "_07014_",
+        "_07015_",
+        "_07016_",
+        "_07016__1",
+        "_07017_",
+        "_07018_",
+        "_07019_",
+        "_07020_",
+        "_07021_",
+        "_07022_",
+        "_07022__2",
+        "_07023_",
+        "_07024_",
+        "_07025_",
+        "_07025__3",
+        "_07026_"
+       ]
+      },
+      "verilog": 48221
+     },
+     "module_matches_design": false,
+     "nets": {
+      "connections_differ": {
+       "count": 20076,
+       "examples": [
+        "_00000_",
+        "_00001_",
+        "_00002_",
+        "_00003_",
+        "_00004_",
+        "_00005_",
+        "_00006_",
+        "_00007_",
+        "_00008_",
+        "_00009_",
+        "_00010_",
+        "_00011_",
+        "_00012_",
+        "_00013_",
+        "_00014_",
+        "_00015_",
+        "_00016_",
+        "_00017_",
+        "_00018_",
+        "_00019_"
+       ]
+      },
+      "def": 103127,
+      "only_in_def": {
+       "count": 80614,
+       "examples": [
+        "me.genblk1_0__bp_cce_top.bp_cce/N187",
+        "me.genblk1_0__bp_cce_top.bp_cce/N188",
+        "me.genblk1_0__bp_cce_top.bp_cce/N189",
+        "me.genblk1_0__bp_cce_top.bp_cce/N191",
+        "me.genblk1_0__bp_cce_top.bp_cce/N194",
+        "me.genblk1_0__bp_cce_top.bp_cce/N195",
+        "me.genblk1_0__bp_cce_top.bp_cce/N196",
+        "me.genblk1_0__bp_cce_top.bp_cce/N198",
+        "me.genblk1_0__bp_cce_top.bp_cce/N201",
+        "me.genblk1_0__bp_cce_top.bp_cce/N202",
+        "me.genblk1_0__bp_cce_top.bp_cce/N203",
+        "me.genblk1_0__bp_cce_top.bp_cce/N205",
+        "me.genblk1_0__bp_cce_top.bp_cce/N208",
+        "me.genblk1_0__bp_cce_top.bp_cce/N209",
+        "me.genblk1_0__bp_cce_top.bp_cce/N210",
+        "me.genblk1_0__bp_cce_top.bp_cce/N212",
+        "me.genblk1_0__bp_cce_top.bp_cce/_00000_",
+        "me.genblk1_0__bp_cce_top.bp_cce/_00001_",
+        "me.genblk1_0__bp_cce_top.bp_cce/_00002_",
+        "me.genblk1_0__bp_cce_top.bp_cce/_00004_"
+       ]
+      },
+      "only_in_verilog": {
+       "count": 27928,
+       "examples": [
+        "0",
+        "1",
+        "A[0]",
+        "A[10]",
+        "A[11]",
+        "A[12]",
+        "A[13]",
+        "A[14]",
+        "A[15]",
+        "A[16]",
+        "A[17]",
+        "A[18]",
+        "A[19]",
+        "A[1]",
+        "A[20]",
+        "A[21]",
+        "A[22]",
+        "A[23]",
+        "A[24]",
+        "A[25]"
+       ]
+      },
+      "verilog": 50441
+     },
+     "ports": {
+      "def_power_ground": 2,
+      "def_signal": 1453,
+      "direction_differs": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_def": {
+       "count": 0,
+       "examples": []
+      },
+      "only_in_verilog": {
+       "count": 12029,
+       "examples": [
+        "A[0]",
+        "A[10]",
+        "A[11]",
+        "A[12]",
+        "A[13]",
+        "A[14]",
+        "A[15]",
+        "A[16]",
+        "A[17]",
+        "A[18]",
+        "A[19]",
+        "A[1]",
+        "A[20]",
+        "A[21]",
+        "A[22]",
+        "A[23]",
+        "A[24]",
+        "A[25]",
+        "A[26]",
+        "A[27]"
+       ]
+      },
+      "verilog": 13482
+     },
+     "status": "verified"
+    },
+    "drc": {
+     "merged_by": "the baseline run's own do-gds-merged",
+     "merged_gds": {
+      "content_sha256": "c4aa1328a9d13b58a5d7664dd406ebe76290ad04cd9414a1f684329db02300fe",
+      "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+      "status": "verified"
+     },
+     "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
+     "status": "unverified"
+    },
+    "placement_violations": {
+     "report": "placement_violations.rpt",
+     "status": "verified",
+     "tool_message": "",
+     "violations": 0
+    }
+   },
+   "metrics": {
+    "area_um2": {
+     "includes_tap_and_filler_cells": 1149174.757999495,
+     "table3": 550704,
+     "value": 502232.69999999367,
+     "verdict": "differs"
+    },
+    "clock_period_ns": {
+     "openroad": [
+      3.4
+     ],
+     "table3": 0.8
+    },
+    "hold_ns": {
+     "clock_periods_ns": [
+      3.4
+     ],
+     "constraints": "as the flow wrote them",
+     "ideal_clock_value": 0.034365,
+     "table3": -0.533,
+     "value": 0.037978,
+     "verdict": "differs",
+     "wns": 0.0
+    },
+    "max_capacitance_violations": {
+     "table3": 12,
+     "value": 0,
+     "verdict": "differs"
+    },
+    "max_transition_violations": {
+     "table3": 14,
+     "value": 0,
+     "verdict": "differs"
+    },
+    "power_mw": {
+     "input_activity": 0.2,
+     "table3": 828.27,
+     "value": 155.0,
+     "verdict": "differs"
+    },
+    "routed_wirelength_mm": {
+     "as_declared_mm": 3381.932355,
+     "def_unit_um": 1.0,
+     "site_ratio": 1,
+     "sites": {
+      "FreePDK45_38x28_10R_NP_162NW_34O": {
+       "def_um": [
+        0.19,
+        1.4
+       ],
+       "stock_um": [
+        0.19,
+        1.4
+       ]
+      }
+     },
+     "status": "derived",
+     "table3": 4374.1,
+     "value": 3381.932355,
+     "verdict": "differs"
+    },
+    "setup_ns": {
+     "clock_periods_ns": [
+      3.4
+     ],
+     "constraints": "as the flow wrote them",
+     "ideal_clock_value": 0.27222,
+     "table3": -2.323,
+     "value": 0.271793,
+     "verdict": "differs",
+     "wns": 0.0
+    }
+   },
+   "source": "baseline",
+   "table3_row": "openroad"
+  },
   "ng45-ariane133": {
    "gates": {
     "ariadne_check": {},
@@ -1404,8 +1924,185 @@
      "status": "verified"
     },
     "drc": {
+     "lef_drc": {
+      "by_category": {},
+      "categories_checked": 29,
+      "checks": [
+       {
+        "layer": "metal1",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal1",
+        "limit_um": 0.065,
+        "rule": "space"
+       },
+       {
+        "layer": "via1",
+        "limit_um": 0.08,
+        "rule": "space"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via2",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via3",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via4",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via5",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via6",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via7",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via8",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "space"
+       },
+       {
+        "layer": "via9",
+        "limit_um": 0.88,
+        "rule": "space"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "space"
+       }
+      ],
+      "deck": "the tech LEF's WIDTH and smallest SPACING on each routing and cut layer, written by lef_deck.py; no front-end, enclosure, area, off-grid or antenna rule, and no wider spacing for wide wires",
+      "deck_sha256": "60a81635bc65a837a585aa4c11a9cca4657747e312293a92f226ab0309df8f19",
+      "layers_not_checked": [
+       "OVERLAP",
+       "active",
+       "poly"
+      ],
+      "report": "6_lef_drc.lyrdb",
+      "schema_version": 1,
+      "seconds": 464.8,
+      "sources": {
+       "lef": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lef/NangateOpenCellLibrary.tech.lef",
+        "sha256": "834a79295054cd4209178d1bade67c353863c47bb4b3c22ee38b862b7cec37f2"
+       },
+       "lyt": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/FreePDK45.lyt",
+        "sha256": "45382e7c1ad2c3727fec79fc0249dceff8ce8fab8ef815017ad5de3350a87a12"
+       }
+      },
+      "status": "verified",
+      "violations": 0
+     },
      "merge_exit_status": 0,
-     "merged_gds_sha256": "e17863c2099be0cae8040dab9e18221cfe406d549800126ecf38978fa65cf29c",
+     "merged_gds": {
+      "content_sha256": "2173378146f1cf26644734312a09a755784ef619c7375eac65a4d9a5926f5b4c",
+      "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+      "status": "verified"
+     },
      "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
      "status": "unverified"
     },
@@ -1598,8 +2295,185 @@
      "status": "verified"
     },
     "drc": {
+     "lef_drc": {
+      "by_category": {},
+      "categories_checked": 29,
+      "checks": [
+       {
+        "layer": "metal1",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal1",
+        "limit_um": 0.065,
+        "rule": "space"
+       },
+       {
+        "layer": "via1",
+        "limit_um": 0.08,
+        "rule": "space"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via2",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via3",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via4",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via5",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via6",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via7",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via8",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "space"
+       },
+       {
+        "layer": "via9",
+        "limit_um": 0.88,
+        "rule": "space"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "space"
+       }
+      ],
+      "deck": "the tech LEF's WIDTH and smallest SPACING on each routing and cut layer, written by lef_deck.py; no front-end, enclosure, area, off-grid or antenna rule, and no wider spacing for wide wires",
+      "deck_sha256": "60a81635bc65a837a585aa4c11a9cca4657747e312293a92f226ab0309df8f19",
+      "layers_not_checked": [
+       "OVERLAP",
+       "active",
+       "poly"
+      ],
+      "report": "6_lef_drc.lyrdb",
+      "schema_version": 1,
+      "seconds": 376.7,
+      "sources": {
+       "lef": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lef/NangateOpenCellLibrary.tech.lef",
+        "sha256": "834a79295054cd4209178d1bade67c353863c47bb4b3c22ee38b862b7cec37f2"
+       },
+       "lyt": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/FreePDK45.lyt",
+        "sha256": "45382e7c1ad2c3727fec79fc0249dceff8ce8fab8ef815017ad5de3350a87a12"
+       }
+      },
+      "status": "verified",
+      "violations": 0
+     },
      "merge_exit_status": 0,
-     "merged_gds_sha256": "c6859f482dc9552169aef1b763fd479e8c941673de4b995b53b3159ce244e8e3",
+     "merged_gds": {
+      "content_sha256": "d2fde6db2ccb92cfc95c61275c895931a63047862ca8088b6d9e857a5b7d87e1",
+      "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+      "status": "verified"
+     },
      "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
      "status": "unverified"
     },
@@ -1792,8 +2666,185 @@
      "status": "verified"
     },
     "drc": {
+     "lef_drc": {
+      "by_category": {},
+      "categories_checked": 29,
+      "checks": [
+       {
+        "layer": "metal1",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal1",
+        "limit_um": 0.065,
+        "rule": "space"
+       },
+       {
+        "layer": "via1",
+        "limit_um": 0.08,
+        "rule": "space"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via2",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via3",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via4",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via5",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via6",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via7",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via8",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "space"
+       },
+       {
+        "layer": "via9",
+        "limit_um": 0.88,
+        "rule": "space"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "space"
+       }
+      ],
+      "deck": "the tech LEF's WIDTH and smallest SPACING on each routing and cut layer, written by lef_deck.py; no front-end, enclosure, area, off-grid or antenna rule, and no wider spacing for wide wires",
+      "deck_sha256": "60a81635bc65a837a585aa4c11a9cca4657747e312293a92f226ab0309df8f19",
+      "layers_not_checked": [
+       "OVERLAP",
+       "active",
+       "poly"
+      ],
+      "report": "6_lef_drc.lyrdb",
+      "schema_version": 1,
+      "seconds": 420.7,
+      "sources": {
+       "lef": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lef/NangateOpenCellLibrary.tech.lef",
+        "sha256": "834a79295054cd4209178d1bade67c353863c47bb4b3c22ee38b862b7cec37f2"
+       },
+       "lyt": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/FreePDK45.lyt",
+        "sha256": "45382e7c1ad2c3727fec79fc0249dceff8ce8fab8ef815017ad5de3350a87a12"
+       }
+      },
+      "status": "verified",
+      "violations": 0
+     },
      "merge_exit_status": 0,
-     "merged_gds_sha256": "09e4367cdff7f2c757a0695f8ef58a2cfe5479a7d63bc18fe3413b22274093ae",
+     "merged_gds": {
+      "content_sha256": "30588cd9d91891e722b07f0834a42772c8a46ba59802a327d8b709822e53b320",
+      "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+      "status": "verified"
+     },
      "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
      "status": "unverified"
     },
@@ -1986,8 +3037,185 @@
      "status": "verified"
     },
     "drc": {
+     "lef_drc": {
+      "by_category": {},
+      "categories_checked": 29,
+      "checks": [
+       {
+        "layer": "metal1",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal1",
+        "limit_um": 0.065,
+        "rule": "space"
+       },
+       {
+        "layer": "via1",
+        "limit_um": 0.08,
+        "rule": "space"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via2",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via3",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via4",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via5",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via6",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via7",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via8",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "space"
+       },
+       {
+        "layer": "via9",
+        "limit_um": 0.88,
+        "rule": "space"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "space"
+       }
+      ],
+      "deck": "the tech LEF's WIDTH and smallest SPACING on each routing and cut layer, written by lef_deck.py; no front-end, enclosure, area, off-grid or antenna rule, and no wider spacing for wide wires",
+      "deck_sha256": "60a81635bc65a837a585aa4c11a9cca4657747e312293a92f226ab0309df8f19",
+      "layers_not_checked": [
+       "OVERLAP",
+       "active",
+       "poly"
+      ],
+      "report": "6_lef_drc.lyrdb",
+      "schema_version": 1,
+      "seconds": 146.1,
+      "sources": {
+       "lef": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lef/NangateOpenCellLibrary.tech.lef",
+        "sha256": "834a79295054cd4209178d1bade67c353863c47bb4b3c22ee38b862b7cec37f2"
+       },
+       "lyt": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/FreePDK45.lyt",
+        "sha256": "45382e7c1ad2c3727fec79fc0249dceff8ce8fab8ef815017ad5de3350a87a12"
+       }
+      },
+      "status": "verified",
+      "violations": 0
+     },
      "merge_exit_status": 0,
-     "merged_gds_sha256": "582ac06fee44bc9476923277f8921fb24f03cfe4367cfad881b6aae562f96d49",
+     "merged_gds": {
+      "content_sha256": "060c5f31087432b212c7f1c3b53f515afdfe996083a6675e33fd2d3abe011049",
+      "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+      "status": "verified"
+     },
      "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
      "status": "unverified"
     },
@@ -2170,6 +3398,179 @@
      "status": "verified"
     },
     "drc": {
+     "lef_drc": {
+      "by_category": {},
+      "categories_checked": 29,
+      "checks": [
+       {
+        "layer": "metal1",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal1",
+        "limit_um": 0.065,
+        "rule": "space"
+       },
+       {
+        "layer": "via1",
+        "limit_um": 0.08,
+        "rule": "space"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via2",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via3",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via4",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via5",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via6",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via7",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via8",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "space"
+       },
+       {
+        "layer": "via9",
+        "limit_um": 0.88,
+        "rule": "space"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "space"
+       }
+      ],
+      "deck": "the tech LEF's WIDTH and smallest SPACING on each routing and cut layer, written by lef_deck.py; no front-end, enclosure, area, off-grid or antenna rule, and no wider spacing for wide wires",
+      "deck_sha256": "60a81635bc65a837a585aa4c11a9cca4657747e312293a92f226ab0309df8f19",
+      "layers_not_checked": [
+       "OVERLAP",
+       "active",
+       "poly"
+      ],
+      "report": "6_lef_drc.lyrdb",
+      "schema_version": 1,
+      "seconds": 67.6,
+      "sources": {
+       "lef": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lef/NangateOpenCellLibrary.tech.lef",
+        "sha256": "834a79295054cd4209178d1bade67c353863c47bb4b3c22ee38b862b7cec37f2"
+       },
+       "lyt": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/FreePDK45.lyt",
+        "sha256": "45382e7c1ad2c3727fec79fc0249dceff8ce8fab8ef815017ad5de3350a87a12"
+       }
+      },
+      "status": "verified",
+      "violations": 0
+     },
      "merge_exit_status": 0,
      "merged_gds": {
       "content_sha256": "4ef703bf0fe575ea4f32152fe7847ea71038eee1596aa9f1c5adfe1a994992c0",
@@ -2194,9 +3595,15 @@
      "verdict": "consistent"
     },
     "clock_period_ns": {
+     "openroad": [
+      1.8
+     ],
      "table3": 1.8
     },
     "hold_ns": {
+     "clock_periods_ns": [
+      1.8
+     ],
      "constraints": "as the flow wrote them",
      "ideal_clock_value": 0.081566,
      "table3": 0.089,
@@ -2242,6 +3649,9 @@
      "verdict": "consistent"
     },
     "setup_ns": {
+     "clock_periods_ns": [
+      1.8
+     ],
      "constraints": "as the flow wrote them",
      "ideal_clock_value": 0.180255,
      "table3": 0.143,
@@ -2341,8 +3751,185 @@
      "status": "verified"
     },
     "drc": {
+     "lef_drc": {
+      "by_category": {},
+      "categories_checked": 29,
+      "checks": [
+       {
+        "layer": "metal1",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal1",
+        "limit_um": 0.065,
+        "rule": "space"
+       },
+       {
+        "layer": "via1",
+        "limit_um": 0.08,
+        "rule": "space"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via2",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via3",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via4",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via5",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via6",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via7",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via8",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "space"
+       },
+       {
+        "layer": "via9",
+        "limit_um": 0.88,
+        "rule": "space"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "space"
+       }
+      ],
+      "deck": "the tech LEF's WIDTH and smallest SPACING on each routing and cut layer, written by lef_deck.py; no front-end, enclosure, area, off-grid or antenna rule, and no wider spacing for wide wires",
+      "deck_sha256": "60a81635bc65a837a585aa4c11a9cca4657747e312293a92f226ab0309df8f19",
+      "layers_not_checked": [
+       "OVERLAP",
+       "active",
+       "poly"
+      ],
+      "report": "6_lef_drc.lyrdb",
+      "schema_version": 1,
+      "seconds": 309.0,
+      "sources": {
+       "lef": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lef/NangateOpenCellLibrary.tech.lef",
+        "sha256": "834a79295054cd4209178d1bade67c353863c47bb4b3c22ee38b862b7cec37f2"
+       },
+       "lyt": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/FreePDK45.lyt",
+        "sha256": "45382e7c1ad2c3727fec79fc0249dceff8ce8fab8ef815017ad5de3350a87a12"
+       }
+      },
+      "status": "verified",
+      "violations": 0
+     },
      "merge_exit_status": 0,
-     "merged_gds_sha256": "c1665ccf84013afbb2889145080aec08d42d1a10c9a3c476fd12aed95e1389ce",
+     "merged_gds": {
+      "content_sha256": "049c4457ced443893985687f90407803de0b9c2d3f05a955099817dbff696b0f",
+      "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+      "status": "verified"
+     },
      "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
      "status": "unverified"
     },
@@ -2535,8 +4122,185 @@
      "status": "verified"
     },
     "drc": {
+     "lef_drc": {
+      "by_category": {},
+      "categories_checked": 29,
+      "checks": [
+       {
+        "layer": "metal1",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal1",
+        "limit_um": 0.065,
+        "rule": "space"
+       },
+       {
+        "layer": "via1",
+        "limit_um": 0.08,
+        "rule": "space"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal2",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via2",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "width"
+       },
+       {
+        "layer": "metal3",
+        "limit_um": 0.07,
+        "rule": "space"
+       },
+       {
+        "layer": "via3",
+        "limit_um": 0.09,
+        "rule": "space"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal4",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via4",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal5",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via5",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "width"
+       },
+       {
+        "layer": "metal6",
+        "limit_um": 0.14,
+        "rule": "space"
+       },
+       {
+        "layer": "via6",
+        "limit_um": 0.16,
+        "rule": "space"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal7",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via7",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "width"
+       },
+       {
+        "layer": "metal8",
+        "limit_um": 0.4,
+        "rule": "space"
+       },
+       {
+        "layer": "via8",
+        "limit_um": 0.44,
+        "rule": "space"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal9",
+        "limit_um": 0.8,
+        "rule": "space"
+       },
+       {
+        "layer": "via9",
+        "limit_um": 0.88,
+        "rule": "space"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "width"
+       },
+       {
+        "layer": "metal10",
+        "limit_um": 0.8,
+        "rule": "space"
+       }
+      ],
+      "deck": "the tech LEF's WIDTH and smallest SPACING on each routing and cut layer, written by lef_deck.py; no front-end, enclosure, area, off-grid or antenna rule, and no wider spacing for wide wires",
+      "deck_sha256": "60a81635bc65a837a585aa4c11a9cca4657747e312293a92f226ab0309df8f19",
+      "layers_not_checked": [
+       "OVERLAP",
+       "active",
+       "poly"
+      ],
+      "report": "6_lef_drc.lyrdb",
+      "schema_version": 1,
+      "seconds": 308.3,
+      "sources": {
+       "lef": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lef/NangateOpenCellLibrary.tech.lef",
+        "sha256": "834a79295054cd4209178d1bade67c353863c47bb4b3c22ee38b862b7cec37f2"
+       },
+       "lyt": {
+        "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/FreePDK45.lyt",
+        "sha256": "45382e7c1ad2c3727fec79fc0249dceff8ce8fab8ef815017ad5de3350a87a12"
+       }
+      },
+      "status": "verified",
+      "violations": 0
+     },
      "merge_exit_status": 0,
-     "merged_gds_sha256": "abb6a9d6ebef196909ee7cb132a82c3d38ce6e8fc37481fc9cc84403d6abb822",
+     "merged_gds": {
+      "content_sha256": "4da6a4a32e671b0989481905517f790ac5cc3c60abe4d7f5542e9e5d3692f8b8",
+      "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+      "status": "verified"
+     },
      "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
      "status": "unverified"
     },

@@ -60,7 +60,8 @@ proc check_types_block {lines} {
     set at 0
     foreach line $block {
         incr at
-        if {[regexp {^Pin\s+(\S+)\s*\^?$} $line -> name]} {
+        # The pin line ends with its worst edge, rising or falling.
+        if {[regexp {^Pin\s+(\S+)\s*[\^v]?$} $line -> name]} {
             set pin $name
             set pin_at $at
         } elseif {[regexp {^Slack\s+(\S+)\s+\((MET|VIOLATED)\)$} $line -> slack verdict]} {

@@ -3,8 +3,9 @@
 #   openroad -no_init -exit caller.tcl
 #
 # where caller.tcl defines an `opts` dict with keys lef (list), lib (list),
-# def, out, report-dir, and optionally sdc, rcx-rules, activity, cc-model and
-# expected-top, then sources this file. score.py writes that caller.
+# def, out, report-dir, and optionally sdc, rcx-rules, activity, cc-model,
+# spef-round-trip, time-scale and expected-top, then sources this file.
+# score.py writes that caller.
 #
 # The layout is read from its DEF alone, because that is the submitted
 # object; the netlist is checked against it separately. Timing is reported
@@ -23,6 +24,8 @@ set defaults {
     rcx-rules {}
     activity 0.2
     cc-model 101
+    spef-round-trip 0
+    time-scale 1.0
     expected-top {}
 }
 dict for {name value} $defaults {
@@ -102,6 +105,13 @@ proc tail_number {text} {
     error "no number at the end of: [string trim $text]"
 }
 
+proc tscale {value} {
+    # The tool reports a time in the unit of the Liberty it read, a
+    # picosecond on ASAP7. A record is in nanoseconds whatever the library,
+    # so the caller gives the Liberty's unit in ns and every time is scaled.
+    return [expr {$value * $::time_scale}]
+}
+
 proc slack_metrics {} {
     # Worst and total negative slack, plus the worst slack itself so a clean
     # design still shows its margin.
@@ -111,10 +121,10 @@ proc slack_metrics {} {
         hold {-min}
     } {
         dict set metrics $label-wns \
-            [jnum [tail_number [report_to_variable report_wns {*}$arguments -digits 6]]]
+            [jnum [tscale [tail_number [report_to_variable report_wns {*}$arguments -digits 6]]]]
         dict set metrics $label-tns \
-            [jnum [tail_number [report_to_variable report_tns {*}$arguments -digits 6]]]
-        set worst [tail_number [report_to_variable report_worst_slack {*}$arguments -digits 6]]
+            [jnum [tscale [tail_number [report_to_variable report_tns {*}$arguments -digits 6]]]]
+        set worst [tscale [tail_number [report_to_variable report_worst_slack {*}$arguments -digits 6]]]
         if {[infinite $worst]} {
             error "OpenROAD timed no $label path, so the worst $label slack is infinite"
         }
@@ -123,10 +133,61 @@ proc slack_metrics {} {
     return $metrics
 }
 
-proc write_path_report {path corner label} {
-    set args [list -path_delay $corner -format full_clock_expanded \
-        -fields {capacitance slew fanout} -digits 4 -no_line_splits]
-    report_checks {*}$args > $path
+proc write_path_report {path corner args} {
+    # `args` narrows the paths to the two pin sets a register-to-register
+    # report passes; the whole design passes none.
+    report_checks -path_delay $corner {*}$args -format full_clock_expanded \
+        -fields {capacitance slew fanout} -digits 4 -no_line_splits > $path
+}
+
+proc endpoint_slack {corner from to} {
+    # The worst slack of the paths from one set of pins to another.
+    # report_worst_slack selects no paths, so the slack is read from
+    # report_checks, which prints no number when the sets share no path.
+    set text [report_to_variable report_checks -path_delay $corner \
+        -from $from -to $to -format slack_only -digits 6]
+    return [tscale [tail_number $text]]
+}
+
+proc reg2reg {label report_dir} {
+    # Register to register alone: the paths from a register's clock pin to a
+    # register's data pin. No input or output delay enters them, so the slack
+    # stands on its own where the authors' delays are not released.
+    set metrics {}
+    foreach {corner tag} {max setup min hold} {
+        set from [all_registers -clock_pins]
+        set to [all_registers -data_pins]
+        if {[catch {set worst [endpoint_slack $corner $from $to]} message]} {
+            return [unverified "OpenROAD timed no register-to-register $tag path: $message"]
+        }
+        if {[infinite $worst]} {
+            return [unverified "OpenROAD timed no register-to-register $tag path"]
+        }
+        dict set metrics "$tag-worst_slack" [jnum $worst]
+        set path [file join $report_dir "worst_${label}_${tag}_reg2reg.rpt"]
+        write_path_report $path $corner -from $from -to $to
+        dict set metrics "worst_${tag}_path_report" [jstr [file tail $path]]
+    }
+    return [jobj [dict create status [jstr verified] \
+        scope [jstr "from a register's clock pin to a register's data pin: no input or output delay"] \
+        {*}$metrics]]
+}
+
+proc timing_metrics {label report_dir} {
+    # One clock mode: the clocks the tool holds, the slack over every timed
+    # path, and the register-to-register paths on their own.
+    set metrics [dict create \
+        status [jstr verified] \
+        clock [jstr [expr { $label eq "ideal" ? "ideal, as written in the SDC" : "propagated through the routed tree" }]]]
+    dict set metrics clocks [clock_table]
+    dict set metrics slack [jobj [slack_metrics]]
+    foreach {corner tag} {max setup min hold} {
+        set path [file join $report_dir "worst_${label}_$tag.rpt"]
+        write_path_report $path $corner
+        dict set metrics "worst_${tag}_path_report" [jstr [file tail $path]]
+    }
+    dict set metrics reg2reg [reg2reg $label $report_dir]
+    return $metrics
 }
 
 proc file_text {path} {
@@ -168,21 +229,20 @@ proc clock_table {} {
 
 proc timing_stage {sdc label report_dir} {
     read_sdc $sdc
-    set metrics [dict create \
-        status [jstr verified] \
-        clock [jstr [expr { $label eq "ideal" ? "ideal, as written in the SDC" : "propagated through the routed tree" }]]]
-    dict set metrics clocks [clock_table]
-    dict set metrics slack [jobj [slack_metrics]]
-    foreach {corner tag} {max setup min hold} {
-        set path [file join $report_dir "worst_${label}_$tag.rpt"]
-        write_path_report $path $corner $tag
-        dict set metrics "worst_${tag}_path_report" [jstr [file tail $path]]
-    }
-    return $metrics
+    return [timing_metrics $label $report_dir]
+}
+
+proc read_spef_back {report_dir} {
+    # What the flow's own final report does: write the extracted parasitics
+    # to a SPEF and read that back, so timing sees what a SPEF carries.
+    set spef [file join $report_dir "parasitics.spef"]
+    write_spef $spef
+    return [read_spef $spef]
 }
 
 proc main {opts} {
-    global report_dir
+    global report_dir time_scale
+    set time_scale [dict get $opts time-scale]
     set report_dir [dict get $opts report-dir]
     file mkdir $report_dir
     set result [dict create]
@@ -313,10 +373,21 @@ proc main {opts} {
             set parasitics [unverified "extraction failed: $extraction_message"]
         } else {
             set have_parasitics 1
-            set parasitics [verified [dict create \
+            set fields [dict create \
                 rule_deck [jstr [file tail $rcx]] \
                 coupling_model [jnum $cc] \
-                tool_message [jstr [string trim $extraction_message]]]]
+                tool_message [jstr [string trim $extraction_message]]]
+            if {[dict get $opts spef-round-trip]} {
+                if {[catch {read_spef_back $report_dir} spef_message]} {
+                    set parasitics [unverified "the SPEF written from the extraction was not read back: $spef_message"]
+                    set have_parasitics 0
+                } else {
+                    dict set fields through_spef [jstr "written to parasitics.spef and read back, as the flow's own final report does"]
+                }
+            }
+            if {$have_parasitics} {
+                set parasitics [verified $fields]
+            }
         }
     }
     dict set result parasitics $parasitics
@@ -336,17 +407,7 @@ proc main {opts} {
         } else {
             set propagated_status [catch {
                 set_propagated_clock [all_clocks]
-                set stage [dict create \
-                    status [jstr verified] \
-                    clock [jstr "propagated through the routed tree"]]
-                dict set stage clocks [clock_table]
-                dict set stage slack [jobj [slack_metrics]]
-                foreach {corner tag} {max setup min hold} {
-                    set path [file join $report_dir "worst_propagated_$tag.rpt"]
-                    write_path_report $path $corner $tag
-                    dict set stage "worst_${tag}_path_report" [jstr [file tail $path]]
-                }
-                set stage
+                timing_metrics propagated $report_dir
             } propagated_value]
             set metrics [dict create ideal [jobj $ideal_value]]
             if {$propagated_status} {
@@ -420,13 +481,15 @@ proc main {opts} {
                 dict set electrical $rule [unverified "no $title limit is loaded: the check compared no pin, so its empty report is no result"]
                 continue
             }
+            # A slew is a time; a capacitance or a fanout is not.
+            set scale [expr {$rule eq "max_transition" ? $time_scale : 1.0}]
             dict set electrical $rule [verified [dict create \
                 violators [jnum $rows] \
                 limit_probe [jobj [dict create \
                     pin [jstr [dict get $worst pin]] \
-                    limit [jnum [dict get $worst limit]] \
-                    value [jnum [dict get $worst value]] \
-                    slack [jnum [dict get $worst slack]] \
+                    limit [jnum [expr {[dict get $worst limit] * $scale}]] \
+                    value [jnum [expr {[dict get $worst value] * $scale}]] \
+                    slack [jnum [expr {[dict get $worst slack] * $scale}]] \
                     verdict [jstr [dict get $worst verdict]]]] \
                 report [jstr [file tail $path]]]]
         }

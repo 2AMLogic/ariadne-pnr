@@ -1,0 +1,727 @@
+{
+ "ariadne_check": {
+  "reason": "not requested (--ariadne-check DIR)",
+  "status": "unverified"
+ },
+ "design": "bp_multi",
+ "id": "ng45-bp_multi",
+ "image": {
+  "created": "2026-08-24T15:20:28.996968879Z",
+  "id": "sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b",
+  "reference": "openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b"
+ },
+ "inputs": {
+  "def": {
+   "container_path": "/data/work/baseline/ng45-bp_multi/6_final.def",
+   "recounted": {
+    "declared_per_micron": 2000,
+    "status": "not needed"
+   },
+   "sha256": "0d57451b6ea6bc0d55d79ebd11c407fb4e71fa3cd589c66d00b42e2610d65141"
+  },
+  "verilog": {
+   "container_path": "/data/work/baseline/ng45-bp_multi/6_final.v",
+   "sha256": "4963bd84bb373a39024e75847d43b10a3503c47899aecdab74ff3042445ac3a7"
+  }
+ },
+ "klayout": {
+  "merged_by": "the baseline run's own do-gds-merged",
+  "merged_gds": {
+   "content_sha256": "c4aa1328a9d13b58a5d7664dd406ebe76290ad04cd9414a1f684329db02300fe",
+   "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+   "status": "verified"
+  },
+  "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
+  "status": "unverified"
+ },
+ "layout": {
+  "area": {
+   "die_area_um2": 1210000.0,
+   "instance_area_over_die": 0.9497312049582602,
+   "instance_area_um2": 1149174.757999495,
+   "instance_area_um2_by_class": {
+    "BLOCK": 332943.11799999996,
+    "CORE": 169289.5819999943,
+    "CORE SPACER": 645347.6539995011,
+    "CORE WELLTAP": 1594.4040000001075
+   },
+   "library_masters": 161,
+   "masters_missing_from_library": {
+    "count": 0,
+    "examples": []
+   },
+   "status": "verified"
+  },
+  "design": {
+   "blockages": 26,
+   "dbu_per_micron": 2000,
+   "die_um": [
+    1100.0,
+    1100.0
+   ],
+   "name": "bp_multi_top",
+   "rows": 1933,
+   "tracks_statements_per_layer": {
+    "metal1": 2,
+    "metal10": 2,
+    "metal2": 2,
+    "metal3": 2,
+    "metal4": 2,
+    "metal5": 2,
+    "metal6": 2,
+    "metal7": 2,
+    "metal8": 2,
+    "metal9": 2
+   },
+   "via_definitions": 10
+  },
+  "grid": {
+   "macro_origin_not_on_a_row": {
+    "count": 26,
+    "examples": [
+     "me.genblk1_0__bp_cce_top.bp_cce/directory.wg_ram/macro_mem0.mem",
+     "me.genblk1_0__bp_cce_top.bp_cce/directory.wg_ram/macro_mem1.mem",
+     "me.genblk1_0__bp_cce_top.bp_cce/pc_inst_ram.cce_inst_ram.macro_mem/mem",
+     "rof1_0__core/be.be_calculator/int_regfile.rf.macro_mem0.mem",
+     "rof1_0__core/be.be_calculator/int_regfile.rf.macro_mem1.mem",
+     "rof1_0__core/be.be_mmu.dcache/data_mem_0__data_mem.macro_mem/mem",
+     "rof1_0__core/be.be_mmu.dcache/data_mem_1__data_mem.macro_mem/mem",
+     "rof1_0__core/be.be_mmu.dcache/data_mem_2__data_mem.macro_mem/mem",
+     "rof1_0__core/be.be_mmu.dcache/data_mem_3__data_mem.macro_mem/mem",
+     "rof1_0__core/be.be_mmu.dcache/data_mem_4__data_mem.macro_mem/mem",
+     "rof1_0__core/be.be_mmu.dcache/data_mem_5__data_mem.macro_mem/mem",
+     "rof1_0__core/be.be_mmu.dcache/data_mem_6__data_mem.macro_mem/mem",
+     "rof1_0__core/be.be_mmu.dcache/data_mem_7__data_mem.macro_mem/mem",
+     "rof1_0__core/be.be_mmu.dcache/stat_mem.macro_mem.mem",
+     "rof1_0__core/be.be_mmu.dcache/tag_mem.macro_mem.mem",
+     "rof1_0__core/fe.bp_fe_pc_gen_1.genblk1_branch_prediction_1.btb_1.btb_mem.macro_mem/mem",
+     "rof1_0__core/fe.icache_1/data_mem_banks_0__data_mem_bank.macro_mem/mem",
+     "rof1_0__core/fe.icache_1/data_mem_banks_1__data_mem_bank.macro_mem/mem",
+     "rof1_0__core/fe.icache_1/data_mem_banks_2__data_mem_bank.macro_mem/mem",
+     "rof1_0__core/fe.icache_1/data_mem_banks_3__data_mem_bank.macro_mem/mem"
+    ]
+   },
+   "macro_origin_not_on_a_site_step": {
+    "count": 0,
+    "examples": []
+   },
+   "note": "origins only; cell sizes, overlaps and keep-outs need the LEF library",
+   "origin_not_on_a_row": {
+    "count": 0,
+    "examples": []
+   },
+   "origin_not_on_a_site_step": {
+    "count": 0,
+    "examples": []
+   },
+   "outside_die": {
+    "count": 0,
+    "examples": []
+   },
+   "placed_instances": 287741,
+   "row_pitch_um": [
+    1.4
+   ],
+   "status": "verified"
+  },
+  "instances": {
+   "by_master": {
+    "AND2_X1": 3882,
+    "AND2_X2": 25,
+    "AND2_X4": 1,
+    "AND3_X1": 189,
+    "AND3_X2": 8,
+    "AND4_X1": 87,
+    "AND4_X2": 1,
+    "AOI211_X2": 14,
+    "AOI21_X1": 3460,
+    "AOI21_X2": 39,
+    "AOI21_X4": 14,
+    "AOI221_X1": 1409,
+    "AOI221_X2": 44,
+    "AOI222_X1": 67,
+    "AOI22_X1": 1889,
+    "AOI22_X2": 142,
+    "AOI22_X4": 3,
+    "BUF_X1": 2864,
+    "BUF_X16": 1,
+    "BUF_X2": 846,
+    "BUF_X4": 905,
+    "BUF_X8": 53,
+    "CLKBUF_X1": 1312,
+    "CLKBUF_X2": 5,
+    "CLKBUF_X3": 3157,
+    "DFF_X1": 15736,
+    "DFF_X2": 77,
+    "FA_X1": 305,
+    "FILLCELL_X1": 33285,
+    "FILLCELL_X16": 23163,
+    "FILLCELL_X2": 32681,
+    "FILLCELL_X32": 50931,
+    "FILLCELL_X4": 29720,
+    "FILLCELL_X8": 26024,
+    "HA_X1": 867,
+    "INV_X1": 4296,
+    "INV_X16": 1,
+    "INV_X2": 241,
+    "INV_X32": 1,
+    "INV_X4": 69,
+    "INV_X8": 14,
+    "LOGIC0_X1": 1156,
+    "LOGIC1_X1": 551,
+    "MUX2_X1": 27002,
+    "MUX2_X2": 14,
+    "NAND2_X1": 3550,
+    "NAND2_X2": 19,
+    "NAND2_X4": 39,
+    "NAND3_X1": 595,
+    "NAND3_X2": 15,
+    "NAND3_X4": 1,
+    "NAND4_X1": 180,
+    "NAND4_X2": 1,
+    "NAND4_X4": 1,
+    "NOR2_X1": 3430,
+    "NOR2_X2": 38,
+    "NOR2_X4": 30,
+    "NOR3_X1": 573,
+    "NOR3_X2": 11,
+    "NOR3_X4": 26,
+    "NOR4_X1": 113,
+    "NOR4_X2": 4,
+    "NOR4_X4": 10,
+    "OAI211_X2": 8,
+    "OAI21_X1": 3076,
+    "OAI21_X2": 109,
+    "OAI21_X4": 34,
+    "OAI221_X1": 456,
+    "OAI221_X2": 1,
+    "OAI222_X1": 6,
+    "OAI22_X1": 705,
+    "OAI33_X1": 77,
+    "OR2_X1": 346,
+    "OR2_X2": 2,
+    "OR2_X4": 2,
+    "OR3_X1": 91,
+    "OR3_X2": 5,
+    "OR4_X1": 35,
+    "OR4_X2": 3,
+    "OR4_X4": 1,
+    "TAPCELL_X1": 5994,
+    "XNOR2_X1": 442,
+    "XNOR2_X2": 5,
+    "XOR2_X1": 1115,
+    "XOR2_X2": 15,
+    "fakeram45_256x96": 1,
+    "fakeram45_32x64": 2,
+    "fakeram45_512x64": 17,
+    "fakeram45_64x15": 1,
+    "fakeram45_64x7": 1,
+    "fakeram45_64x96": 4
+   },
+   "count": 287741,
+   "distinct_masters": 91,
+   "placement_status": {
+    "FIXED": 6020,
+    "PLACED": 281721
+   }
+  },
+  "netlist_agreement": {
+   "concatenated_pins": {
+    "bit_order_or_member_differs": {
+     "count": 0,
+     "examples": []
+    },
+    "checked_in_bit_order": 0
+   },
+   "instances": {
+    "def": 287741,
+    "master_differs": {
+     "count": 2169,
+     "examples": [
+      "_12509_",
+      "_12510_",
+      "_12511_",
+      "_12512_",
+      "_12513_",
+      "_12514_",
+      "_12515_",
+      "_12516_",
+      "_13121_",
+      "_13122_",
+      "_13123_",
+      "_13124_",
+      "_13125_",
+      "_13126_",
+      "_13127_",
+      "_13128_",
+      "_13129_",
+      "_13130_",
+      "_13131_",
+      "_13132_"
+     ]
+    },
+    "only_in_def": {
+     "count": 271886,
+     "examples": [
+      "FILLER_0_1",
+      "FILLER_0_1001",
+      "FILLER_0_1003",
+      "FILLER_0_1007",
+      "FILLER_0_1039",
+      "FILLER_0_1071",
+      "FILLER_0_1087",
+      "FILLER_0_1095",
+      "FILLER_0_1100",
+      "FILLER_0_113",
+      "FILLER_0_1132",
+      "FILLER_0_1140",
+      "FILLER_0_1144",
+      "FILLER_0_1146",
+      "FILLER_0_1150",
+      "FILLER_0_1154",
+      "FILLER_0_1159",
+      "FILLER_0_1167",
+      "FILLER_0_1171",
+      "FILLER_0_1176"
+     ]
+    },
+    "only_in_def_by_master": {
+     "AND2_X1": 3868,
+     "AOI21_X1": 3439,
+     "AOI221_X1": 1409,
+     "AOI22_X1": 1889,
+     "BUF_X1": 1532,
+     "DFF_X1": 12135,
+     "FILLCELL_X1": 33285,
+     "FILLCELL_X16": 23163,
+     "FILLCELL_X2": 32681,
+     "FILLCELL_X32": 50931,
+     "FILLCELL_X4": 29720,
+     "FILLCELL_X8": 26024,
+     "INV_X1": 3733,
+     "LOGIC0_X1": 1156,
+     "MUX2_X1": 21628,
+     "NAND2_X1": 3546,
+     "NOR2_X1": 3430,
+     "OAI21_X1": 3069,
+     "TAPCELL_X1": 5994,
+     "XOR2_X1": 1115
+    },
+    "only_in_verilog": {
+     "count": 32366,
+     "examples": [
+      "_07010_",
+      "_07011_",
+      "_07012_",
+      "_07013_",
+      "_07014_",
+      "_07015_",
+      "_07016_",
+      "_07016__1",
+      "_07017_",
+      "_07018_",
+      "_07019_",
+      "_07020_",
+      "_07021_",
+      "_07022_",
+      "_07022__2",
+      "_07023_",
+      "_07024_",
+      "_07025_",
+      "_07025__3",
+      "_07026_"
+     ]
+    },
+    "verilog": 48221
+   },
+   "module_matches_design": false,
+   "nets": {
+    "connections_differ": {
+     "count": 20076,
+     "examples": [
+      "_00000_",
+      "_00001_",
+      "_00002_",
+      "_00003_",
+      "_00004_",
+      "_00005_",
+      "_00006_",
+      "_00007_",
+      "_00008_",
+      "_00009_",
+      "_00010_",
+      "_00011_",
+      "_00012_",
+      "_00013_",
+      "_00014_",
+      "_00015_",
+      "_00016_",
+      "_00017_",
+      "_00018_",
+      "_00019_"
+     ]
+    },
+    "def": 103127,
+    "only_in_def": {
+     "count": 80614,
+     "examples": [
+      "me.genblk1_0__bp_cce_top.bp_cce/N187",
+      "me.genblk1_0__bp_cce_top.bp_cce/N188",
+      "me.genblk1_0__bp_cce_top.bp_cce/N189",
+      "me.genblk1_0__bp_cce_top.bp_cce/N191",
+      "me.genblk1_0__bp_cce_top.bp_cce/N194",
+      "me.genblk1_0__bp_cce_top.bp_cce/N195",
+      "me.genblk1_0__bp_cce_top.bp_cce/N196",
+      "me.genblk1_0__bp_cce_top.bp_cce/N198",
+      "me.genblk1_0__bp_cce_top.bp_cce/N201",
+      "me.genblk1_0__bp_cce_top.bp_cce/N202",
+      "me.genblk1_0__bp_cce_top.bp_cce/N203",
+      "me.genblk1_0__bp_cce_top.bp_cce/N205",
+      "me.genblk1_0__bp_cce_top.bp_cce/N208",
+      "me.genblk1_0__bp_cce_top.bp_cce/N209",
+      "me.genblk1_0__bp_cce_top.bp_cce/N210",
+      "me.genblk1_0__bp_cce_top.bp_cce/N212",
+      "me.genblk1_0__bp_cce_top.bp_cce/_00000_",
+      "me.genblk1_0__bp_cce_top.bp_cce/_00001_",
+      "me.genblk1_0__bp_cce_top.bp_cce/_00002_",
+      "me.genblk1_0__bp_cce_top.bp_cce/_00004_"
+     ]
+    },
+    "only_in_verilog": {
+     "count": 27928,
+     "examples": [
+      "0",
+      "1",
+      "A[0]",
+      "A[10]",
+      "A[11]",
+      "A[12]",
+      "A[13]",
+      "A[14]",
+      "A[15]",
+      "A[16]",
+      "A[17]",
+      "A[18]",
+      "A[19]",
+      "A[1]",
+      "A[20]",
+      "A[21]",
+      "A[22]",
+      "A[23]",
+      "A[24]",
+      "A[25]"
+     ]
+    },
+    "verilog": 50441
+   },
+   "ports": {
+    "def_power_ground": 2,
+    "def_signal": 1453,
+    "direction_differs": {
+     "count": 0,
+     "examples": []
+    },
+    "only_in_def": {
+     "count": 0,
+     "examples": []
+    },
+    "only_in_verilog": {
+     "count": 12029,
+     "examples": [
+      "A[0]",
+      "A[10]",
+      "A[11]",
+      "A[12]",
+      "A[13]",
+      "A[14]",
+      "A[15]",
+      "A[16]",
+      "A[17]",
+      "A[18]",
+      "A[19]",
+      "A[1]",
+      "A[20]",
+      "A[21]",
+      "A[22]",
+      "A[23]",
+      "A[24]",
+      "A[25]",
+      "A[26]",
+      "A[27]"
+     ]
+    },
+    "verilog": 13482
+   },
+   "status": "verified"
+  },
+  "schema_version": 1,
+  "sites": {
+   "def": {
+    "by_name": {
+     "FreePDK45_38x28_10R_NP_162NW_34O": {
+      "rows": 1933,
+      "step_um": [
+       0.19
+      ]
+     }
+    },
+    "row_pitch_um": [
+     1.4
+    ],
+    "status": "verified"
+   },
+   "library": {
+    "status": "verified",
+    "um": {
+     "FreePDK45_38x28_10R_NP_162NW_34O": [
+      0.19,
+      1.4
+     ]
+    }
+   }
+  },
+  "wiring": {
+   "definition": "sum over signal nets of each drawn segment's longer side; vias and rectangles excluded",
+   "non_rectilinear_segments": 0,
+   "points_with_an_extension": 6877,
+   "rectangle_extensions": 0,
+   "signal_nets": 103127,
+   "signal_nets_with_fewer_than_two_connections": 15616,
+   "signal_via_placements": 624849,
+   "signal_wire_um": {
+    "metal10": 5121.6,
+    "metal2": 867424.24,
+    "metal3": 1117409.265,
+    "metal4": 473822.68,
+    "metal5": 442044.315,
+    "metal6": 371218.645,
+    "metal7": 29848.34,
+    "metal8": 71529.67,
+    "metal9": 3513.6
+   },
+   "signal_wire_um_total": 3381932.355,
+   "special_wire_um": {
+    "metal1": 585140.53,
+    "metal4": 31362.59,
+    "metal5": 61358.335,
+    "metal6": 60223.81,
+    "metal7": 77743.44
+   },
+   "status": "verified",
+   "unresolved_extension_points": 0,
+   "unrouted_signal_nets": {
+    "count": 0,
+    "examples": []
+   },
+   "via_placements": 683739
+  }
+ },
+ "node": "ng45",
+ "openroad": {
+  "clock": {
+   "file_time_unit_ns": 1.0,
+   "files": [
+    {
+     "container_path": "/OpenROAD-flow-scripts/flow/designs/nangate45/bp_multi_top/constraint.sdc",
+     "file": "sdc-as-written.sdc",
+     "sha256": "567d1c0f81e4f3d61b4802e3a06d10387cbfe4d6b2b0ec678d7ac098c1d485cb"
+    }
+   ],
+   "headline": "as-written",
+   "period_as_written_ns": 3.4,
+   "retimed": true,
+   "rewritten": {
+    "as-written": {
+     "changes": null,
+     "sha256": "567d1c0f81e4f3d61b4802e3a06d10387cbfe4d6b2b0ec678d7ac098c1d485cb"
+    }
+   },
+   "table3_period_ns": 0.8
+  },
+  "exit_status": 0,
+  "result": {
+   "area": {
+    "report": "Design area 503827 um^2 43% utilization.",
+    "status": "verified"
+   },
+   "design": {
+    "dbu_per_micron": 2000,
+    "die_um": [
+     1100.0,
+     1100.0
+    ],
+    "instances": 287741,
+    "matches_expected_top": true,
+    "name": "bp_multi_top",
+    "nets": 103129,
+    "ports": 1455
+   },
+   "electrical": {
+    "max_capacitance": {
+     "limit_probe": {
+      "limit": 10.47,
+      "pin": "rof1_0__core/be.be_mmu.dcache/_16359_/ZN",
+      "slack": 3.61,
+      "value": 6.86,
+      "verdict": "MET"
+     },
+     "report": "drv_max_capacitance.rpt",
+     "status": "verified",
+     "violators": 0
+    },
+    "max_fanout": {
+     "reason": "no max fanout limit is loaded: the check compared no pin, so its empty report is no result",
+     "status": "unverified"
+    },
+    "max_transition": {
+     "limit_probe": {
+      "limit": 0.2,
+      "pin": "rof1_0__core/fe.icache_1/_16352_/ZN",
+      "slack": 0.07,
+      "value": 0.13,
+      "verdict": "MET"
+     },
+     "report": "drv_max_transition.rpt",
+     "status": "verified",
+     "violators": 0
+    }
+   },
+   "floating_nets": {
+    "report": "floating_nets.rpt",
+    "report_lines": 0,
+    "status": "verified"
+   },
+   "netlist_axioms": {
+    "exit_status": 0,
+    "message": "",
+    "status": "verified"
+   },
+   "parasitics": {
+    "coupling_model": 101,
+    "rule_deck": "rcx_patterns.rules",
+    "status": "verified",
+    "tool_message": ""
+   },
+   "placement": {
+    "report": "placement_violations.rpt",
+    "status": "verified",
+    "tool_message": "",
+    "violations": 0
+   },
+   "power": {
+    "input_activity": 0.2,
+    "input_duty": 0.5,
+    "report": "{\n  \"Sequential\": {\n    \"internal\": 3.75e-02,\n    \"switching\": 1.14e-03,\n    \"leakage\": 1.21e-03,\n    \"total\": 3.99e-02\n  },\n  \"Combinational\": {\n    \"internal\": 6.72e-03,\n    \"switching\": 5.28e-03,\n    \"leakage\": 1.80e-03,\n    \"total\": 1.38e-02\n  },\n  \"Clock\": {\n    \"internal\": 1.13e-02,\n    \"switching\": 8.33e-03,\n    \"leakage\": 1.30e-04,\n    \"total\": 1.97e-02\n  },\n  \"Macro\": {\n    \"internal\": 6.59e-02,\n    \"switching\": 0.00e+00,\n    \"leakage\": 1.56e-02,\n    \"total\": 8.15e-02\n  },\n  \"Pad\": {\n    \"internal\": 0.00e+00,\n    \"switching\": 0.00e+00,\n    \"leakage\": 0.00e+00,\n    \"total\": 0.00e+00\n  },\n  \"Total\": {\n    \"internal\": 1.21e-01,\n    \"switching\": 1.48e-02,\n    \"leakage\": 1.87e-02,\n    \"total\": 1.55e-01\n  }\n}",
+    "status": "verified"
+   },
+   "routing": {
+    "nets_with_fewer_than_two_connections": 15616,
+    "signal_nets": 100055,
+    "status": "verified",
+    "tool_reports_fully_routed": "1",
+    "unrouted_examples": [],
+    "unrouted_signal_nets": 0
+   },
+   "timing": {
+    "conditions": {
+     "corner": "typical liberty only",
+     "derating": "none: single corner, no variation tables"
+    },
+    "constraint_check": "",
+    "ideal": {
+     "clock": "ideal, as written in the SDC",
+     "clocks": [
+      {
+       "name": "CLK",
+       "period_ns": 3.4,
+       "propagated": false,
+       "sources": [
+        "clk_i"
+       ]
+      },
+      {
+       "name": "vclk",
+       "period_ns": 3.4,
+       "propagated": false,
+       "sources": []
+      }
+     ],
+     "reg2reg": {
+      "hold-worst_slack": 0.034365,
+      "scope": "from a register's clock pin to a register's data pin: no input or output delay",
+      "setup-worst_slack": 0.27222,
+      "status": "verified",
+      "worst_hold_path_report": "worst_ideal_hold_reg2reg.rpt",
+      "worst_setup_path_report": "worst_ideal_setup_reg2reg.rpt"
+     },
+     "slack": {
+      "hold-tns": 0.0,
+      "hold-wns": 0.0,
+      "hold-worst_slack": 0.034365,
+      "setup-tns": 0.0,
+      "setup-wns": 0.0,
+      "setup-worst_slack": 0.27222
+     },
+     "status": "verified",
+     "worst_hold_path_report": "worst_ideal_hold.rpt",
+     "worst_setup_path_report": "worst_ideal_setup.rpt"
+    },
+    "propagated": {
+     "clock": "propagated through the routed tree",
+     "clocks": [
+      {
+       "name": "CLK",
+       "period_ns": 3.4,
+       "propagated": true,
+       "sources": [
+        "clk_i"
+       ]
+      },
+      {
+       "name": "vclk",
+       "period_ns": 3.4,
+       "propagated": false,
+       "sources": []
+      }
+     ],
+     "reg2reg": {
+      "hold-worst_slack": 0.037978,
+      "scope": "from a register's clock pin to a register's data pin: no input or output delay",
+      "setup-worst_slack": 0.271793,
+      "status": "verified",
+      "worst_hold_path_report": "worst_propagated_hold_reg2reg.rpt",
+      "worst_setup_path_report": "worst_propagated_setup_reg2reg.rpt"
+     },
+     "slack": {
+      "hold-tns": 0.0,
+      "hold-wns": 0.0,
+      "hold-worst_slack": 0.037978,
+      "setup-tns": 0.0,
+      "setup-wns": 0.0,
+      "setup-worst_slack": 0.271793
+     },
+     "status": "verified",
+     "worst_hold_path_report": "worst_propagated_hold.rpt",
+     "worst_setup_path_report": "worst_propagated_setup.rpt"
+    },
+    "status": "verified"
+   },
+   "wire_length": {
+    "report": "wire_length_by_layer.rpt",
+    "source": "OpenROAD report_wire_length -detailed_route",
+    "status": "verified"
+   }
+  },
+  "status": "verified"
+ },
+ "schema_version": 1,
+ "seconds": {
+  "openroad": 135.0
+ },
+ "source": "baseline",
+ "tools": {
+  "klayout": "KLayout 0.30.7",
+  "openroad": "26Q3-1510-g6cb3f2b704",
+  "yosys": "Yosys 0.68+post (git sha1 UNKNOWN, Release, GNU /usr/local/bin/wrapped-cc/g++ 11.4.0)"
+ }
+}

@@ -117,6 +117,21 @@ class ReportRowsTest(unittest.TestCase):
             self.worst(self.fixture("probe_plain_max_slew.txt"), "max slew"),
             "u1/ZN 0.20 0.01 0.19 MET",
         )
+        # A worst pin on its falling edge, as OpenROAD wrote for swerv_wrapper.
+        self.assertEqual(
+            self.worst(
+                self.text_file(
+                    "max slew\n\n"
+                    "Pin _144822_/ZN v\n"
+                    "max slew    0.20\n"
+                    "slew        0.16\n"
+                    "----------------\n"
+                    "Slack       0.03 (MET)\n"
+                ),
+                "max slew",
+            ),
+            "_144822_/ZN 0.20 0.16 0.03 MET",
+        )
         self.assertEqual(
             self.worst(self.fixture("probe_forced_max_slew.txt"), "max slew"),
             "z 0.00 0.01 -0.00 VIOLATED",
