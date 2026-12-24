@@ -1332,6 +1332,107 @@ function renderDieViewport(res) {
     })
   );
 
+  // Precompute placed fixed-macro & I/O-pin exclusion boxes plus foreground cell/macro/pin labels
+  // so G-cell bin utilization text never intersects macro borders or foreground instance names.
+  const fixedMacroBoxes = [];
+  const ioPinBoxes = [];
+  const fgLabelBoxes = [];
+  const gLabels = svgEl("g", {
+    "data-layer": "labels",
+    "pointer-events": "none",
+    "paint-order": "stroke",
+    stroke: "#0b0e13",
+    "stroke-width": 3.5,
+    "stroke-linejoin": "round",
+    "stroke-linecap": "round",
+    style: "paint-order: stroke fill;"
+  });
+
+  function boxesIntersect(a, b) {
+    return a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0;
+  }
+
+  if (state.overlays.cells) {
+    for (const comp of layout.components || []) {
+      if (!comp.placed) continue;
+      const rx = sx(comp.x);
+      const ry = sy(comp.y + comp.height);
+      const rw = Math.max(2, comp.width * scale);
+      const rh = Math.max(2, comp.height * scale);
+      const isBlock = comp.macro_class === "block";
+      const isUnknown = !comp.known_macro;
+      const isFixed = comp.status === "fixed";
+
+      if (isBlock || isFixed) {
+        fixedMacroBoxes.push({ x0: rx - 4, y0: ry - 4, x1: rx + rw + 4, y1: ry + rh + 4 });
+      }
+
+      if (rw >= 26 && rh >= 14) {
+        const shortName = isUnknown ? `? ${comp.model}` : comp.name.replace(/^u_/, "");
+        const dispText =
+          shortName.length > Math.floor(rw / 5.4)
+            ? shortName.slice(0, Math.max(3, Math.floor(rw / 5.8)))
+            : shortName;
+        const fontSize = isBlock ? 11 : 9.2;
+        const lx = rx + rw * 0.5;
+        const ly = ry + rh * 0.5 + 3.5;
+        const label = svgEl("text", {
+          x: lx,
+          y: ly,
+          fill: isUnknown ? "#ff4d4d" : isBlock ? "#ffa028" : "#c6cdd6",
+          "font-family": "monospace",
+          "font-size": fontSize,
+          "font-weight": isBlock || isUnknown ? "700" : "600",
+          "text-anchor": "middle"
+        });
+        label.textContent = dispText;
+        gLabels.appendChild(label);
+
+        const estW = dispText.length * (fontSize * 0.62);
+        fgLabelBoxes.push({
+          x0: lx - estW * 0.5 - 3,
+          y0: ly - fontSize - 1,
+          x1: lx + estW * 0.5 + 3,
+          y1: ly + 3
+        });
+      }
+    }
+
+    for (const pin of layout.pins || []) {
+      if (!pin.placed) continue;
+      const b = pin.bbox || [pin.x - 120, pin.y - 120, pin.x + 120, pin.y + 120];
+      const px = sx(b[0]);
+      const py = sy(b[3]);
+      const pw = Math.max(7, (b[2] - b[0]) * scale);
+      const ph = Math.max(7, (b[3] - b[1]) * scale);
+      const pColor = pin.use === "clock" ? "#ffa028" : "#3ee0e8";
+
+      ioPinBoxes.push({ x0: px - 3, y0: py - 3, x1: px + pw + 3, y1: py + ph + 3 });
+
+      const lx = px + pw * 0.5;
+      const ly = py - 4;
+      const pLbl = svgEl("text", {
+        x: lx,
+        y: ly,
+        fill: pColor,
+        "font-family": "monospace",
+        "font-size": 9.5,
+        "font-weight": "700",
+        "text-anchor": "middle"
+      });
+      pLbl.textContent = pin.name;
+      gLabels.appendChild(pLbl);
+
+      const estW = pin.name.length * 6.0;
+      fgLabelBoxes.push({
+        x0: lx - estW * 0.5 - 3,
+        y0: ly - 10,
+        x1: lx + estW * 0.5 + 3,
+        y1: ly + 3
+      });
+    }
+  }
+
   // 1. Heatmap Bins (RUDY or Bin Density)
   const report = res.metrics_report;
   if (report && (state.overlays.rudy || state.overlays.density)) {
@@ -1363,11 +1464,16 @@ function renderDieViewport(res) {
         const fill = useRudy ? rudyColor(peakR) : densityColor(util);
         const isOverflow = useRudy && (peakR === null || peakR > 1.0);
 
+        const binX = sx(xCursor);
+        const binY = sy(yCursor + bh);
+        const binW = bw * scale;
+        const binH = bh * scale;
+
         const rect = svgEl("rect", {
-          x: sx(xCursor),
-          y: sy(yCursor + bh),
-          width: bw * scale,
-          height: bh * scale,
+          x: binX,
+          y: binY,
+          width: binW,
+          height: binH,
           fill,
           stroke: isOverflow ? "rgba(255, 77, 77, 0.85)" : "rgba(35, 42, 54, 0.65)",
           "stroke-width": isOverflow ? 1.4 : 0.7
@@ -1383,7 +1489,7 @@ function renderDieViewport(res) {
         );
         gBins.appendChild(rect);
 
-        if (cols <= 8 && bw * scale > 38 && bh * scale > 24) {
+        if (cols <= 8 && binW > 38 && binH > 24) {
           const valText = useRudy
             ? peakR === null
               ? "INF"
@@ -1394,17 +1500,27 @@ function renderDieViewport(res) {
             ? `${Math.round(util * 100)}%`
             : "";
           if (valText) {
-            const lbl = svgEl("text", {
-              x: sx(xCursor + bw * 0.5),
-              y: sy(yCursor + bh) + 12,
-              fill: isOverflow ? "#ff4d4d" : "rgba(198, 205, 214, 0.55)",
-              "font-family": "monospace",
-              "font-size": 9.5,
-              "text-anchor": "middle",
-              "pointer-events": "none"
-            });
-            lbl.textContent = valText;
-            gBins.appendChild(lbl);
+            const lblX = binX + 5;
+            const lblY = binY + 11;
+            const estW = valText.length * 5.6;
+            const lblBox = { x0: lblX - 2, y0: lblY - 9, x1: lblX + estW + 2, y1: lblY + 2 };
+            const hitsMacro = fixedMacroBoxes.some((mb) => boxesIntersect(lblBox, mb));
+            const hitsPin = ioPinBoxes.some((pb) => boxesIntersect(lblBox, pb));
+            const hitsFgText = fgLabelBoxes.some((tb) => boxesIntersect(lblBox, tb));
+            if (!hitsMacro && !hitsPin && !hitsFgText) {
+              const lbl = svgEl("text", {
+                x: lblX,
+                y: lblY,
+                fill: isOverflow ? "#ff4d4d" : "#c6cdd6",
+                opacity: "0.55",
+                "font-family": "monospace",
+                "font-size": 9,
+                "text-anchor": "start",
+                "pointer-events": "none"
+              });
+              lbl.textContent = valText;
+              gBins.appendChild(lbl);
+            }
           }
         }
 
@@ -1436,7 +1552,7 @@ function renderDieViewport(res) {
     svg.appendChild(gRows);
   }
 
-  // 3. Cells & Top-Level I/O Pins
+  // 3. Cells & Top-Level I/O Pin Pads (labels rendered in foreground gLabels layer on top of wires & WA vectors)
   if (state.overlays.cells) {
     const gCells = svgEl("g", { "data-layer": "cells" });
     for (const comp of layout.components) {
@@ -1500,23 +1616,6 @@ function renderDieViewport(res) {
         })
       );
 
-      // Cell label
-      if (rw >= 26 && rh >= 14) {
-        const label = svgEl("text", {
-          x: rx + rw * 0.5,
-          y: ry + rh * 0.5 + 3.5,
-          fill: isUnknown ? "#ff4d4d" : isBlock ? "#ffa028" : "#c6cdd6",
-          "font-family": "monospace",
-          "font-size": isBlock ? 11 : 9.2,
-          "font-weight": isBlock || isUnknown ? "700" : "500",
-          "text-anchor": "middle",
-          "pointer-events": "none"
-        });
-        const shortName = isUnknown ? `? ${comp.model}` : comp.name.replace(/^u_/, "");
-        label.textContent = shortName.length > Math.floor(rw / 5.4) ? shortName.slice(0, Math.max(3, Math.floor(rw / 5.8))) : shortName;
-        gCells.appendChild(label);
-      }
-
       // Cell signal pins
       for (const pin of comp.pins) {
         if (pin.use === "power" || pin.use === "ground") continue;
@@ -1531,7 +1630,7 @@ function renderDieViewport(res) {
       }
     }
 
-    // Top-level I/O pins
+    // Top-level I/O pin pads
     for (const pin of layout.pins) {
       if (!pin.placed) continue;
       const b = pin.bbox || [pin.x - 120, pin.y - 120, pin.x + 120, pin.y + 120];
@@ -1557,19 +1656,6 @@ function renderDieViewport(res) {
         )}, ${Math.round(pin.y)}) DBU`
       );
       gCells.appendChild(pRect);
-
-      const pLbl = svgEl("text", {
-        x: px + pw * 0.5,
-        y: py - 4,
-        fill: pColor,
-        "font-family": "monospace",
-        "font-size": 9.5,
-        "font-weight": "700",
-        "text-anchor": "middle",
-        "pointer-events": "none"
-      });
-      pLbl.textContent = pin.name;
-      gCells.appendChild(pLbl);
     }
 
     svg.appendChild(gCells);
@@ -1771,6 +1857,11 @@ function renderDieViewport(res) {
     gAxes.appendChild(yLbl);
   }
   svg.appendChild(gAxes);
+
+  // 7. Dedicated foreground cell, macro & I/O pin label layer (drawn above bins, wires, pins & WA vectors)
+  if (state.overlays.cells && gLabels.childNodes.length > 0) {
+    svg.appendChild(gLabels);
+  }
 
   applyViewBox();
 }
