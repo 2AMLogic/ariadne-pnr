@@ -17,9 +17,12 @@
 //! a shape, alone or ahead of a `+ PORT`, is refused with `pin placement
 //! requires port geometry` rather than dropped, as the OpenROAD reader drops
 //! it. A regular or special net keeps its connections to component pins and
-//! top-level pins, its `USE`, and its `+ ROUTED`, `+ FIXED` and `+ COVER`
-//! wiring. Each wire retains the vias at each point. A `*` coordinate takes
-//! the previous point's value, including across `NEW` within a route group.
+//! top-level pins, a `( * pinName )` connection among them, as written, its
+//! `USE`, and its `+ ROUTED`, `+ FIXED` and `+ COVER` wiring.
+//! [`Design::wildcard_components`] tells which components such a connection
+//! stands for. Each wire retains the vias at each point. A `*` coordinate
+//! takes the previous point's value, including across `NEW` within a route
+//! group.
 //! The “Vias” production describes fixed shapes and generated-via parameters.
 //! Unsupported features include wire-end extensions (the third coordinate of
 //! a regular routing point), mask coloring, patch rectangles and `+ SHAPE`.
@@ -27,6 +30,7 @@
 //! and checks it against its LEF library.
 
 use crate::geometry::{Dbu, DbuScale};
+use std::collections::HashSet;
 
 mod parser;
 mod validate;
@@ -259,10 +263,26 @@ pub enum PinRule {
 /// One endpoint of a net.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Connection {
-    /// `( compName pinName )`: a pin of a component.
+    /// `( compName pinName )`: a pin of a component. `( * pinName )` reads
+    /// as the component [`EVERY_COMPONENT`].
     Component { component: String, pin: String },
     /// `( PIN pinName )`: a top-level pin from `PINS`.
     Pin(String),
+}
+
+/// The component name of DEF's `( * pinName )`: that pin of every component
+/// that has it.
+pub const EVERY_COMPONENT: &str = "*";
+
+impl Connection {
+    /// The pin of a `( * pinName )` connection, which stands for that pin of
+    /// every component that has it.
+    pub fn wildcard_pin(&self) -> Option<&str> {
+        match self {
+            Self::Component { component, pin } if component == EVERY_COMPONENT => Some(pin),
+            _ => None,
+        }
+    }
 }
 
 /// Which of the two connectivity sections a net record belongs to.
@@ -280,6 +300,58 @@ pub struct Net {
     pub purpose: Option<Use>,
     /// The `+ ROUTED`, `+ FIXED` and `+ COVER` wiring groups, in file order.
     pub routes: Vec<Route>,
+}
+
+impl Net {
+    /// Whether a connection is `( * pinName )`, which may stand for any
+    /// number of pins.
+    pub fn names_every_component(&self) -> bool {
+        self.connections
+            .iter()
+            .any(|connection| connection.wildcard_pin().is_some())
+    }
+}
+
+impl Design {
+    /// The components that a `( * pin )` connection stands for on a net of
+    /// this design, in `COMPONENTS` order: every component whose cell
+    /// declares the pin, less one whose pin a net names outright, in `NETS`
+    /// or in `SPECIALNETS`. `declares` tells whether the cell of a component
+    /// has a pin. `None` when no component's cell declares the pin.
+    pub fn wildcard_components<'a>(
+        &'a self,
+        pin: &str,
+        declares: impl Fn(&'a Component, &str) -> bool,
+    ) -> Option<Vec<&'a Component>> {
+        let mut found: Vec<&'a Component> = self
+            .components
+            .iter()
+            .filter(|component| declares(component, pin))
+            .collect();
+        if found.is_empty() {
+            return None;
+        }
+        let outright = self.outright_pins();
+        found.retain(|component| !outright.contains(&(component.name.as_str(), pin)));
+        Some(found)
+    }
+
+    /// Every component pin that a net of either connectivity section names
+    /// outright, as `( component, pin )`.
+    fn outright_pins(&self) -> HashSet<(&str, &str)> {
+        self.nets
+            .iter()
+            .chain(&self.special_nets)
+            .flat_map(|net| &net.connections)
+            .filter_map(|connection| match connection {
+                Connection::Component { component, pin } => {
+                    Some((component.as_str(), pin.as_str()))
+                }
+                Connection::Pin(_) => None,
+            })
+            .filter(|(component, _)| *component != EVERY_COMPONENT)
+            .collect()
+    }
 }
 
 /// One `+ ROUTED`, `+ FIXED` or `+ COVER` wiring group of a net.

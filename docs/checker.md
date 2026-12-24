@@ -139,7 +139,7 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | | `fixed_instances` | Every component the reference DEF holds `FIXED` or `COVER`, which is how a floorplan holds its macros and pads, is in the submission with the same cell, place and orientation |
 | | `sequential_cells` | Every instance of a cell with an `ff`, `latch`, `memory`, `statetable`, `ff_bank` or `latch_bank` group is in the submitted netlist with a cell of the same state: the same kind, the same attributes and the same signal pins, and for a bank the same width, its third argument. Another drive strength of the same function passes and is counted as `resized`; a removed instance or another function fails |
 | `def_netlist_agree` | `instances` | Every netlist instance is a DEF component with the same name and cell. A DEF component the netlist does not instantiate fails unless its Liberty cell has no signal pin, that is no `pin`, `bus` or `bundle` group (`physical_only`); a cell the Liberty files do not describe is `unverified` |
-| | `connectivity` | Every regular DEF net joins the same endpoints as a netlist net and the other way round. Net names are not compared |
+| | `connectivity` | Every regular DEF net joins the same endpoints as a netlist net and the other way round. Net names are not compared. A `( * pinName )` connection stands for that pin of every component whose Liberty cell declares it, except a pin a net names outright, in `NETS` or in `SPECIALNETS`; one whose pin no component's cell declares is `unverified` as `wildcard_matches_nothing`, and a component it may stand for whose Liberty cell is not described is `unverified` as `wildcard_cell_unknown`, with no net failed on it |
 | `equivalence` | `yosys-sequential` | `klt equiv` proves the submitted netlist equivalent to the input. `equivalent` passes; a `counterexample` that the engine's simulation reproduced fails; a counterexample nobody reproduced, `inconclusive`, a scope error, a timeout or a missing `klt` is `unverified` |
 | `placement_legal` | `check_placement` | OpenROAD's `check_placement` on the submitted DEF and LEF files finds nothing: no cell unplaced (`unplaced`), off a site (`off_site`), outside the rows (`outside_rows`), overlapping another (`overlap`, naming both cells) or violating its padding (`padding`). A legal placement counts `instances`. Without OpenROAD, or with a version that differs from its pin, `unverified` |
 | `nets_routed` | `wired` | Every regular net with two or more connections carries wiring (`+ ROUTED`, `+ FIXED` or `+ COVER`); one without fails as `net_unrouted`. Nets of one connection are counted `single_pin` (a lone `( * pinName )` is not one: unwired, it is `unverified` as `wildcard_unrouted`), a regular net of `USE POWER` or `GROUND` is left to the power gate and counted `supply`, and a routed net counts `routed` |
@@ -233,9 +233,6 @@ installation, is quoted as it is.
   checker names it `name` where the DEF names it `name[0]`, and
   `connectivity` fails a correct submission. Declare a one-bit port as a
   scalar, or with another index such as `[3:3]`.
-- **`( * pinName )` outside the two layout gates.** `def_netlist_agree` and the
-  metrics read the `*` as a component name, so a regular net written that way
-  fails `connectivity` on a correct submission.
 - **A cell with a bus pin** leaves `equivalence` `unverified`: `klt equiv`
   proves nothing for it. `def_netlist_agree` still holds.
 - **Where wiring reaches.** `nets_routed` sees that a net has wiring, not
@@ -275,7 +272,12 @@ After merging `main` at `89d3098` the same target has 38 tests, which passed in
 139 s with `--test-threads=2` on a 16-vCPU host with the same Yosys and
 OpenROAD, `klt 0.10.11.dev670+ge2af956e0845` and the `klayout` CLI `0.30.12`.
 After merging `main` at `2143cd9` the target has 39 tests, which passed in
-197 s with the same command on an 8-vCPU Linux host with all three installed:
+197 s with the same command on an 8-vCPU Linux host with all three installed.
+After `main` at `474a01f`, with the `( * pinName )` rows below, it has 44
+tests, which passed in 277 s with the same command on an 8-vCPU Linux host
+with Yosys `0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159)`,
+`klt 0.10.11.dev996+gb83f9a0a2bd5` and OpenROAD `26Q3-1510-g6cb3f2b704`, on
+2026-12-24:
 
 | Test | Result |
 |---|---|
@@ -306,6 +308,11 @@ After merging `main` at `2143cd9` the target has 39 tests, which passed in
 | reference DEF absent | `unverified`, `input_unreadable` |
 | a latch in both netlists | `equivalence` `unverified`, `unsupported_sequential_cell` |
 | every `ff` group rewritten as `ff_bank (IQ, IQN, 1)`; separately, `u_dff0` a latch in both netlists and every `latch` group rewritten as `latch_bank (IQ, IQN, 1)`, on 2026-12-24 with the same tools and a stand-in `klt` that refuses `equiv` | `sequential_cells` `pass`, `sequential: 2` and `resized: 1`, and `equivalence` `unverified`, `unsupported_sequential_cell`; `u_dff1` retyped to `LC_DFFR_1` or `LC_DFF_2` made a bank of two bits, and `u_dff0` retyped to a latch bank of the inverted function: `fail`, `sequential_instance_retyped`; either removed from the netlist: `fail`, `sequential_instance_removed` |
+| `clk` written `( PIN clk ) ( * CLK )` and `n_0` `( PIN d[0] ) ( * A )`; then `clk` `( PIN clk ) ( u_dff0 CLK ) ( * CLK )` | `def_netlist_agree` `pass` both times: 8 DEF nets of 8 netlist nets, no finding |
+| the netlist clocks `u_dff1` from a wire of its own, the DEF `clk` written `( PIN clk ) ( * CLK )` | `def_netlist_agree` `fail`: `net_missing_from_netlist` on `clk`, `net_missing_from_def` on the netlist's clock and on `u_dff1 CLK` |
+| `clk` written `( PIN clk ) ( * CLK )`, and a new net `n_7 ( u_dff1 CLK )` | `def_netlist_agree` `fail`: `clk` joins `["PIN clk", "u_dff0 CLK"]`, so `net_missing_from_netlist` on `clk` and on `n_7`, and `net_missing_from_def` on the netlist's clock |
+| `n_6` given `( * NOPE )` as well | `def_netlist_agree` `unverified`, `wildcard_matches_nothing` on `n_6` and no net failed; `clk` written `( PIN clk ) ( * CLCK )`: `fail`, `wildcard_matches_nothing` on `clk` beside the two mismatches |
+| `u_nand0 LC_NAND2_1` placed and its cell left out of `cells.lib`, `clk` written out; then `clk` written `( PIN clk ) ( * CLK )` | `connectivity` `pass`, with `cell_unknown` in `instances`; then `def_netlist_agree` `unverified`, `wildcard_cell_unknown` on `u_nand0` beside `cell_unknown`, and no net failed |
 
 A change that only shows after a register, such as an inverter made a buffer
 on a flop's output, came back `inconclusive` from `klt equiv` on this
