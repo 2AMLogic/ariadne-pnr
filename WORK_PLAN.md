@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T00:05:22Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T01:34:57Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -47,8 +47,8 @@ Issues currently being built (`loom:building`).
 - **#38**: Implement Abacus row/site standard-cell legalization and independent placement verifier
 - **#81**: Checker: placement, routing, power and DRC gates on a finished DEF
 - **#86**: Checker: a DEF bus-bit or power-net convention turns a correct submission into a fail
-- **#92**: Checker: a report message renders an Option, and klt sta text skips the output bound
-- **#100**: Checker: ff_bank / latch_bank cells read as stateless, so sequential_cells passes a changed function
+- **#96**: Fix two latent defects in the Agentic-EDA scorer before scoring the other 12 layouts
+- **#97**: LEF reader refuses VERSION 5.6, so ariadne-check cannot read the Nangate45 cell LEF
 
 ## PRs Awaiting Review
 
@@ -61,7 +61,6 @@ _None._
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
 - **#67**: feat: add Abacus row legalization and an independent placement verifier — closes #38 *(held: champion critical-file hold)*
-- **#90**: feat: add placement, routing, power and DRC gates to the checker
 - **#94**: fix(check): honour DEF bus bit characters and set supplies aside — closes #86 *(held: champion merge-risk hold)*
 
 ## Proposed
@@ -74,10 +73,9 @@ Issues carrying `loom:curated`.
 - **#81**: Checker: placement, routing, power and DRC gates on a finished DEF *(curated)*
 - **#83**: Checker: pinned designs, OpenROAD baselines, seeded faults and coverage limits *(curated)* *(held)*
 - **#86**: Checker: a DEF bus-bit or power-net convention turns a correct submission into a fail *(curated)*
-- **#92**: Checker: a report message renders an Option, and klt sta text skips the output bound *(curated)*
 - **#96**: Fix two latent defects in the Agentic-EDA scorer before scoring the other 12 layouts *(curated)*
+- **#97**: LEF reader refuses VERSION 5.6, so ariadne-check cannot read the Nangate45 cell LEF *(curated)*
 - **#99**: Expand DEF ( * pin ) connections in def_netlist_agree and metrics *(curated)* *(held)*
-- **#100**: Checker: ff_bank / latch_bank cells read as stateless, so sequential_cells passes a changed function *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -99,8 +97,8 @@ _None._
 | In Progress (`loom:building`) | 5 |
 | Held, no other bucket | 3 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 3 |
-| Curated | 10 |
+| Approved PRs awaiting merge | 2 |
+| Curated | 9 |
 | Architect / Hermit proposals | 2 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
