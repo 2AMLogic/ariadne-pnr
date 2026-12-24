@@ -1,6 +1,10 @@
 # Rust
 target/
 *.rs.bk
+*.wasm
+
+# Interactive workbench build output
+site/dist/
 
 # Python (oracle harnesses, benches)
 .venv/

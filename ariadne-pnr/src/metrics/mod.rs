@@ -79,7 +79,9 @@
 //!
 //! Evaluation indexes the LEF macros and DEF components and pins once, then
 //! resolves `E` net endpoints by name, including the cost of reading their pin
-//! geometry. It retains one record per regular net (`N`) and visits only the
+//! geometry, and each `( * pin )` connection against every component and
+//! every outright connection of the design. It retains one record per regular
+//! net (`N`) and visits only the
 //! `V` bins intersected by footprints and net boxes. With `C` components,
 //! `B` bins and `A` bins on the larger axis, binning takes
 //! `O(B + (C + N) log(1 + A) + V)` time. Deduplicating model names takes
@@ -104,11 +106,15 @@ use std::fmt;
 mod density;
 mod geometry;
 pub mod grid;
-pub(crate) mod json;
+/// The JSON writer the sibling `ariadne-wasm` crate shares. Not part of the
+/// stable API, which is why it is hidden from the documentation.
+#[doc(hidden)]
+pub mod json;
 mod rudy;
 pub mod steiner;
 
 pub use density::HISTOGRAM_BUCKETS;
+pub(crate) use geometry::{anchor, rotate};
 
 pub use grid::{Envelope, Grid};
 
@@ -440,7 +446,8 @@ impl EnvelopeSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetMetrics {
     pub name: String,
-    /// The connections the net declares.
+    /// The endpoints the net joins: a `( * pin )` connection counts once for
+    /// each component it stands for.
     pub pins: usize,
     pub hpwl: HalfDbu,
     /// The length of the rectilinear Steiner tree estimate of the endpoints.

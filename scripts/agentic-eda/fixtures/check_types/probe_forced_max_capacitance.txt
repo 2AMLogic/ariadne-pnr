@@ -1,0 +1,8 @@
+max capacitance
+
+Pin b ^
+max capacitance    0.00
+capacitance        3.40
+-----------------------
+Slack             -3.40 (VIOLATED)
+

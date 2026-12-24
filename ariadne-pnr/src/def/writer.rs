@@ -15,6 +15,8 @@ pub enum WriteError {
     InvalidRowCounts,
     InvalidRowStep,
     InvalidTrackCount,
+    /// A `GCELLGRID` has a nonpositive count.
+    InvalidGcellGridCount,
     /// The scale is not a DEF conversion factor.
     InvalidScale(i64),
     /// Coordinates are present but there is no scale to declare.
@@ -53,6 +55,7 @@ impl fmt::Display for WriteError {
             }
             Self::InvalidRowStep => f.write_str("ROW STEP requires DO and two spacings"),
             Self::InvalidTrackCount => f.write_str("TRACKS count must be positive"),
+            Self::InvalidGcellGridCount => f.write_str("GCELLGRID count must be positive"),
             Self::InvalidScale(n) => {
                 write!(f, "{n} is not a DEF database units per micron factor")
             }
@@ -83,9 +86,10 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-/// Emit canonical DEF 5.8. Rows, tracks, components, pins, vias, nets and
-/// special nets keep model order within their sections. Special nets precede
-/// regular nets unless explicit net order is needed to preserve USE precedence.
+/// Emit canonical DEF 5.8. Rows, tracks, g-cell grids, components, pins,
+/// vias, nets and special nets keep model order within their sections, and
+/// the g-cell grids follow the tracks. Special nets precede regular nets
+/// unless explicit net order is needed to preserve USE precedence.
 /// An unplaced component or port is written without a status, and a pin's
 /// ports each get a `+ PORT` when it has more than one. A net's wiring groups
 /// and their `NEW` wires each take a continuation line.
@@ -147,13 +151,12 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
         if tracks.count <= 0 {
             return Err(WriteError::InvalidTrackCount);
         }
-        let axis = match tracks.axis {
-            Axis::X => "X",
-            Axis::Y => "Y",
-        };
         let mut line = format!(
-            "TRACKS {axis} {} DO {} STEP {}",
-            tracks.start, tracks.count, tracks.step
+            "TRACKS {} {} DO {} STEP {}",
+            axis_keyword(tracks.axis),
+            tracks.start,
+            tracks.count,
+            tracks.step
         );
         if !tracks.layers.is_empty() {
             line.push_str(" LAYER");
@@ -164,6 +167,18 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
         }
         line.push_str(" ;");
         lines.push(line);
+    }
+    for grid in &design.gcell_grids {
+        if grid.count <= 0 {
+            return Err(WriteError::InvalidGcellGridCount);
+        }
+        lines.push(format!(
+            "GCELLGRID {} {} DO {} STEP {} ;",
+            axis_keyword(grid.axis),
+            grid.start,
+            grid.count,
+            grid.step
+        ));
     }
     if !design.components.is_empty() {
         lines.push(format!("COMPONENTS {} ;", design.components.len()));
@@ -390,6 +405,13 @@ fn segment_text(section: &str, segment: &RouteSegment) -> Result<String, WriteEr
         }
     }
     Ok(text)
+}
+
+fn axis_keyword(axis: Axis) -> &'static str {
+    match axis {
+        Axis::X => "X",
+        Axis::Y => "Y",
+    }
 }
 
 fn quoted(c: char) -> Result<char, char> {

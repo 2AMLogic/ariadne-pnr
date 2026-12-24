@@ -133,6 +133,9 @@ const LIBRARY_STATEMENTS: &[&str] = &[
        MACRO Mass REAL RANGE 0.5 9.5 ; LIBRARY Title STRING \"a ; b\" ; PIN Load INTEGER ;
        VIA Tilt REAL 0.5 ; VIARULE Kind STRING ; NONDEFAULTRULE Rank INTEGER RANGE 1 4 2 ;
      END PROPERTYDEFINITIONS",
+    "SPACING END SPACING",
+    "SPACING SAMENET Wire Hole 0.07 ; END SPACING",
+    "SPACING samenet wire hole 0.07 stack ; SAMENET Hole Wire 0 ; END SPACING",
 ];
 
 const UNITS_STATEMENTS: &[&str] = &[
@@ -273,22 +276,22 @@ const CUT_STATEMENTS: &[&str] = &[
 const PROPERTY_STATEMENTS: &[&str] = &["PROPERTY Weight 2.5 ;", "PROPERTY Note \"a ; b\" ;"];
 
 #[test]
-fn version_5_7_and_5_8_read_alike_and_any_other_version_is_a_diagnostic() {
+fn version_5_6_5_7_and_5_8_read_alike_and_any_other_version_is_a_diagnostic() {
     let body = "MANUFACTURINGGRID 0.01 ; END LIBRARY";
     let unversioned = lef::parse(body).unwrap();
-    for version in ["5.7", "5.8"] {
+    for version in ["5.6", "5.7", "5.8"] {
         let tech = lef::parse(&format!("VERSION {version} ; {body}")).unwrap();
         assert_eq!(tech, unversioned, "{version}");
         assert!(tech.omitted.is_empty());
         assert!(lef::write(&tech).unwrap().starts_with("VERSION 5.8 ;\n"));
     }
     for version in [
-        "5.6", "5.9", "5.4", "5.8.1", "5.70", "5", "6.0", "five", ";",
+        "5.9", "5.5", "5.4", "5.8.1", "5.70", "5.60", "5", "6.0", "five", ";",
     ] {
         let source = format!("VERSION {version} ; {body}");
         let error = lef::parse(&source).unwrap_err();
         assert_eq!(
-            error.message, "unsupported LEF version: expected 5.7 or 5.8",
+            error.message, "unsupported LEF version: expected 5.6, 5.7 or 5.8",
             "{source}"
         );
         assert_eq!(error.span.start..error.span.end, 8..8 + version.len());
@@ -556,11 +559,17 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
         ),
         (OverlapLayer, "PROPERTY", 1, "PROPERTY Derate 2 ;"),
         (Via, "PROPERTY", 1, "PROPERTY Reuse 4"),
+        (
+            Library,
+            "SPACING",
+            1,
+            "SPACING\n  SAMENET Rail_1 Rail_1 0.0007",
+        ),
     ];
     let expected: Vec<Omission> = expected.iter().map(|&kind| omission(RULES, kind)).collect();
     let tech = lef::parse(RULES).unwrap();
     assert_eq!(tech.omitted.kinds(), expected);
-    assert_eq!(tech.omitted.statements(), 93);
+    assert_eq!(tech.omitted.statements(), 94);
     assert_eq!(
         tech.omitted.statements(),
         expected.iter().map(|kind| kind.count).sum::<usize>()
@@ -961,6 +970,93 @@ fn a_named_block_ends_at_its_own_end_statement() {
         "UNITS DATABASE MICRONS 1000 ; DATABASE MICRONS 2000 ; END UNITS END LIBRARY",
         "DATABASE MICRONS 2000",
     );
+}
+
+#[test]
+fn the_library_spacing_block_reads_its_entries_and_ends_at_its_own_end() {
+    let block = "SPACING SAMENET Wire Hole 0.07 STACK ; SAMENET Hole Wire 0 ; END SPACING";
+    let closed = library(Library, block);
+    let tech = lef::parse(&closed).unwrap();
+    assert_eq!(
+        tech.omitted.kinds(),
+        [omission(
+            &closed,
+            (Library, "SPACING", 1, "SPACING SAMENET")
+        )]
+    );
+    assert_eq!(modelled(tech), lef::parse(&library(Library, "")).unwrap());
+    // Two blocks are two statements, with the span of the first.
+    let twice = library(Library, &format!("{block} {block}"));
+    assert_eq!(
+        lef::parse(&twice).unwrap().omitted.kinds(),
+        [omission(&twice, (Library, "SPACING", 2, "SPACING SAMENET"))]
+    );
+
+    for (statement, offending, message) in [
+        (
+            "SPACING SAMENET Wire ; END SPACING",
+            "; END SPACING",
+            "expected a LEF/DEF identifier",
+        ),
+        (
+            "SPACING SAMENET Wire Hole ; END SPACING",
+            "; END SPACING",
+            "expected a number",
+        ),
+        (
+            "SPACING SAMENET Wire Hole 0.07 STACK EXTRA ; END SPACING",
+            "EXTRA",
+            "expected ;",
+        ),
+        // An entry needs its semicolon and the block its END: without either
+        // the block runs into the statement after it.
+        ("SPACING SAMENET Wire Hole 0.07", "UNITS", "expected ;"),
+        ("SPACING SAMENET Wire Hole 0.07 ;", "UNITS", "expected END"),
+        (
+            "SPACING PGONLY Wire 0.1 ; END SPACING",
+            "PGONLY",
+            "expected END",
+        ),
+        (
+            "SPACING SAMENET Wire Hole 0.07 ; END LIBRARY",
+            "LIBRARY\n",
+            "expected SPACING",
+        ),
+    ] {
+        assert_eq!(
+            assert_error_at(&library(Library, statement), offending),
+            message,
+            "{statement}"
+        );
+    }
+    assert_eq!(
+        assert_error_at("SPACING SAMENET Wire Hole 0.07 ;", ""),
+        "expected END"
+    );
+    assert_eq!(
+        assert_error_at(
+            &library(Library, "SPACING SAMENET Wire Hole 0.07 ; END SPACING ;"),
+            ";\n"
+        ),
+        "unsupported technology statement"
+    );
+
+    // The header of a cell file may carry the block, listed under that input.
+    let technology = lef::parse(&library(Library, "")).unwrap();
+    let cells = "VERSION 5.6 ; SPACING SAMENET Wire Hole 0.07 ; END SPACING \
+                 MACRO New END New END LIBRARY";
+    let mut with = technology.clone();
+    let record = lef::load_cells(cells, &mut with).unwrap();
+    assert_eq!(
+        record.kinds(),
+        [omission_in(
+            OmissionInput::Cells,
+            cells,
+            (Library, "SPACING", 1, "SPACING SAMENET")
+        )]
+    );
+    assert_eq!(with.macros.len(), technology.macros.len() + 1);
+    assert_eq!(with.macros.last().unwrap().name, "New");
 }
 
 #[test]
@@ -1443,17 +1539,17 @@ fn a_keyword_in_both_files_is_listed_once_per_input() {
 }
 
 #[test]
-fn a_cell_load_reads_both_versions_and_a_rejected_load_changes_nothing() {
+fn a_cell_load_reads_all_three_versions_and_a_rejected_load_changes_nothing() {
     let technology = lef::parse(RULES).unwrap();
     assert!(!technology.omitted.is_empty());
     let mut library = technology.clone();
-    for (version, name) in [("5.7", "Early"), ("5.8", "Late")] {
+    for (version, name) in [("5.6", "Early"), ("5.7", "Mid"), ("5.8", "Late")] {
         let cells = format!("VERSION {version} ; MACRO {name} END {name} END LIBRARY");
         let record = lef::load_cells(&cells, &mut library).unwrap();
         assert!(record.is_empty());
     }
     let names: Vec<_> = library.macros.iter().map(|mac| mac.name.as_str()).collect();
-    assert_eq!(&names[names.len() - 2..], ["Early", "Late"]);
+    assert_eq!(&names[names.len() - 3..], ["Early", "Mid", "Late"]);
     // Loads that omitted nothing leave the technology record as it was.
     assert_eq!(library.omitted, technology.omitted);
     lef::load_cells(CELLS, &mut library).unwrap();
@@ -1462,8 +1558,8 @@ fn a_cell_load_reads_both_versions_and_a_rejected_load_changes_nothing() {
     let port = "PORT LAYER Rail_1 ; RECT 0 0 0.1 0.1 ; END END p END New END LIBRARY";
     for (input, message) in [
         (
-            "VERSION ⟦5.6⟧ ; MACRO New END New END LIBRARY",
-            "unsupported LEF version: expected 5.7 or 5.8",
+            "VERSION ⟦5.5⟧ ; MACRO New END New END LIBRARY",
+            "unsupported LEF version: expected 5.6, 5.7 or 5.8",
         ),
         (
             "UNITS ⟦TIME⟧ NANOSECONDS 1 ; END UNITS MACRO New END New END LIBRARY",
@@ -1699,8 +1795,8 @@ fn writer_reports_that_omitted_statements_cannot_be_reproduced() {
         Err(WriteError::OmittedStatements(tech.omitted.statements()))
     );
     assert_eq!(
-        WriteError::OmittedStatements(93).to_string(),
-        "the library omits 93 statements that the writer cannot reproduce"
+        WriteError::OmittedStatements(94).to_string(),
+        "the library omits 94 statements that the writer cannot reproduce"
     );
     let one = lef::parse("USEMINSPACING OBS ON ; END LIBRARY").unwrap();
     assert_eq!(lef::write(&one), Err(WriteError::OmittedStatements(1)));

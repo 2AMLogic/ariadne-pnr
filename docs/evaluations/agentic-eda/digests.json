@@ -1,0 +1,1030 @@
+{
+ "all_match": true,
+ "checksum_list_coverage": {
+  "SHA256SUMS.raw_names_exactly_the_unpacked_layouts": true,
+  "SHA256SUMS_names_exactly_the_layout_assets": true,
+  "pinned_release_covers_the_layout_assets": true
+ },
+ "digest_checks": 224,
+ "files": [
+  {
+   "asset": "ng45-bp_fe.def.gz",
+   "bytes": 27947837,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 3382257,
+   "gzip_sha256": "18bd5990589828357bd104b547f4bdf96aaa3a04564826e4e5ac3e677570f7b0",
+   "id": "ng45-bp_fe",
+   "kind": "def",
+   "observed": {
+    "bytes": 27947837,
+    "gzip_bytes": 3382257,
+    "gzip_sha256": "18bd5990589828357bd104b547f4bdf96aaa3a04564826e4e5ac3e677570f7b0",
+    "sha256": "7e29b4531f09518cbc5404af71625ac99feed0e3b8210fceac4f029185a872bb"
+   },
+   "problems": [],
+   "sha256": "7e29b4531f09518cbc5404af71625ac99feed0e3b8210fceac4f029185a872bb",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-bp_fe.def"
+  },
+  {
+   "asset": "ng45-bp_fe.v.gz",
+   "bytes": 3475045,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 368960,
+   "gzip_sha256": "e6ea279ca3f93609a608718a143fbbfe72a5e01a1cb3d122637974f0d7daed85",
+   "id": "ng45-bp_fe",
+   "kind": "v",
+   "observed": {
+    "bytes": 3475045,
+    "gzip_bytes": 368960,
+    "gzip_sha256": "e6ea279ca3f93609a608718a143fbbfe72a5e01a1cb3d122637974f0d7daed85",
+    "sha256": "bbfb6cbcfcbf4190b4dfd7385509034f31809cae9d9d8c15c8c1b2de5fbef51f"
+   },
+   "problems": [],
+   "sha256": "bbfb6cbcfcbf4190b4dfd7385509034f31809cae9d9d8c15c8c1b2de5fbef51f",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-bp_fe.v"
+  },
+  {
+   "asset": "ng45-bp_be.def.gz",
+   "bytes": 48845746,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 5971710,
+   "gzip_sha256": "61278f22ea3d854f87fa8e9ab998bd25d90073cafc720ee964790269437f0c08",
+   "id": "ng45-bp_be",
+   "kind": "def",
+   "observed": {
+    "bytes": 48845746,
+    "gzip_bytes": 5971710,
+    "gzip_sha256": "61278f22ea3d854f87fa8e9ab998bd25d90073cafc720ee964790269437f0c08",
+    "sha256": "676fff39a59815a0d9b01ca24f594a751d0c5b16c0e3286f3a16145122e49ab6"
+   },
+   "problems": [],
+   "sha256": "676fff39a59815a0d9b01ca24f594a751d0c5b16c0e3286f3a16145122e49ab6",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-bp_be.def"
+  },
+  {
+   "asset": "ng45-bp_be.v.gz",
+   "bytes": 7317537,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 708597,
+   "gzip_sha256": "a65e9c641ebba5a99dbccd4fa7a1cdfa7585b366a355ca2d0d6e2c29044af6c0",
+   "id": "ng45-bp_be",
+   "kind": "v",
+   "observed": {
+    "bytes": 7317537,
+    "gzip_bytes": 708597,
+    "gzip_sha256": "a65e9c641ebba5a99dbccd4fa7a1cdfa7585b366a355ca2d0d6e2c29044af6c0",
+    "sha256": "bdfc7afa6fb85d2956554cb340fdbdf02a1dac04167e8cf8b5604f0dda42255c"
+   },
+   "problems": [],
+   "sha256": "bdfc7afa6fb85d2956554cb340fdbdf02a1dac04167e8cf8b5604f0dda42255c",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-bp_be.v"
+  },
+  {
+   "asset": "ng45-swerv_wrapper.def.gz",
+   "bytes": 134108907,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 15195238,
+   "gzip_sha256": "ce3588e57b176e77193bf544467773d716bdbb139b707dc1aec9f2554682a42b",
+   "id": "ng45-swerv_wrapper",
+   "kind": "def",
+   "observed": {
+    "bytes": 134108907,
+    "gzip_bytes": 15195238,
+    "gzip_sha256": "ce3588e57b176e77193bf544467773d716bdbb139b707dc1aec9f2554682a42b",
+    "sha256": "01539b62c693f7fb63030d0d592750e89969431795db89a64c01f09dfc989ea4"
+   },
+   "problems": [],
+   "sha256": "01539b62c693f7fb63030d0d592750e89969431795db89a64c01f09dfc989ea4",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-swerv_wrapper.def"
+  },
+  {
+   "asset": "ng45-swerv_wrapper.v.gz",
+   "bytes": 12874716,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 1661054,
+   "gzip_sha256": "66eec34af91520a6d6fc403d9d18c36333f0219a67933d926df2f6acd96f12b8",
+   "id": "ng45-swerv_wrapper",
+   "kind": "v",
+   "observed": {
+    "bytes": 12874716,
+    "gzip_bytes": 1661054,
+    "gzip_sha256": "66eec34af91520a6d6fc403d9d18c36333f0219a67933d926df2f6acd96f12b8",
+    "sha256": "42d7444beb7e30a0959dded08a32aaeea2815ced57b14c818f13677057001d9d"
+   },
+   "problems": [],
+   "sha256": "42d7444beb7e30a0959dded08a32aaeea2815ced57b14c818f13677057001d9d",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-swerv_wrapper.v"
+  },
+  {
+   "asset": "ng45-black_parrot.def.gz",
+   "bytes": 165941923,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 18209226,
+   "gzip_sha256": "de624932bec69fb9d6fc0dd5c957d2c0afc61b5cc6c0135161dd95f3454be3f1",
+   "id": "ng45-black_parrot",
+   "kind": "def",
+   "observed": {
+    "bytes": 165941923,
+    "gzip_bytes": 18209226,
+    "gzip_sha256": "de624932bec69fb9d6fc0dd5c957d2c0afc61b5cc6c0135161dd95f3454be3f1",
+    "sha256": "ea350b326dd8b115f730be1fd925478c8c2c75f9977dad6b767503bb4737e9b4"
+   },
+   "problems": [],
+   "sha256": "ea350b326dd8b115f730be1fd925478c8c2c75f9977dad6b767503bb4737e9b4",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-black_parrot.def"
+  },
+  {
+   "asset": "ng45-black_parrot.v.gz",
+   "bytes": 20871504,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 2109618,
+   "gzip_sha256": "75c1b7dc50af833848b66556f629265eb1fbf8af28a698ea0fdd21e17ceefe2f",
+   "id": "ng45-black_parrot",
+   "kind": "v",
+   "observed": {
+    "bytes": 20871504,
+    "gzip_bytes": 2109618,
+    "gzip_sha256": "75c1b7dc50af833848b66556f629265eb1fbf8af28a698ea0fdd21e17ceefe2f",
+    "sha256": "6993301efcae4a467d53ca31690b66f88046a8b09d974df4a7429fc0ce28f167"
+   },
+   "problems": [],
+   "sha256": "6993301efcae4a467d53ca31690b66f88046a8b09d974df4a7429fc0ce28f167",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-black_parrot.v"
+  },
+  {
+   "asset": "ng45-bp_multi.def.gz",
+   "bytes": 103827156,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 12360662,
+   "gzip_sha256": "438c12379add9f293b90d1f5806a6cb3a780b54cd1cb738ef305cae6c2324ad3",
+   "id": "ng45-bp_multi",
+   "kind": "def",
+   "observed": {
+    "bytes": 103827156,
+    "gzip_bytes": 12360662,
+    "gzip_sha256": "438c12379add9f293b90d1f5806a6cb3a780b54cd1cb738ef305cae6c2324ad3",
+    "sha256": "7c935ee386cde5607695216e92d24b7703d7ba769f3141724e11dbfdeb645053"
+   },
+   "problems": [],
+   "sha256": "7c935ee386cde5607695216e92d24b7703d7ba769f3141724e11dbfdeb645053",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-bp_multi.def"
+  },
+  {
+   "asset": "ng45-bp_multi.v.gz",
+   "bytes": 18745530,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 1699468,
+   "gzip_sha256": "09bfdc272cba7ea9858155655cbd47d50ad3c051efd47c9966d609d95e53c854",
+   "id": "ng45-bp_multi",
+   "kind": "v",
+   "observed": {
+    "bytes": 18745530,
+    "gzip_bytes": 1699468,
+    "gzip_sha256": "09bfdc272cba7ea9858155655cbd47d50ad3c051efd47c9966d609d95e53c854",
+    "sha256": "ed32c96c024efb81004b785f25d7725ec3981f318df5d002651c791744c51aa1"
+   },
+   "problems": [],
+   "sha256": "ed32c96c024efb81004b785f25d7725ec3981f318df5d002651c791744c51aa1",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-bp_multi.v"
+  },
+  {
+   "asset": "ng45-ariane133.def.gz",
+   "bytes": 172493483,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 20663048,
+   "gzip_sha256": "d0be835a8621e1fe7062b872617c1d1a842c9ef66285dcb7e25be5a47e4a115b",
+   "id": "ng45-ariane133",
+   "kind": "def",
+   "observed": {
+    "bytes": 172493483,
+    "gzip_bytes": 20663048,
+    "gzip_sha256": "d0be835a8621e1fe7062b872617c1d1a842c9ef66285dcb7e25be5a47e4a115b",
+    "sha256": "c1038d426c3349c980171b96f6982987ff166bf530a26391a5d8b904827568bf"
+   },
+   "problems": [],
+   "sha256": "c1038d426c3349c980171b96f6982987ff166bf530a26391a5d8b904827568bf",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-ariane133.def"
+  },
+  {
+   "asset": "ng45-ariane133.v.gz",
+   "bytes": 35049128,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 2457522,
+   "gzip_sha256": "c1d97426367298f3d7f7441f531781986863d445a6fbd182075ab9c790515da9",
+   "id": "ng45-ariane133",
+   "kind": "v",
+   "observed": {
+    "bytes": 35049128,
+    "gzip_bytes": 2457522,
+    "gzip_sha256": "c1d97426367298f3d7f7441f531781986863d445a6fbd182075ab9c790515da9",
+    "sha256": "7a7a62c270a9f24e5dc01c18ebcfa788b14f5a4a404ce8402f55757d20c462ed"
+   },
+   "problems": [],
+   "sha256": "7a7a62c270a9f24e5dc01c18ebcfa788b14f5a4a404ce8402f55757d20c462ed",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-ariane133.v"
+  },
+  {
+   "asset": "ng45-ariane136.def.gz",
+   "bytes": 199358166,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 22270126,
+   "gzip_sha256": "f23bb74f962830f79c980364c5c80daa03632b34e10b1a7ae0d6c2731f3c4320",
+   "id": "ng45-ariane136",
+   "kind": "def",
+   "observed": {
+    "bytes": 199358166,
+    "gzip_bytes": 22270126,
+    "gzip_sha256": "f23bb74f962830f79c980364c5c80daa03632b34e10b1a7ae0d6c2731f3c4320",
+    "sha256": "38ea39c84e6c60dae3bb80630a159bb5928f5ed9169c895f143817fd988bc4a0"
+   },
+   "problems": [],
+   "sha256": "38ea39c84e6c60dae3bb80630a159bb5928f5ed9169c895f143817fd988bc4a0",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-ariane136.def"
+  },
+  {
+   "asset": "ng45-ariane136.v.gz",
+   "bytes": 34835847,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 2548505,
+   "gzip_sha256": "202c4d121c7a839216127e61bf30fd4a8eee9c94cea235ea519ba840ed8836d6",
+   "id": "ng45-ariane136",
+   "kind": "v",
+   "observed": {
+    "bytes": 34835847,
+    "gzip_bytes": 2548505,
+    "gzip_sha256": "202c4d121c7a839216127e61bf30fd4a8eee9c94cea235ea519ba840ed8836d6",
+    "sha256": "a597e6c5baf25d8aaaf6c29d540ee6f92e7c886ff8f428c6bb69e44e5fd6902e"
+   },
+   "problems": [],
+   "sha256": "a597e6c5baf25d8aaaf6c29d540ee6f92e7c886ff8f428c6bb69e44e5fd6902e",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/ng45-ariane136.v"
+  },
+  {
+   "asset": "asap7-bp_fe.def.gz",
+   "bytes": 25175154,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 3469869,
+   "gzip_sha256": "e4c4cd1fd51335ce489353408fb3ccad0c57f5e83661423defe19e9718d0e38c",
+   "id": "asap7-bp_fe",
+   "kind": "def",
+   "observed": {
+    "bytes": 25175154,
+    "gzip_bytes": 3469869,
+    "gzip_sha256": "e4c4cd1fd51335ce489353408fb3ccad0c57f5e83661423defe19e9718d0e38c",
+    "sha256": "d2cca032143147856f5eb5207fc6a83b0195f2032a1f766efd2b9af807dc3d9b"
+   },
+   "problems": [],
+   "sha256": "d2cca032143147856f5eb5207fc6a83b0195f2032a1f766efd2b9af807dc3d9b",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-bp_fe.def"
+  },
+  {
+   "asset": "asap7-bp_fe.v.gz",
+   "bytes": 2570012,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 292332,
+   "gzip_sha256": "e7027381fb61804f75aaecc128ea85cae3b712942e27f746222ebda4f7539e17",
+   "id": "asap7-bp_fe",
+   "kind": "v",
+   "observed": {
+    "bytes": 2570012,
+    "gzip_bytes": 292332,
+    "gzip_sha256": "e7027381fb61804f75aaecc128ea85cae3b712942e27f746222ebda4f7539e17",
+    "sha256": "e621d3230a8dc34c9ce7cd43d4bd564667a5e4660b2422d574aab4b957581975"
+   },
+   "problems": [],
+   "sha256": "e621d3230a8dc34c9ce7cd43d4bd564667a5e4660b2422d574aab4b957581975",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-bp_fe.v"
+  },
+  {
+   "asset": "asap7-bp_be.def.gz",
+   "bytes": 40401695,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 5632654,
+   "gzip_sha256": "de8f812a03afdd610599de5aafb7d82ae1e9121a8f9223e1466d43db47c44049",
+   "id": "asap7-bp_be",
+   "kind": "def",
+   "observed": {
+    "bytes": 40401695,
+    "gzip_bytes": 5632654,
+    "gzip_sha256": "de8f812a03afdd610599de5aafb7d82ae1e9121a8f9223e1466d43db47c44049",
+    "sha256": "291f4c8018ca0ab0c46dceba2d19169f3b8ac7955d0991cad52d82deb4a28604"
+   },
+   "problems": [],
+   "sha256": "291f4c8018ca0ab0c46dceba2d19169f3b8ac7955d0991cad52d82deb4a28604",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-bp_be.def"
+  },
+  {
+   "asset": "asap7-bp_be.v.gz",
+   "bytes": 4503720,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 607854,
+   "gzip_sha256": "3daa6d6b4f37cb14207d5f6b673c46eb1abf3f40bb4500f3ec714e4ad171193a",
+   "id": "asap7-bp_be",
+   "kind": "v",
+   "observed": {
+    "bytes": 4503720,
+    "gzip_bytes": 607854,
+    "gzip_sha256": "3daa6d6b4f37cb14207d5f6b673c46eb1abf3f40bb4500f3ec714e4ad171193a",
+    "sha256": "771c19304d4886dc49309b9fa5f4d201c999aad1c5ec2d06101b200688b1124f"
+   },
+   "problems": [],
+   "sha256": "771c19304d4886dc49309b9fa5f4d201c999aad1c5ec2d06101b200688b1124f",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-bp_be.v"
+  },
+  {
+   "asset": "asap7-swerv_wrapper.def.gz",
+   "bytes": 101976382,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 15588462,
+   "gzip_sha256": "8f1130b3eb438abd8eda70cea1eb5e6a1bf6ccd9ed513f2fe48d3cf45ffa3770",
+   "id": "asap7-swerv_wrapper",
+   "kind": "def",
+   "observed": {
+    "bytes": 101976382,
+    "gzip_bytes": 15588462,
+    "gzip_sha256": "8f1130b3eb438abd8eda70cea1eb5e6a1bf6ccd9ed513f2fe48d3cf45ffa3770",
+    "sha256": "32edd3c3a8c4c36de3b9e567d6c1f813f92e6199b39c1dbb74a5cd1a75e8ff2e"
+   },
+   "problems": [],
+   "sha256": "32edd3c3a8c4c36de3b9e567d6c1f813f92e6199b39c1dbb74a5cd1a75e8ff2e",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-swerv_wrapper.def"
+  },
+  {
+   "asset": "asap7-swerv_wrapper.v.gz",
+   "bytes": 11375465,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 1387518,
+   "gzip_sha256": "4a96aeecd0ab4397653efc09eb6f2b2497e2a13ea6b3e88503b32ee7387f6e08",
+   "id": "asap7-swerv_wrapper",
+   "kind": "v",
+   "observed": {
+    "bytes": 11375465,
+    "gzip_bytes": 1387518,
+    "gzip_sha256": "4a96aeecd0ab4397653efc09eb6f2b2497e2a13ea6b3e88503b32ee7387f6e08",
+    "sha256": "44c0c0c9584b0b7d0879688583e6f0734f7c1ea1bd3c28b33a09ac294bb80221"
+   },
+   "problems": [],
+   "sha256": "44c0c0c9584b0b7d0879688583e6f0734f7c1ea1bd3c28b33a09ac294bb80221",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-swerv_wrapper.v"
+  },
+  {
+   "asset": "asap7-black_parrot.def.gz",
+   "bytes": 117674957,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 18194592,
+   "gzip_sha256": "9b6eae3493693e49137ed08a75849f2e2148e8463a6a3db677a923e81db5e05d",
+   "id": "asap7-black_parrot",
+   "kind": "def",
+   "observed": {
+    "bytes": 117674957,
+    "gzip_bytes": 18194592,
+    "gzip_sha256": "9b6eae3493693e49137ed08a75849f2e2148e8463a6a3db677a923e81db5e05d",
+    "sha256": "79e6733b560efcc7faf76406587b8fb07dc3d4217ea35cf52c963604ce779689"
+   },
+   "problems": [],
+   "sha256": "79e6733b560efcc7faf76406587b8fb07dc3d4217ea35cf52c963604ce779689",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-black_parrot.def"
+  },
+  {
+   "asset": "asap7-black_parrot.v.gz",
+   "bytes": 12138604,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 1805155,
+   "gzip_sha256": "fc94aec7f3c98e3c1f22d77308860760f89e97d57ee3f7f674039efbaa3e16ca",
+   "id": "asap7-black_parrot",
+   "kind": "v",
+   "observed": {
+    "bytes": 12138604,
+    "gzip_bytes": 1805155,
+    "gzip_sha256": "fc94aec7f3c98e3c1f22d77308860760f89e97d57ee3f7f674039efbaa3e16ca",
+    "sha256": "246861ca228243178fcad4206bb020e2cf3528cb50b273d3f6c892e765bf48f9"
+   },
+   "problems": [],
+   "sha256": "246861ca228243178fcad4206bb020e2cf3528cb50b273d3f6c892e765bf48f9",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-black_parrot.v"
+  },
+  {
+   "asset": "asap7-bp_multi.def.gz",
+   "bytes": 80735172,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 11393538,
+   "gzip_sha256": "638967970791c80e107f5a75a8c23d386fdb697a6b674b6b697fb9a4de228969",
+   "id": "asap7-bp_multi",
+   "kind": "def",
+   "observed": {
+    "bytes": 80735172,
+    "gzip_bytes": 11393538,
+    "gzip_sha256": "638967970791c80e107f5a75a8c23d386fdb697a6b674b6b697fb9a4de228969",
+    "sha256": "e58f8968e4642bc2ed3ab9a808ca2a5b45f24a458ce621411ccc340353587e2d"
+   },
+   "problems": [],
+   "sha256": "e58f8968e4642bc2ed3ab9a808ca2a5b45f24a458ce621411ccc340353587e2d",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-bp_multi.def"
+  },
+  {
+   "asset": "asap7-bp_multi.v.gz",
+   "bytes": 8507143,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 1211615,
+   "gzip_sha256": "df2fd8c15ecc463ccd63fbc6cfc4e5595d6d2767e817985d7464f37028cebd23",
+   "id": "asap7-bp_multi",
+   "kind": "v",
+   "observed": {
+    "bytes": 8507143,
+    "gzip_bytes": 1211615,
+    "gzip_sha256": "df2fd8c15ecc463ccd63fbc6cfc4e5595d6d2767e817985d7464f37028cebd23",
+    "sha256": "682568b5eedcfd977761920bc129272591fcbeeefad3f995a7aa91841947292d"
+   },
+   "problems": [],
+   "sha256": "682568b5eedcfd977761920bc129272591fcbeeefad3f995a7aa91841947292d",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-bp_multi.v"
+  },
+  {
+   "asset": "asap7-ariane133.def.gz",
+   "bytes": 136607422,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 21174719,
+   "gzip_sha256": "923b478ebfc0aacb8bdb8d750159829ea0ea03c557bafb995bc6cf6f6be189b6",
+   "id": "asap7-ariane133",
+   "kind": "def",
+   "observed": {
+    "bytes": 136607422,
+    "gzip_bytes": 21174719,
+    "gzip_sha256": "923b478ebfc0aacb8bdb8d750159829ea0ea03c557bafb995bc6cf6f6be189b6",
+    "sha256": "abb2e2e51bc0389589fd0c56e01a12a7d82d6cbac8a42fef8ffdb9930fef1dc7"
+   },
+   "problems": [],
+   "sha256": "abb2e2e51bc0389589fd0c56e01a12a7d82d6cbac8a42fef8ffdb9930fef1dc7",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-ariane133.def"
+  },
+  {
+   "asset": "asap7-ariane133.v.gz",
+   "bytes": 18639860,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 2280624,
+   "gzip_sha256": "3683d08cc17844e78384185b201e1b46bcd57890add30ffa23a63988afe05d89",
+   "id": "asap7-ariane133",
+   "kind": "v",
+   "observed": {
+    "bytes": 18639860,
+    "gzip_bytes": 2280624,
+    "gzip_sha256": "3683d08cc17844e78384185b201e1b46bcd57890add30ffa23a63988afe05d89",
+    "sha256": "e0dba6bfcf03c04e38f62056dc6e80a4b2a63347e6cfaf9ae215214a554037e1"
+   },
+   "problems": [],
+   "sha256": "e0dba6bfcf03c04e38f62056dc6e80a4b2a63347e6cfaf9ae215214a554037e1",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-ariane133.v"
+  },
+  {
+   "asset": "asap7-ariane136.def.gz",
+   "bytes": 159762376,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 23734319,
+   "gzip_sha256": "1d6d22a574bdeca7831e74c8c895ecd044ffd75977b0f7989807672a87f9bc97",
+   "id": "asap7-ariane136",
+   "kind": "def",
+   "observed": {
+    "bytes": 159762376,
+    "gzip_bytes": 23734319,
+    "gzip_sha256": "1d6d22a574bdeca7831e74c8c895ecd044ffd75977b0f7989807672a87f9bc97",
+    "sha256": "af767aeed59d5f633c106881857fdee8e2b511ba55fa9112fa086dd11954b2ff"
+   },
+   "problems": [],
+   "sha256": "af767aeed59d5f633c106881857fdee8e2b511ba55fa9112fa086dd11954b2ff",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-ariane136.def"
+  },
+  {
+   "asset": "asap7-ariane136.v.gz",
+   "bytes": 14401820,
+   "checks": {
+    "github_asset_digest": {
+     "gzip_sha256": true,
+     "size": true
+    },
+    "manifest": {
+     "bytes": true,
+     "gzip_bytes": true,
+     "gzip_sha256": true,
+     "sha256": true
+    },
+    "release_checksum_lists": {
+     "SHA256SUMS.raw_sha256": true,
+     "SHA256SUMS_gzip_sha256": true
+    }
+   },
+   "gzip_bytes": 2150196,
+   "gzip_sha256": "6eae27c549be7cb2e4a017d87424e064db737185c132b6fb41bdfc3e096408d8",
+   "id": "asap7-ariane136",
+   "kind": "v",
+   "observed": {
+    "bytes": 14401820,
+    "gzip_bytes": 2150196,
+    "gzip_sha256": "6eae27c549be7cb2e4a017d87424e064db737185c132b6fb41bdfc3e096408d8",
+    "sha256": "32b69f96f04032fee198e1bc7e4123cd2248884af09497e0742c70ea6cc96788"
+   },
+   "problems": [],
+   "sha256": "32b69f96f04032fee198e1bc7e4123cd2248884af09497e0742c70ea6cc96788",
+   "status": "match",
+   "unpacked_path": "/data/out/unpacked/asap7-ariane136.v"
+  }
+ ],
+ "layout_files_checked": 28,
+ "layouts_checked": 14,
+ "manifest_sha256": "bd970c17005a86b6e53224dd5c7bf699ce31ca4b3b93d5e9e7038e6b62bd4b8b",
+ "release_files": [
+  {
+   "asset": "Agentic-EDA.pdf",
+   "checks": {
+    "github_asset_digest": {
+     "sha256": true,
+     "size": true
+    }
+   },
+   "observed": {
+    "bytes": 17225852,
+    "sha256": "d07ed333847870c88304ef14d997a7bc6603029b365970f12173c7516cd9dfa4"
+   },
+   "problems": [],
+   "status": "match"
+  },
+  {
+   "asset": "manifest.json",
+   "checks": {
+    "github_asset_digest": {
+     "sha256": true,
+     "size": true
+    }
+   },
+   "observed": {
+    "bytes": 14021,
+    "sha256": "bd970c17005a86b6e53224dd5c7bf699ce31ca4b3b93d5e9e7038e6b62bd4b8b"
+   },
+   "problems": [],
+   "status": "match"
+  },
+  {
+   "asset": "SHA256SUMS",
+   "checks": {
+    "github_asset_digest": {
+     "sha256": true,
+     "size": true
+    }
+   },
+   "observed": {
+    "bytes": 2442,
+    "sha256": "233a3391c21392beda0557d88e8e604e1cf5ad702073213a25fe835a2786c59b"
+   },
+   "problems": [],
+   "status": "match"
+  },
+  {
+   "asset": "SHA256SUMS.raw",
+   "checks": {
+    "github_asset_digest": {
+     "sha256": true,
+     "size": true
+    }
+   },
+   "observed": {
+    "bytes": 2358,
+    "sha256": "13226e30c0b8e8b4c0da844bc22c260a90941f2771f4a5555ebb16519c2a96a3"
+   },
+   "problems": [],
+   "status": "match"
+  }
+ ],
+ "release_tag": "v1.0.0",
+ "schema_version": 1
+}
