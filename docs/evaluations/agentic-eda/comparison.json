@@ -1248,9 +1248,15 @@
      "verdict": "differs"
     },
     "clock_period_ns": {
+     "openroad": [
+      1.8
+     ],
      "table3": 1.8
     },
     "hold_ns": {
+     "clock_periods_ns": [
+      1.8
+     ],
      "constraints": "as the flow wrote them",
      "ideal_clock_value": 0.075366,
      "table3": -0.062,
@@ -1275,7 +1281,7 @@
      "verdict": "differs"
     },
     "routed_wirelength_mm": {
-     "as_declared_mm": 1579.50097,
+     "as_declared_mm": 1639.833615,
      "def_unit_um": 1.0,
      "site_ratio": 1,
      "sites": {
@@ -1292,10 +1298,13 @@
      },
      "status": "derived",
      "table3": 1738.1,
-     "value": 1579.50097,
+     "value": 1639.833615,
      "verdict": "differs"
     },
     "setup_ns": {
+     "clock_periods_ns": [
+      1.8
+     ],
      "constraints": "as the flow wrote them",
      "ideal_clock_value": 0.196603,
      "table3": -1.138,

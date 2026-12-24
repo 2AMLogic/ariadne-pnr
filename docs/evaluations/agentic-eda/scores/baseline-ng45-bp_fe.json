@@ -8,7 +8,7 @@
       "findings": [
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -20,7 +20,7 @@
       "findings": [
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -77,7 +77,7 @@
        },
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -107,7 +107,7 @@
        },
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -136,7 +136,7 @@
       "findings": [
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -153,7 +153,7 @@
       "findings": [
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "check_placement"
        }
@@ -170,7 +170,7 @@
       "findings": [
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -182,7 +182,7 @@
     "status": "unverified"
    }
   },
-  "report_sha256": "a8adf93de7efa831b7e1e5466e959b817a82536ce357fd169b8f4f7511521ffa",
+  "report_sha256": "91221cf388fee80fb50a8ae148bc4866e915b638b9fb3b737cca460c6c277851",
   "status": "verified",
   "tools": {
    "klt": {
@@ -218,6 +218,10 @@
  "inputs": {
   "def": {
    "container_path": "/data/work/baseline/ng45-bp_fe/6_final.def",
+   "recounted": {
+    "declared_per_micron": 2000,
+    "status": "not needed"
+   },
    "sha256": "5e4525a3cde160004e519897336e51f25ba620c2803fed42b8b9e9ccf93c530c"
   },
   "verilog": {
@@ -537,8 +541,9 @@
    }
   },
   "wiring": {
-   "definition": "sum over signal nets of each drawn segment's longer side; vias excluded",
+   "definition": "sum over signal nets of each drawn segment's longer side; vias and rectangles excluded",
    "non_rectilinear_segments": 0,
+   "points_with_an_extension": 4615,
    "rectangle_extensions": 0,
    "signal_nets": 40588,
    "signal_nets_with_fewer_than_two_connections": 4353,
@@ -546,15 +551,15 @@
    "signal_wire_um": {
     "metal10": 390.4,
     "metal2": 365690.425,
-    "metal3": 522378.995,
+    "metal3": 536145.615,
     "metal4": 218081.23,
-    "metal5": 333681.66,
-    "metal6": 110946.36,
+    "metal5": 364840.735,
+    "metal6": 126353.31,
     "metal7": 20622.86,
     "metal8": 4921.04,
     "metal9": 2788.0
    },
-   "signal_wire_um_total": 1579500.97,
+   "signal_wire_um_total": 1639833.615,
    "special_wire_um": {
     "metal1": 201149.2,
     "metal4": 11047.8,
@@ -563,7 +568,7 @@
     "metal7": 31049.6
    },
    "status": "verified",
-   "unresolved_extension_points": 2669,
+   "unresolved_extension_points": 0,
    "unrouted_signal_nets": {
     "count": 0,
     "examples": []
@@ -573,6 +578,26 @@
  },
  "node": "ng45",
  "openroad": {
+  "clock": {
+   "file_time_unit_ns": 1.0,
+   "files": [
+    {
+     "container_path": "/OpenROAD-flow-scripts/flow/designs/nangate45/bp_fe_top/constraint.sdc",
+     "file": "sdc-as-written.sdc",
+     "sha256": "a7e722df2f868245fe21584d7cd26b13b5cd83d5ba31ecccb48cb9d2a15e8e82"
+    }
+   ],
+   "headline": "as-written",
+   "period_as_written_ns": 1.8,
+   "retimed": false,
+   "rewritten": {
+    "as-written": {
+     "changes": null,
+     "sha256": "a7e722df2f868245fe21584d7cd26b13b5cd83d5ba31ecccb48cb9d2a15e8e82"
+    }
+   },
+   "table3_period_ns": 1.8
+  },
   "exit_status": 0,
   "result": {
    "area": {
@@ -665,6 +690,22 @@
     "constraint_check": "",
     "ideal": {
      "clock": "ideal, as written in the SDC",
+     "clocks": [
+      {
+       "name": "CLK",
+       "period_ns": 1.8,
+       "propagated": false,
+       "sources": [
+        "clk_i"
+       ]
+      },
+      {
+       "name": "vclk",
+       "period_ns": 1.8,
+       "propagated": false,
+       "sources": []
+      }
+     ],
      "slack": {
       "hold-tns": 0.0,
       "hold-wns": 0.0,
@@ -679,6 +720,22 @@
     },
     "propagated": {
      "clock": "propagated through the routed tree",
+     "clocks": [
+      {
+       "name": "CLK",
+       "period_ns": 1.8,
+       "propagated": true,
+       "sources": [
+        "clk_i"
+       ]
+      },
+      {
+       "name": "vclk",
+       "period_ns": 1.8,
+       "propagated": false,
+       "sources": []
+      }
+     ],
      "slack": {
       "hold-tns": 0.0,
       "hold-wns": 0.0,
@@ -703,8 +760,8 @@
  },
  "schema_version": 1,
  "seconds": {
-  "ariadne_check": 5.6,
-  "openroad": 56.9
+  "ariadne_check": 8.4,
+  "openroad": 64.4
  },
  "source": "baseline",
  "tools": {
