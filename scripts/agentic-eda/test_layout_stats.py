@@ -159,7 +159,7 @@ def routed(points):
     return stats(ROUTED % points)["wiring"]
 
 
-class RoutedPointTest(unittest.TestCase):
+class WireAssertions:
     def assertWire(self, points, total, **fields):
         wiring = routed(points)
         self.assertEqual(wiring["status"], "verified")
@@ -180,6 +180,8 @@ class RoutedPointTest(unittest.TestCase):
             self.assertIn(phrase, reason)
         return wiring
 
+
+class RoutedPointTest(WireAssertions, unittest.TestCase):
     def test_a_third_value_counts_the_length_of_the_same_point_without_it(self):
         for points in (
             "( 100 0 ) ( 100 500 )",
@@ -244,6 +246,58 @@ class RoutedPointTest(unittest.TestCase):
         wiring = stats(DEF)["wiring"]
         self.assertNotIn("signal_wire", wiring)
         self.assertEqual(wiring["signal_wire_um_total"], 0.0)
+
+
+class RoutedRectangleTest(WireAssertions, unittest.TestCase):
+    def test_an_in_path_rectangle_is_counted_and_never_measured(self):
+        for deltas in ("( -20 -20 20 20 )", "( 0 0 9000 20 )"):
+            with self.subTest(deltas=deltas):
+                wiring = self.assertWire(
+                    "( 100 0 ) ( 100 500 ) RECT %s" % deltas,
+                    0.5,
+                    rectangle_extensions=1,
+                )
+                self.assertEqual(wiring["signal_wire_um"], {"M2": 0.5})
+        plain = self.assertWire("( 100 0 ) ( 100 500 )", 0.5)
+        self.assertEqual(plain["rectangle_extensions"], 0)
+
+    def test_the_point_a_rectangle_is_written_against_joins_the_next_point(self):
+        wiring = self.assertWire(
+            "( 100 0 ) ( 100 500 ) RECT ( -20 -20 20 20 ) ( 600 * )",
+            1.0,
+            rectangle_extensions=1,
+        )
+        self.assertEqual(wiring["unresolved_extension_points"], 0)
+
+    def test_a_rectangle_after_a_via_keeps_the_via_and_the_point(self):
+        self.assertWire(
+            "( 100 0 ) ( 100 500 ) VIA1 RECT ( -20 -20 20 20 ) ( 600 * )",
+            1.0,
+            rectangle_extensions=1,
+            via_placements=1,
+        )
+
+    def test_a_rectangle_alone_is_not_a_wire(self):
+        self.assertRefused("RECT ( 0 0 9000 20 )", "yet no routed segment was read")
+
+    def test_a_four_value_group_that_does_not_follow_rect_is_refused(self):
+        self.assertRefused(
+            "( 100 0 ) ( 100 500 ) ( -20 -20 20 20 )",
+            "1 of 3 routed points on signal nets did not match the point grammar",
+        )
+
+    def test_a_rectangle_that_is_not_four_values_is_refused(self):
+        self.assertRefused(
+            "( 100 0 ) ( 100 500 ) RECT ( -20 -20 20 )",
+            "1 of 3 routed points on signal nets did not match the point grammar",
+        )
+
+    def test_a_rectangle_after_a_directive_is_counted_and_never_measured(self):
+        self.assertWire(
+            "( 100 0 ) ( 100 500 ) + RECT M2 ( 0 0 ) ( 9000 20 )",
+            0.5,
+            rectangle_extensions=1,
+        )
 
 
 class WiringTest(unittest.TestCase):

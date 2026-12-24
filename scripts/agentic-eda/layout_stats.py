@@ -16,7 +16,10 @@ It reports, each as a number or an explicit "unverified":
 
 Wire length is the sum over signal nets of each drawn segment's longer side,
 vias excluded, in the microns the DEF declares. A routed point is
-"( x y [ext] )": its third value is not measured. The length is reported
+"( x y [ext] )": its third value is not measured. A rectangle in the
+routing, "RECT ( dx1 dy1 dx2 dy2 )", lies relative to the previous point.
+It is metal over the wire, not a segment: it is counted, never measured,
+and that point is the one a following point joins. The length is reported
 only when every routed point was read and a routed net has a segment;
 otherwise `wiring.signal_wire` is "unverified" with what was seen. A DEF
 whose site spans n stock sites declares every length n times too large, so
@@ -36,6 +39,7 @@ NUM = r"-?\d+"
 FLOAT = r"-?\d+(?:\.\d+)?"
 POINT = re.compile(r"\(\s*(\*|%s)\s+(\*|%s)(?:\s+(%s))?\s*\)" % (NUM, NUM, NUM))
 RECT = re.compile(r"\(\s*(%s)\s+(%s)\s*\)" % (NUM, NUM))
+RECT_DELTAS = re.compile(r"\(\s*(%s)\s+(%s)\s+(%s)\s+(%s)\s*\)" % (NUM, NUM, NUM, NUM))
 COMPONENT = re.compile(
     r"^\s*-\s+(\S+)\s+(\S+)"
     r"(?:.*?\+\s+(PLACED|FIXED|COVER|UNPLACED)\s+\(\s*(%s)\s+(%s)\s*\)\s*(\S+)?)?\s*;"
@@ -140,6 +144,8 @@ class WireScanner:
                     index += 1
             elif token == "+":
                 index, layer, previous = self.directive(tokens, index, layer)
+            elif token == "RECT":
+                index, previous = self.rectangle(tokens, index, previous)
             elif token.startswith("("):
                 previous = self.point(layer, tokens, index, previous)
                 index += 1
@@ -158,18 +164,29 @@ class WireScanner:
                 index += 1
             return index, layer, None
         if name == "RECT":
-            first, second = (
-                RECT.fullmatch(tokens[index + 3]),
-                RECT.fullmatch(tokens[index + 4]),
-            )
-            if first and second:
-                width = abs(int(second.group(1)) - int(first.group(1)))
-                height = abs(int(second.group(2)) - int(first.group(2)))
-                self.length[tokens[index + 2]] += max(width, height)
+            if RECT.fullmatch(tokens[index + 3]) and RECT.fullmatch(tokens[index + 4]):
                 self.rects += 1
                 return index + 5, layer, None
             return index + 3, layer, None
         return index + 3, layer, None
+
+    def rectangle(self, tokens, index, previous):
+        """Consume a "RECT ( dx1 dy1 dx2 dy2 )" at `index`; return the next
+        index and the point a following point joins.
+
+        The deltas place the rectangle relative to the previous point. It is
+        metal over the wire, not a segment, so it is counted and never
+        measured, and the previous point stays the one the next point joins.
+        A RECT whose group is not four values is not read, and is counted as
+        such.
+        """
+        group = tokens[index + 1] if index + 1 < len(tokens) else ""
+        if RECT_DELTAS.fullmatch(group) is None:
+            self.points += 1
+            self.unread_points += 1
+            return index + 2, None
+        self.rects += 1
+        return index + 2, previous
 
     def point(self, layer, tokens, index, previous):
         """Consume one point; return the point a following point joins.
@@ -818,7 +835,8 @@ def main():
         rectangle_extensions=signal.rects,
         unresolved_extension_points=signal.unresolved_points,
         points_with_an_extension=signal.extended_points,
-        definition="sum over signal nets of each drawn segment's longer side; vias excluded",
+        definition="sum over signal nets of each drawn segment's longer side; vias and"
+        " rectangles excluded",
     )
 
     if args.lef:
