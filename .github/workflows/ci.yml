@@ -99,3 +99,14 @@ jobs:
           scripts/licence-gate.sh "${mode[@]}" --base "$base" --head "$head"
       - name: Licence gate self-test
         run: scripts/licence-gate-selftest.sh
+
+  scripts:
+    name: scoring scripts self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tclsh for report_rows.tcl
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq tcl
+      - name: Parsers and DEF-unit derivation
+        run: python3 -m unittest discover -s scripts/agentic-eda -p 'test_*.py' -v

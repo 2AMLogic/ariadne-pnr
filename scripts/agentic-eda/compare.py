@@ -11,6 +11,11 @@ on the host. Each metric gets one of three verdicts:
   unverified  the measurement could not be made; the reason is carried over
 
 The tolerances are printed with the results so a reader can re-judge them.
+
+A layout's wirelength is reported in the microns the DEF declares. The factor
+that turns a declared micron into a real one is derived per layout from the
+DEF's site against the platform's stock site (def_unit); a DEF whose site is
+not a whole number of stock sites leaves the wirelength unverified.
 """
 
 import argparse
@@ -32,7 +37,7 @@ ABSOLUTE_TOLERANCE = {
     "max_capacitance_violations": 0,
     "max_transition_violations": 0,
 }
-DEF_UNIT_UM = {"ng45": 1.0, "asap7": 0.25}
+SITE_RATIO_TOLERANCE = 1e-6
 PHYSICAL_CLASSES = ("WELLTAP", "SPACER")
 
 
@@ -53,17 +58,93 @@ def worst_slack(result, clock, mode):
     return result["timing"][clock]["slack"]["%s-worst_slack" % mode]
 
 
+class Refused(Exception):
+    """The DEF unit cannot be derived; the message says why."""
+
+
+def def_unit(sites):
+    """Real microns in one micron the DEF declares, from its rows and the platform's sites.
+
+    A layout written in the platform's own units has rows one stock site wide
+    and high, and the factor is 1. One whose site spans n stock sites in both
+    directions declares every length n times too large, and the factor is 1/n.
+    Any other shape comes back `unverified` with the reason, never a guess.
+    """
+    try:
+        return derive_unit(sites or {})
+    except Refused as refused:
+        return {"status": "unverified", "reason": str(refused)}
+
+
+def derive_unit(sites):
+    in_def, library = sites.get("def", {}), sites.get("library", {})
+    if in_def.get("status") != "verified":
+        raise Refused(
+            in_def.get("reason")
+            or "the score does not record the DEF's site; score the layout again"
+        )
+    if library.get("status") != "verified":
+        raise Refused(
+            "the platform's site sizes are unknown: %s" % library.get("reason")
+        )
+    pitches = in_def["row_pitch_um"]
+    if len(pitches) != 1:
+        raise Refused(
+            "the rows sit at %d pitches (%s microns), so the DEF site has no one height"
+            % (len(pitches), ", ".join("%g" % p for p in pitches))
+        )
+    pitch = pitches[0]
+    ratios, sizes = {}, {}
+    for name, entry in sorted(in_def["by_name"].items()):
+        stock = library["um"].get(name)
+        if stock is None:
+            raise Refused("the platform LEF does not define site %s" % name)
+        steps = entry["step_um"]
+        if len(steps) != 1:
+            raise Refused(
+                "the rows on site %s have %d steps, not one" % (name, len(steps))
+            )
+        wide, high = steps[0] / stock[0], pitch / stock[1]
+        if abs(wide - high) > SITE_RATIO_TOLERANCE * max(wide, high):
+            raise Refused(
+                "the DEF site %s is %.4g stock sites wide and %.4g high: not one scale"
+                % (name, wide, high)
+            )
+        ratio = round(wide)
+        if ratio < 1 or abs(wide - ratio) > SITE_RATIO_TOLERANCE * max(1, ratio):
+            raise Refused(
+                "the DEF site %s is %.4g stock sites wide and high: not a whole multiple"
+                % (name, wide)
+            )
+        ratios[name] = ratio
+        sizes[name] = {"def_um": [steps[0], pitch], "stock_um": list(stock)}
+    if len(set(ratios.values())) != 1:
+        raise Refused(
+            "the DEF sites are different multiples of the stock site: %s"
+            % ", ".join("%s %d" % (name, n) for name, n in sorted(ratios.items()))
+        )
+    ratio = next(iter(ratios.values()))
+    return {
+        "status": "derived",
+        "def_unit_um": 1.0 / ratio,
+        "site_ratio": ratio,
+        "sites": sizes,
+    }
+
+
 def measured(score):
     """Flatten one score into the metrics Table 3 reports."""
     layout = score["layout"]
-    unit = DEF_UNIT_UM[score["node"]]
     values = {}
     wiring = layout["wiring"]
-    values["routed_wirelength_mm"] = dict(
-        value=wiring["signal_wire_um_total"] * unit / 1000.0,
-        def_unit_value_mm=wiring["signal_wire_um_total"] / 1000.0,
-        def_unit_um=unit,
-    )
+    declared_mm = wiring["signal_wire_um_total"] / 1000.0
+    unit = def_unit(layout.get("sites"))
+    if unit["status"] == "derived":
+        values["routed_wirelength_mm"] = dict(
+            unit, value=declared_mm * unit["def_unit_um"], as_declared_mm=declared_mm
+        )
+    else:
+        values["routed_wirelength_mm"] = dict(unit, as_declared_mm=declared_mm)
     area = layout["area"]
     if area["status"] == "verified":
         physical = sum(

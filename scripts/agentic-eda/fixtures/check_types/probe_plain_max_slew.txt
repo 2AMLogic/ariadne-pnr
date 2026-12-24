@@ -1,0 +1,8 @@
+max slew
+
+Pin u1/ZN ^
+max slew    0.20
+slew        0.01
+----------------
+Slack       0.19 (MET)
+

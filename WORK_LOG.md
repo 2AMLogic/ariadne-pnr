@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #115**: fix: count electrical violators and derive the DEF unit in the scorer
+- **Issue #96** (closed): Fix two latent defects in the Agentic-EDA scorer before scoring the other 12 layouts
 - **PR #111**: fix: expand DEF ( * pin ) connections in the checker and metrics
 - **PR #110**: feat(check): record KLayout engine versions, exercise deck_file
 - **PR #90**: feat: add placement, routing, power and DRC gates to the checker

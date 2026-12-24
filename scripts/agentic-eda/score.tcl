@@ -41,6 +41,7 @@ foreach required {def out report-dir} {
         exit 2
     }
 }
+source [file join [file dirname [info script]] report_rows.tcl]
 
 proc jstr {text} {
     set text [string map [list \\ \\\\ \" \\\" \n \\n \r \\r \t \\t] $text]
@@ -116,18 +117,23 @@ proc write_path_report {path corner label} {
     report_checks {*}$args > $path
 }
 
-proc count_lines {path} {
+proc file_text {path} {
     if {![file exists $path]} {
         error "$path was not written"
     }
     set handle [open $path r]
+    set text [read $handle]
+    close $handle
+    return $text
+}
+
+proc count_lines {path} {
     set count 0
-    foreach line [split [read $handle] "\n"] {
+    foreach line [split [file_text $path] "\n"] {
         if {[string trim $line] ne ""} {
             incr count
         }
     }
-    close $handle
     return $count
 }
 
@@ -337,22 +343,40 @@ proc main {opts} {
         }
 
         set electrical {}
-        foreach {rule flags} {
-            max_transition {-max_slew}
-            max_capacitance {-max_capacitance}
-            max_fanout {-max_fanout}
+        foreach {rule flags title} {
+            max_transition {-max_slew} {max slew}
+            max_capacitance {-max_capacitance} {max capacitance}
+            max_fanout {-max_fanout} {max fanout}
         } {
             set path [file join $report_dir "drv_${rule}.rpt"]
+            set probe [file join $report_dir "drv_${rule}_limit.txt"]
+            file delete -force $probe
             if {[catch {
                 report_check_types -violators -no_line_splits {*}$flags > $path
+                set text [file_text $path]
+                set rows [check_types_violators $text]
+                set worst [check_types_worst $text $title]
+                if {$rows == 0} {
+                    report_check_types -verbose {*}$flags > $probe
+                    set worst [check_types_worst [file_text $probe] $title]
+                }
             } rule_message]} {
                 dict set electrical $rule [unverified $rule_message]
-            } else {
-                dict set electrical $rule [verified [dict create \
-                    violators [jnum [count_lines $path]] \
-                    limit_source [jstr "liberty attributes of the loaded corner"] \
-                    report [jstr [file tail $path]]]]
+                continue
             }
+            if {[dict size $worst] == 0} {
+                dict set electrical $rule [unverified "no $title limit is loaded: the check compared no pin, so its empty report is no result"]
+                continue
+            }
+            dict set electrical $rule [verified [dict create \
+                violators [jnum $rows] \
+                limit_probe [jobj [dict create \
+                    pin [jstr [dict get $worst pin]] \
+                    limit [jnum [dict get $worst limit]] \
+                    value [jnum [dict get $worst value]] \
+                    slack [jnum [dict get $worst slack]] \
+                    verdict [jstr [dict get $worst verdict]]]] \
+                report [jstr [file tail $path]]]]
         }
         dict set result electrical [jobj $electrical]
 

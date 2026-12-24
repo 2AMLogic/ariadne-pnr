@@ -9,13 +9,17 @@ that come from an untrusted download, so it only ever parses text.
 It reports, each as a number or an explicit "unverified":
 
   grid       every placed instance sits on a row origin and a site step
+  sites      the site the DEF's rows sit on, and the sites the LEF defines
   wiring     routed length per metal layer, via placements, unrouted nets
   area       instance area by LEF class, when the LEF library is supplied
   netlist    DEF against Verilog: instances, ports and every connection
 
 Wire length is the sum over signal nets of each drawn segment's longer side,
-vias excluded. Cell sizes, overlaps and keep-outs need the LEF library and are
-checked by OpenROAD's check_placement (score.tcl), not here.
+vias excluded, in the microns the DEF declares. A DEF whose site spans n
+stock sites declares every length n times too large, so `sites` records the
+DEF's site and the LEF's for compare.py to derive the real size of a
+declared micron. Cell sizes, overlaps and keep-outs need the LEF library and
+are checked by OpenROAD's check_placement (score.tcl), not here.
 """
 
 import argparse
@@ -41,9 +45,7 @@ DIRECTIVE = re.compile(r"\+\s*(?:USE|ROUTED|FIXED|COVER|SHIELDNET|PROPERTY|STYLE
 MACRO = re.compile(r"^MACRO\s+(\S+)", re.M)
 MACRO_SIZE = re.compile(r"^\s+SIZE\s+(%s)\s+BY\s+(%s)\s*;" % (FLOAT, FLOAT), re.M)
 MACRO_CLASS = re.compile(r"^\s+CLASS\s+([A-Z_ ]+?)\s*;", re.M)
-SITE_SIZE = re.compile(
-    r"^SITE\s+(\S+)[\s\S]*?^\s+SIZE\s+(%s)\s+BY\s+(%s)\s*;" % (FLOAT, FLOAT), re.M
-)
+SITE_BLOCK = re.compile(r"^SITE\s+(\S+)\s*$([\s\S]*?)^END\s+\1\s*$", re.M)
 TOKEN = re.compile(
     r"\s+|//[^\n]*|/\*[\s\S]*?\*/|\"(?:[^\"\\]|\\.)*\""
     r"|\\[^\s]+|[A-Za-z_$][\w$]*(?:\[\d+\])*|\d+'[bodh][0-9a-fxz_]+|\d+|."
@@ -330,14 +332,25 @@ def read_header(info, line):
         info["tracks"][line.split("LAYER")[1].strip().rstrip(";").strip()] += 1
 
 
+def site_sizes(text):
+    """Return site -> (width, height) in microns for every SITE that states a SIZE."""
+    sizes = {}
+    for site in SITE_BLOCK.finditer(text):
+        size = re.search(
+            r"^\s+SIZE\s+(%s)\s+BY\s+(%s)\s*;" % (FLOAT, FLOAT), site.group(2), re.M
+        )
+        if size:
+            sizes[site.group(1)] = (float(size.group(1)), float(size.group(2)))
+    return sizes
+
+
 def read_lef(paths):
     """Return master -> (width, height, class) and site -> (width, height), microns."""
     masters, sites = {}, {}
     for path in paths:
         with open(path, "r", errors="replace") as handle:
             text = handle.read()
-        for site in SITE_SIZE.finditer(text):
-            sites[site.group(1)] = (float(site.group(2)), float(site.group(3)))
+        sites.update(site_sizes(text))
         starts = [m.start() for m in MACRO.finditer(text)] + [len(text)]
         for match, end in zip(MACRO.finditer(text), starts[1:], strict=False):
             body = text[match.start() : end]
@@ -619,6 +632,27 @@ def netlist_agreement(info, reader):
     )
 
 
+def def_sites(rows, pitches, dbu):
+    """The site the DEF's rows sit on, in the microns the DEF declares."""
+    if not rows:
+        return unverified("the DEF declares no rows, so its site is not stated")
+    by_name = {}
+    for row in rows:
+        entry = by_name.setdefault(row["site"], {"rows": 0, "steps": set()})
+        entry["rows"] += 1
+        entry["steps"].add(row["step"])
+    return verified(
+        by_name={
+            name: {
+                "rows": entry["rows"],
+                "step_um": sorted(step / dbu for step in entry["steps"]),
+            }
+            for name, entry in sorted(by_name.items())
+        },
+        row_pitch_um=[pitch / dbu for pitch in pitches],
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--def", dest="def_file", required=True)
@@ -703,6 +737,12 @@ def main():
         macro_origin_not_on_a_site_step=bounded(macros_only(off_site)),
         note="origins only; cell sizes, overlaps and keep-outs need the LEF library",
     )
+    result["sites"] = {
+        "def": def_sites(info["rows"], pitches, dbu),
+        "library": unverified(
+            "no LEF library supplied: the platform's site sizes are unknown"
+        ),
+    }
 
     signal, special = info["signal_scanner"], info["special_scanner"]
     nets = info["nets"]
@@ -738,6 +778,9 @@ def main():
         for master, value in area.items():
             classes[masters[master][2]] += value
         die = info["die_um"][0] * info["die_um"][1] if info["die_um"] else None
+        result["sites"]["library"] = verified(
+            um={k: list(v) for k, v in sorted(sites.items())}
+        )
         result["area"] = verified(
             library_masters=len(masters),
             masters_missing_from_library=bounded(missing),
@@ -745,7 +788,6 @@ def main():
             instance_area_um2_by_class=dict(sorted(classes.items())),
             die_area_um2=die,
             instance_area_over_die=(total / die) if die else None,
-            site_um={k: list(v) for k, v in sorted(sites.items())},
         )
     else:
         result["area"] = unverified("no LEF library supplied: cell areas are unknown")

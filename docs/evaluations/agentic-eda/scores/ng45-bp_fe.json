@@ -7,8 +7,8 @@
      {
       "findings": [
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -19,8 +19,8 @@
      {
       "findings": [
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -36,13 +36,13 @@
      {
       "findings": [
        {
-        "code": "not_implemented",
-        "message": "this gate is reserved and judges nothing yet",
+        "code": "deck_missing",
+        "message": "the request names no deck, so no rule was run",
         "status": "unverified",
-        "subject": "drc_clean"
+        "subject": "klt drc"
        }
       ],
-      "name": "drc_clean",
+      "name": "klt_drc",
       "status": "unverified"
      }
     ],
@@ -76,8 +76,8 @@
         "subject": "reference_def"
        },
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -106,8 +106,8 @@
         "subject": "reference_def"
        },
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -135,13 +135,13 @@
      {
       "findings": [
        {
-        "code": "not_implemented",
-        "message": "this gate is reserved and judges nothing yet",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
-        "subject": "nets_routed"
+        "subject": "submission_def"
        }
       ],
-      "name": "nets_routed",
+      "name": "wired",
       "status": "unverified"
      }
     ],
@@ -152,13 +152,13 @@
      {
       "findings": [
        {
-        "code": "not_implemented",
-        "message": "this gate is reserved and judges nothing yet",
+        "code": "tool_missing",
+        "message": "`openroad -version` did not run",
         "status": "unverified",
-        "subject": "placement_legal"
+        "subject": "check_placement"
        }
       ],
-      "name": "placement_legal",
+      "name": "check_placement",
       "status": "unverified"
      }
     ],
@@ -169,24 +169,34 @@
      {
       "findings": [
        {
-        "code": "not_implemented",
-        "message": "this gate is reserved and judges nothing yet",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
-        "subject": "power_connected"
+        "subject": "submission_def"
        }
       ],
-      "name": "power_connected",
+      "name": "pins",
       "status": "unverified"
      }
     ],
     "status": "unverified"
    }
   },
-  "report_sha256": "d1ea0aa7a0a4f80f0f6228506463522efd0a57c058bda9e5aad312779023450e",
+  "report_sha256": "245d56034618a79468ab2511dd6ef650fbb7bcf674e83dfc96c89295cdc76558",
   "status": "verified",
   "tools": {
    "klt": {
     "binary": "klt",
+    "pin": null,
+    "version": null
+   },
+   "openroad": {
+    "binary": "openroad",
+    "pin": null,
+    "version": null
+   },
+   "openroad_sta": {
+    "binary": "openroad",
     "pin": null,
     "version": null
    },
@@ -217,7 +227,7 @@
  },
  "klayout": {
   "merge_exit_status": 0,
-  "merged_gds_sha256": "090bb45f0a02a57005a0ad60285b9c3cc30beb5d9a6ce9ce35da32689e4e09b5",
+  "merged_gds_sha256": "1075194cefd1f0b3776b74407ea4bad0c83cf3eb3d1c7570b6464229f6d6f4b5",
   "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
   "status": "unverified"
  },
@@ -235,12 +245,6 @@
    "masters_missing_from_library": {
     "count": 0,
     "examples": []
-   },
-   "site_um": {
-    "FreePDK45_38x28_10R_NP_162NW_34O": [
-     0.19,
-     1.4
-    ]
    },
    "status": "verified"
   },
@@ -490,6 +494,31 @@
    "status": "verified"
   },
   "schema_version": 1,
+  "sites": {
+   "def": {
+    "by_name": {
+     "FreePDK45_38x28_10R_NP_162NW_34O": {
+      "rows": 1398,
+      "step_um": [
+       0.19
+      ]
+     }
+    },
+    "row_pitch_um": [
+     1.4
+    ],
+    "status": "verified"
+   },
+   "library": {
+    "status": "verified",
+    "um": {
+     "FreePDK45_38x28_10R_NP_162NW_34O": [
+      0.19,
+      1.4
+     ]
+    }
+   }
+  },
   "wiring": {
    "definition": "sum over signal nets of each drawn segment's longer side; vias excluded",
    "non_rectilinear_segments": 0,
@@ -542,19 +571,29 @@
    },
    "electrical": {
     "max_capacitance": {
-     "limit_source": "liberty attributes of the loaded corner",
+     "limit_probe": {
+      "limit": 16.02,
+      "pin": "_36065_/ZN",
+      "slack": 2.54,
+      "value": 13.48,
+      "verdict": "MET"
+     },
      "report": "drv_max_capacitance.rpt",
      "status": "verified",
      "violators": 0
     },
     "max_fanout": {
-     "limit_source": "liberty attributes of the loaded corner",
-     "report": "drv_max_fanout.rpt",
-     "status": "verified",
-     "violators": 0
+     "reason": "no max fanout limit is loaded: the check compared no pin, so its empty report is no result",
+     "status": "unverified"
     },
     "max_transition": {
-     "limit_source": "liberty attributes of the loaded corner",
+     "limit_probe": {
+      "limit": 0.2,
+      "pin": "_43614_/ZN",
+      "slack": 0.08,
+      "value": 0.12,
+      "verdict": "MET"
+     },
      "report": "drv_max_transition.rpt",
      "status": "verified",
      "violators": 0
@@ -642,8 +681,8 @@
  },
  "schema_version": 1,
  "seconds": {
-  "ariadne_check": 4.2,
-  "openroad": 31.2
+  "ariadne_check": 2.1,
+  "openroad": 13.7
  },
  "source": "release",
  "tools": {

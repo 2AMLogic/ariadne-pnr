@@ -1,0 +1,219 @@
+"""Tests for compare.py: the DEF-unit derivation and the flattening of a score.
+
+python3 -m unittest discover -s scripts/agentic-eda -p 'test_*.py'
+"""
+
+import unittest
+
+import compare
+
+
+def sites(
+    site="asap7sc7p5t",
+    stock_site=None,
+    step=0.216,
+    pitch=(1.08,),
+    stock=(0.054, 0.27),
+    **overrides,
+):
+    """The `layout.sites` entry of a score, as layout_stats.py writes it."""
+    steps = list(step) if isinstance(step, (list, tuple)) else [step]
+    entry = {
+        "def": {
+            "status": "verified",
+            "by_name": {site: {"rows": 566, "step_um": steps}},
+            "row_pitch_um": list(pitch),
+        },
+        "library": {"status": "verified", "um": {stock_site or site: list(stock)}},
+    }
+    entry.update(overrides)
+    return entry
+
+
+class DefUnitTest(unittest.TestCase):
+    def assertRefused(self, entry, *words):
+        unit = compare.def_unit(entry)
+        self.assertEqual(unit["status"], "unverified", unit)
+        self.assertNotIn("def_unit_um", unit)
+        for word in words:
+            self.assertIn(word, unit["reason"])
+        return unit
+
+    def test_a_layout_written_in_the_platforms_units_keeps_its_microns(self):
+        unit = compare.def_unit(
+            sites(
+                site="FreePDK45_38x28_10R_NP_162NW_34O",
+                step=0.19,
+                pitch=(1.4,),
+                stock=(0.19, 1.4),
+            )
+        )
+        self.assertEqual(unit["status"], "derived")
+        self.assertEqual(unit["def_unit_um"], 1.0)
+        self.assertEqual(unit["site_ratio"], 1)
+
+    def test_a_site_four_stock_sites_wide_and_high_is_a_quarter_micron(self):
+        unit = compare.def_unit(sites())
+        self.assertEqual(unit["status"], "derived")
+        self.assertEqual(unit["def_unit_um"], 0.25)
+        self.assertEqual(unit["site_ratio"], 4)
+        self.assertEqual(
+            unit["sites"],
+            {"asap7sc7p5t": {"def_um": [0.216, 1.08], "stock_um": [0.054, 0.27]}},
+        )
+
+    def test_rounding_in_the_written_sizes_is_tolerated(self):
+        unit = compare.def_unit(sites(step=0.2160000001, pitch=(1.0799999999,)))
+        self.assertEqual(unit["status"], "derived")
+        self.assertEqual(unit["def_unit_um"], 0.25)
+
+    def test_a_site_stretched_in_one_direction_only_is_refused(self):
+        self.assertRefused(sites(pitch=(0.54,)), "4", "2", "wide", "high")
+
+    def test_a_site_that_is_not_a_whole_multiple_is_refused(self):
+        self.assertRefused(sites(step=0.2376, pitch=(1.188,)), "4.4", "whole")
+
+    def test_a_site_smaller_than_the_stock_site_is_refused(self):
+        self.assertRefused(sites(step=0.027, pitch=(0.135,)), "0.5", "whole")
+
+    def test_a_score_that_records_no_site_is_refused(self):
+        self.assertRefused(None, "does not record")
+        self.assertRefused({}, "does not record")
+
+    def test_a_def_without_rows_is_refused(self):
+        self.assertRefused(
+            sites(
+                **{
+                    "def": {
+                        "status": "unverified",
+                        "reason": "the DEF declares no rows",
+                    }
+                }
+            ),
+            "no rows",
+        )
+
+    def test_unknown_platform_sites_are_refused_with_their_reason(self):
+        entry = sites(
+            library={
+                "status": "unverified",
+                "reason": "no LEF library supplied: the platform's site sizes are unknown",
+            }
+        )
+        self.assertRefused(entry, "no LEF library supplied")
+
+    def test_a_site_the_platform_does_not_define_is_refused(self):
+        self.assertRefused(
+            sites(site="asap7sc7p5t_R", stock_site="asap7sc7p5t"), "asap7sc7p5t_R"
+        )
+
+    def test_rows_at_more_than_one_pitch_are_refused(self):
+        self.assertRefused(sites(pitch=(1.08, 2.16)), "2 pitches")
+
+    def test_rows_with_more_than_one_step_on_a_site_are_refused(self):
+        self.assertRefused(sites(step=(0.216, 0.432)), "2 steps")
+
+    def test_sites_in_the_same_multiple_are_derived(self):
+        entry = sites()
+        entry["def"]["by_name"]["asap7sc7p5t_R"] = {"rows": 12, "step_um": [0.216]}
+        entry["library"]["um"]["asap7sc7p5t_R"] = [0.054, 0.27]
+        unit = compare.def_unit(entry)
+        self.assertEqual((unit["status"], unit["def_unit_um"]), ("derived", 0.25))
+        self.assertEqual(sorted(unit["sites"]), ["asap7sc7p5t", "asap7sc7p5t_R"])
+
+    def test_sites_in_different_multiples_are_refused(self):
+        entry = sites()
+        entry["def"]["by_name"]["asap7sc7p5t_R"] = {"rows": 12, "step_um": [0.108]}
+        entry["library"]["um"]["asap7sc7p5t_R"] = [0.054, 0.54]
+        self.assertRefused(entry, "asap7sc7p5t_R", "2", "4")
+
+
+def score(entry=None, electrical=None):
+    """A score with the fields measured() reads; `entry` is layout.sites."""
+    layout = {
+        "wiring": {"signal_wire_um_total": 1438184.048},
+        "area": {
+            "status": "unverified",
+            "reason": "cell area needs the LEF of fakeram7_512x64",
+        },
+        "grid": {"status": "verified"},
+        "netlist_agreement": {"status": "verified"},
+    }
+    if entry is not None:
+        layout["sites"] = entry
+    result = {
+        "status": "unverified",
+        "reason": "the pinned platform cannot supply fakeram7_512x64",
+    }
+    if electrical is not None:
+        slack = {
+            "setup-worst_slack": 0.816,
+            "hold-worst_slack": 0.042,
+            "setup-wns": 0.0,
+            "hold-wns": 0.0,
+        }
+        stage = {"status": "verified", "slack": slack}
+        result = {
+            "status": "verified",
+            "result": {
+                "timing": {"ideal": stage, "propagated": stage},
+                "power": {"status": "unverified", "reason": "report_power failed"},
+                "electrical": electrical,
+            },
+        }
+    return {"node": "asap7", "layout": layout, "openroad": result}
+
+
+class MeasuredTest(unittest.TestCase):
+    def test_wirelength_is_scaled_by_the_derived_unit(self):
+        metric = compare.measured(score(sites()))["routed_wirelength_mm"]
+        self.assertEqual(metric["status"], "derived")
+        self.assertAlmostEqual(metric["as_declared_mm"], 1438.184048)
+        self.assertAlmostEqual(metric["value"], 359.546012)
+
+    def test_an_underivable_unit_leaves_the_wirelength_unverified(self):
+        metric = compare.measured(score())["routed_wirelength_mm"]
+        self.assertEqual(metric["status"], "unverified")
+        self.assertNotIn("value", metric)
+        self.assertIn("does not record", metric["reason"])
+        self.assertAlmostEqual(metric["as_declared_mm"], 1438.184048)
+        verdict = compare.judge("routed_wirelength_mm", 359.5, metric)
+        self.assertEqual(verdict, "unverified")
+
+    def test_a_check_without_a_limit_stays_unverified(self):
+        electrical = {
+            rule: {"status": "unverified", "reason": f"no {title} limit is loaded"}
+            for rule, title in (
+                ("max_transition", "max slew"),
+                ("max_capacitance", "max capacitance"),
+            )
+        }
+        values = compare.measured(score(electrical=electrical))
+        for name in ("max_transition_violations", "max_capacitance_violations"):
+            self.assertEqual(values[name]["status"], "unverified")
+            self.assertIn("limit is loaded", values[name]["reason"])
+            self.assertEqual(compare.judge(name, 0, values[name]), "unverified")
+
+    def test_violator_counts_are_compared_as_they_are(self):
+        electrical = {
+            "max_transition": {"status": "verified", "violators": 768},
+            "max_capacitance": {"status": "verified", "violators": 144},
+        }
+        values = compare.measured(score(electrical=electrical))
+        transition = values["max_transition_violations"]
+        capacitance = values["max_capacitance_violations"]
+        self.assertEqual(transition["value"], 768)
+        self.assertEqual(capacitance["value"], 144)
+        self.assertEqual(
+            compare.judge("max_transition_violations", 768, transition), "consistent"
+        )
+        self.assertEqual(
+            compare.judge("max_capacitance_violations", 144, capacitance), "consistent"
+        )
+        self.assertEqual(
+            compare.judge("max_transition_violations", 0, transition), "differs"
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
