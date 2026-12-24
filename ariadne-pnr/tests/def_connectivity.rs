@@ -668,6 +668,68 @@ fn nets_may_lack_connections_and_options() {
 }
 
 #[test]
+fn a_wildcard_connection_stands_for_the_components_that_have_the_pin() {
+    let design = def::parse(&format!(
+        "{HEADER}COMPONENTS 4 ; - a M1 ; - b M2 ; - c M1 ; - d M3 ; END COMPONENTS \
+         NETS 3 ; - x ( * P ) ( a Q ) ; - y ( c P ) ; - z ( * P ) ; END NETS \
+         SPECIALNETS 1 ; - v ( b P ) ; END SPECIALNETS END DESIGN"
+    ))
+    .unwrap();
+    assert_eq!(
+        (
+            design.nets[0].connections[0].wildcard_pin(),
+            design.nets[0].connections[1].wildcard_pin(),
+            design.nets[1].connections[0].wildcard_pin(),
+            design.special_nets[0].connections[0].wildcard_pin()
+        ),
+        (Some("P"), None, None, None)
+    );
+    assert!(design.nets[0].names_every_component() && design.nets[2].names_every_component());
+    assert!(!design.nets[1].names_every_component());
+    assert_eq!(def::parse(&def::write(&design).unwrap()).unwrap(), design);
+
+    // A cell of each model in `models` declares `pin`: `a` and `c` are M1,
+    // `b` is M2 and `d` is M3.
+    fn with<'a>(
+        models: &'a [&'a str],
+        pin: &'a str,
+    ) -> impl Fn(&def::Component, &str) -> bool + 'a {
+        move |component, named| named == pin && models.contains(&component.model.as_str())
+    }
+    fn names(found: Option<Vec<&def::Component>>) -> Vec<&str> {
+        found
+            .expect("some component has the pin")
+            .into_iter()
+            .map(|component| component.name.as_str())
+            .collect()
+    }
+    assert_eq!(
+        names(design.wildcard_components("P", with(&["M1", "M2", "M3"], "P"))),
+        ["a", "d"],
+        "in COMPONENTS order, without c and b, which are named outright by a regular and by a special net"
+    );
+    assert_eq!(
+        names(design.wildcard_components("P", with(&["M1"], "P"))),
+        ["a"]
+    );
+    assert_eq!(
+        names(design.wildcard_components("P", with(&["M3"], "P"))),
+        ["d"]
+    );
+    assert_eq!(
+        names(design.wildcard_components("P", with(&["M2"], "P"))),
+        Vec::<&str>::new(),
+        "the one component that has the pin is named outright"
+    );
+    assert_eq!(design.wildcard_components("P", with(&[], "P")), None);
+    assert_eq!(
+        design.wildcard_components("R", with(&["M1", "M2", "M3"], "P")),
+        None,
+        "no component's cell declares the pin"
+    );
+}
+
+#[test]
 fn repeated_net_sections_preserve_connections_and_effective_use() {
     let source = format!(
         "{HEADER}SPECIALNETS 1 ; - n ( s A ) + USE POWER ; END SPECIALNETS \
