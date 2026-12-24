@@ -1332,7 +1332,7 @@ fn scratch_directory() -> Result<PathBuf, Failure> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    let mut last = None;
+    let mut reason = String::from("the run made no attempt");
     for _ in 0..100 {
         let path = std::env::temp_dir().join(format!(
             "ariadne-check-{}-{}",
@@ -1341,12 +1341,12 @@ fn scratch_directory() -> Result<PathBuf, Failure> {
         ));
         match builder.create(&path) {
             Ok(()) => return Ok(path),
-            Err(error) => last = Some(error.kind()),
+            Err(error) => reason = error.to_string(),
         }
     }
     Err(Failure {
         code: "tool_failed",
-        message: format!("no scratch directory could be made: {last:?}"),
+        message: format!("no scratch directory could be made: {reason}"),
     })
 }
 
