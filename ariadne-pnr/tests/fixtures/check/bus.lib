@@ -1,0 +1,30 @@
+/* A cell whose input is a bus not numbered from 0: on an instance its bits
+   are A[4] and A[3], as the type declares them. It is a file of its own
+   because klt equiv stops at a bus pin in the Liberty it takes logic from. */
+library (LcBus) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  capacitive_load_unit (1, pf);
+  voltage_unit : "1V";
+  nom_voltage : 1.8;
+  nom_temperature : 25.0;
+
+  type (LC_BUS2) {
+    base_type : array;
+    data_type : bit;
+    bit_width : 2;
+    bit_from : 4;
+    bit_to : 3;
+    downto : true;
+  }
+  cell (LC_BUSAND_1) {
+    area : 2.0;
+    bus (A) {
+      bus_type : LC_BUS2;
+      direction : input;
+    }
+    pin (Y) { direction : output; function : "(A[3] A[4])"; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+}

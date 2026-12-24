@@ -1,0 +1,83 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN LcChip ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 14000 8000 ) ;
+
+# The complete submission of the floorplan in floorplan.def: output.def with
+# every signal net wired and the two supply nets drawn as SPECIALNETS. M1 runs
+# vertically and M2 horizontally; M1_V1_M2 is the only via. A wire reaches the
+# centre of each pin it serves. The supply nets name every VPWR and VGND pin
+# and carry one wire each at the top-level supply pins.
+ROW ROW_0 LCSite 0 0 N DO 14 BY 1 STEP 1000 0 ;
+ROW ROW_1 LCSite 0 2000 FS DO 14 BY 1 STEP 1000 0 ;
+ROW ROW_2 LCSite 0 4000 N DO 14 BY 1 STEP 1000 0 ;
+ROW ROW_3 LCSite 0 6000 FS DO 14 BY 1 STEP 1000 0 ;
+TRACKS X 500 DO 14 STEP 1000 LAYER M1 ;
+TRACKS Y 1000 DO 8 STEP 1000 LAYER M2 ;
+
+COMPONENTS 7 ;
+    - u_cap0 LC_CAP + FIXED ( 10000 0 ) N ;
+    - u_inv0 LC_INV_2 + PLACED ( 3000 0 ) N ;
+    - u_dff0 LC_DFF_1 + PLACED ( 4000 0 ) FS ;
+    - u_dff1 LC_DFF_2 + PLACED ( 5000 2000 ) N ;
+    - u_buf0 LC_BUF_1 + PLACED ( 6000 2000 ) FS ;
+    - u_inv2 LC_INV_1 + PLACED ( 7000 2000 ) N ;
+    - u_fill0 LC_FILL_1 + PLACED ( 8000 4000 ) N ;
+END COMPONENTS
+
+PINS 7 ;
+    - clk + NET clk + DIRECTION INPUT + USE SIGNAL
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
+      + FIXED ( 500 0 ) N ;
+    - d[0] + NET n_0 + DIRECTION INPUT + USE SIGNAL
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
+      + PLACED ( 1500 0 ) N ;
+    - d[1] + NET n_3 + DIRECTION INPUT + USE SIGNAL
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
+      + PLACED ( 2500 0 ) N ;
+    - q[0] + NET n_2 + DIRECTION OUTPUT + USE SIGNAL
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
+      + PLACED ( 1500 8000 ) FS ;
+    - q[1] + NET n_6 + DIRECTION OUTPUT + USE SIGNAL
+      + LAYER M2 ( -25 -100 ) ( 25 100 )
+      + PLACED ( 2500 8000 ) FS ;
+    - vdd + NET VPWR + SPECIAL + DIRECTION INOUT + USE POWER
+      + LAYER M2 ( -50 -100 ) ( 50 100 )
+      + FIXED ( 13900 8000 ) N ;
+    - vss + NET VGND + SPECIAL + DIRECTION INOUT + USE GROUND
+      + LAYER M2 ( -50 -100 ) ( 50 100 )
+      + FIXED ( 13900 0 ) N ;
+END PINS
+
+NETS 8 ;
+    - clk ( PIN clk ) ( u_dff0 CLK ) ( u_dff1 CLK )
+      + ROUTED M2 ( 500 0 ) ( 4325 0 ) M1_V1_M2 ( 4325 925 )
+      NEW M2 ( 4325 0 ) ( 5325 0 ) M1_V1_M2 ( 5325 3075 ) ;
+    - n_0 ( PIN d[0] ) ( u_inv0 A )
+      + ROUTED M2 ( 1500 0 ) ( 3175 0 ) M1_V1_M2 ( 3175 1075 ) ;
+    - n_1 ( u_inv0 Y ) ( u_dff0 D )
+      + ROUTED M1 ( 3775 1075 ) M1_V1_M2 ( 3775 1500 ) ( 4175 1500 ) M1_V1_M2 ( 4175 925 ) ;
+    - n_2 ( u_dff0 Q ) ( PIN q[0] )
+      + ROUTED M1 ( 4775 925 ) M1_V1_M2 ( 4775 7000 ) ( 1500 7000 ) ( 1500 8000 ) ;
+    - n_3 ( PIN d[1] ) ( u_dff1 D )
+      + ROUTED M2 ( 2500 0 ) ( 5175 0 ) M1_V1_M2 ( 5175 3075 ) ;
+    - n_4 ( u_dff1 Q ) ( u_buf0 A )
+      + ROUTED M1 ( 5775 3075 ) M1_V1_M2 ( 5775 3500 ) ( 6175 3500 ) M1_V1_M2 ( 6175 2925 ) ;
+    - n_5 ( u_buf0 Y ) ( u_inv2 A )
+      + ROUTED M1 ( 6775 2925 ) M1_V1_M2 ( 6775 3600 ) ( 7175 3600 ) M1_V1_M2 ( 7175 3075 ) ;
+    - n_6 ( u_inv2 Y ) ( PIN q[1] )
+      + ROUTED M1 ( 7775 3075 ) M1_V1_M2 ( 7775 7200 ) ( 2500 7200 ) ( 2500 8000 ) ;
+END NETS
+
+SPECIALNETS 2 ;
+    - VPWR ( u_cap0 VPWR ) ( u_inv0 VPWR ) ( u_dff0 VPWR ) ( u_dff1 VPWR ) ( u_buf0 VPWR ) ( u_inv2 VPWR ) ( u_fill0 VPWR ) ( PIN vdd )
+      + USE POWER
+      + ROUTED M2 200 ( 13900 7950 ) ( 13500 7950 ) ;
+    - VGND ( u_cap0 VGND ) ( u_inv0 VGND ) ( u_dff0 VGND ) ( u_dff1 VGND ) ( u_buf0 VGND ) ( u_inv2 VGND ) ( u_fill0 VGND ) ( PIN vss )
+      + USE GROUND
+      + ROUTED M2 200 ( 13900 50 ) ( 13500 50 ) ;
+END SPECIALNETS
+
+END DESIGN

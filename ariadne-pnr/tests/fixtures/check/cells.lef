@@ -3,6 +3,9 @@ UNITS
   DATABASE MICRONS 1000 ;
 END UNITS
 
+# Original cells for the checker fixture. Each power rail sits inside the
+# cell, clear of both row edges, and no two pins of a cell touch, so that a
+# layout drawn from these abstracts has one connected component per net.
 MACRO LC_INV_1
   CLASS CORE ;
   ORIGIN 0 0 ;
@@ -28,7 +31,7 @@ MACRO LC_INV_1
     USE POWER ;
     PORT
       LAYER M2 ;
-        RECT 0 1.9 1.0 2.0 ;
+        RECT 0 0.15 1.0 0.30 ;
     END
   END VPWR
   PIN VGND
@@ -36,7 +39,7 @@ MACRO LC_INV_1
     USE GROUND ;
     PORT
       LAYER M2 ;
-        RECT 0 0 1.0 0.1 ;
+        RECT 0 0.60 1.0 0.75 ;
     END
   END VGND
 END LC_INV_1
@@ -66,7 +69,7 @@ MACRO LC_INV_2
     USE POWER ;
     PORT
       LAYER M2 ;
-        RECT 0 1.9 1.0 2.0 ;
+        RECT 0 0.15 1.0 0.30 ;
     END
   END VPWR
   PIN VGND
@@ -74,7 +77,7 @@ MACRO LC_INV_2
     USE GROUND ;
     PORT
       LAYER M2 ;
-        RECT 0 0 1.0 0.1 ;
+        RECT 0 0.60 1.0 0.75 ;
     END
   END VGND
 END LC_INV_2
@@ -104,7 +107,7 @@ MACRO LC_BUF_1
     USE POWER ;
     PORT
       LAYER M2 ;
-        RECT 0 1.9 1.0 2.0 ;
+        RECT 0 0.15 1.0 0.30 ;
     END
   END VPWR
   PIN VGND
@@ -112,7 +115,7 @@ MACRO LC_BUF_1
     USE GROUND ;
     PORT
       LAYER M2 ;
-        RECT 0 0 1.0 0.1 ;
+        RECT 0 0.60 1.0 0.75 ;
     END
   END VGND
 END LC_BUF_1
@@ -134,7 +137,7 @@ MACRO LC_NAND2_1
     DIRECTION INPUT ;
     PORT
       LAYER M1 ;
-        RECT 0.25 1.0 0.40 1.15 ;
+        RECT 0.30 1.0 0.45 1.15 ;
     END
   END B
   PIN Y
@@ -149,7 +152,7 @@ MACRO LC_NAND2_1
     USE POWER ;
     PORT
       LAYER M2 ;
-        RECT 0 1.9 1.0 2.0 ;
+        RECT 0 0.15 1.0 0.30 ;
     END
   END VPWR
   PIN VGND
@@ -157,7 +160,7 @@ MACRO LC_NAND2_1
     USE GROUND ;
     PORT
       LAYER M2 ;
-        RECT 0 0 1.0 0.1 ;
+        RECT 0 0.60 1.0 0.75 ;
     END
   END VGND
 END LC_NAND2_1
@@ -179,7 +182,7 @@ MACRO LC_DFF_1
     DIRECTION INPUT ;
     PORT
       LAYER M1 ;
-        RECT 0.25 1.0 0.40 1.15 ;
+        RECT 0.30 1.0 0.45 1.15 ;
     END
   END CLK
   PIN Q
@@ -194,7 +197,7 @@ MACRO LC_DFF_1
     USE POWER ;
     PORT
       LAYER M2 ;
-        RECT 0 1.9 1.0 2.0 ;
+        RECT 0 0.15 1.0 0.30 ;
     END
   END VPWR
   PIN VGND
@@ -202,7 +205,7 @@ MACRO LC_DFF_1
     USE GROUND ;
     PORT
       LAYER M2 ;
-        RECT 0 0 1.0 0.1 ;
+        RECT 0 0.60 1.0 0.75 ;
     END
   END VGND
 END LC_DFF_1
@@ -224,7 +227,7 @@ MACRO LC_DFF_2
     DIRECTION INPUT ;
     PORT
       LAYER M1 ;
-        RECT 0.25 1.0 0.40 1.15 ;
+        RECT 0.30 1.0 0.45 1.15 ;
     END
   END CLK
   PIN Q
@@ -239,7 +242,7 @@ MACRO LC_DFF_2
     USE POWER ;
     PORT
       LAYER M2 ;
-        RECT 0 1.9 1.0 2.0 ;
+        RECT 0 0.15 1.0 0.30 ;
     END
   END VPWR
   PIN VGND
@@ -247,7 +250,7 @@ MACRO LC_DFF_2
     USE GROUND ;
     PORT
       LAYER M2 ;
-        RECT 0 0 1.0 0.1 ;
+        RECT 0 0.60 1.0 0.75 ;
     END
   END VGND
 END LC_DFF_2
@@ -269,14 +272,14 @@ MACRO LC_DFFR_1
     DIRECTION INPUT ;
     PORT
       LAYER M1 ;
-        RECT 0.25 1.0 0.40 1.15 ;
+        RECT 0.30 1.0 0.45 1.15 ;
     END
   END CLK
   PIN RST_B
     DIRECTION INPUT ;
     PORT
       LAYER M1 ;
-        RECT 0.40 1.0 0.55 1.15 ;
+        RECT 0.50 1.0 0.65 1.15 ;
     END
   END RST_B
   PIN Q
@@ -291,7 +294,7 @@ MACRO LC_DFFR_1
     USE POWER ;
     PORT
       LAYER M2 ;
-        RECT 0 1.9 1.0 2.0 ;
+        RECT 0 0.15 1.0 0.30 ;
     END
   END VPWR
   PIN VGND
@@ -299,7 +302,7 @@ MACRO LC_DFFR_1
     USE GROUND ;
     PORT
       LAYER M2 ;
-        RECT 0 0 1.0 0.1 ;
+        RECT 0 0.60 1.0 0.75 ;
     END
   END VGND
 END LC_DFFR_1
@@ -321,7 +324,7 @@ MACRO LC_LAT_1
     DIRECTION INPUT ;
     PORT
       LAYER M1 ;
-        RECT 0.25 1.0 0.40 1.15 ;
+        RECT 0.30 1.0 0.45 1.15 ;
     END
   END EN
   PIN Q
@@ -336,7 +339,7 @@ MACRO LC_LAT_1
     USE POWER ;
     PORT
       LAYER M2 ;
-        RECT 0 1.9 1.0 2.0 ;
+        RECT 0 0.15 1.0 0.30 ;
     END
   END VPWR
   PIN VGND
@@ -344,7 +347,7 @@ MACRO LC_LAT_1
     USE GROUND ;
     PORT
       LAYER M2 ;
-        RECT 0 0 1.0 0.1 ;
+        RECT 0 0.60 1.0 0.75 ;
     END
   END VGND
 END LC_LAT_1
@@ -360,7 +363,7 @@ MACRO LC_FILL_1
     USE POWER ;
     PORT
       LAYER M2 ;
-        RECT 0 1.9 1.0 2.0 ;
+        RECT 0 0.15 1.0 0.30 ;
     END
   END VPWR
   PIN VGND
@@ -368,7 +371,7 @@ MACRO LC_FILL_1
     USE GROUND ;
     PORT
       LAYER M2 ;
-        RECT 0 0 1.0 0.1 ;
+        RECT 0 0.60 1.0 0.75 ;
     END
   END VGND
 END LC_FILL_1

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["ariadne-pnr"]
+members = ["ariadne-pnr", "ariadne-wasm"]
 
 [workspace.package]
 version = "0.0.0"

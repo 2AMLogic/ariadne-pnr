@@ -10,8 +10,50 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-24
+
+- **PR #128**: feat: score the other twelve Agentic-EDA layouts at Table 3's clock
+- **PR #125**: fix: source env.sh before ariadne-check in the layout scorer
+- **PR #138**: fix: read a routing path's RECT in the layout scanner
+- **PR #135**: fix(agentic-eda): correct the layout scanner's via and unrouted-net counts
+- **Issue #77** (closed): Score the 14 published Agentic-EDA layouts with open tools
+- **Issue #117** (closed): score.py runs ariadne-check without openroad on PATH, so placement_legal is always unverified
+- **Issue #131** (closed): layout_stats.py cannot read a routing path's RECT, so any DEF using it reports no wirelength
+- **PR #129**: fix: read routed points with a third value in the layout scanner
+- **PR #130**: feat(def): read and write GCELLGRID statements
+- **PR #123**: fix: digest the merged GDS by its content instead of its bytes
+- **Issue #116** (closed): scorer reads 0 mm of wire from asap7-black_parrot: routed points with a third value are skipped
+- **Issue #122** (closed): DEF reader refuses GCELLGRID, so ariadne-check cannot read the flow's own bp_fe DEF
+- **Issue #81** (closed): Checker: placement, routing, power and DRC gates on a finished DEF
+- **Issue #119** (closed): Merged GDS digest changes between identical scoring runs, so the record's merged_gds_sha256 identifies nothing
+- **PR #121**: feat(check): judge where a layout's wiring reaches with klt components
+- **PR #114**: feat(lef): read version 5.6, the library SPACING block and macros in any statement order
+- **PR #115**: fix: count electrical violators and derive the DEF unit in the scorer
+- **Issue #96** (closed): Fix two latent defects in the Agentic-EDA scorer before scoring the other 12 layouts
+- **PR #111**: fix: expand DEF ( * pin ) connections in the checker and metrics
+- **PR #110**: feat(check): record KLayout engine versions, exercise deck_file
+- **PR #90**: feat: add placement, routing, power and DRC gates to the checker
+- **Issue #99** (closed): Expand DEF ( * pin ) connections in def_netlist_agree and metrics
+- **PR #108**: fix(check): say why no scratch directory could be made in prose
+- **PR #106**: docs(check): say any non-ff state group leaves equivalence unverified
+- **Issue #103** (closed): Checker: the scratch-directory failure message still renders a Rust Option
+- **Issue #105** (closed): Checker rustdoc: 'what the verdict does not cover' omits statetable and bank cells
+- **PR #104**: fix(check): read ff_bank and latch_bank Liberty groups as state
+- **PR #102**: fix(check): say tool versions in prose and bound klt sta report text
+- **Issue #100** (closed): Checker: ff_bank / latch_bank cells read as stateless, so sequential_cells passes a changed function
+- **Issue #92** (closed): Checker: a report message renders an Option, and klt sta text skips the output bound
+
 ### 2026-12-23
 
+- **PR #98**: fix(check): count Liberty bus and bundle pins as signal pins
+- **PR #95**: feat: score Agentic-EDA bp_fe layouts with pinned open tools
+- **PR #91**: feat(check): fill the checker's nine metrics from DEF, LEF and klt sta
+- **Issue #88** (closed): Checker: a Liberty cell with only bus pins reads as physical-only, so a placed one the netlist lacks passes
+- **Issue #82** (closed): Checker: timing, power, area, wirelength and electrical metrics
+- **PR #89**: fix(check): number bus bits as the netlist declares them
+- **PR #84**: feat: add ariadne-check, the place-and-route submission checker
+- **Issue #87** (closed): Checker: a bus not numbered from 0 turns a correct submission into a fail
+- **Issue #80** (closed): Checker: command, JSON report, and input, netlist and equivalence gates
 - **PR #75**: refactor: remove the redundant RUDY deduplication mode
 - **PR #72**: refactor: share one Orientation type between LEF and DEF front ends
 - **PR #71**: fix: reject duplicate LEF names in writing and metrics

@@ -1,18 +1,23 @@
 //! The checker on the `tests/fixtures/check` fixture: a clean submission, a
 //! seeded fault per gate, and every way a run has too little to judge.
-//! Tests that name [`with_tools`] need `yosys` and `klt` on `PATH`; without
-//! them they print `SKIPPED` and return, which is not evidence of a verdict.
+//! Tests that name [`with_tools`] need `yosys` and `klt` on `PATH`, those
+//! that name [`with_openroad`] need `openroad` too, and those that name
+//! [`with_klayout`] a standalone `klayout` application; without them they
+//! print `SKIPPED` and return, which is not evidence of a verdict.
 use ariadne_pnr::check::{self, Gate, Report, Request, Status};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const FIXTURE: &str = "tests/fixtures/check";
-const FILES: [&str; 7] = [
+const FILES: [&str; 10] = [
     "cells.lib",
     "technology.lef",
     "cells.lef",
+    "bus.lib",
+    "bus.lef",
     "floorplan.def",
     "output.def",
+    "routed.def",
     "input.v",
     "output.v",
 ];
@@ -33,6 +38,19 @@ fn with_tools() -> bool {
     ready
 }
 
+/// Whether `openroad` answers its version flag, after [`with_tools`].
+fn with_openroad() -> bool {
+    let ready = with_tools()
+        && Command::new("openroad")
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+    if !ready {
+        eprintln!("SKIPPED: this test needs openroad on PATH and it is not installed");
+    }
+    ready
+}
+
 /// A copy of the fixture in a fresh temporary directory.
 fn fixture(name: &str) -> PathBuf {
     let dir =
@@ -47,11 +65,36 @@ fn fixture(name: &str) -> PathBuf {
 
 /// The fixture's request, with `tools` appended as its `tools` object.
 fn request(dir: &Path, tools: &str, max_findings: &str) -> Request {
+    request_on(dir, "output.def", tools, max_findings)
+}
+
+/// [`request`] on the submission DEF `def`.
+fn request_on(dir: &Path, def: &str, tools: &str, max_findings: &str) -> Request {
+    request_from(
+        dir,
+        def,
+        r#"["technology.lef", "cells.lef"]"#,
+        r#"["cells.lib"]"#,
+        tools,
+        max_findings,
+    )
+}
+
+/// A request of the fixture's files on the submission DEF `def` with these
+/// `lef` and `liberty` lists.
+fn request_from(
+    dir: &Path,
+    def: &str,
+    lef: &str,
+    liberty: &str,
+    tools: &str,
+    max_findings: &str,
+) -> Request {
     let text = format!(
         r#"{{ "schema": "ariadne-pnr/check-request/1", "top": "chip",
              "inputs": {{ "netlist": "input.v", "def": "floorplan.def",
-                         "lef": ["technology.lef", "cells.lef"], "liberty": ["cells.lib"] }},
-             "submission": {{ "def": "output.def", "netlist": "output.v" }}
+                         "lef": {lef}, "liberty": {liberty} }},
+             "submission": {{ "def": "{def}", "netlist": "output.v" }}
              {tools} {max_findings} }}"#
     );
     check::parse_request(&text, dir).expect("the request reads")
@@ -63,6 +106,78 @@ fn edit(dir: &Path, file: &str, from: &str, to: &str) {
     let text = std::fs::read_to_string(&path).expect("the fixture file");
     assert!(text.contains(from), "{file} does not contain {from:?}");
     std::fs::write(&path, text.replace(from, to)).expect("the fixture file writes");
+}
+
+/// Both buses of the fixture, renumbered from `[1:0]` to `[left:right]` in
+/// the netlists and in both DEFs. Bit `i` of a bus is then `right + i`, or
+/// `right - i` when the range ascends.
+fn renumber(dir: &Path, left: usize, right: usize) {
+    let number = |bit: usize| {
+        if left < right {
+            right - bit
+        } else {
+            right + bit
+        }
+    };
+    for file in ["input.v", "output.v", "floorplan.def", "output.def"] {
+        let path = dir.join(file);
+        let mut text = std::fs::read_to_string(&path).expect("the fixture file");
+        // Through a placeholder, so that a bit moved to another bit's
+        // index is not moved twice.
+        for bus in ["d", "q"] {
+            for bit in 0..2 {
+                let from = format!("{bus}[{bit}]");
+                assert!(text.contains(&from), "{file} has no {from}");
+                text = text.replace(&from, &format!("{bus}<{bit}>"));
+            }
+        }
+        for bus in ["d", "q"] {
+            for bit in 0..2 {
+                text = text.replace(&format!("{bus}<{bit}>"), &format!("{bus}[{}]", number(bit)));
+            }
+        }
+        std::fs::write(&path, text).expect("the fixture writes");
+    }
+    for file in ["input.v", "output.v"] {
+        edit(dir, file, "[1:0]", &format!("[{left}:{right}]"));
+    }
+}
+
+/// The submitted buffer replaced by `LC_BUSAND_1` of `bus.lib`, whose input
+/// is the bus `A[4:3]`: the netlist ties both bits to `n1` and the DEF names
+/// the pins `names`. The request returns with the cell's two files read
+/// beside the cells.
+fn bus_cell(dir: &Path, names: [&str; 2]) -> Request {
+    edit(
+        dir,
+        "output.v",
+        "LC_BUF_1 u_buf0 (.A(n1), .Y(n2));",
+        "LC_BUSAND_1 u_bus0 (.A({n1, n1}), .Y(n2));",
+    );
+    edit(dir, "output.def", "u_buf0 LC_BUF_1", "u_bus0 LC_BUSAND_1");
+    edit(
+        dir,
+        "output.def",
+        "- n_4 ( u_dff1 Q ) ( u_buf0 A ) ;",
+        &format!(
+            "- n_4 ( u_dff1 Q ) ( u_bus0 {} ) ( u_bus0 {} ) ;",
+            names[0], names[1]
+        ),
+    );
+    edit(
+        dir,
+        "output.def",
+        "- n_5 ( u_buf0 Y ) ( u_inv2 A ) ;",
+        "- n_5 ( u_bus0 Y ) ( u_inv2 A ) ;",
+    );
+    request_from(
+        dir,
+        "output.def",
+        r#"["technology.lef", "cells.lef", "bus.lef"]"#,
+        r#"["cells.lib", "bus.lib"]"#,
+        "",
+        "",
+    )
 }
 
 fn gate<'a>(report: &'a Report, name: &str) -> &'a Gate {
@@ -161,14 +276,14 @@ fn request_is_validated() {
 }
 
 #[test]
-fn reserved_entries_stay_unverified_and_bound_the_verdict() {
-    let dir = fixture("reserved");
+fn a_floorplan_only_def_fails_routing_and_power() {
+    let dir = fixture("floorplan-only");
     let report = check::run(&request(
         &dir,
-        r#", "tools": {"yosys": {"binary": "ariadne-no-yosys"}, "klt": {"binary": "ariadne-no-klt"}} "#,
+        r#", "tools": {"yosys": {"binary": "ariadne-no-yosys"}, "klt": {"binary": "ariadne-no-klt"}, "openroad": {"binary": "ariadne-no-openroad"}} "#,
         "",
     ));
-    assert_eq!(report.verdict(), Status::Unverified);
+    assert_eq!(report.verdict(), Status::Fail);
     let names: Vec<_> = report.gates.iter().map(|gate| gate.name).collect();
     assert_eq!(
         names,
@@ -182,14 +297,30 @@ fn reserved_entries_stay_unverified_and_bound_the_verdict() {
             "drc_clean"
         ]
     );
-    for name in &names[3..] {
+    let routed = gate(&report, "nets_routed");
+    assert_eq!(routed.status(), Status::Fail);
+    assert_eq!(codes(routed, Status::Fail, "net_unrouted"), 8);
+    assert_eq!(codes(routed, Status::Unverified, "net_unrouted"), 0);
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Fail);
+    assert_eq!(
+        codes(power, Status::Fail, "power_pin_disconnected"),
+        14,
+        "seven cells of two supply pins each; the DEF has no top-level supply pin"
+    );
+    assert!(has(
+        power,
+        Status::Fail,
+        "power_pin_disconnected",
+        "u_inv0/VPWR"
+    ));
+    for name in ["placement_legal", "drc_clean"] {
         assert_eq!(gate(&report, name).status(), Status::Unverified);
-        assert!(has(
-            gate(&report, name),
-            Status::Unverified,
-            "not_implemented",
-            name
-        ));
+        assert!(
+            codes(gate(&report, name), Status::Unverified, "tool_missing") > 0
+                || codes(gate(&report, name), Status::Unverified, "deck_missing") > 0,
+            "{name}"
+        );
     }
     for name in &names[..3] {
         assert_eq!(gate(&report, name).status(), Status::Unverified, "{name}");
@@ -200,15 +331,25 @@ fn reserved_entries_stay_unverified_and_bound_the_verdict() {
         assert_eq!(codes(gate(&report, name), Status::Fail, "tool_missing"), 0);
     }
     assert_eq!(report.metrics.len(), 9);
-    assert!(report
-        .metrics
-        .iter()
-        .all(|metric| metric.status == Status::Unverified && metric.value.is_none()));
+    for metric in &report.metrics {
+        // Area and wirelength need the DEF and LEF only; the rest need a
+        // `klt sta` run the request does not ask for.
+        if matches!(metric.name, "cell_area_um2" | "routed_wirelength_um") {
+            assert!(metric.is_measured(), "{}", metric.name);
+        } else {
+            assert!(
+                !metric.is_measured() && metric.value.is_none(),
+                "{}",
+                metric.name
+            );
+        }
+    }
     assert_eq!(report.tools["yosys"].version, None);
+    assert_eq!(report.tools["openroad"].version, None);
     assert_eq!(report.files.len(), 7);
     assert!(report.files.iter().all(|file| file.sha256.is_some()));
     assert_eq!(report.files[0].role, "liberty");
-    assert!(report.to_json().contains(r#""verdict":"unverified""#));
+    assert!(report.to_json().contains(r#""verdict":"fail""#));
 }
 
 #[test]
@@ -267,8 +408,9 @@ fn a_pinned_version_that_differs_is_unverified() {
         return;
     }
     let dir = fixture("pin");
-    let report = check::run(&request(
+    let report = check::run(&request_on(
         &dir,
+        "routed.def",
         r#", "tools": {"yosys": {"version": "Yosys 0.0"}, "klt": {"version": "klt 0.0"}} "#,
         "",
     ));
@@ -291,14 +433,59 @@ fn a_pinned_version_that_differs_is_unverified() {
         .is_some_and(|version| !version.starts_with(klt.pin.as_deref().unwrap_or(""))));
 }
 
+/// A pinned version that differs, in prose: the stand-ins answer their
+/// version flag and refuse all else, so no real tool is needed.
 #[test]
-fn a_clean_submission_passes_every_implemented_gate() {
-    if !with_tools() {
+fn a_version_mismatch_is_reported_in_prose() {
+    let scripts = Path::new(FIXTURE)
+        .canonicalize()
+        .expect("the fixtures")
+        .display()
+        .to_string();
+    let tools = format!(
+        r#", "tools": {{"yosys": {{"binary": "{scripts}/failing-yosys.sh", "version": "Yosys 9"}}, "klt": {{"binary": "{scripts}/sta-klt.sh", "version": "klt 9"}}}} "#
+    );
+    let dir = fixture("pin-prose");
+    let report = check::run(&request(&dir, &tools, ""));
+    let mismatches = |name: &str| -> Vec<&str> {
+        gate(&report, name)
+            .checks
+            .iter()
+            .flat_map(|check| &check.findings)
+            .filter(|finding| finding.code == "tool_version_mismatch")
+            .map(|finding| finding.message.as_str())
+            .collect()
+    };
+    let yosys = "yosys reports \"Yosys 0.0 (stand-in)\" and the request pins \"Yosys 9\"";
+    let klt = "klt reports \"klt 0.0 (stand-in)\" and the request pins \"klt 9\"";
+    for name in ["inputs_unchanged", "def_netlist_agree"] {
+        let messages = mismatches(name);
+        assert!(!messages.is_empty(), "{name}");
+        assert!(
+            messages.iter().all(|message| *message == yosys),
+            "{messages:?}"
+        );
+    }
+    assert_eq!(mismatches("equivalence"), [klt]);
+    let json = report.to_json();
+    assert!(!json.contains("Some("), "{json}");
+}
+
+#[test]
+fn a_routed_submission_passes_every_gate_that_has_what_it_needs() {
+    if !with_openroad() {
         return;
     }
     let dir = fixture("clean");
-    let report = check::run(&request(&dir, "", ""));
-    for name in ["inputs_unchanged", "def_netlist_agree", "equivalence"] {
+    let report = check::run(&request_on(&dir, "routed.def", "", ""));
+    for name in [
+        "inputs_unchanged",
+        "def_netlist_agree",
+        "equivalence",
+        "placement_legal",
+        "nets_routed",
+        "power_connected",
+    ] {
         assert_eq!(
             gate(&report, name).status(),
             Status::Pass,
@@ -307,10 +494,29 @@ fn a_clean_submission_passes_every_implemented_gate() {
         );
     }
     assert_eq!(
-        report.verdict(),
-        Status::Unverified,
-        "reserved gates keep the verdict from passing"
+        gate(&report, "placement_legal").checks[0].counts,
+        [("instances", 7)]
     );
+    assert_eq!(
+        gate(&report, "nets_routed").checks[0].counts,
+        [("routed", 8)]
+    );
+    assert_eq!(
+        gate(&report, "power_connected").checks[0].counts,
+        [("pins", 16), ("connected", 16)]
+    );
+    assert_eq!(
+        gate(&report, "drc_clean").status(),
+        Status::Unverified,
+        "no layout and no deck are named"
+    );
+    assert!(has(
+        gate(&report, "drc_clean"),
+        Status::Unverified,
+        "deck_missing",
+        "klt drc"
+    ));
+    assert_eq!(report.verdict(), Status::Unverified);
     let cells = &gate(&report, "inputs_unchanged").checks[3];
     assert_eq!(
         cells.counts,
@@ -495,6 +701,377 @@ fn a_def_that_disagrees_with_the_netlist_fails_agreement() {
 }
 
 #[test]
+fn a_signal_net_written_with_a_wildcard_agrees_with_the_netlist() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("signal-wildcard");
+    edit(
+        &dir,
+        "output.def",
+        "- clk ( PIN clk ) ( u_dff0 CLK ) ( u_dff1 CLK ) ;",
+        "- clk ( PIN clk ) ( * CLK ) ;",
+    );
+    edit(
+        &dir,
+        "output.def",
+        "- n_0 ( PIN d[0] ) ( u_inv0 A ) ;",
+        "- n_0 ( PIN d[0] ) ( * A ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Pass, "{:?}", agree.checks);
+    assert!(findings(agree).is_empty(), "{:?}", agree.checks);
+    assert_eq!(
+        agree.checks[1].counts,
+        [("def_nets", 8), ("netlist_nets", 8)]
+    );
+
+    // A pin the net names outright is not joined twice.
+    edit(
+        &dir,
+        "output.def",
+        "- clk ( PIN clk ) ( * CLK ) ;",
+        "- clk ( PIN clk ) ( u_dff0 CLK ) ( * CLK ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    assert_eq!(gate(&report, "def_netlist_agree").status(), Status::Pass);
+}
+
+#[test]
+fn a_wildcard_net_the_netlist_disagrees_with_fails_agreement() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("wildcard-mismatch");
+    edit(
+        &dir,
+        "output.def",
+        "- clk ( PIN clk ) ( u_dff0 CLK ) ( u_dff1 CLK ) ;",
+        "- clk ( PIN clk ) ( * CLK ) ;",
+    );
+    // The netlist leaves u_dff1's clock off the net: it is a net of its own.
+    edit(&dir, "output.v", "  wire n2;\n", "  wire n2;\n  wire n3;\n");
+    edit(
+        &dir,
+        "output.v",
+        "LC_DFF_2 u_dff1 (.D(d[1]), .CLK(clk), .Q(n1));",
+        "LC_DFF_2 u_dff1 (.D(d[1]), .CLK(n3), .Q(n1));",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail);
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "clk"));
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_netlist"), 1);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_def"), 2);
+    assert!(has(
+        agree,
+        Status::Fail,
+        "net_missing_from_def",
+        "u_dff1 CLK"
+    ));
+}
+
+#[test]
+fn a_pin_another_net_names_outright_is_not_added_by_a_wildcard() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("wildcard-outright");
+    edit(&dir, "output.def", "NETS 8 ;", "NETS 9 ;");
+    edit(
+        &dir,
+        "output.def",
+        "- clk ( PIN clk ) ( u_dff0 CLK ) ( u_dff1 CLK ) ;",
+        "- clk ( PIN clk ) ( * CLK ) ;\n    - n_7 ( u_dff1 CLK ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail);
+    assert_eq!(
+        codes(agree, Status::Fail, "net_missing_from_netlist"),
+        2,
+        "clk without u_dff1, and n_7, which the netlist does not have"
+    );
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "n_7"));
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_def"), 1);
+    assert!(has(agree, Status::Fail, "net_missing_from_def", "PIN clk"));
+    let joined = agree.checks[1]
+        .findings
+        .iter()
+        .find(|finding| finding.code == "net_missing_from_netlist" && finding.subject == "clk")
+        .map(|finding| finding.message.as_str());
+    assert_eq!(
+        joined,
+        Some("the DEF net joins [\"PIN clk\", \"u_dff0 CLK\"] and no netlist net does")
+    );
+}
+
+#[test]
+fn a_wildcard_no_component_has_is_reported() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("wildcard-nothing");
+    edit(
+        &dir,
+        "output.def",
+        "- n_6 ( u_inv2 Y ) ( PIN q[1] ) ;",
+        "- n_6 ( u_inv2 Y ) ( PIN q[1] ) ( * NOPE ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Unverified, "{:?}", agree.checks);
+    assert!(has(
+        agree,
+        Status::Unverified,
+        "wildcard_matches_nothing",
+        "n_6"
+    ));
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_netlist"), 0);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_def"), 0);
+
+    // A mistyped pin is reported the same way, beside the mismatch it causes:
+    // the net is still held to the endpoints it names.
+    edit(
+        &dir,
+        "output.def",
+        "- clk ( PIN clk ) ( u_dff0 CLK ) ( u_dff1 CLK ) ;",
+        "- clk ( PIN clk ) ( * CLCK ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail);
+    assert!(has(
+        agree,
+        Status::Unverified,
+        "wildcard_matches_nothing",
+        "clk"
+    ));
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "clk"));
+    assert!(has(agree, Status::Fail, "net_missing_from_def", "PIN clk"));
+}
+
+#[test]
+fn a_wildcard_over_a_component_of_an_unknown_cell_is_unverified() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("wildcard-unknown-cell");
+    edit(
+        &dir,
+        "cells.lib",
+        "  cell (LC_NAND2_1) {\n    area : 1.5;\n    pin (A) { direction : input; }\n    \
+         pin (B) { direction : input; }\n    pin (Y) { direction : output; function : \"(A B)'\"; }\n    \
+         pg_pin (VPWR) { pg_type : primary_power; }\n    pg_pin (VGND) { pg_type : primary_ground; }\n  }\n",
+        "",
+    );
+    edit(&dir, "output.def", "COMPONENTS 7 ;", "COMPONENTS 8 ;");
+    edit(
+        &dir,
+        "output.def",
+        "    - u_fill0 LC_FILL_1 + PLACED ( 8000 4000 ) N ;\n",
+        "    - u_fill0 LC_FILL_1 + PLACED ( 8000 4000 ) N ;\n    - u_nand0 LC_NAND2_1 + PLACED ( 9000 0 ) N ;\n",
+    );
+    // With the clock written out, only `instances` has anything to say.
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert!(has(agree, Status::Unverified, "cell_unknown", "LC_NAND2_1"));
+    assert_eq!(agree.checks[1].status(), Status::Pass);
+
+    edit(
+        &dir,
+        "output.def",
+        "- clk ( PIN clk ) ( u_dff0 CLK ) ( u_dff1 CLK ) ;",
+        "- clk ( PIN clk ) ( * CLK ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(
+        agree.status(),
+        Status::Unverified,
+        "never a fail on a cell it cannot read: {:?}",
+        agree.checks
+    );
+    assert!(has(
+        agree,
+        Status::Unverified,
+        "wildcard_cell_unknown",
+        "u_nand0"
+    ));
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_netlist"), 0);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_def"), 0);
+}
+
+#[test]
+fn a_bus_not_numbered_from_zero_agrees_with_the_def() {
+    if !with_tools() {
+        return;
+    }
+    for [left, right] in [[2, 1], [1, 2]] {
+        let dir = fixture(&format!("bus-{left}-{right}"));
+        renumber(&dir, left, right);
+        let report = check::run(&request(&dir, "", ""));
+        for name in ["inputs_unchanged", "def_netlist_agree", "equivalence"] {
+            let found = gate(&report, name);
+            assert_eq!(
+                found.status(),
+                Status::Pass,
+                "[{left}:{right}] {name}: {:?}",
+                found.checks
+            );
+        }
+    }
+}
+
+#[test]
+fn a_miswired_bit_of_a_renumbered_bus_fails_agreement() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("bus-miswired");
+    renumber(&dir, 2, 1);
+    edit(
+        &dir,
+        "output.def",
+        "- n_3 ( PIN d[2] ) ( u_dff1 D ) ;",
+        "- n_3 ( PIN d[1] ) ( u_dff1 D ) ;",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_netlist"), 1);
+    assert_eq!(codes(agree, Status::Fail, "net_missing_from_def"), 1);
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "n_3"));
+    assert!(has(agree, Status::Fail, "net_missing_from_def", "PIN d[2]"));
+    assert_eq!(
+        gate(&report, "equivalence").status(),
+        Status::Pass,
+        "the netlist alone is unchanged"
+    );
+}
+
+#[test]
+fn a_one_bit_port_declared_as_a_range_agrees_with_the_def() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("one-bit-range");
+    for file in ["input.v", "output.v"] {
+        edit(&dir, file, "input clk;", "input [3:3] clk;");
+    }
+    edit(
+        &dir,
+        "floorplan.def",
+        "- clk + NET clk",
+        "- clk[3] + NET clk",
+    );
+    edit(&dir, "output.def", "- clk + NET clk", "- clk[3] + NET clk");
+    edit(&dir, "output.def", "( PIN clk )", "( PIN clk[3] )");
+    let report = check::run(&request(&dir, "", ""));
+    for name in ["inputs_unchanged", "def_netlist_agree", "equivalence"] {
+        let found = gate(&report, name);
+        assert_eq!(found.status(), Status::Pass, "{name}: {:?}", found.checks);
+    }
+}
+
+/// `klt equiv` proves nothing for a cell with a bus pin, so `equivalence`
+/// is not judged here.
+#[test]
+fn a_bus_pin_on_an_instance_keeps_the_indices_it_declares() {
+    if !with_tools() {
+        return;
+    }
+    let report = check::run(&bus_cell(&fixture("bus-pin"), ["A[4]", "A[3]"]));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Pass, "{:?}", agree.checks);
+    assert_eq!(gate(&report, "inputs_unchanged").status(), Status::Pass);
+
+    let report = check::run(&bus_cell(&fixture("bus-pin-from-zero"), ["A[1]", "A[0]"]));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail);
+    assert!(has(agree, Status::Fail, "net_missing_from_netlist", "n_4"));
+    assert!(has(
+        agree,
+        Status::Fail,
+        "net_missing_from_def",
+        "u_bus0 A[3]"
+    ));
+}
+
+/// `LC_BUSAND_1` with its output a bus too, so that it has no `pin` group: a
+/// placed one that the netlist does not instantiate is not physical-only,
+/// where the filler and the capacitor are.
+#[test]
+fn a_placed_bus_only_cell_the_netlist_lacks_fails_agreement() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("bus-only");
+    edit(
+        &dir,
+        "bus.lib",
+        "pin (Y) { direction : output; function : \"(A[3] A[4])\"; }",
+        "bus (Y) { bus_type : LC_BUS2; direction : output; }",
+    );
+    edit(
+        &dir,
+        "bus.lef",
+        r#"  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.7 1.0 0.85 1.15 ;
+    END
+  END Y
+"#,
+        r#"  PIN Y[3]
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.55 1.0 0.70 1.15 ;
+    END
+  END Y[3]
+  PIN Y[4]
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER M1 ;
+        RECT 0.70 1.0 0.85 1.15 ;
+    END
+  END Y[4]
+"#,
+    );
+    edit(&dir, "output.def", "COMPONENTS 7 ;", "COMPONENTS 8 ;");
+    edit(
+        &dir,
+        "output.def",
+        "    - u_fill0 LC_FILL_1 + PLACED ( 8000 4000 ) N ;\n",
+        "    - u_fill0 LC_FILL_1 + PLACED ( 8000 4000 ) N ;\n    - u_busx LC_BUSAND_1 + PLACED ( 9500 6000 ) N ;\n",
+    );
+    let report = check::run(&request_from(
+        &dir,
+        "output.def",
+        r#"["technology.lef", "cells.lef", "bus.lef"]"#,
+        r#"["cells.lib", "bus.lib"]"#,
+        "",
+        "",
+    ));
+    let agree = gate(&report, "def_netlist_agree");
+    assert_eq!(agree.status(), Status::Fail, "{:?}", agree.checks);
+    assert!(has(
+        agree,
+        Status::Fail,
+        "component_not_in_netlist",
+        "u_busx"
+    ));
+    assert_eq!(
+        agree.checks[0].counts,
+        [("compared", 5), ("physical_only", 2)],
+        "the filler and the capacitor alone are physical-only"
+    );
+}
+
+#[test]
 fn a_latch_is_unverified_never_a_pass() {
     if !with_tools() {
         return;
@@ -508,9 +1085,9 @@ fn a_latch_is_unverified_never_a_pass() {
             "LC_LAT_1 u_dff0 (.D(n0), .EN(clk), .Q(q[0]));",
         );
     }
-    edit(&dir, "output.def", "u_dff0 LC_DFF_1", "u_dff0 LC_LAT_1");
-    edit(&dir, "output.def", "( u_dff0 CLK )", "( u_dff0 EN )");
-    let report = check::run(&request(&dir, "", ""));
+    edit(&dir, "routed.def", "u_dff0 LC_DFF_1", "u_dff0 LC_LAT_1");
+    edit(&dir, "routed.def", "( u_dff0 CLK )", "( u_dff0 EN )");
+    let report = check::run(&request_on(&dir, "routed.def", "", ""));
     let equivalence = gate(&report, "equivalence");
     assert_eq!(equivalence.status(), Status::Unverified);
     assert!(has(
@@ -525,6 +1102,182 @@ fn a_latch_is_unverified_never_a_pass() {
         "the same latch is kept"
     );
     assert_eq!(report.verdict(), Status::Unverified);
+}
+
+/// The fixture's library with every `ff` group an `ff_bank` of one bit.
+fn ff_bank(name: &str) -> PathBuf {
+    let dir = fixture(name);
+    edit(
+        &dir,
+        "cells.lib",
+        "ff (IQ, IQN) {",
+        "ff_bank (IQ, IQN, 1) {",
+    );
+    dir
+}
+
+/// The fixture with `u_dff0` a `LC_LAT_1` in both netlists and in the DEF,
+/// and every `latch` group of its library a `latch_bank` of one bit.
+fn latch_bank(name: &str) -> PathBuf {
+    let dir = fixture(name);
+    for file in ["input.v", "output.v"] {
+        edit(
+            &dir,
+            file,
+            "LC_DFF_1 u_dff0 (.D(n0), .CLK(clk), .Q(q[0]));",
+            "LC_LAT_1 u_dff0 (.D(n0), .EN(clk), .Q(q[0]));",
+        );
+    }
+    edit(&dir, "output.def", "u_dff0 LC_DFF_1", "u_dff0 LC_LAT_1");
+    edit(&dir, "output.def", "( u_dff0 CLK )", "( u_dff0 EN )");
+    edit(
+        &dir,
+        "cells.lib",
+        "latch (IQ, IQN) {",
+        "latch_bank (IQ, IQN, 1) {",
+    );
+    dir
+}
+
+/// The request's `tools` member naming the stand-in `klt` of the metrics
+/// tests, which answers `--version` and refuses everything else, `equiv`
+/// included: `equivalence` comes out `unsupported_sequential_cell` only if
+/// `klt equiv` is never asked for.
+fn refusing_klt() -> String {
+    let script = Path::new(FIXTURE)
+        .canonicalize()
+        .expect("the fixtures")
+        .join("sta-klt.sh");
+    format!(
+        r#", "tools": {{"klt": {{"binary": "{}"}}}} "#,
+        script.display()
+    )
+}
+
+/// That `sequential_cells` passed on the fixture's two sequential
+/// instances, the resize of `u_dff1` included, and that `equivalence`
+/// stopped before `klt equiv`.
+fn kept_as_banks(report: &Report) {
+    let inputs = gate(report, "inputs_unchanged");
+    assert_eq!(inputs.status(), Status::Pass, "{:?}", inputs.checks);
+    assert_eq!(
+        inputs.checks[3].counts,
+        [("sequential", 2), ("resized", 1)],
+        "both banks are counted and the resize of u_dff1 is not a fault"
+    );
+    let equivalence = gate(report, "equivalence");
+    assert_eq!(equivalence.status(), Status::Unverified);
+    assert!(has(
+        equivalence,
+        Status::Unverified,
+        "unsupported_sequential_cell",
+        "klt equiv"
+    ));
+}
+
+/// A flip-flop described by an `ff_bank` group is judged as one described
+/// by an `ff` group is.
+#[test]
+fn an_ff_bank_cell_is_judged_as_sequential() {
+    if !with_tools() {
+        return;
+    }
+    let tools = refusing_klt();
+    kept_as_banks(&check::run(&request(&ff_bank("ff-bank"), &tools, "")));
+
+    let dir = ff_bank("ff-bank-width");
+    edit(
+        &dir,
+        "cells.lib",
+        "area : 6.0;\n    ff_bank (IQ, IQN, 1) {",
+        "area : 6.0;\n    ff_bank (IQ, IQN, 2) {",
+    );
+    let report = check::run(&request(&dir, &tools, ""));
+    assert!(has(
+        gate(&report, "inputs_unchanged"),
+        Status::Fail,
+        "sequential_instance_retyped",
+        "u_dff1"
+    ));
+
+    let dir = ff_bank("ff-bank-retyped");
+    edit(&dir, "output.v", "LC_DFF_2 u_dff1", "LC_DFFR_1 u_dff1");
+    let report = check::run(&request(&dir, &tools, ""));
+    assert!(has(
+        gate(&report, "inputs_unchanged"),
+        Status::Fail,
+        "sequential_instance_retyped",
+        "u_dff1"
+    ));
+
+    let dir = ff_bank("ff-bank-removed");
+    edit(
+        &dir,
+        "output.v",
+        "  LC_DFF_2 u_dff1 (.D(d[1]), .CLK(clk), .Q(n1));\n",
+        "",
+    );
+    let report = check::run(&request(&dir, &tools, ""));
+    assert!(has(
+        gate(&report, "inputs_unchanged"),
+        Status::Fail,
+        "sequential_instance_removed",
+        "u_dff1"
+    ));
+}
+
+/// A latch described by a `latch_bank` group is judged as one described by
+/// a `latch` group is.
+#[test]
+fn a_latch_bank_cell_is_judged_as_sequential() {
+    if !with_tools() {
+        return;
+    }
+    let tools = refusing_klt();
+    kept_as_banks(&check::run(&request(&latch_bank("latch-bank"), &tools, "")));
+
+    // Retyped to a second latch bank, of the inverted function. The DEF
+    // still names the first: `sequential_cells` reads neither DEF.
+    let dir = latch_bank("latch-bank-retyped");
+    edit(
+        &dir,
+        "cells.lib",
+        "  cell (LC_CAP) {",
+        "  cell (LC_LAT_X) {
+    area : 3.0;
+    latch_bank (IQ, IQN, 1) {
+      enable : \"EN\";
+      data_in : \"!D\";
+    }
+    pin (EN) { direction : input; }
+    pin (D) { direction : input; }
+    pin (Q) { direction : output; function : \"IQ\"; }
+  }
+  cell (LC_CAP) {",
+    );
+    edit(&dir, "output.v", "LC_LAT_1 u_dff0", "LC_LAT_X u_dff0");
+    let report = check::run(&request(&dir, &tools, ""));
+    assert!(has(
+        gate(&report, "inputs_unchanged"),
+        Status::Fail,
+        "sequential_instance_retyped",
+        "u_dff0"
+    ));
+
+    let dir = latch_bank("latch-bank-removed");
+    edit(
+        &dir,
+        "output.v",
+        "  LC_LAT_1 u_dff0 (.D(n0), .EN(clk), .Q(q[0]));\n",
+        "",
+    );
+    let report = check::run(&request(&dir, &tools, ""));
+    assert!(has(
+        gate(&report, "inputs_unchanged"),
+        Status::Fail,
+        "sequential_instance_removed",
+        "u_dff0"
+    ));
 }
 
 #[test]
@@ -577,6 +1330,1114 @@ fn findings_are_bounded_and_the_rest_counted() {
         .all(|check| check.omitted == 0 || check.findings.len() == 1));
 }
 
+/// [`request_on`] with the layout `gds` and the `drc` object `drc`, each
+/// as a JSON member with its leading comma, or empty.
+fn layout_request(dir: &Path, gds: &str, drc: &str, tools: &str) -> Request {
+    let text = format!(
+        r#"{{ "schema": "ariadne-pnr/check-request/1", "top": "chip",
+             "inputs": {{ "netlist": "input.v", "def": "floorplan.def",
+                         "lef": ["technology.lef", "cells.lef"], "liberty": ["cells.lib"] }},
+             "submission": {{ "def": "routed.def", "netlist": "output.v"{gds} }}
+             {drc} {tools} }}"#
+    );
+    check::parse_request(&text, dir).expect("the request reads")
+}
+
+/// The two DRC layouts of the fixture, copied into `dir/layout`.
+fn layouts(dir: &Path) {
+    std::fs::create_dir_all(dir.join("layout")).expect("the layout directory");
+    for file in ["met1_spaced.gds", "met1_crowded.gds"] {
+        std::fs::copy(
+            format!("{FIXTURE}/layout/{file}"),
+            dir.join("layout").join(file),
+        )
+        .expect("the layout copies");
+    }
+}
+
+const NO_OPENROAD: &str = r#", "tools": {"openroad": {"binary": "ariadne-no-openroad"}} "#;
+const NO_KLT: &str = r#", "tools": {"klt": {"binary": "ariadne-no-klt"}} "#;
+const N5_WIRED: &str =
+    "    - n_5 ( u_buf0 Y ) ( u_inv2 A )\n      + ROUTED M1 ( 6775 2925 ) M1_V1_M2 ( 6775 3600 ) ( 7175 3600 ) M1_V1_M2 ( 7175 3075 ) ;\n";
+const N5_BARE: &str = "    - n_5 ( u_buf0 Y ) ( u_inv2 A ) ;\n";
+const INV0: &str = "- u_inv0 LC_INV_2 + PLACED ( 3000 0 ) N ;";
+
+#[test]
+fn an_overlapping_cell_fails_placement() {
+    if !with_openroad() {
+        return;
+    }
+    let dir = fixture("overlap");
+    edit(
+        &dir,
+        "routed.def",
+        INV0,
+        "- u_inv0 LC_INV_2 + PLACED ( 4000 0 ) N ;",
+    );
+    let report = check::run(&request_on(&dir, "routed.def", "", ""));
+    let placement = gate(&report, "placement_legal");
+    assert_eq!(placement.status(), Status::Fail, "{:?}", placement.checks);
+    assert!(has(placement, Status::Fail, "overlap", "u_inv0"));
+    assert!(
+        findings(placement)
+            .iter()
+            .all(|found| found.0 == Status::Fail && found.2 == "u_inv0"),
+        "{:?}",
+        findings(placement)
+    );
+    assert_eq!(
+        gate(&report, "nets_routed").status(),
+        Status::Pass,
+        "the wiring is still there"
+    );
+    assert_eq!(report.verdict(), Status::Fail);
+}
+
+#[test]
+fn a_cell_outside_the_rows_fails_placement() {
+    if !with_openroad() {
+        return;
+    }
+    let dir = fixture("outside");
+    edit(
+        &dir,
+        "routed.def",
+        INV0,
+        "- u_inv0 LC_INV_2 + PLACED ( 20000 0 ) N ;",
+    );
+    let report = check::run(&request_on(&dir, "routed.def", "", ""));
+    let placement = gate(&report, "placement_legal");
+    assert_eq!(placement.status(), Status::Fail);
+    assert!(has(placement, Status::Fail, "outside_rows", "u_inv0"));
+}
+
+#[test]
+fn an_unplaced_cell_fails_placement() {
+    if !with_openroad() {
+        return;
+    }
+    let dir = fixture("unplaced");
+    edit(&dir, "routed.def", INV0, "- u_inv0 LC_INV_2 ;");
+    let report = check::run(&request_on(&dir, "routed.def", "", ""));
+    let placement = gate(&report, "placement_legal");
+    assert_eq!(placement.status(), Status::Fail);
+    assert!(has(placement, Status::Fail, "unplaced", "u_inv0"));
+}
+
+/// A cell off its site is a fault a repair pass would snap back. The
+/// checker reports it and leaves the file as it found it.
+#[test]
+fn the_submission_is_judged_as_written_never_repaired() {
+    if !with_openroad() {
+        return;
+    }
+    let dir = fixture("as-written");
+    edit(
+        &dir,
+        "routed.def",
+        INV0,
+        "- u_inv0 LC_INV_2 + PLACED ( 4500 0 ) N ;",
+    );
+    let before = std::fs::read(dir.join("routed.def")).expect("the submission");
+    let report = check::run(&request_on(&dir, "routed.def", "", ""));
+    let after = std::fs::read(dir.join("routed.def")).expect("the submission");
+    assert_eq!(before, after, "the checker altered the submission");
+    let written: Vec<_> = std::fs::read_dir(&dir)
+        .expect("the directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(
+        written.len(),
+        FILES.len(),
+        "the checker left a file beside the submission: {written:?}"
+    );
+    let placement = gate(&report, "placement_legal");
+    assert_eq!(placement.status(), Status::Fail, "an off-site cell passed");
+    assert!(has(placement, Status::Fail, "off_site", "u_inv0"));
+    assert!(report
+        .files
+        .iter()
+        .any(|file| file.path == "routed.def" && file.sha256.is_some()));
+}
+
+#[test]
+fn an_unrouted_net_fails_routing() {
+    let dir = fixture("unrouted");
+    edit(&dir, "routed.def", N5_WIRED, N5_BARE);
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    let routed = gate(&report, "nets_routed");
+    assert_eq!(routed.status(), Status::Fail);
+    assert!(has(routed, Status::Fail, "net_unrouted", "n_5"));
+    assert_eq!(codes(routed, Status::Fail, "net_unrouted"), 1);
+    assert_eq!(
+        routed.checks[0].counts,
+        [("routed", 7)],
+        "every other net still carries wiring"
+    );
+    assert_eq!(routed.checks[0].omitted, 0);
+}
+
+#[test]
+fn a_disconnected_power_pin_fails_power() {
+    let dir = fixture("power");
+    edit(
+        &dir,
+        "routed.def",
+        "( u_buf0 VPWR ) ( u_inv2 VPWR )",
+        "( u_buf0 VPWR )",
+    );
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Fail);
+    assert!(has(
+        power,
+        Status::Fail,
+        "power_pin_disconnected",
+        "u_inv2/VPWR"
+    ));
+    assert_eq!(codes(power, Status::Fail, "power_pin_disconnected"), 1);
+    assert_eq!(power.checks[0].counts, [("pins", 16), ("connected", 15)]);
+}
+
+#[test]
+fn supply_nets_written_with_a_wildcard_connect_every_pin() {
+    let dir = fixture("power-wildcard");
+    for (pin, port) in [("VPWR", "vdd"), ("VGND", "vss")] {
+        let explicit = [
+            "u_cap0", "u_inv0", "u_dff0", "u_dff1", "u_buf0", "u_inv2", "u_fill0",
+        ]
+        .map(|component| format!("( {component} {pin} )"))
+        .join(" ");
+        edit(
+            &dir,
+            "routed.def",
+            &format!("- {pin} {explicit} ( PIN {port} )"),
+            &format!("- {pin} ( * {pin} ) ( PIN {port} )"),
+        );
+    }
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Pass);
+    assert_eq!(power.checks[0].counts, [("pins", 16), ("connected", 16)]);
+
+    // An outright connection to a signal net is not hidden by the wildcard.
+    edit(
+        &dir,
+        "routed.def",
+        "    - n_6 ( u_inv2 Y ) ( PIN q[1] )\n",
+        "    - n_6 ( u_inv2 Y ) ( PIN q[1] ) ( u_inv2 VPWR )\n",
+    );
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    let power = gate(&report, "power_connected");
+    assert!(has(
+        power,
+        Status::Fail,
+        "power_pin_wrong_use",
+        "u_inv2/VPWR"
+    ));
+    assert_eq!(power.checks[0].counts, [("pins", 16), ("connected", 15)]);
+}
+
+#[test]
+fn a_power_pin_on_a_signal_net_fails_power() {
+    let dir = fixture("wrong-use");
+    edit(
+        &dir,
+        "routed.def",
+        "    - n_6 ( u_inv2 Y ) ( PIN q[1] )\n",
+        "    - n_6 ( u_inv2 Y ) ( PIN q[1] ) ( u_inv2 VPWR )\n",
+    );
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Fail);
+    assert!(has(
+        power,
+        Status::Fail,
+        "power_pin_wrong_use",
+        "u_inv2/VPWR"
+    ));
+    assert_eq!(codes(power, Status::Fail, "power_pin_disconnected"), 0);
+}
+
+#[test]
+fn without_openroad_the_placement_gate_is_unverified_and_nothing_else_minds() {
+    let dir = fixture("no-openroad");
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    let placement = gate(&report, "placement_legal");
+    assert_eq!(placement.status(), Status::Unverified);
+    assert!(has(
+        placement,
+        Status::Unverified,
+        "tool_missing",
+        "check_placement"
+    ));
+    assert_eq!(report.tools["openroad"].version, None);
+    assert_eq!(
+        gate(&report, "nets_routed").status(),
+        Status::Pass,
+        "the DEF gates need no tool"
+    );
+    assert_eq!(gate(&report, "power_connected").status(), Status::Pass);
+    assert_eq!(report.verdict(), Status::Unverified);
+}
+
+#[test]
+fn an_openroad_version_that_differs_from_its_pin_is_unverified() {
+    if !with_openroad() {
+        return;
+    }
+    let dir = fixture("openroad-pin");
+    let report = check::run(&request_on(
+        &dir,
+        "routed.def",
+        r#", "tools": {"openroad": {"version": "0.0"}} "#,
+        "",
+    ));
+    let placement = gate(&report, "placement_legal");
+    assert_eq!(placement.status(), Status::Unverified);
+    assert!(has(
+        placement,
+        Status::Unverified,
+        "tool_version_mismatch",
+        "check_placement"
+    ));
+    assert!(report.tools["openroad"]
+        .version
+        .as_deref()
+        .is_some_and(|version| !version.starts_with("0.0")));
+}
+
+#[test]
+fn a_missing_layout_or_deck_leaves_drc_unverified() {
+    let dir = fixture("no-layout");
+    layouts(&dir);
+    let deck = r#", "drc": {"deck": "sky130"} "#;
+    let spaced = r#", "gds": "layout/met1_spaced.gds""#;
+    for (gds, drc, code) in [
+        ("", "", "deck_missing"),
+        ("", deck, "layout_missing"),
+        (spaced, "", "deck_missing"),
+        (r#", "gds": "layout/absent.gds""#, deck, "input_unreadable"),
+    ] {
+        let report = check::run(&layout_request(&dir, gds, drc, ""));
+        let drc = gate(&report, "drc_clean");
+        assert_eq!(drc.status(), Status::Unverified, "{code}");
+        assert!(has(drc, Status::Unverified, code, "klt drc"), "{code}");
+        assert_eq!(codes(drc, Status::Fail, "drc_violation"), 0, "{code}");
+    }
+    let report = check::run(&layout_request(&dir, spaced, deck, NO_KLT));
+    assert!(has(
+        gate(&report, "drc_clean"),
+        Status::Unverified,
+        "tool_missing",
+        "klt drc"
+    ));
+    let report = check::run(&layout_request(
+        &dir,
+        spaced,
+        deck,
+        r#", "tools": {"klt": {"version": "klt 0.0"}} "#,
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Unverified);
+    // With klt installed the pin refuses its version; without it the tool
+    // is missing. Either way the gate is not pass.
+    assert!(
+        has(drc, Status::Unverified, "tool_version_mismatch", "klt drc")
+            || has(drc, Status::Unverified, "tool_missing", "klt drc")
+    );
+    assert!(report
+        .files
+        .iter()
+        .any(|file| file.role == "submission_gds" && file.sha256.is_some()));
+}
+
+#[test]
+fn a_deck_that_does_not_run_is_unverified() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("bad-deck");
+    layouts(&dir);
+    let report = check::run(&layout_request(
+        &dir,
+        r#", "gds": "layout/met1_spaced.gds""#,
+        r#", "drc": {"deck": "nope"} "#,
+        "",
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Unverified);
+    assert!(has(drc, Status::Unverified, "tool_failed", "klt drc"));
+    let json = report.to_json();
+    assert!(json.contains("unknown deck 'nope'"), "{json}");
+    assert!(!json.contains(&dir.display().to_string()), "{json}");
+}
+
+#[test]
+fn drc_judges_the_layout_the_request_names() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("drc");
+    layouts(&dir);
+    let deck = r#", "drc": {"deck": "sky130"} "#;
+    let report = check::run(&layout_request(
+        &dir,
+        r#", "gds": "layout/met1_crowded.gds""#,
+        deck,
+        "",
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Fail, "{:?}", drc.checks);
+    assert!(has(drc, Status::Fail, "drc_violation", "met1.space.1"));
+    assert_eq!(
+        drc.checks[0].findings[0].message,
+        "met1.space.1: met1.drawing in top at (1000 0)-(1050 1000) DBU"
+    );
+    assert_eq!(drc.checks[0].counts, [("violations", 1)]);
+    assert_eq!(report.verdict(), Status::Fail);
+
+    let report = check::run(&layout_request(
+        &dir,
+        r#", "gds": "layout/met1_spaced.gds""#,
+        deck,
+        "",
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Pass, "{:?}", drc.checks);
+    let details: Vec<_> = drc.checks[0]
+        .details
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    for (name, value) in [
+        ("deck", "sky130"),
+        ("deck_released", "false"),
+        ("rules_checked", "6"),
+        ("layers_without_rules", "0"),
+    ] {
+        assert!(details.contains(&(name, value)), "{name}: {details:?}");
+    }
+    // The hash follows the installed `klt`'s deck, so only its form is fixed.
+    assert!(details.iter().any(|(name, value)| *name == "deck_hash"
+        && value.strip_prefix("sha256:").is_some_and(
+            |hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        )));
+    assert!(details.iter().any(|(name, _)| *name == "klt_version"));
+    assert_ne!(report.verdict(), Status::Fail);
+}
+
+/// The four layouts of the routed design, copied into `dir/layout`.
+fn routed_layouts(dir: &Path) {
+    std::fs::create_dir_all(dir.join("layout")).expect("the layout directory");
+    for file in [
+        "routed.gds",
+        "routed_open.gds",
+        "routed_short.gds",
+        "routed_power.gds",
+    ] {
+        std::fs::copy(
+            format!("{FIXTURE}/layout/{file}"),
+            dir.join("layout").join(file),
+        )
+        .expect("the layout copies");
+    }
+}
+
+/// The stack the four layouts of the routed design are drawn in.
+const STACK: &str = r#", "stack": { "conductors": [{"name": "M1", "layer": [1, 0]}, {"name": "M2", "layer": [3, 0]}], "vias": [{"name": "V1", "layer": [2, 0], "between": ["M1", "M2"]}] } "#;
+const LAYOUT: &str = r#", "gds": "layout/routed.gds""#;
+
+/// A request of the fixture's files on `routed.def` with the stack `stack`
+/// and the layout member `gds`, each as JSON text.
+fn stack_request(dir: &Path, gds: &str, tools: &str, stack: &str) -> Request {
+    let text = format!(
+        r#"{{ "schema": "ariadne-pnr/check-request/1", "top": "chip",
+             "inputs": {{ "netlist": "input.v", "def": "floorplan.def",
+                         "lef": ["technology.lef", "cells.lef"], "liberty": ["cells.lib"] }},
+             "submission": {{ "def": "routed.def", "netlist": "output.v"{gds} }}
+             {tools} {stack} }}"#
+    );
+    check::parse_request(&text, dir).expect("the request reads")
+}
+
+#[test]
+fn a_layout_that_reaches_every_pin_passes_routing_and_power() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout");
+    routed_layouts(&dir);
+
+    // With no stack named, the two gates say what the DEF declares.
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_eq!(gate.status(), Status::Pass);
+        assert_eq!(gate.checks.len(), 1, "{name}");
+    }
+
+    let report = check::run(&stack_request(&dir, LAYOUT, NO_OPENROAD, STACK));
+    let routed = gate(&report, "nets_routed");
+    assert_eq!(routed.status(), Status::Pass, "{:?}", routed.checks);
+    assert_eq!(routed.checks.len(), 2);
+    assert_eq!(routed.checks[1].name, "klt_components");
+    assert_eq!(
+        routed.checks[1].counts,
+        [
+            ("components", 10),
+            ("probes", 33),
+            ("found", 33),
+            ("nets", 8)
+        ]
+    );
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Pass, "{:?}", power.checks);
+    assert_eq!(power.checks[1].name, "klt_components");
+    assert_eq!(
+        power.checks[1].counts,
+        [
+            ("components", 10),
+            ("probes", 33),
+            ("found", 33),
+            ("nets", 2),
+            ("pins", 16)
+        ]
+    );
+    assert_ne!(report.verdict(), Status::Fail);
+}
+
+/// The DEF still carries the wiring of `n_4`; only the layout shows that it
+/// stops short of one of its pins.
+#[test]
+fn a_net_wired_up_to_an_open_fails_routing_on_the_layout() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout-open");
+    routed_layouts(&dir);
+    let report = check::run(&stack_request(
+        &dir,
+        r#", "gds": "layout/routed_open.gds""#,
+        NO_OPENROAD,
+        STACK,
+    ));
+    let routed = gate(&report, "nets_routed");
+    assert_eq!(routed.status(), Status::Fail);
+    assert_eq!(routed.checks[0].status(), Status::Pass);
+    assert_eq!(
+        routed.checks[1].counts,
+        [
+            ("components", 11),
+            ("probes", 33),
+            ("found", 33),
+            ("nets", 8),
+            ("open", 1)
+        ]
+    );
+    assert!(has(routed, Status::Fail, "net_open", "n_4"));
+    assert_eq!(codes(routed, Status::Fail, "net_open"), 1);
+    let message = &routed.checks[1].findings[0].message;
+    assert!(message.contains("u_buf0/A on chip:"), "{message}");
+    assert!(message.ends_with(" and 1 on chip:8"), "{message}");
+    assert_eq!(gate(&report, "power_connected").status(), Status::Pass);
+    assert_eq!(report.verdict(), Status::Fail);
+}
+
+#[test]
+fn a_short_between_two_nets_fails_routing_on_the_layout() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout-short");
+    routed_layouts(&dir);
+    let report = check::run(&stack_request(
+        &dir,
+        r#", "gds": "layout/routed_short.gds""#,
+        NO_OPENROAD,
+        STACK,
+    ));
+    let routed = gate(&report, "nets_routed");
+    assert_eq!(routed.status(), Status::Fail);
+    assert!(has(routed, Status::Fail, "net_short", "n_2"));
+    assert!(has(routed, Status::Fail, "net_short", "n_3"));
+    assert_eq!(codes(routed, Status::Fail, "net_short"), 2);
+    assert_eq!(codes(routed, Status::Fail, "net_open"), 0);
+    for (net, other) in [("n_2", "n_3"), ("n_3", "n_2")] {
+        let finding = routed.checks[1]
+            .findings
+            .iter()
+            .find(|finding| finding.subject == net)
+            .expect("a finding per shorted net");
+        assert!(
+            finding.message.contains(other) && finding.message.contains("chip:"),
+            "{}",
+            finding.message
+        );
+    }
+    assert_eq!(
+        routed.checks[1].counts,
+        [
+            ("components", 9),
+            ("probes", 33),
+            ("found", 33),
+            ("nets", 8),
+            ("shorted", 2)
+        ]
+    );
+    assert_eq!(gate(&report, "power_connected").status(), Status::Pass);
+    assert_eq!(report.verdict(), Status::Fail);
+}
+
+/// A net still names `u_buf0`'s `VPWR`; in the layout nothing reaches it.
+#[test]
+fn a_supply_pin_no_wiring_reaches_fails_power_on_the_layout() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout-power");
+    routed_layouts(&dir);
+    let report = check::run(&stack_request(
+        &dir,
+        r#", "gds": "layout/routed_power.gds""#,
+        NO_OPENROAD,
+        STACK,
+    ));
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Fail);
+    assert_eq!(power.checks[0].status(), Status::Pass);
+    assert_eq!(power.checks[0].counts, [("pins", 16), ("connected", 16)]);
+    assert!(has(
+        power,
+        Status::Fail,
+        "power_pin_unreached",
+        "u_buf0/VPWR"
+    ));
+    assert_eq!(codes(power, Status::Fail, "power_pin_unreached"), 1);
+    assert_eq!(
+        power.checks[1].counts,
+        [
+            ("components", 11),
+            ("probes", 33),
+            ("found", 33),
+            ("nets", 2),
+            ("pins", 16),
+            ("unreached", 1)
+        ]
+    );
+    assert_eq!(gate(&report, "nets_routed").status(), Status::Pass);
+    assert_eq!(report.verdict(), Status::Fail);
+}
+
+#[test]
+fn supply_nets_written_with_a_wildcard_are_judged_on_the_layout_too() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout-wildcard");
+    routed_layouts(&dir);
+    for (pin, port) in [("VPWR", "vdd"), ("VGND", "vss")] {
+        let explicit = [
+            "u_cap0", "u_inv0", "u_dff0", "u_dff1", "u_buf0", "u_inv2", "u_fill0",
+        ]
+        .map(|component| format!("( {component} {pin} )"))
+        .join(" ");
+        edit(
+            &dir,
+            "routed.def",
+            &format!("- {pin} {explicit} ( PIN {port} )"),
+            &format!("- {pin} ( * {pin} ) ( PIN {port} )"),
+        );
+    }
+    let report = check::run(&stack_request(&dir, LAYOUT, NO_OPENROAD, STACK));
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Pass, "{:?}", power.checks);
+    assert_eq!(
+        power.checks[1].counts,
+        [
+            ("components", 10),
+            ("probes", 33),
+            ("found", 33),
+            ("nets", 2),
+            ("pins", 16)
+        ]
+    );
+}
+
+#[test]
+fn a_layout_check_without_what_it_needs_is_unverified() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout-unverified");
+    routed_layouts(&dir);
+    let report = check::run(&stack_request(&dir, "", NO_OPENROAD, STACK));
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_eq!(gate.status(), Status::Unverified, "{name}");
+        assert!(has(
+            gate,
+            Status::Unverified,
+            "layout_missing",
+            "klt components"
+        ));
+    }
+    let report = check::run(&stack_request(&dir, LAYOUT, NO_KLT, STACK));
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_eq!(gate.status(), Status::Unverified, "{name}");
+        assert!(has(
+            gate,
+            Status::Unverified,
+            "tool_missing",
+            "klt components"
+        ));
+    }
+    let report = check::run(&stack_request(
+        &dir,
+        LAYOUT,
+        r#", "tools": {"klt": {"version": "klt 0.0"}} "#,
+        STACK,
+    ));
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_eq!(gate.status(), Status::Unverified, "{name}");
+        assert!(has(
+            gate,
+            Status::Unverified,
+            "tool_version_mismatch",
+            "klt components"
+        ));
+    }
+
+    // A pin on a layer the stack does not map is never silently left out.
+    let m2_only = r#", "stack": { "conductors": [{"name": "M2", "layer": [3, 0]}] } "#;
+    let report = check::run(&stack_request(&dir, LAYOUT, NO_OPENROAD, m2_only));
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_ne!(gate.status(), Status::Pass, "{name}");
+        assert!(
+            has(gate, Status::Unverified, "layer_unmapped", "u_inv0/A"),
+            "{name}"
+        );
+    }
+
+    // An unplaced component's pins are at no point to ask about.
+    edit(&dir, "routed.def", INV0, "- u_inv0 LC_INV_2 ;");
+    let report = check::run(&stack_request(&dir, LAYOUT, NO_OPENROAD, STACK));
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_ne!(gate.status(), Status::Pass, "{name}");
+        assert!(
+            has(gate, Status::Unverified, "pin_unplaced", "u_inv0/A"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_layout_is_judged_as_written() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("layout-as-written");
+    routed_layouts(&dir);
+    let before = std::fs::read(dir.join("layout/routed.gds")).expect("the layout");
+    let report = check::run(&stack_request(&dir, LAYOUT, NO_OPENROAD, STACK));
+    let after = std::fs::read(dir.join("layout/routed.gds")).expect("the layout");
+    assert_eq!(before, after, "the checker altered the layout");
+    let written: Vec<_> = std::fs::read_dir(dir.join("layout"))
+        .expect("the layout directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(written.len(), 4, "the checker left a file: {written:?}");
+    assert!(report
+        .files
+        .iter()
+        .any(|file| file.role == "submission_gds" && file.sha256.is_some()));
+}
+
+#[test]
+fn the_stack_is_validated() {
+    let dir = Path::new(".");
+    let full = std::fs::read_to_string(format!("{FIXTURE}/request.json")).expect("the request");
+    let m1 = r#"{"name": "M1", "layer": [1, 0]}"#;
+    let parsed = check::parse_request(
+        &with(
+            &full,
+            r#""stack": {"conductors": [{"name": "M1", "layer": [1, 0]}, {"name": "M2", "layer": [3, 0]}], "vias": [{"name": "V1", "layer": [2, 0], "between": ["M1", "M2"]}], "top": "chip", "timeout_s": 10}"#,
+        ),
+        Path::new("/base"),
+    )
+    .expect("the request reads");
+    let stack = parsed.stack.as_ref().expect("the stack");
+    assert_eq!(stack.conductors.len(), 2);
+    assert_eq!(stack.conductors[1].name, "M2");
+    assert_eq!(stack.conductors[1].layer, [3, 0]);
+    assert_eq!(stack.vias[0].between, ["M1".to_owned(), "M2".to_owned()]);
+    assert_eq!(stack.vias[0].layer, [2, 0]);
+    assert_eq!((stack.top.as_deref(), stack.timeout_s), (Some("chip"), 10));
+    assert_eq!(
+        check::parse_request(&full, dir)
+            .expect("the request reads")
+            .stack,
+        None
+    );
+    for (text, complaint) in [
+        (
+            with(&full, r#""stack": {"conductors": []}"#),
+            "at least one layer",
+        ),
+        (
+            with(&full, r#""stack": {"vias": []}"#),
+            "at least one layer",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "M1", "layer": 1}]}"#,
+            ),
+            "layer and a datatype",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "M1", "layer": [1, 70000]}]}"#,
+            ),
+            "0 to 65535",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "M1", "layer": [1, 0]}, {"name": "M1", "layer": [3, 0]}]}"#,
+            ),
+            "named twice",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "M1", "layer": [1, 0]}], "vias": [{"name": "V1", "layer": [2, 0], "between": ["M1", "M3"]}]}"#,
+            ),
+            "no conductor is named",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "M1", "layer": [1, 0]}], "vias": [{"name": "V1", "layer": [2, 0], "between": ["M1", "M1"]}]}"#,
+            ),
+            "to itself",
+        ),
+        (
+            with(
+                &full,
+                &format!(r#""stack": {{"conductors": [{m1}], "deck": "x"}}"#),
+            ),
+            "unknown key",
+        ),
+        (
+            with(
+                &full,
+                &format!(r#""stack": {{"conductors": [{m1}], "timeout_s": 0}}"#),
+            ),
+            "timeout_s",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "M,1", "layer": [1, 0]}]}"#,
+            ),
+            "no comma",
+        ),
+        (
+            with(
+                &full,
+                r#""stack": {"conductors": [{"name": "", "layer": [1, 0]}]}"#,
+            ),
+            "non-empty string",
+        ),
+    ] {
+        let error = check::parse_request(&text, dir).expect_err(complaint);
+        assert!(error.contains(complaint), "{error}");
+    }
+}
+
+/// Whether `klt` and a standalone `klayout` answer their version flags, after
+/// [`with_tools`]: a deck named by file runs through the application.
+fn with_klayout() -> bool {
+    let ready = with_tools()
+        && Command::new("klayout")
+            .arg("-v")
+            .output()
+            .is_ok_and(|output| output.status.success());
+    if !ready {
+        eprintln!(
+            "SKIPPED: this test needs klt and a standalone klayout on PATH and they are not installed"
+        );
+    }
+    ready
+}
+
+/// The default KLayout DRC deck of an installed sky130A, as `klt pdk decks`
+/// resolves it, or `None` without one.
+fn sky130_deck() -> Option<PathBuf> {
+    let output = Command::new("klt")
+        .args(["pdk", "decks", "--pdk", "sky130A", "--format", "json"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    // Each deck's `path` is written before its other members, so the text
+    // from one path to the next describes one deck. The LVS runset is a
+    // default too, so the kind decides.
+    text.split("\"path\": \"")
+        .skip(1)
+        .find(|deck| deck.contains("\"kind\": \"lydrc\"") && deck.contains("\"is_default\": true"))
+        .and_then(|deck| deck.split('"').next())
+        .map(PathBuf::from)
+}
+
+/// The details of a gate's first check, as `(name, value)`.
+fn details(gate: &Gate) -> Vec<(&'static str, &str)> {
+    gate.checks[0]
+        .details
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect()
+}
+
+/// The `drc` member naming the deck `deck` by file, which runs on
+/// `--engine klayout`. A PDK deck takes longer than the 300 s default.
+fn native_deck(deck: &str) -> String {
+    format!(r#", "drc": {{"deck_file": "{deck}", "timeout_s": 600}} "#)
+}
+
+#[test]
+fn a_deck_file_runs_end_to_end_on_the_klayout_engine() {
+    if !with_klayout() {
+        return;
+    }
+    let dir = fixture("deck-file");
+    layouts(&dir);
+    std::fs::copy(
+        format!("{FIXTURE}/layout/met1.drc"),
+        dir.join("layout").join("met1.drc"),
+    )
+    .expect("the deck copies");
+    let deck = native_deck("layout/met1.drc");
+    let crowded = dir.join("layout").join("met1_crowded.gds");
+    let before = std::fs::read(&crowded).expect("the layout");
+    let report = check::run(&layout_request(
+        &dir,
+        r#", "gds": "layout/met1_crowded.gds""#,
+        &deck,
+        "",
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Fail, "{:?}", drc.checks);
+    assert!(has(drc, Status::Fail, "drc_violation", "met1.space.1"));
+    assert_eq!(
+        drc.checks[0].findings[0].message,
+        "met1.space.1: met1.space.1 in top at (1000 0)-(1050 1000) DBU"
+    );
+    assert_eq!(drc.checks[0].counts, [("violations", 1)]);
+    assert_eq!(report.verdict(), Status::Fail);
+    assert_eq!(
+        before,
+        std::fs::read(&crowded).expect("the layout"),
+        "the checker altered the layout"
+    );
+    let left: Vec<_> = std::fs::read_dir(dir.join("layout"))
+        .expect("the layout directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(left.len(), 3, "a file was left beside the layout: {left:?}");
+    let json = report.to_json();
+    assert!(!json.contains(&dir.display().to_string()), "{json}");
+
+    // A deck `klt` cannot read says nothing about what it covered, so a run
+    // that found nothing leaves the gate unverified.
+    let report = check::run(&layout_request(
+        &dir,
+        r#", "gds": "layout/met1_spaced.gds""#,
+        &deck,
+        "",
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Unverified, "{:?}", drc.checks);
+    assert!(has(drc, Status::Unverified, "coverage_unknown", "klt drc"));
+    assert_eq!(codes(drc, Status::Fail, "drc_violation"), 0);
+    let found = details(drc);
+    for (name, value) in [
+        ("deck", "met1.drc"),
+        ("deck_released", "false"),
+        // The digest of `layout/met1.drc`.
+        (
+            "deck_hash",
+            "sha256:566503fecbaebe92a6b9d0e15873714a028df9f14e580e1590632dd873f9159d",
+        ),
+        ("rules_checked", "0"),
+        ("layers_without_rules", "0"),
+    ] {
+        assert!(found.contains(&(name, value)), "{name}: {found:?}");
+    }
+    for name in [
+        "klt_version",
+        "klayout_version",
+        "klayout_module_version",
+        "klayout_version_mismatch",
+    ] {
+        assert!(
+            found.iter().any(|(found, _)| *found == name),
+            "{name}: {found:?}"
+        );
+    }
+    assert_ne!(report.verdict(), Status::Fail);
+}
+
+#[test]
+fn a_pdk_drc_deck_runs_end_to_end() {
+    if !with_klayout() {
+        return;
+    }
+    let Some(deck) = sky130_deck() else {
+        eprintln!("SKIPPED: no sky130A install has a KLayout DRC deck");
+        return;
+    };
+    let dir = fixture("pdk-deck");
+    layouts(&dir);
+    std::fs::copy(&deck, dir.join("layout").join("sky130A.lydrc")).expect("the PDK deck copies");
+    let deck = native_deck("layout/sky130A.lydrc");
+    let report = check::run(&layout_request(
+        &dir,
+        r#", "gds": "layout/met1_crowded.gds""#,
+        &deck,
+        "",
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Fail, "{:?}", drc.checks);
+    assert!(has(drc, Status::Fail, "drc_violation", "m1.2"));
+    assert_eq!(drc.checks[0].counts, [("violations", 1)]);
+    assert!(details(drc).contains(&("deck", "sky130A.lydrc")));
+
+    let report = check::run(&layout_request(
+        &dir,
+        r#", "gds": "layout/met1_spaced.gds""#,
+        &deck,
+        "",
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Unverified, "{:?}", drc.checks);
+    assert!(has(drc, Status::Unverified, "coverage_unknown", "klt drc"));
+}
+
+#[test]
+fn a_deck_file_that_writes_no_report_is_unverified() {
+    if !with_klayout() {
+        return;
+    }
+    let dir = fixture("deck-no-report");
+    layouts(&dir);
+    std::fs::write(
+        dir.join("layout").join("silent.drc"),
+        "source($input)\ninput(68, 20).space(0.14.um).output(\"met1.space.1\", \"Met1 spacing < 0.14\")\n",
+    )
+    .expect("the deck writes");
+    let report = check::run(&layout_request(
+        &dir,
+        r#", "gds": "layout/met1_crowded.gds""#,
+        &native_deck("layout/silent.drc"),
+        "",
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Unverified, "{:?}", drc.checks);
+    assert!(has(drc, Status::Unverified, "tool_failed", "klt drc"));
+    let message = &drc.checks[0].findings[0].message;
+    // `klt` quotes the application's own error, which is what explains
+    // why no report was written; the deck is named as the request names it.
+    assert!(
+        message.contains("silent.drc") && message.contains("TypeError"),
+        "{message}"
+    );
+    assert_eq!(codes(drc, Status::Fail, "drc_violation"), 0);
+    assert!(report
+        .files
+        .iter()
+        .any(|file| file.role == "drc_deck" && file.sha256.is_some()));
+    let json = report.to_json();
+    assert!(!json.contains(&dir.display().to_string()), "{json}");
+}
+
+#[test]
+fn the_request_names_its_layout_and_deck_or_refuses() {
+    let dir = Path::new(".");
+    let full = std::fs::read_to_string(format!("{FIXTURE}/request.json")).expect("the request");
+    let with_gds = with(&full, r#""drc": {"deck": "sky130"}"#);
+    let with_gds = with_gds.replace(
+        r#""def": "routed.def""#,
+        r#""def": "routed.def", "gds": "layout/met1_spaced.gds""#,
+    );
+    let parsed = check::parse_request(&with_gds, Path::new("/base")).expect("the request reads");
+    assert_eq!(parsed.files.len(), 8);
+    assert_eq!(parsed.files[7].role, "submission_gds");
+    assert_eq!(
+        parsed.files[7].path,
+        PathBuf::from("/base/layout/met1_spaced.gds")
+    );
+    assert!(
+        matches!(parsed.drc.as_ref().map(|drc| &drc.deck), Some(check::Deck::Curated(name)) if name == "sky130")
+    );
+    assert_eq!(parsed.drc.as_ref().map(|drc| drc.timeout_s), Some(300));
+    let native = with(
+        &full,
+        r#""drc": {"deck_file": "deck.drc", "top": "chip", "timeout_s": 10}"#,
+    );
+    let parsed = check::parse_request(&native, Path::new("/base")).expect("the request reads");
+    assert_eq!(parsed.files.len(), 8);
+    assert_eq!(parsed.files[7].role, "drc_deck");
+    assert!(
+        matches!(&parsed.drc.as_ref().expect("drc").deck, check::Deck::Native { path, name } if path == "/base/deck.drc" && name == "deck.drc")
+    );
+    assert_eq!(
+        parsed.drc.as_ref().map(|drc| drc.top.as_deref()),
+        Some(Some("chip"))
+    );
+    for (text, complaint) in [
+        (
+            with(&full, r#""drc": {"deck": "sky130", "deck_file": "x.drc"}"#),
+            "not both",
+        ),
+        (with(&full, r#""drc": {"top": "chip"}"#), "deck must be"),
+        (
+            with(&full, r#""drc": {"deck": "sky130", "engien": "klayout"}"#),
+            "unknown key",
+        ),
+        (
+            with(&full, r#""drc": {"deck": "sky130", "timeout_s": 0}"#),
+            "timeout_s",
+        ),
+        (
+            with(&full, r#""drc": {"deck": "sky130", "top": ""}"#),
+            "top must be",
+        ),
+        (
+            full.replace(
+                r#""netlist": "output.v""#,
+                r#""netlist": "output.v", "gds": """#,
+            ),
+            "must name a file",
+        ),
+        (
+            with(&full, r#""tools": {"openroad": {"binary": 1}}"#),
+            "binary must be a string",
+        ),
+    ] {
+        let error = check::parse_request(&text, dir).expect_err(complaint);
+        assert!(error.contains(complaint), "{error}");
+    }
+}
+
 #[test]
 fn the_command_exit_status_follows_the_verdict() {
     let dir = fixture("command");
@@ -608,4 +2469,46 @@ fn the_command_exit_status_follows_the_verdict() {
         stdout.contains(r#""schema":"ariadne-pnr/check/1""#)
             && stdout.contains(r#""verdict":"unverified""#)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_scratch_directory_is_reported_in_prose() {
+    let dir = fixture("no-scratch");
+    let scripts = Path::new(FIXTURE)
+        .canonicalize()
+        .expect("the fixtures")
+        .display()
+        .to_string();
+    std::fs::write(
+        dir.join("request.json"),
+        format!(
+            r#"{{ "schema": "ariadne-pnr/check-request/1", "top": "chip",
+                 "inputs": {{ "netlist": "input.v", "def": "floorplan.def",
+                             "lef": ["technology.lef", "cells.lef"], "liberty": ["cells.lib"] }},
+                 "submission": {{ "def": "routed.def", "netlist": "output.v" }}
+                 , "tools": {{"yosys": {{"binary": "{scripts}/failing-yosys.sh"}},
+                              "klt": {{"binary": "ariadne-no-klt"}},
+                              "openroad": {{"binary": "ariadne-no-openroad"}}}} }}"#
+        ),
+    )
+    .expect("the request writes");
+    let output = Command::new(env!("CARGO_BIN_EXE_ariadne-check"))
+        .arg(dir.join("request.json"))
+        .env("TMPDIR", dir.join("no-such-temporary-directory"))
+        .output()
+        .expect("the command runs");
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "no scratch directory leaves the verdict unverified"
+    );
+    let stdout = String::from_utf8(output.stdout).expect("the report is UTF-8");
+    for role in ["input_netlist", "submission_netlist"] {
+        let finding = format!(
+            r#"{{"status":"unverified","code":"tool_failed","subject":"{role}","message":"no scratch directory could be made: No such file or directory (os error 2)"}}"#
+        );
+        assert!(stdout.contains(&finding), "{stdout}");
+    }
+    assert!(!stdout.contains("Some("), "{stdout}");
 }

@@ -1,6 +1,10 @@
 # Rust
 target/
 *.rs.bk
+*.wasm
+
+# Interactive workbench build output
+site/dist/
 
 # Python (oracle harnesses, benches)
 .venv/
@@ -15,6 +19,8 @@ __pycache__/
 *.osdi
 *.so
 *.dylib
+# A fixture under tests is an input a test judges, never a scratch output
+!ariadne-pnr/tests/fixtures/**/*.spef
 
 # Environment
 .env

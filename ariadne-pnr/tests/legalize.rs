@@ -71,6 +71,7 @@ fn design(die: (i64, i64), rows: Vec<Row>, components: Vec<Component>) -> Design
         }),
         rows,
         tracks: vec![],
+        gcell_grids: vec![],
         components,
         pins: vec![],
         vias: vec![],

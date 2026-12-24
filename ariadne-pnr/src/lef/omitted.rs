@@ -16,6 +16,11 @@
 //! keyword
 //! with no row for the block it stands in is a diagnostic: nothing is matched
 //! by prefix or skipped to the next semicolon.
+//!
+//! The library-level `SPACING` block is read in the form the Nangate45
+//! platform writes: `SAMENET layerName layerName minSpacing [STACK] ;`
+//! entries, closed by `END SPACING`. Other entries the reference may give
+//! the block are not read.
 
 use crate::diagnostic::{Diagnostic, Span};
 use crate::tokens::{valid_name, Token, Tokens};
@@ -299,6 +304,21 @@ static STATEMENTS: &[Statement] = &[
                 &[Word("STRING"), Maybe(&[Quoted])],
                 &[OneOf(&["INTEGER", "REAL"]), Maybe(RANGE), Maybe(ONE_NUMBER)],
             ]),
+            Word(";"),
+        ])])],
+        close: Close::End,
+    },
+    // The library-level SPACING block, as the Nangate45 platform writes it:
+    // SAMENET entries, each closed by `;`, the block by END SPACING.
+    Statement {
+        keyword: "SPACING",
+        contexts: IN_LIBRARY,
+        body: &[Maybe(&[Repeat(&[
+            Word("SAMENET"),
+            Name,
+            Name,
+            Number,
+            Maybe(&[Word("STACK")]),
             Word(";"),
         ])])],
         close: Close::End,
@@ -903,7 +923,7 @@ mod tests {
     #[test]
     fn the_statements_the_reader_recognises_fit_within_the_bound() {
         let kinds: usize = STATEMENTS.iter().map(|row| row.contexts.len()).sum();
-        assert_eq!(kinds, 76);
+        assert_eq!(kinds, 77);
         assert!(kinds <= Omissions::MAX_KINDS);
         for (index, row) in STATEMENTS.iter().enumerate() {
             assert_eq!(row.keyword, row.keyword.to_ascii_uppercase());

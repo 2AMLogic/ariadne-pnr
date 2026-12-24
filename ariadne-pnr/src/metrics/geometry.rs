@@ -55,6 +55,12 @@ pub(crate) fn footprint(
     [(x, y), (x + w, y + h)]
 }
 
+/// Where the origin of a macro's LEF coordinate system lies once the macro
+/// of `size` is oriented with its box's lower left corner at zero.
+pub(crate) fn anchor(orientation: Orientation, size: (i128, i128)) -> (i128, i128) {
+    oriented(orientation, size).1
+}
+
 /// An axis-aligned region in DEF DBU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Region {
@@ -114,6 +120,8 @@ pub(crate) struct MacroGeometry<'a> {
     /// Per pin that has shapes, the region of every shape of every port, in
     /// DEF coordinates.
     pins: HashMap<&'a str, Region>,
+    /// The name of every pin the macro declares, those without shapes too.
+    declared: Vec<&'a str>,
 }
 
 impl<'a> MacroGeometry<'a> {
@@ -130,6 +138,11 @@ impl<'a> MacroGeometry<'a> {
             2 * (i128::from(position.location.0) + ax) + rx,
             2 * (i128::from(position.location.1) + ay) + ry,
         ))
+    }
+
+    /// Whether the macro declares a pin of this name.
+    pub fn declares(&self, pin: &str) -> bool {
+        self.declared.contains(&pin)
     }
 }
 
@@ -207,7 +220,13 @@ impl Scale {
                 pins.insert(pin.name.as_str(), region);
             }
         }
-        Ok(MacroGeometry { size, origin, pins })
+        let declared = macro_.pins.iter().map(|pin| pin.name.as_str()).collect();
+        Ok(MacroGeometry {
+            size,
+            origin,
+            pins,
+            declared,
+        })
     }
 }
 
@@ -337,7 +356,58 @@ fn pin_center(pin: &Pin) -> Result<(i128, i128), &'static str> {
         .ok_or("the pin has no port geometry")
 }
 
-/// Twice the representative point of one endpoint of a net, or a break.
+/// A defect of one endpoint of net `net`: collected, and stopping the
+/// measurement of that net.
+fn endpoint_defect(
+    collector: &mut Collector,
+    net: &str,
+    code: Code,
+    message: String,
+) -> ControlFlow<(), (i128, i128)> {
+    collector.push(code, format!("net {net}"), message);
+    ControlFlow::Break(())
+}
+
+/// Twice the representative point of pin `pin` of `component`, or a break.
+fn component_endpoint(
+    component: &crate::def::Component,
+    pin: &str,
+    library: &Library<'_>,
+    net: &str,
+    collector: &mut Collector,
+) -> ControlFlow<(), (i128, i128)> {
+    let position = match component.placement {
+        Placement::Unplaced => {
+            return endpoint_defect(
+                collector,
+                net,
+                Code::UnplacedComponent,
+                format!("({} {pin}): the component is not placed", component.name),
+            )
+        }
+        Placement::Placed(position) | Placement::Fixed(position) | Placement::Cover(position) => {
+            position
+        }
+    };
+    let Some(macro_) = library.macros.get(component.model.as_str()) else {
+        return ControlFlow::Break(()); // Already reported with the macro.
+    };
+    match macro_.pin_center(pin, position) {
+        Some(center) => ControlFlow::Continue(center),
+        None => endpoint_defect(
+            collector,
+            net,
+            Code::UnknownPin,
+            format!(
+                "({} {pin}): the macro {} has no geometry for this pin",
+                component.name, component.model
+            ),
+        ),
+    }
+}
+
+/// Twice the representative point of one endpoint of a net that a connection
+/// names outright, or a break.
 fn endpoint(
     connection: &Connection,
     design: &Design,
@@ -347,61 +417,43 @@ fn endpoint(
     net: &str,
     collector: &mut Collector,
 ) -> ControlFlow<(), (i128, i128)> {
-    let mut fail = |code, message: String| {
-        collector.push(code, format!("net {net}"), message);
-        ControlFlow::Break(())
-    };
     match connection {
         Connection::Component { component, pin } => {
             let Some(index) = components.get(component.as_str()) else {
-                return fail(
+                return endpoint_defect(
+                    collector,
+                    net,
                     Code::UnknownComponent,
                     format!("({component} {pin}): no component of this name"),
                 );
             };
-            let component = &design.components[*index];
-            let position = match component.placement {
-                Placement::Unplaced => {
-                    return fail(
-                        Code::UnplacedComponent,
-                        format!("({} {pin}): the component is not placed", component.name),
-                    )
-                }
-                Placement::Placed(position)
-                | Placement::Fixed(position)
-                | Placement::Cover(position) => position,
-            };
-            let Some(macro_) = library.macros.get(component.model.as_str()) else {
-                return ControlFlow::Break(()); // Already reported with the macro.
-            };
-            match macro_.pin_center(pin, position) {
-                Some(center) => ControlFlow::Continue(center),
-                None => fail(
-                    Code::UnknownPin,
-                    format!(
-                        "({} {pin}): the macro {} has no geometry for this pin",
-                        component.name, component.model
-                    ),
-                ),
-            }
+            component_endpoint(&design.components[*index], pin, library, net, collector)
         }
         Connection::Pin(name) => {
             let Some(index) = pins.get(name.as_str()) else {
-                return fail(
+                return endpoint_defect(
+                    collector,
+                    net,
                     Code::UnknownTopLevelPin,
                     format!("(PIN {name}): no top-level pin of this name"),
                 );
             };
             match pin_center(&design.pins[*index]) {
                 Ok(center) => ControlFlow::Continue(center),
-                Err(reason) => fail(Code::PinPortUnplaced, format!("(PIN {name}): {reason}")),
+                Err(reason) => endpoint_defect(
+                    collector,
+                    net,
+                    Code::PinPortUnplaced,
+                    format!("(PIN {name}): {reason}"),
+                ),
             }
         }
     }
 }
 
 /// Per regular net, the bounding box, HPWL and Steiner estimate of its
-/// endpoints, which are held as twice their coordinates throughout.
+/// endpoints, which are held as twice their coordinates throughout. A
+/// `( * pin )` connection is one endpoint for each component it stands for.
 pub(crate) fn wirelength(
     design: &Design,
     library: &Library<'_>,
@@ -418,13 +470,43 @@ pub(crate) fn wirelength(
         let mut low = (i128::MAX, i128::MAX);
         let mut high = (i128::MIN, i128::MIN);
         points.clear();
+        let mut endpoints = 0;
+        let mut include = |x: i128, y: i128| {
+            low = (low.0.min(x), low.1.min(y));
+            high = (high.0.max(x), high.1.max(y));
+            points.push((x, y));
+        };
         for connection in &net.connections {
+            if let Some(pin) = connection.wildcard_pin() {
+                let declares = |component: &crate::def::Component, pin: &str| {
+                    library
+                        .macros
+                        .get(component.model.as_str())
+                        .is_some_and(|macro_| macro_.declares(pin))
+                };
+                let Some(found) = design.wildcard_components(pin, declares) else {
+                    collector.push(
+                        Code::UnknownPin,
+                        format!("net {}", net.name),
+                        format!("(* {pin}): no component of the design has this pin"),
+                    );
+                    continue;
+                };
+                endpoints += found.len();
+                for component in found {
+                    if let ControlFlow::Continue((x, y)) =
+                        component_endpoint(component, pin, library, &net.name, collector)
+                    {
+                        include(x, y);
+                    }
+                }
+                continue;
+            }
+            endpoints += 1;
             if let ControlFlow::Continue((x, y)) = endpoint(
                 connection, design, library, components, pins, &net.name, collector,
             ) {
-                low = (low.0.min(x), low.1.min(y));
-                high = (high.0.max(x), high.1.max(y));
-                points.push((x, y));
+                include(x, y);
             }
         }
         let bbox = (!points.is_empty()).then_some([
@@ -455,7 +537,7 @@ pub(crate) fn wirelength(
         total_steiner += steiner.0;
         nets.push(NetMetrics {
             name: net.name.clone(),
-            pins: net.connections.len(),
+            pins: endpoints,
             hpwl,
             steiner,
             steiner_method,
