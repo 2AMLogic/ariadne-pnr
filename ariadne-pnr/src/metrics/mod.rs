@@ -106,7 +106,10 @@ use std::fmt;
 mod density;
 mod geometry;
 pub mod grid;
-pub(crate) mod json;
+/// The JSON writer the sibling `ariadne-wasm` crate shares. Not part of the
+/// stable API, which is why it is hidden from the documentation.
+#[doc(hidden)]
+pub mod json;
 mod rudy;
 pub mod steiner;
 
