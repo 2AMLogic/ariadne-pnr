@@ -1,4 +1,4 @@
-"""Tests for layout_stats.py: the DEF's site and the platform's sites.
+"""Tests for layout_stats.py: routed points, the DEF's site, the platform's sites.
 
 python3 -m unittest discover -s scripts/agentic-eda -p 'test_*.py'
 """
@@ -57,6 +57,21 @@ END BIG
 END LIBRARY
 """
 
+ROUTED = """VERSION 5.8 ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 100000 100000 ) ;
+ROW ROW_0 asap7sc7p5t 17280 17280 N DO 96 BY 1 STEP 864 0 ;
+COMPONENTS 1 ;
+   - u1 INV_X1 + PLACED ( 17280 17280 ) N ;
+END COMPONENTS
+NETS 1 ;
+   - n1 ( PIN i ) ( u1 A ) + USE SIGNAL
+     + ROUTED M2 %s ;
+END NETS
+END DESIGN
+"""
+
 
 def stats(def_text, lef_text=None):
     """Run layout_stats.py on the given texts and return what it wrote."""
@@ -110,6 +125,98 @@ class SitesTest(unittest.TestCase):
         site = stats(text)["sites"]["def"]
         self.assertEqual(site["status"], "unverified")
         self.assertIn("no rows", site["reason"])
+
+
+def routed(points):
+    """The `wiring` entry for one signal net routed as `points` on M2."""
+    return stats(ROUTED % points)["wiring"]
+
+
+class RoutedPointTest(unittest.TestCase):
+    def assertWire(self, points, total, **fields):
+        wiring = routed(points)
+        self.assertEqual(wiring["status"], "verified")
+        self.assertNotIn("signal_wire", wiring)
+        self.assertAlmostEqual(wiring["signal_wire_um_total"], total)
+        for name, value in fields.items():
+            self.assertEqual(wiring[name], value)
+        return wiring
+
+    def assertRefused(self, points, *phrases):
+        wiring = routed(points)
+        self.assertEqual(wiring["status"], "verified")
+        self.assertNotIn("signal_wire_um", wiring)
+        self.assertNotIn("signal_wire_um_total", wiring)
+        self.assertEqual(wiring["signal_wire"]["status"], "unverified")
+        reason = wiring["signal_wire"]["reason"]
+        for phrase in phrases:
+            self.assertIn(phrase, reason)
+        return wiring
+
+    def test_a_third_value_counts_the_length_of_the_same_point_without_it(self):
+        for points in (
+            "( 100 0 ) ( 100 500 )",
+            "( 100 0 0 ) ( 100 500 0 )",
+            "( 100 0 ) ( * 500 7 )",
+            "( 100 0 224 ) ( 100 500 224 )",
+            "( 100 0 224 ) ( * 500 224 )",
+        ):
+            with self.subTest(points=points):
+                self.assertWire(points, 0.5)
+
+    def test_the_third_value_does_not_enter_the_length(self):
+        self.assertWire("( 0 0 0 ) ( 0 500 900 )", 0.5)
+        self.assertWire("( 0 0 300 ) ( 0 500 300 )", 0.5)
+        self.assertWire("( 0 0 12 ) ( 0 500 -3 )", 0.5)
+
+    def test_a_star_with_a_third_value_joins_the_previous_point(self):
+        wiring = self.assertWire("( 100 0 ) ( * 500 7 ) ( 600 * 7 )", 1.0)
+        self.assertEqual(wiring["signal_wire_um"], {"M2": 1.0})
+        self.assertEqual(wiring["unresolved_extension_points"], 0)
+
+    def test_points_with_a_third_value_are_counted(self):
+        wiring = self.assertWire("( 100 0 0 ) ( * 500 7 )", 0.5)
+        self.assertEqual(wiring["points_with_an_extension"], 2)
+        wiring = self.assertWire("( 100 0 ) ( 100 500 )", 0.5)
+        self.assertEqual(wiring["points_with_an_extension"], 0)
+
+    def test_an_unresolved_star_with_a_third_value_is_counted_not_guessed(self):
+        wiring = self.assertWire("( * 500 7 ) ( 100 500 ) ( 100 900 )", 0.4)
+        self.assertEqual(wiring["unresolved_extension_points"], 1)
+
+    def test_a_via_after_a_point_with_a_third_value_is_counted(self):
+        wiring = self.assertWire(
+            "( 0 0 0 ) ( 100 0 0 ) VIA1 NEW M3 ( 100 0 0 ) ( 100 500 0 ) VIA2", 0.6
+        )
+        self.assertEqual(wiring["signal_wire_um"], {"M2": 0.1, "M3": 0.5})
+        self.assertEqual(wiring["via_placements"], 2)
+
+    def test_a_point_form_the_scanner_does_not_read_is_refused(self):
+        self.assertRefused(
+            "( 100 0 0 0 ) ( 100 500 0 0 )",
+            "1 signal nets are routed, yet no routed segment was read",
+            "of 2 routed points, 2 did not match the point grammar",
+            "0 have a * with no previous point",
+        )
+
+    def test_one_unread_point_leaves_the_whole_length_unverified(self):
+        self.assertRefused(
+            "( 100 0 ) ( 100 500 ) ( 100 900 0 0 )",
+            "1 of 3 routed points on signal nets did not match the point grammar",
+        )
+
+    def test_routed_points_nothing_can_join_are_refused_as_a_zero_length(self):
+        self.assertRefused(
+            "( * 0 ) ( * 500 )",
+            "1 signal nets are routed, yet no routed segment was read",
+            "of 2 routed points, 0 did not match the point grammar",
+            "2 have a * with no previous point",
+        )
+
+    def test_a_def_without_nets_has_no_wire_to_read(self):
+        wiring = stats(DEF)["wiring"]
+        self.assertNotIn("signal_wire", wiring)
+        self.assertEqual(wiring["signal_wire_um_total"], 0.0)
 
 
 if __name__ == "__main__":
