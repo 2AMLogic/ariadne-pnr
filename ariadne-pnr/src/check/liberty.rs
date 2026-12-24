@@ -5,6 +5,10 @@
 //! `name ( argument ) { body }` for a group, `name : value ;` for an attribute.
 //! A `/* */` or `//` comment and a quoted string may contain any character.
 //!
+//! Each `pin`, `bus` or `bundle` group of a cell is a signal pin of it, with
+//! the group's `direction`. A `pg_pin` is not: a cell with only power pins
+//! has no signal pin.
+//!
 //! A cell holds state when it has an `ff`, `latch`, `memory` or `statetable`
 //! group. Its state is identified by that group's kind and by its attributes
 //! with every space removed, so that two drive strengths of one function read
@@ -18,7 +22,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Cell {
     pub name: String,
-    /// Each signal `pin` with its `direction`, lowercased.
+    /// Each signal `pin`, `bus` or `bundle` with its `direction`, lowercased.
     pub pins: Vec<(String, String)>,
     /// The kind of the state group and its attributes, by name.
     pub state: Option<(&'static str, BTreeMap<String, String>)>,
@@ -52,6 +56,7 @@ enum Token {
 }
 
 const STATE_KINDS: [&str; 4] = ["ff", "latch", "memory", "statetable"];
+const PIN_KINDS: [&str; 3] = ["pin", "bus", "bundle"];
 
 pub(crate) fn parse(source: &str) -> Result<Library, String> {
     let tokens = lex(source)?;
@@ -85,7 +90,10 @@ fn read_cell(name: &str, body: &[Token]) -> Result<Cell, String> {
     let mut state = None;
     while !reader.done() {
         let (keyword, argument, body) = reader.group()?;
-        if keyword.eq_ignore_ascii_case("pin") {
+        if PIN_KINDS
+            .iter()
+            .any(|kind| keyword.eq_ignore_ascii_case(kind))
+        {
             // A pin whose direction does not parse is kept with an empty
             // one, so that it never makes its cell look physical-only.
             let direction = attribute(&body, "direction")?.unwrap_or_default();
@@ -373,5 +381,35 @@ mod tests {
             [("Y".to_owned(), String::new())]
         );
         assert!(!library.get("A").unwrap().physical_only());
+    }
+
+    #[test]
+    fn reads_bus_and_bundle_groups_as_signal_pins() {
+        let library = parse(
+            "library (L) {\n\
+             cell (BUS) { bus (A) { bus_type : T2; direction : input; } bus (Y) { bus_type : T2; direction : output; }\n\
+               pg_pin (VPWR) { pg_type : primary_power; } }\n\
+             cell (BUNDLE) { bundle (A) { members (A0, A1); direction : input; }\n\
+               bundle (Y) { members (Y0, Y1); direction : output; } }\n\
+             cell (BARE) { bus (A) { bus_type : T2; } }\n\
+             cell (POWER) { pg_pin (VPWR) { pg_type : primary_power; } pg_pin (VGND) { pg_type : primary_ground; } }\n\
+             }\n",
+        )
+        .unwrap();
+        let pins = [
+            ("A".to_owned(), "input".to_owned()),
+            ("Y".to_owned(), "output".to_owned()),
+        ];
+        for name in ["BUS", "BUNDLE"] {
+            let cell = library.get(name).unwrap();
+            assert_eq!(cell.pins, pins, "{name}");
+            assert!(!cell.physical_only(), "{name}");
+        }
+        assert_eq!(
+            library.get("BARE").unwrap().pins,
+            [("A".to_owned(), String::new())]
+        );
+        assert!(!library.get("BARE").unwrap().physical_only());
+        assert!(library.get("POWER").unwrap().physical_only());
     }
 }
