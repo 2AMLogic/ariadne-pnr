@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #111**: fix: expand DEF ( * pin ) connections in the checker and metrics
+- **PR #110**: feat(check): record KLayout engine versions, exercise deck_file
+- **PR #90**: feat: add placement, routing, power and DRC gates to the checker
+- **Issue #99** (closed): Expand DEF ( * pin ) connections in def_netlist_agree and metrics
 - **PR #108**: fix(check): say why no scratch directory could be made in prose
 - **PR #106**: docs(check): say any non-ff state group leaves equivalence unverified
 - **Issue #103** (closed): Checker: the scratch-directory failure message still renders a Rust Option
