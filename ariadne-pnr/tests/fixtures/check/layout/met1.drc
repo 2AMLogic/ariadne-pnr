@@ -1,0 +1,16 @@
+# An original two-rule deck for the checker's `deck_file` path, on the sky130
+# met1 drawing layer (68/20). `klt drc --engine klayout --deck-file` runs it as
+#
+#   klayout -b -r met1.drc -rd input=<layout> -rd report=<file>.lyrdb
+#
+# and reads the report the deck names. The report is named in the
+# two-argument form, report(description, file): with one argument, KLayout
+# 0.30.12 opened the report and never wrote it. Both rules are the sky130 met1
+# minimum width and spacing, 0.14 micron; the layouts beside this file are
+# 0.35 micron apart, which passes, and 0.05 micron apart, which fails the
+# spacing rule. Nothing here comes from another tool's deck.
+source($input)
+report("ariadne met1 deck", $report)
+met1 = input(68, 20)
+met1.width(0.14.um).output("met1.width.1", "Met1 width < 0.14")
+met1.space(0.14.um).output("met1.space.1", "Met1 spacing < 0.14")
