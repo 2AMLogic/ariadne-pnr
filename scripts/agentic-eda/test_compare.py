@@ -3,6 +3,12 @@
 python3 -m unittest discover -s scripts/agentic-eda -p 'test_*.py'
 """
 
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
 import unittest
 
 import compare
@@ -164,6 +170,17 @@ def score(entry=None, electrical=None):
     return {"node": "asap7", "layout": layout, "openroad": result}
 
 
+def unread_score(reason):
+    """A score whose layout routed its nets but whose wire the scanner did not read."""
+    unread = score()
+    del unread["layout"]["wiring"]["signal_wire_um_total"]
+    unread["layout"]["wiring"]["signal_wire"] = {
+        "status": "unverified",
+        "reason": reason,
+    }
+    return unread
+
+
 class MeasuredTest(unittest.TestCase):
     def test_wirelength_is_scaled_by_the_derived_unit(self):
         metric = compare.measured(score(sites()))["routed_wirelength_mm"]
@@ -292,6 +309,80 @@ class MeasuredTest(unittest.TestCase):
         self.assertEqual(
             compare.judge("max_transition_violations", 0, transition), "differs"
         )
+
+    def test_a_wire_length_the_scanner_did_not_read_is_unverified(self):
+        reason = "2204 of 3062772 routed points on signal nets did not match the point grammar"
+        unread = unread_score(reason)
+        unread["layout"]["sites"] = sites()
+        metric = compare.measured(unread)["routed_wirelength_mm"]
+        self.assertEqual(metric, {"status": "unverified", "reason": reason})
+        self.assertEqual(
+            compare.judge("routed_wirelength_mm", 906.8, metric), "unverified"
+        )
+
+
+class MainTest(unittest.TestCase):
+    def test_a_layout_whose_wire_was_not_read_compares_as_unverified(self):
+        reason = "127206 signal nets are routed, yet no routed segment was read"
+        table = {
+            "nodes": [
+                {
+                    "id": "asap7",
+                    "designs": [
+                        {
+                            "design": "black_parrot",
+                            "ours": {"rwl_mm": 922.2},
+                            "openroad": {"rwl_mm": None},
+                            "t_clk_ns": 6.0,
+                            "macros": 3,
+                        }
+                    ],
+                }
+            ]
+        }
+        unread = dict(unread_score(reason), klayout={"status": "unverified"})
+        with tempfile.TemporaryDirectory() as directory:
+            table_path = os.path.join(directory, "table3.json")
+            scores = os.path.join(directory, "scores")
+            out = os.path.join(directory, "comparison.json")
+            os.makedirs(scores)
+            for path, document in (
+                (table_path, table),
+                (os.path.join(scores, "asap7-black_parrot.json"), unread),
+            ):
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(document, handle)
+            argv, sys.argv = (
+                sys.argv,
+                [
+                    "compare.py",
+                    "asap7-black_parrot",
+                    "--table3",
+                    table_path,
+                    "--scores",
+                    scores,
+                    "--out",
+                    out,
+                ],
+            )
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as printed:
+                    status = compare.main()
+            finally:
+                sys.argv = argv
+            with open(out, encoding="utf-8") as handle:
+                metrics = json.load(handle)["layouts"]["asap7-black_parrot"]["metrics"]
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            metrics["routed_wirelength_mm"],
+            {
+                "status": "unverified",
+                "reason": reason,
+                "verdict": "unverified",
+                "table3": 922.2,
+            },
+        )
+        self.assertIn("unverified: " + reason, printed.getvalue())
 
 
 if __name__ == "__main__":

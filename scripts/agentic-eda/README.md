@@ -126,7 +126,11 @@ is passed in.
 every placed instance sits on a row origin and a site step, the site the rows
 sit on and the sites the LEF defines, routed length per layer, unrouted nets,
 instance area from the LEF, and whether the DEF and the Verilog name the same
-instances, ports and connections.
+instances, ports and connections. A routed point may carry a third value,
+which is not measured. The routed length is reported only when the scanner
+read every routed point and a routed net has a segment; otherwise
+`wiring.signal_wire` is `unverified` with the reason, and `compare.py`
+carries it to the wirelength.
 
 `score.tcl` loads the DEF in OpenROAD: `check_placement`, unrouted nets,
 the instance area,

@@ -1,4 +1,4 @@
-use ariadne_pnr::def::{self, Axis, Orientation, Placement, Position, WriteError};
+use ariadne_pnr::def::{self, Axis, GcellGrid, Orientation, Placement, Position, WriteError};
 use ariadne_pnr::geometry::Dbu;
 
 const FIXTURE: &str = include_str!("fixtures/floorplan.def");
@@ -71,6 +71,26 @@ fn floorplan_round_trip() {
         (Axis::X, -5700, 20, 600)
     );
     assert_eq!(tracks.layers, ["Wire_B", "Wire_C"]);
+
+    assert_eq!(design.gcell_grids.len(), 2);
+    assert_eq!(
+        design.gcell_grids[0],
+        GcellGrid {
+            axis: Axis::X,
+            start: -5900,
+            count: 20,
+            step: 590
+        }
+    );
+    assert_eq!(
+        design.gcell_grids[1],
+        GcellGrid {
+            axis: Axis::Y,
+            start: -4960,
+            count: 8,
+            step: 1240
+        }
+    );
 
     assert_eq!(design.components.len(), 10);
     for (i, component) in design.components.iter().take(8).enumerate() {
@@ -153,6 +173,7 @@ fn optional_records_and_punctuation() {
         [(0, 0), (10, 0), (10, 10), (5, 10), (5, 20), (0, 20)]
     );
     assert!(design.rows.is_empty() && design.tracks.is_empty());
+    assert!(design.gcell_grids.is_empty());
     assert!(design.components.is_empty());
     assert_eq!(
         def::write(&design).unwrap(),
@@ -343,6 +364,46 @@ fn diagnostics_locate_the_offending_token_or_eof() {
         (format!("{HEADER}ROW r s 0 0 N DO 1 BY -2 ;"), "BY "),
         (format!("{HEADER}TRACKS Y -10 DO 0 STEP 10 ;"), "DO "),
         (format!("{HEADER}TRACKS Y -10 DO -1 STEP 10 ;"), "DO "),
+        (format!("{HEADER}GCELLGRID ;"), "GCELLGRID "),
+        (format!("{HEADER}GCELLGRID Z 0 DO 1 STEP 1 ;"), "GCELLGRID "),
+        (format!("{HEADER}GCELLGRID X 0 ;"), "GCELLGRID X 0 "),
+        (
+            format!("{HEADER}GCELLGRID X 0 DO 0 STEP 1 ;"),
+            "GCELLGRID X 0 DO ",
+        ),
+        (
+            format!("{HEADER}GCELLGRID X 0 DO -1 STEP 1 ;"),
+            "GCELLGRID X 0 DO ",
+        ),
+        (
+            format!("{HEADER}GCELLGRID X 0 DO 9223372036854775808 STEP 1 ;"),
+            "GCELLGRID X 0 DO ",
+        ),
+        (
+            format!("{HEADER}GCELLGRID X 0 DO 1 ;"),
+            "GCELLGRID X 0 DO 1 ",
+        ),
+        (
+            format!("{HEADER}GCELLGRID X 0 DO 1 STEP 1.5 ;"),
+            "GCELLGRID X 0 DO 1 STEP ",
+        ),
+        (
+            format!("{HEADER}GCELLGRID X 0 DO 1 STEP 1 MASK 1 ;"),
+            "GCELLGRID X 0 DO 1 STEP 1 ",
+        ),
+        (
+            format!("{HEADER}GCELLGRID X 0 DO 1 STEP 1 LAYER m ;"),
+            "GCELLGRID X 0 DO 1 STEP 1 ",
+        ),
+        (
+            format!("{HEADER}GCELLGRID X 0 DO 1 STEP 1"),
+            "GCELLGRID X 0 DO 1 STEP 1",
+        ),
+        (
+            "DESIGN d ; GCELLGRID X 0 DO 1 STEP 1 ;".into(),
+            "DESIGN d ; ",
+        ),
+        ("GCELLGRID X 0 DO 1 STEP 1 ;".into(), ""),
         (
             format!("{HEADER}COMPONENTS 1 ; - a M + ; END COMPONENTS END DESIGN"),
             "M + ",
@@ -438,6 +499,15 @@ fn diagnostics_locate_the_offending_token_or_eof() {
     ))
     .unwrap_err();
     assert_eq!(count.message, "declared 7 components, found 1");
+    let count = def::parse(&format!("{HEADER}GCELLGRID X 0 DO 0 STEP 1 ;")).unwrap_err();
+    assert_eq!(count.message, "GCELLGRID count must be positive");
+    let axis = def::parse(&format!("{HEADER}GCELLGRID Z 0 DO 1 STEP 1 ;")).unwrap_err();
+    assert_eq!(axis.message, "expected X or Y");
+    let header = def::parse("DESIGN d ; GCELLGRID X 0 DO 1 STEP 1 ;").unwrap_err();
+    assert_eq!(
+        header.message,
+        "GCELLGRID must follow the DESIGN and UNITS statements"
+    );
 }
 
 #[test]
@@ -496,6 +566,113 @@ fn mixed_case_keywords_and_track_layers() {
 }
 
 #[test]
+fn gcell_grid_follows_tracks_and_round_trips() {
+    let source = format!(
+        "{HEADER}TRACKS X -5700 DO 20 STEP 600 LAYER Wire_B ; \
+         GCELLGRID X -5700 DO 20 STEP 590 ; \
+         gcellgrid y -4960 do 8 step 1240 ; \
+         END DESIGN"
+    );
+    let design = def::parse(&source).unwrap();
+    assert_eq!(
+        design.gcell_grids,
+        [
+            GcellGrid {
+                axis: Axis::X,
+                start: -5700,
+                count: 20,
+                step: 590
+            },
+            GcellGrid {
+                axis: Axis::Y,
+                start: -4960,
+                count: 8,
+                step: 1240
+            },
+        ]
+    );
+    let emitted = def::write(&design).unwrap();
+    assert_eq!(
+        emitted
+            .lines()
+            .skip_while(|line| !line.starts_with("TRACKS"))
+            .collect::<Vec<_>>(),
+        [
+            "TRACKS X -5700 DO 20 STEP 600 LAYER Wire_B ;",
+            "GCELLGRID X -5700 DO 20 STEP 590 ;",
+            "GCELLGRID Y -4960 DO 8 STEP 1240 ;",
+            "END DESIGN",
+        ]
+    );
+    assert_eq!(def::parse(&emitted).unwrap(), design);
+}
+
+#[test]
+fn gcell_grid_alone_or_ahead_of_tracks_keeps_statement_order() {
+    let (min, max) = (i64::MIN, i64::MAX);
+    let source = format!(
+        "{HEADER}GCELLGRID Y {min} DO {max} STEP {max} ; \
+         GCELLGRID Y 7 DO 5 STEP 99 ; \
+         GCELLGRID X 0 DO 280 STEP 5700 ; \
+         TRACKS Y 140 DO 40 STEP 280 ; \
+         END DESIGN"
+    );
+    let design = def::parse(&source).unwrap();
+    assert_eq!(
+        design.gcell_grids,
+        [
+            GcellGrid {
+                axis: Axis::Y,
+                start: min,
+                count: max,
+                step: max
+            },
+            GcellGrid {
+                axis: Axis::Y,
+                start: 7,
+                count: 5,
+                step: 99
+            },
+            GcellGrid {
+                axis: Axis::X,
+                start: 0,
+                count: 280,
+                step: 5700
+            },
+        ]
+    );
+    let extreme = format!("GCELLGRID Y {min} DO {max} STEP {max} ;");
+    assert_eq!(
+        def::write(&design)
+            .unwrap()
+            .lines()
+            .skip(5)
+            .collect::<Vec<_>>(),
+        [
+            "TRACKS Y 140 DO 40 STEP 280 ;",
+            extreme.as_str(),
+            "GCELLGRID Y 7 DO 5 STEP 99 ;",
+            "GCELLGRID X 0 DO 280 STEP 5700 ;",
+            "END DESIGN",
+        ]
+    );
+    assert_eq!(def::parse(&def::write(&design).unwrap()).unwrap(), design);
+
+    let alone = def::parse(&format!("{HEADER}GCELLGRID X 25 DO 1 STEP 99 ; END DESIGN")).unwrap();
+    assert!(alone.tracks.is_empty());
+    assert_eq!(
+        alone.gcell_grids,
+        [GcellGrid {
+            axis: Axis::X,
+            start: 25,
+            count: 1,
+            step: 99
+        }]
+    );
+    assert_eq!(def::parse(&def::write(&alone).unwrap()).unwrap(), alone);
+}
+
+#[test]
 fn writer_checks_public_floorplan_records() {
     let mut design = def::parse(FIXTURE).unwrap();
     for count in [0, -1] {
@@ -503,6 +680,11 @@ fn writer_checks_public_floorplan_records() {
         assert_eq!(def::write(&design), Err(WriteError::InvalidTrackCount));
     }
     design.tracks[0].count = 1;
+    for count in [0, -1] {
+        design.gcell_grids[0].count = count;
+        assert_eq!(def::write(&design), Err(WriteError::InvalidGcellGridCount));
+    }
+    design.gcell_grids[0].count = 20;
     for (count, step, error) in [
         (None, Some((5, Some(0))), WriteError::InvalidRowStep),
         (Some((4, 1)), Some((5, None)), WriteError::InvalidRowStep),
@@ -555,6 +737,14 @@ fn units_are_optional_until_a_coordinate_needs_them() {
     design.die_area = Some(def::DieArea {
         points: vec![(0, 0), (1, 1)],
     });
+    assert_eq!(def::write(&design), Err(WriteError::MissingUnits));
+    let mut design = def::parse("DESIGN d ; END DESIGN").unwrap();
+    design.gcell_grids = vec![GcellGrid {
+        axis: Axis::X,
+        start: 0,
+        count: 1,
+        step: 1,
+    }];
     assert_eq!(def::write(&design), Err(WriteError::MissingUnits));
 }
 

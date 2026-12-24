@@ -287,11 +287,14 @@ paper's 44888) and that no signal net is unrouted. Two results are open:
 `ariane133` and `ariane136` (`256x16`). Nothing beyond the text measures can
 be scored on them until that library is released.
 
-`asap7-black_parrot` writes a third number in 1.8 million of its 3.1 million
-wiring points, and `asap7-swerv_wrapper` in 2,204; the other twelve layouts
-write none. The scorer dropped such a point without counting it, which read
-as a wirelength of zero for `black_parrot` and 0.06 % low for
-`swerv_wrapper`; it now counts the points and their length.
+A routed point may carry a third value, `( x y ext )`: 1,816,926 of the
+3,070,466 routed points of `asap7-black_parrot` and 2,204 of the 3,062,772 of
+`asap7-swerv_wrapper` do; the other twelve layouts write none. Until the
+scanner read them (#116) it skipped every such point, which left the first
+layout at 0 mm and the second 0.06 % low. The third value is the wire's
+extension past the point and is not part of the length. A routed layout whose
+wire the scanner cannot read is now `unverified` with the reason instead of a
+length of 0.
 
 ## `ng45-bp_fe`
 

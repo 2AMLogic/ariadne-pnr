@@ -15,7 +15,9 @@ The tolerances are printed with the results so a reader can re-judge them.
 A layout's wirelength is reported in the microns the DEF declares. The factor
 that turns a declared micron into a real one is derived per layout from the
 DEF's site against the platform's stock site (def_unit); a DEF whose site is
-not a whole number of stock sites leaves the wirelength unverified.
+not a whole number of stock sites leaves the wirelength unverified. A wire
+the text scanner could not read (layout_stats.py) is unverified with its
+reason, before any unit is derived.
 """
 
 import argparse
@@ -137,14 +139,23 @@ def measured(score):
     layout = score["layout"]
     values = {}
     wiring = layout["wiring"]
-    declared_mm = wiring["signal_wire_um_total"] / 1000.0
-    unit = def_unit(layout.get("sites"))
-    if unit["status"] == "derived":
-        values["routed_wirelength_mm"] = dict(
-            unit, value=declared_mm * unit["def_unit_um"], as_declared_mm=declared_mm
-        )
+    wire = wiring.get("signal_wire")
+    if wire is not None:
+        values["routed_wirelength_mm"] = {
+            "status": "unverified",
+            "reason": wire["reason"],
+        }
     else:
-        values["routed_wirelength_mm"] = dict(unit, as_declared_mm=declared_mm)
+        declared_mm = wiring["signal_wire_um_total"] / 1000.0
+        unit = def_unit(layout.get("sites"))
+        if unit["status"] == "derived":
+            values["routed_wirelength_mm"] = dict(
+                unit,
+                value=declared_mm * unit["def_unit_um"],
+                as_declared_mm=declared_mm,
+            )
+        else:
+            values["routed_wirelength_mm"] = dict(unit, as_declared_mm=declared_mm)
     area = layout["area"]
     if area["status"] == "verified":
         physical = sum(
