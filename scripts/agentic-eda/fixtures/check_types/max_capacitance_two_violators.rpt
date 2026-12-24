@@ -1,0 +1,8 @@
+max capacitance
+
+Pin                                    Limit     Cap   Slack
+------------------------------------------------------------
+b                                       0.00    3.40   -3.40 (VIOLATED)
+
+a                                       0.00    1.70   -1.70 (VIOLATED)
+

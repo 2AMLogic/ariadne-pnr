@@ -1,0 +1,8 @@
+max fanout
+
+Pin b  
+max fanout      0
+fanout          2
+-----------------
+Slack          -2 (VIOLATED)
+

@@ -17,9 +17,12 @@ with no network and no credentials. Each metric is a number or an explicit
 | Check digests, unpack | `verify_digests.py` | container | yes |
 | Score one layout | `score.py` (calls `layout_stats.py`, `score.tcl`, KLayout) | container | yes |
 | Run the repository's checker | `score.py --ariadne-check DIR` | container | yes |
+| Measure only the text, for the DEF unit | `score.py --structure-only` | container | yes |
 | Record the flow's inputs | `orfs_inputs.py` | container | no |
 | Compare with Table 3 | `compare.py` | host | no (JSON only) |
 | Identify the flow commit | `orfs_tree_commit.py` | host, git | no |
+| Test the parsers and the DEF unit | `python3 -m unittest discover -s scripts/agentic-eda -p 'test_*.py'` | host, `tclsh` | no (captured text) |
+| Force a design to violate | `forced_violations.py --work DIR` | container | no |
 
 ```sh
 WORK=/tmp/agentic-eda
@@ -34,10 +37,17 @@ scripts/agentic-eda/score.py --work "$WORK" --results docs/evaluations/agentic-e
 scripts/agentic-eda/compare.py --table3 docs/evaluations/agentic-eda/table3.json \
     --scores docs/evaluations/agentic-eda/scores --out docs/evaluations/agentic-eda/comparison.json \
     ng45-bp_fe asap7-bp_fe
+python3 -m unittest discover -s scripts/agentic-eda -p 'test_*.py'
+scripts/agentic-eda/forced_violations.py --work "$WORK/forced"
 ```
 
 A layout id is `<node>-<design>`: `ng45-` or `asap7-` followed by `bp_fe`,
 `bp_be`, `swerv_wrapper`, `black_parrot`, `bp_multi`, `ariane133`, `ariane136`.
+
+`score.py --structure-only` runs no tool: it records what `layout_stats.py`
+reads from the DEF, LEF and Verilog text, which includes each layout's DEF
+unit. `compare.py` accepts such a score and leaves the tool metrics
+`unverified`.
 
 To calibrate the scorer against the flow itself, run the flow in the same
 image on a writable copy of `flow/`, then score its result with
@@ -48,7 +58,8 @@ scripts/agentic-eda/container.sh --rw "$WORK/flow:/OpenROAD-flow-scripts/flow" -
     'source /OpenROAD-flow-scripts/env.sh && cd flow && NUM_CORES=2 \
      make DESIGN_CONFIG=designs/nangate45/bp_fe_top/config.mk'
 # link results/<platform>/<design>/base/6_final.def and 6_final.v to
-# $WORK/baseline/ng45-bp_fe/, then:
+# $WORK/baseline/ng45-bp_fe/ with relative paths, which resolve in the
+# container as well, then:
 scripts/agentic-eda/score.py --work "$WORK" --source baseline ng45-bp_fe
 ```
 
@@ -63,14 +74,29 @@ is passed in.
 ## What is measured
 
 `layout_stats.py` parses the text alone: instance and net counts, whether
-every placed instance sits on a row origin and a site step, routed length
-per layer, unrouted nets, instance area from the LEF, and whether the DEF
-and the Verilog name the same instances, ports and connections.
+every placed instance sits on a row origin and a site step, the site the rows
+sit on and the sites the LEF defines, routed length per layer, unrouted nets,
+instance area from the LEF, and whether the DEF and the Verilog name the same
+instances, ports and connections.
 
 `score.tcl` loads the DEF in OpenROAD: `check_placement`, unrouted nets,
 OpenRCX extraction, setup and hold slack under the constraints file as
 written and again with the clock tree propagated, power with 0.2 activity
 on the inputs, and max-transition, max-capacitance and max-fanout violators.
+Each violator count is the number of violator rows in the tool's report
+(`report_rows.tcl` reads them), never its number of lines. The tool writes
+nothing both for a check that finds no violator and for one that has no limit
+to compare against, so an empty report is a result only when
+`report_check_types -verbose` also names a pin it compared with a limit; that
+pin is recorded as `limit_probe`. Otherwise the check is `unverified`.
+`forced_violations.py` proves both paths on a design with counts known from
+its netlist.
+
+`compare.py` scales each layout's wirelength by a DEF unit derived from its
+own score: rows one stock site wide and high mean the DEF declares real
+microns (1); a site that spans n stock sites in both directions means every
+declared micron is 1/n of a real one. Any other shape, or a score without the
+site, leaves the wirelength `unverified` with the reason.
 
 With `--ariadne-check DIR`, `score.py` also runs this repository's
 `ariadne-check` on the same DEF and netlist inside the container. Build it as

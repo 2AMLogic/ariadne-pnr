@@ -11,8 +11,10 @@ only the JSON those steps write is read back here.
 A layout id is <node>-<design>, for example ng45-bp_fe. With --source baseline
 the files <work>/baseline/<LAYOUT_ID>/6_final.def and 6_final.v are scored
 instead: an OpenROAD-flow-scripts run of the same design, used to calibrate
-the scorer. Every metric leaves as either a number or an "unverified" entry
-naming the input that is missing.
+the scorer. With --structure-only no tool runs: only the DEF's site, grid,
+wiring, area and netlist are measured from text, which is enough to derive a
+layout's DEF unit (compare.py) without scoring it. Every metric leaves as
+either a number or an "unverified" entry naming the input that is missing.
 """
 
 import argparse
@@ -546,6 +548,21 @@ def score(layout, args):
             partial_instance_area_um2_of_known_masters=area["instance_area_um2"],
             die_in_declared_def_units_um2=area["die_area_um2"],
         )
+    if args.structure_only:
+        tools = {
+            name: unverified("not requested (--structure-only)")
+            for name in ("openroad", "klayout", "ariadne_check")
+        }
+    else:
+        tools = {
+            "openroad": score_openroad(layout, args, mounts, log_dir),
+            "klayout": (
+                unverified("not requested (--skip-klayout)")
+                if args.skip_klayout
+                else score_klayout(layout, args, mounts, log_dir)
+            ),
+            "ariadne_check": score_ariadne_check(layout, args, mounts, log_dir),
+        }
     result = {
         "schema_version": 1,
         "id": layout["id"],
@@ -566,13 +583,7 @@ def score(layout, args):
         "tools": TOOLS,
         "seconds": layout["seconds"],
         "layout": layout_text,
-        "openroad": score_openroad(layout, args, mounts, log_dir),
-        "klayout": (
-            unverified("not requested (--skip-klayout)")
-            if args.skip_klayout
-            else score_klayout(layout, args, mounts, log_dir)
-        ),
-        "ariadne_check": score_ariadne_check(layout, args, mounts, log_dir),
+        **tools,
     }
     out = os.path.join(args.work, layout["slug"], "score.json")
     targets = [out] + (
@@ -618,6 +629,11 @@ def main():
         help="seconds for the KLayout DRC deck; 0 skips it",
     )
     parser.add_argument("--skip-klayout", action="store_true")
+    parser.add_argument(
+        "--structure-only",
+        action="store_true",
+        help="measure only what the DEF, LEF and Verilog text states; run no tool",
+    )
     parser.add_argument(
         "--ariadne-check",
         help="directory holding a static ariadne-check binary, built on the host with "
