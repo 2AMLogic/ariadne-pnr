@@ -68,9 +68,13 @@ The layout gates are held to this in different degrees.
 - **`nets_routed` and `power_connected` are the crate's own reader judging
   the submission with no reference side.** They read wiring and net
   membership, which a reader bug could misread the same way the engine's
-  writer wrote it. The independent check of where wiring reaches is `klt
-  lvs` on a layout, which needs the geometry merge #81 asks klayout-tools
-  for; until then these two gates say only what the DEF declares.
+  writer wrote it. Where wiring reaches is judged by `klt components` on the
+  layout the request names, when the request names a `stack`: the checker
+  asks which component each pin's point lies on, and `klt`, not this crate,
+  answers from the geometry. The points come from this crate's LEF and DEF
+  readers, so a misread placement would be asked about in the wrong place;
+  OpenROAD confirms those placement conventions as an oracle in the metrics
+  tests. Without a stack these two gates say only what the DEF declares.
 
 ## Request
 
@@ -87,7 +91,7 @@ relative to the request file.
 | `inputs.lef[]` | `lef`: the technology LEF, then cell LEFs |
 | `inputs.liberty[]` | `liberty` |
 | `submission.def`, `submission.netlist`, `submission.spef` | `submission_def`, `submission_netlist`, `spef` |
-| `submission.gds` | `submission_gds`: the layout `drc_clean` runs on, a GDSII or OASIS stream; optional |
+| `submission.gds` | `submission_gds`: the layout `drc_clean` runs on and `klt_components` probes, a GDSII or OASIS stream; optional |
 | `drc.deck_file` | `drc_deck`: a PDK's native deck for `--engine klayout`; optional |
 
 Every file is recorded in the report under `inputs` by role, by the path the
@@ -126,6 +130,27 @@ answering for it. `drc` names the deck: `deck` is a curated `klt drc` deck
 `--engine klayout`, never both; `top` is the cell to check when the stream
 has more than one, and `timeout_s` bounds the run, 300 by default.
 
+`stack` names the layers of `submission.gds`, which turns on the check of
+where its wiring reaches. Without it `nets_routed` and `power_connected`
+judge the DEF's declaration alone.
+
+```json
+"stack": {
+  "conductors": [{"name": "M1", "layer": [1, 0]}, {"name": "M2", "layer": [3, 0]}],
+  "vias": [{"name": "V1", "layer": [2, 0], "between": ["M1", "M2"]}],
+  "top": "chip", "timeout_s": 300
+}
+```
+
+`conductors` maps LEF layer names to the GDSII layer and datatype that
+draws them; `vias` names, for each via, the layer of its shapes and the two
+conductors it joins; `top` is the layout's top cell when it is not named
+like the design, and `timeout_s` bounds each `klt components` run. These
+are the objects `klt components` documents, and it is given them as they
+stand. A name with a comma, an `=` or whitespace in it, a conductor named
+twice, a via between conductors that are not named and a layer that is not
+two numbers are request errors.
+
 ## Gates
 
 Each gate is `pass`, `fail` or `unverified`, and so is each check it is made
@@ -143,7 +168,9 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | `equivalence` | `yosys-sequential` | `klt equiv` proves the submitted netlist equivalent to the input. `equivalent` passes; a `counterexample` that the engine's simulation reproduced fails; a counterexample nobody reproduced, `inconclusive`, a scope error, a timeout or a missing `klt` is `unverified` |
 | `placement_legal` | `check_placement` | OpenROAD's `check_placement` on the submitted DEF and LEF files finds nothing: no cell unplaced (`unplaced`), off a site (`off_site`), outside the rows (`outside_rows`), overlapping another (`overlap`, naming both cells) or violating its padding (`padding`). A legal placement counts `instances`. Without OpenROAD, or with a version that differs from its pin, `unverified` |
 | `nets_routed` | `wired` | Every regular net with two or more connections carries wiring (`+ ROUTED`, `+ FIXED` or `+ COVER`); one without fails as `net_unrouted`. Nets of one connection are counted `single_pin` (a lone `( * pinName )` is not one: unwired, it is `unverified` as `wildcard_unrouted`), a regular net of `USE POWER` or `GROUND` is left to the power gate and counted `supply`, and a routed net counts `routed` |
+| | `klt_components` | Only when the request names a `stack`. `klt components` on `submission.gds` is asked which component one point of each shape of every pin's geometry lies on, on the conductor the stack maps the shape's layer to. The pins of every signal net must lie on one component, and no other net's pin on it. A net whose pins lie apart, or lie on no conductor at all, fails as `net_open`, naming up to three pins and the component each lies on beside the one the rest share; a net that shares a component with another fails as `net_short`. A pin that cannot be asked about, because its component is unplaced, its layer is not in the stack or its cell is not described, is `unverified`, as are a missing layout or `klt`, a `klt` of another version than its pin, and a run that fails |
 | `power_connected` | `pins` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`, either outright or as `( * pinName )`, and so is every such top-level pin. An outright connection takes precedence over a wildcard one. A pin no net names fails as `power_pin_disconnected`; one on a net of another use, or of no declared use, as `power_pin_wrong_use`. Each pin counts `pins` and each matched one `connected` |
+| | `klt_components` | The same run: every pin of each supply net must lie on the component the net's other pins lie on. One apart fails as `power_pin_unreached`, naming the pin, and a supply net that shares a component with another net as `power_net_short`. What is `unverified` is as for `nets_routed` |
 | `drc_clean` | `klt_drc` | `klt drc` on `submission.gds` with the request's deck. `status: clean` passes and records the deck's name, content hash, release state, the `klt` and KLayout versions, the rules checked and skipped and the layers in the stream no rule covers; `violations` fails, one `drc_violation` per finding up to `max_findings`, subject the rule, with `violations` counting the deck's own total. `clean_partial` is `coverage_partial`, `coverage_unknown` and `not_checked` are `coverage_unknown`, and a deck that does not run is `tool_failed`: all `unverified`. No deck named is `deck_missing`, no layout `layout_missing`, a layout that cannot be read `input_unreadable`, no `klt` `tool_missing` |
 
 A bus bit is compared by the index its declaration gives it, so a bus that
@@ -165,6 +192,24 @@ sky130 deck of `klt 0.10.11` enforces 156 rules and leaves 346 unenforced
 and `layers_without_rules` details say which deck ran and what it did not
 look at; the gate passes on what the deck checked, and the deck is the
 request's choice.
+
+**What the layout check judges.** `klt_components` judges the wiring of
+`submission.gds` as it is written: `klt components` is given the stream and
+nothing is merged, repaired or redrawn first. The points it is asked about
+are the centre of each rectangle and the first vertex of each polygon of
+every pin, where the LEF puts them under the component's placement and the
+DEF puts a top-level pin's port. It does not compare the layout's wires with
+the DEF's routing. A layout can reach every pin by another route than the
+DEF's wiring, and the two checks still pass; so a `pass` at `wired` says the
+DEF declares wiring, a `pass` at `klt_components` says the layout is
+connected, and neither says the two describe the same wires. The layout is
+assumed to share the DEF's origin and scale. Same-layer shapes that touch
+are one component to `klt components`, and two conductors join only under a
+via the stack declares, so a layout whose cell pins abut, as the abstracts
+of a careless LEF can, is shorted whatever its wiring says. A submission
+with more than 20 000 pin shapes is `unverified` as `probe_limit`, never
+partly judged; the probes are asked in runs of 2 000, and a component's id
+is the same in each.
 
 **A deck named by file** (`drc.deck_file`) runs on `--engine klayout`: `klt`
 starts the standalone `klayout` application with the deck, as
@@ -262,21 +307,23 @@ installation, is quoted as it is.
   scalar, or with another index such as `[3:3]`.
 - **A cell with a bus pin** leaves `equivalence` `unverified`: `klt equiv`
   proves nothing for it. `def_netlist_agree` still holds.
-- **Where wiring reaches.** `nets_routed` sees that a net has wiring, not
-  that the wiring joins its pins: a net wired up to an open passes.
-  `power_connected` sees that a supply net names each supply pin, not that
-  the net's wiring reaches it: a pin named but never wired to passes.
-  OpenROAD's `check_power_grid -net NET` is not used for that yet. Measured
-  on 2026-12-24 with OpenROAD `26Q3-1510-g6cb3f2b704` on this fixture, with
-  `-error_file`: it reports every instance whose pin the wiring does not
-  reach but one, the instance that comes first in its own order, and moving
-  another instance in front of it moves the omission; with every instance
-  reached it still reports the top-level supply pin as an unconnected shape
-  and fails the check, whatever the pin's rectangle, its `SPECIAL` mark or
-  its placement; and without a top-level supply pin it refuses with
-  `PSM-0025`. It can fail a net, then, but cannot pass one on this design.
-  `klt components` with point probes and `klt lvs` judge both nets on a
-  layout, which the fixture here does not have.
+- **Where the DEF's wiring reaches.** `nets_routed` sees that a net has
+  wiring, not that the wiring joins its pins, and `power_connected` sees
+  that a supply net names each supply pin, not that the net's wiring reaches
+  it. Where the wiring of `submission.gds` reaches is judged by
+  `klt components` when the request names a `stack`; without one a net wired
+  up to an open passes, and so does a supply pin named but never wired to.
+  The wiring of `routed.def` itself is still not judged as geometry, which
+  needs a DEF to GDS merge that adds nothing; OpenROAD's
+  `check_power_grid -net` is not used either. Measured on 2026-12-24 with
+  OpenROAD `26Q3-1510-g6cb3f2b704` on this fixture, with `-error_file`: it
+  reports every instance whose pin the wiring does not reach but one, the
+  instance that comes first in its own order, and moving another instance
+  in front of it moves the omission; with every instance reached it still
+  reports the top-level supply pin as an unconnected shape and fails the
+  check, whatever the pin's rectangle, its `SPECIAL` mark or its placement;
+  and without a top-level supply pin it refuses with `PSM-0025`. It can fail
+  a net, then, but cannot pass one on this design.
 - **A DEF OpenROAD will not read** leaves `placement_legal` `unverified` as
   `tool_failed`, whatever this crate's reader made of it.
 - **Timing at other corners.** The report times one corner, the one the
@@ -317,7 +364,11 @@ sky130A install under `~/.ciel`, the six DRC tests passed in 64 s and the
 whole target, 42 tests, in 299 s, with `--test-threads=2`, none skipped.
 After merging `main` at `387b675`, with the `( * pinName )` rows below, the
 target has 47 tests, which passed in 278 s with the same command and the
-same tools, none skipped:
+same tools, none skipped. After merging `main` at `7e68c40`, with the
+layouts of the routed design below, the target has 55 tests, which passed in
+146 s with the same command, none skipped, on an 8-vCPU Linux host with
+Yosys as above, `klt 0.10.11.dev1010+ge19c26bd1055`, OpenROAD
+`26Q3-1510-g6cb3f2b704` and the `klayout` application `0.30.12`:
 
 | Test | Result |
 |---|---|
@@ -357,6 +408,24 @@ same tools, none skipped:
 | `clk` written `( PIN clk ) ( * CLK )`, and a new net `n_7 ( u_dff1 CLK )` | `def_netlist_agree` `fail`: `clk` joins `["PIN clk", "u_dff0 CLK"]`, so `net_missing_from_netlist` on `clk` and on `n_7`, and `net_missing_from_def` on the netlist's clock |
 | `n_6` given `( * NOPE )` as well | `def_netlist_agree` `unverified`, `wildcard_matches_nothing` on `n_6` and no net failed; `clk` written `( PIN clk ) ( * CLCK )`: `fail`, `wildcard_matches_nothing` on `clk` beside the two mismatches |
 | `u_nand0 LC_NAND2_1` placed and its cell left out of `cells.lib`, `clk` written out; then `clk` written `( PIN clk ) ( * CLK )` | `connectivity` `pass`, with `cell_unknown` in `instances`; then `def_netlist_agree` `unverified`, `wildcard_cell_unknown` on `u_nand0` beside `cell_unknown`, and no net failed |
+| `layout/routed.gds`, a drawing of the routed design with a supply network, and `stack` naming `M1`, `M2` and `V1` | `nets_routed` and `power_connected` `pass`, each with its DEF check and `klt_components`: 10 components, 33 probes all found, 8 signal nets and 16 supply pins; the layout byte-identical before and after the run and nothing left beside it |
+| `layout/routed_open.gds`, `n_4` wired up to a missing via | `nets_routed` `fail`, `net_open` on `n_4`: `u_buf0/A on chip:9, and 1 on chip:8`; `wired` still `pass`, so the DEF alone calls the net routed |
+| `layout/routed_short.gds`, an M1 bar across the runs of `n_2` and `n_3` | `nets_routed` `fail`, `net_short` on `n_2` and on `n_3`, each naming the other on `chip:2`; no `net_open` |
+| `layout/routed_power.gds`, the via to the `VPWR` rail of `u_buf0` missing | `power_connected` `fail`, `power_pin_unreached` on `u_buf0/VPWR`; `pins` still 16 of 16 and `nets_routed` `pass` |
+| the supply nets written `( * VPWR )` and `( * VGND )`, with `layout/routed.gds` | `power_connected` `pass`, `klt_components` 16 pins of 16, the wildcards expanded to their pins |
+| `stack` and no layout; no `klt`; a `klt` pin of `0.0`; a stack of `M2` alone; `u_inv0` unplaced | `unverified` at both gates: `layout_missing`, `tool_missing`, `tool_version_mismatch`, `layer_unmapped` on `u_inv0/A`, `pin_unplaced` on `u_inv0/A`; never `pass` |
+| a request that names no `stack`, with or without a layout | `nets_routed` and `power_connected` have their DEF check alone, as before |
+
+The four layouts under `tests/fixtures/check/layout/` that begin with
+`routed` are made by `make-routed.py`, run as `klayout -b -r
+make-routed.py`. Each is a drawing of `routed.def` in `M1` (1, 0), `V1`
+(2, 0) and `M2` (3, 0): the cells sit where the DEF places them with the
+pins `cells.lef` gives them, and the supply network of straps, bars and
+spines is the layout's own, since the DEF draws one short wire per supply
+net. The signal routes follow the DEF for `n_1`, `n_2`, `n_4`, `n_5` and
+`n_6`; `clk`, `n_0` and `n_3` take tracks of their own, because the DEF
+draws all three along y = 0, one over another. `routed.gds` has one
+component per net; each other layout takes one via out or adds one bar.
 
 A change that only shows after a register, such as an inverter made a buffer
 on a flop's output, came back `inconclusive` from `klt equiv` on this
