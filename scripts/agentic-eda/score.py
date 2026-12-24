@@ -569,7 +569,7 @@ def score_lef_drc(layout, args, mounts, log_dir, root, guest):
         path = os.path.join(root, name)
         code = run(
             container(mounts, ["cp", container_path, guest + "/" + name]),
-            os.path.join(log_dir, "lef-drc-export.log"),
+            os.path.join(log_dir, "lef-drc-export-%s.log" % kind),
         )
         if code != 0 or not os.path.exists(path):
             return unverified(

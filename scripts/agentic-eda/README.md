@@ -226,10 +226,10 @@ which the container enforces:
   flow's deck is.
 
 A zero from that deck is a result only because the deck finds violations
-that are planted. `docs/evaluations/agentic-eda.md` records the control: a
-GDS written by KLayout in the same image with six boxes on one metal layer,
-two of them narrower than the width, two pairs closer than the spacing, and
-the deck reporting exactly those.
+that are planted. `planted_violations.py --work DIR` is that control: KLayout
+in the same image writes six boxes on `metal2`, one of them narrower than the
+width and one pair closer than the spacing, and the script exits 0 only when
+the deck reports one item for each and nothing else.
 
 The record identifies the merged file by `klayout.merged_gds.content_sha256`,
 the SHA-256 of the file with the two dates of every `BGNLIB` and `BGNSTR`

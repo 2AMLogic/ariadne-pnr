@@ -488,12 +488,17 @@ read as one.
 | `ng45-ariane136` | 29 | 0 | 377 |
 
 The zero is trusted only because the deck finds violations that are
-planted. KLayout in the same image wrote a GDS of six boxes on one metal
-layer (`metal2`, 13/0; the LEF's width and spacing 0.07 µm, database unit
-0.5 nm): one box 0.07 µm wide, one 0.06 µm wide, and two pairs of 0.07 µm
-boxes, 0.07 µm and 0.06 µm apart. The deck reported three items and no
-more: `metal2.width` 1, `metal2.space` 2, the boxes at the LEF's limits
-untouched.
+planted. `planted_violations.py` has KLayout in the same image write a GDS of
+six boxes on `metal2` (13/0; the LEF's width and spacing 0.07 µm, database
+unit 0.5 nm): one box 0.07 µm wide, one 0.06 µm wide, one pair of 0.07 µm
+boxes 0.07 µm apart and one pair 0.06 µm apart. The deck reports two items
+and no more, `metal2.width` 1 for the narrow box and `metal2.space` 1 for the
+closer pair; the boxes at the LEF's limits are untouched. The control plants
+nothing on any other layer.
+
+```sh
+scripts/agentic-eda/planted_violations.py --work DIR
+```
 
 **`asap7-swerv_wrapper` did not merge on this host.** The flow's merge
 (`do-gds-merged`) failed with exit status 2: its GDS list holds the RVT
@@ -826,10 +831,11 @@ anywhere but those dates: geometry, cell or library names, or the units.
 - DRC on both nodes. The flow's KLayout deck did not finish on the smallest
   design in 85 minutes, or again in this pass: it stops in one front-end
   statement. A deck of the tech LEF's minimum width and spacing is clean on
-  the eight layouts the flow can merge and checks nothing else
-  ([DRC](#drc)); each of their merged GDS is in place for a deck that does.
-  The six ASAP7 layouts without a flow configuration have no library GDS to
-  merge into.
+  the seven Nangate45 layouts and checks nothing else ([DRC](#drc)); each of
+  their merged GDS is in place for a deck that does. No deck reached
+  `asap7-swerv_wrapper`, whose merge no longer succeeds, and the six other
+  ASAP7 layouts, without a flow configuration, have no library GDS to merge
+  into.
 - The timing reading. [Timed as the flow
   times](#timed-as-the-flow-times) reproduces the flow's own report but is
   not what `compare.py` judges; which reading the comparison should use is
