@@ -152,8 +152,8 @@
      {
       "findings": [
        {
-        "code": "tool_missing",
-        "message": "`openroad -version` did not run",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "check_placement"
        }
@@ -182,7 +182,7 @@
     "status": "unverified"
    }
   },
-  "report_sha256": "245d56034618a79468ab2511dd6ef650fbb7bcf674e83dfc96c89295cdc76558",
+  "report_sha256": "0a4dcb9812e0e6068d254768c1152cbfe1abcdcb96340e31bec666720cf684c9",
   "status": "verified",
   "tools": {
    "klt": {
@@ -193,7 +193,7 @@
    "openroad": {
     "binary": "openroad",
     "pin": null,
-    "version": null
+    "version": "26Q3-1510-g6cb3f2b704"
    },
    "openroad_sta": {
     "binary": "openroad",
@@ -524,7 +524,7 @@
    }
   },
   "wiring": {
-   "definition": "sum over signal nets of each drawn segment's longer side; vias excluded",
+   "definition": "sum over signal nets of each drawn segment's longer side; vias and rectangles excluded",
    "non_rectilinear_segments": 0,
    "points_with_an_extension": 0,
    "rectangle_extensions": 0,
@@ -686,8 +686,8 @@
  },
  "schema_version": 1,
  "seconds": {
-  "ariadne_check": 2.2,
-  "openroad": 12.7
+  "ariadne_check": 4.8,
+  "openroad": 38.2
  },
  "source": "release",
  "tools": {
