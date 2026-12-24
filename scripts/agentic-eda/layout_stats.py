@@ -15,11 +15,15 @@ It reports, each as a number or an explicit "unverified":
   netlist    DEF against Verilog: instances, ports and every connection
 
 Wire length is the sum over signal nets of each drawn segment's longer side,
-vias excluded, in the microns the DEF declares. A DEF whose site spans n
-stock sites declares every length n times too large, so `sites` records the
-DEF's site and the LEF's for compare.py to derive the real size of a
-declared micron. Cell sizes, overlaps and keep-outs need the LEF library and
-are checked by OpenROAD's check_placement (score.tcl), not here.
+vias excluded, in the microns the DEF declares. A routed point is
+"( x y [ext] )": its third value is not measured. The length is reported
+only when every routed point was read and a routed net has a segment;
+otherwise `wiring.signal_wire` is "unverified" with what was seen. A DEF
+whose site spans n stock sites declares every length n times too large, so
+`sites` records the DEF's site and the LEF's for compare.py to derive the
+real size of a declared micron. Cell sizes, overlaps and keep-outs need the
+LEF library and are checked by OpenROAD's check_placement (score.tcl), not
+here.
 """
 
 import argparse
@@ -30,7 +34,7 @@ import sys
 
 NUM = r"-?\d+"
 FLOAT = r"-?\d+(?:\.\d+)?"
-POINT = re.compile(r"\(\s*(\*|%s)\s+(\*|%s)\s*\)" % (NUM, NUM))
+POINT = re.compile(r"\(\s*(\*|%s)\s+(\*|%s)(?:\s+(%s))?\s*\)" % (NUM, NUM, NUM))
 RECT = re.compile(r"\(\s*(%s)\s+(%s)\s*\)" % (NUM, NUM))
 COMPONENT = re.compile(
     r"^\s*-\s+(\S+)\s+(\S+)"
@@ -114,6 +118,9 @@ class WireScanner:
         self.vias = 0
         self.via_names = collections.Counter()
         self.unresolved_points = 0
+        self.extended_points = 0
+        self.points = 0
+        self.unread_points = 0
         self.diagonal = 0
         self.rects = 0
 
@@ -164,14 +171,21 @@ class WireScanner:
     def point(self, layer, tokens, index, previous):
         """Consume one point; return the point a following point joins.
 
-        A "*" in the DEF means "same as the previous point", so an extension
-        needs a previous point in the same path to resolve.
+        A point is "( x y [ext] )". A "*" in the DEF means "same as the
+        previous point", so it needs a previous point in the same path to
+        resolve. The optional third value is the wire's extension past the
+        point: it is counted, never measured. A point of any other form is
+        not read, and is counted as such.
         """
+        self.points += 1
         match = POINT.fullmatch(tokens[index])
         if match is None:
+            self.unread_points += 1
             return None
+        if match.group(3) is not None:
+            self.extended_points += 1
         here = list(previous or (None, None))
-        for axis, value in enumerate(match.groups()):
+        for axis, value in enumerate(match.groups()[:2]):
             if value != "*":
                 here[axis] = int(value)
         if None in here:
@@ -632,6 +646,42 @@ def netlist_agreement(info, reader):
     )
 
 
+def signal_wire(scanner, routed_nets, dbu):
+    """The `wiring` fields for the signal wire: its length in the microns the
+    DEF declares, or `signal_wire` as `unverified` with what was seen.
+
+    The sum is a measurement only when every routed point was read and at
+    least one segment was. A routed layout that yields no segment, or a
+    point form the scanner does not know, is refused rather than reported
+    as a length.
+    """
+    points, unread, unresolved = (
+        scanner.points,
+        scanner.unread_points,
+        scanner.unresolved_points,
+    )
+    total = sum(scanner.length.values())
+    if routed_nets and not total:
+        return {
+            "signal_wire": unverified(
+                "%d signal nets are routed, yet no routed segment was read: of %d "
+                "routed points, %d did not match the point grammar and %d have a * "
+                "with no previous point" % (routed_nets, points, unread, unresolved)
+            )
+        }
+    if unread:
+        return {
+            "signal_wire": unverified(
+                "%d of %d routed points on signal nets did not match the point "
+                "grammar, so the wire length is incomplete" % (unread, points)
+            )
+        }
+    return {
+        "signal_wire_um": {k: v / dbu for k, v in sorted(scanner.length.items())},
+        "signal_wire_um_total": total / dbu,
+    }
+
+
 def def_sites(rows, pitches, dbu):
     """The site the DEF's rows sit on, in the microns the DEF declares."""
     if not rows:
@@ -752,14 +802,14 @@ def main():
         signal_nets=len(nets),
         signal_nets_with_fewer_than_two_connections=len(nets) - len(multi),
         unrouted_signal_nets=bounded(unrouted),
-        signal_wire_um={k: v / dbu for k, v in sorted(signal.length.items())},
-        signal_wire_um_total=sum(signal.length.values()) / dbu,
+        **signal_wire(signal, sum(net["routed"] for net in nets.values()), dbu),
         special_wire_um={k: v / dbu for k, v in sorted(special.length.items())},
         via_placements=signal.vias + special.vias,
         signal_via_placements=signal.vias,
         non_rectilinear_segments=signal.diagonal,
         rectangle_extensions=signal.rects,
         unresolved_extension_points=signal.unresolved_points,
+        points_with_an_extension=signal.extended_points,
         definition="sum over signal nets of each drawn segment's longer side; vias excluded",
     )
 

@@ -15,9 +15,21 @@ the raw results are under [`agentic-eda/`](agentic-eda/). The layouts
 themselves are not committed. The `ng45-bp_fe` record was then scored once
 more on 2026-12-24 with the checker of #97 (see [`ng45-bp_fe`](#ng45-bp_fe));
 apart from its `ariadne_check` entry, its timings and the digest of the merged
-GDS, that run wrote the same values. Both records were scored again on
-2026-12-24 once the scorer put `openroad` on the checker's path, again with
-only those three changed.
+GDS, that run wrote the same values. Both Nangate45 records were then scored
+again once the digest of the merged GDS was taken over the content instead of
+the bytes (see [the digest of the merged GDS](#the-digest-of-the-merged-gds)).
+That changed their `klayout` entries and timings, nothing else in
+`ng45-bp_fe`, and in the baseline also its `ariadne_check` entry, which had
+not been run with the checker of #97. The wirelengths of `asap7-black_parrot`
+and `asap7-swerv_wrapper` in [DEF units on ASAP7](#def-units-on-asap7) were
+read once more on 2026-12-24, after the scanner was taught the third value a
+routed point may carry (#116). Once the scorer put
+`openroad` on the checker's path, `ng45-bp_fe` was scored again, which changed
+its `ariadne_check` entry and timings. The baseline's layout was not scored
+again after the two changes were combined: its record takes the
+`ariadne_check` entry and timing from the run with `openroad` on the path, and
+everything else from the run with the content digest, both on the same DEF and
+netlist in the same image.
 
 ## Summary
 
@@ -65,7 +77,7 @@ Every tool that reads a download ran in a container with no network, no
 capabilities, a read-only root filesystem, two CPUs and no credentials.
 Nothing under `solver/` was opened. The commands are in the
 [README](../../scripts/agentic-eda/README.md); on 2026-12-24 scoring
-`ng45-bp_fe` took 29 s in OpenROAD and 4.5 s in `ariadne-check` on a shared
+`ng45-bp_fe` took 23 s in OpenROAD and 2.8 s in `ariadne-check` on a shared
 worker.
 
 Conditions the paper names and whether this run matches them: typical
@@ -75,6 +87,25 @@ treats them as grounded); SI/OCV analysis with CPPR, no (one corner, no
 variation tables). Timing is therefore reported twice: under the
 constraints file as written, with an ideal clock, and again with the clock
 tree in the layout propagated. Table 3's numbers sit between the two.
+
+### The digest of the merged GDS
+
+The `klayout` entry of each Nangate45 record identifies the file that the
+flow's merge wrote: `merged_gds.content_sha256` is the SHA-256 of that GDS
+with the two dates of every `BGNLIB` and `BGNSTR` record set to zero.
+KLayout 0.30.7 puts the time of writing into those records, and the flow's
+`do-gds-merged` ends with a plain `write`, which saves them. Until 2026-12-24
+the entry was `merged_gds_sha256`, the SHA-256 of the file's bytes, and it
+changed on every run while the layout did not.
+
+What differs between two merges was read from the files. `ng45-bp_fe` was
+merged five times on 2026-12-24, each in its own work directory. Every file
+holds the same 3,459,889 records, of the same types and lengths in the same
+order, and they differ in one `BGNLIB` and the 94 `BGNSTR` records alone,
+there only in the time of day. So the five give one digest, `4ef703bf…`, and
+the baseline's merged layout gives another, `e1adf5c2…`. Two records that
+agree in this field hold the same merged layout; a difference in it is
+anywhere but those dates: geometry, cell or library names, or the units.
 
 ## Digests
 
@@ -238,21 +269,27 @@ per micron with a step of 864 and a pitch of 4320, so each declares a
 |---|---|---|---|---|---|---|
 | `asap7-bp_fe` | 566 | 4 × 4 | 0.25 µm | 359.55 mm | 359.5 mm | 0.01 % |
 | `asap7-bp_be` | 604 | 4 × 4 | 0.25 µm | 557.55 mm | 557.5 mm | 0.01 % |
-| `asap7-swerv_wrapper` | 1092 | 4 × 4 | 0.25 µm | 906.23 mm | 906.8 mm | 0.06 % |
-| `asap7-black_parrot` | 976 | 4 × 4 | 0.25 µm | not read | 922.2 mm | |
+| `asap7-swerv_wrapper` | 1092 | 4 × 4 | 0.25 µm | 906.76 mm | 906.8 mm | 0.004 % |
+| `asap7-black_parrot` | 976 | 4 × 4 | 0.25 µm | 922.21 mm | 922.2 mm | 0.001 % |
 | `asap7-bp_multi` | 948 | 4 × 4 | 0.25 µm | 808.58 mm | 808.6 mm | 0.002 % |
 | `asap7-ariane133` | 1024 | 4 × 4 | 0.25 µm | 995.25 mm | 995.2 mm | 0.005 % |
 | `asap7-ariane136` | 1002 | 4 × 4 | 0.25 µm | 1016.22 mm | 1016.2 mm | 0.002 % |
 
 Measured on 2026-12-24 with `score.py --structure-only`, which reads the DEF
 and the platform LEF and runs no tool, then `compare.py`; the six scores
-other than `asap7-bp_fe` are not committed. Five of the wirelengths agree
-with Table 3 within the 0.05 % tolerance and `asap7-swerv_wrapper` misses it
-by 0.06 %; 2,204 of its routed points, 0.07 % of them, carry the third value
-below and are skipped like the others. `asap7-black_parrot` reads 0 mm: the
-ends of its routed segments all carry that third value, which
-`layout_stats.py` does not match, so it counts no segment (see
-[Remaining work](#remaining-work)).
+other than `asap7-bp_fe` are not committed. All seven wirelengths agree with
+Table 3 within the 0.05 % tolerance.
+
+A routed point may carry a third value, `( x y ext )`: 1,816,926 of the
+3,070,466 routed points of `asap7-black_parrot` and 2,204 of the 3,062,772 of
+`asap7-swerv_wrapper` do. Until the scanner read them (#116) it skipped every
+such point, which left the first layout at 0 mm and the second at 906.23 mm,
+0.06 % outside the tolerance. Both were read again after the correction, and
+the corrected scanner, run over all fourteen released DEFs in the pinned
+image, reads the other five the same. The third value is the wire's
+extension past the point and is not part of the length. A routed layout
+whose wire the scanner cannot read is now `unverified` with the reason
+instead of a length of 0.
 
 **What blocks the rest.** The pinned platform has no LEF or Liberty for the
 three macros, and no configuration for `bp_fe`. The 163 standard-cell masters
@@ -278,11 +315,10 @@ its result was scored with the same scripts
 | Max-capacitance violations | 144 | 0 | |
 
 The repository's checker reports every gate `unverified` on this baseline
-too. The record was scored again on 2026-12-24 with the checker of #97 and
-the scorer that puts `openroad` on its path: the LEF files read, and the
-checker stops at `GCELLGRID`, which the released layout does not carry
-(`unsupported DEF statement at bytes 95638..95647`), before the
-`+ SHAPE STRIPE` that stops it there. The max-fanout check is `unverified`
+too, here with the checker of #97. Its LEF files read, and every check that
+reads the DEF stops earlier than on the released layout, at the `GCELLGRID`
+statement of the header, which that checker's reader does not take
+(`unsupported DEF statement at bytes 95638..95647`). The max-fanout check is `unverified`
 here too: no fanout limit is loaded, and the two violator counts above are
 against limits the tool confirms it applied.
 
@@ -304,11 +340,6 @@ the timing agreement above is a consistency check, not a confirmation.
   so far only the structure run behind the table above. The constraints for
   four Nangate45 designs have to come from Table 3's periods, since the
   image's differ.
-- Teach `layout_stats.py` the routed points that carry a third value
-  (`( x y ext )` in the DEF grammar): every segment of `asap7-black_parrot`
-  is written with them and its wirelength reads 0 mm, and 2,204 points of
-  `asap7-swerv_wrapper` are skipped the same way. Until then a wirelength of
-  0 on a routed layout should read `unverified`, not `differs`.
 - Find a DRC that finishes: a deck restricted to the routing metals, or a
   longer budget. Until then "zero DRC" is unconfirmed on both nodes.
 - Establish the ASAP7 macro models before reporting anything beyond the

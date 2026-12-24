@@ -227,7 +227,11 @@
  },
  "klayout": {
   "merge_exit_status": 0,
-  "merged_gds_sha256": "6102c3aa0ee2fe166efe93760a258140490c5d2a913ff248338e38846ebea5e4",
+  "merged_gds": {
+   "content_sha256": "4ef703bf0fe575ea4f32152fe7847ea71038eee1596aa9f1c5adfe1a994992c0",
+   "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+   "status": "verified"
+  },
   "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
   "status": "unverified"
  },
@@ -522,6 +526,7 @@
   "wiring": {
    "definition": "sum over signal nets of each drawn segment's longer side; vias excluded",
    "non_rectilinear_segments": 0,
+   "points_with_an_extension": 0,
    "rectangle_extensions": 0,
    "signal_nets": 30148,
    "signal_nets_with_fewer_than_two_connections": 4366,
@@ -681,8 +686,8 @@
  },
  "schema_version": 1,
  "seconds": {
-  "ariadne_check": 4.5,
-  "openroad": 29.4
+  "ariadne_check": 2.8,
+  "openroad": 23.0
  },
  "source": "release",
  "tools": {

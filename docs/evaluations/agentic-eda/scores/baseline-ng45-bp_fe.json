@@ -227,7 +227,11 @@
  },
  "klayout": {
   "merge_exit_status": 0,
-  "merged_gds_sha256": "a9ea0e7755dadc9d2603107fc01680259e7dc26918140dc620ab1e7a8ffa5b53",
+  "merged_gds": {
+   "content_sha256": "e1adf5c2559e5fe412fb058530ea4057a14f14a77360160cb21b7b071bc84fd5",
+   "note": "the file with the dates of its BGNLIB and BGNSTR records set to zero: KLayout stamps the time of writing into them",
+   "status": "verified"
+  },
   "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
   "status": "unverified"
  },
@@ -700,7 +704,7 @@
  "schema_version": 1,
  "seconds": {
   "ariadne_check": 5.6,
-  "openroad": 52.6
+  "openroad": 56.9
  },
  "source": "baseline",
  "tools": {

@@ -12,6 +12,15 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #129**: fix: read routed points with a third value in the layout scanner
+- **PR #130**: feat(def): read and write GCELLGRID statements
+- **PR #123**: fix: digest the merged GDS by its content instead of its bytes
+- **Issue #116** (closed): scorer reads 0 mm of wire from asap7-black_parrot: routed points with a third value are skipped
+- **Issue #122** (closed): DEF reader refuses GCELLGRID, so ariadne-check cannot read the flow's own bp_fe DEF
+- **Issue #81** (closed): Checker: placement, routing, power and DRC gates on a finished DEF
+- **Issue #119** (closed): Merged GDS digest changes between identical scoring runs, so the record's merged_gds_sha256 identifies nothing
+- **PR #121**: feat(check): judge where a layout's wiring reaches with klt components
+- **PR #114**: feat(lef): read version 5.6, the library SPACING block and macros in any statement order
 - **PR #115**: fix: count electrical violators and derive the DEF unit in the scorer
 - **Issue #96** (closed): Fix two latent defects in the Agentic-EDA scorer before scoring the other 12 layouts
 - **PR #111**: fix: expand DEF ( * pin ) connections in the checker and metrics

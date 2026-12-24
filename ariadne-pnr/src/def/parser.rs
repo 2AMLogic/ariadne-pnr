@@ -25,6 +25,7 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
     let mut die_area = None;
     let mut rows = Vec::new();
     let mut tracks = Vec::new();
+    let mut gcell_grids = Vec::new();
     let mut components = None;
     let mut pins = None;
     let mut vias = None;
@@ -70,6 +71,10 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
             "TRACKS" => {
                 require_header(key, &name, &scale)?;
                 tracks.push(parser.tracks()?);
+            }
+            "GCELLGRID" => {
+                require_header(key, &name, &scale)?;
+                gcell_grids.push(parser.gcell_grid()?);
             }
             "COMPONENTS" => {
                 if name.is_none() {
@@ -160,6 +165,7 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
                         die_area,
                         rows,
                         tracks,
+                        gcell_grids,
                         components: components.unwrap_or_default(),
                         pins: pins.unwrap_or_default(),
                         vias: vias.unwrap_or_default(),
@@ -391,13 +397,17 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn tracks(&mut self) -> Result<Tracks> {
+    fn axis(&mut self) -> Result<Axis> {
         let token = self.tokens.next();
-        let axis = match token.text.to_ascii_uppercase().as_str() {
-            "X" => Axis::X,
-            "Y" => Axis::Y,
-            _ => return Err(token.span.error("expected X or Y")),
-        };
+        match token.text.to_ascii_uppercase().as_str() {
+            "X" => Ok(Axis::X),
+            "Y" => Ok(Axis::Y),
+            _ => Err(token.span.error("expected X or Y")),
+        }
+    }
+
+    fn tracks(&mut self) -> Result<Tracks> {
+        let axis = self.axis()?;
         let start = self.integer()?;
         self.tokens.expect("DO")?;
         let count_token = self.tokens.next();
@@ -423,6 +433,26 @@ impl<'a> Parser<'a> {
             count,
             step,
             layers,
+        })
+    }
+
+    fn gcell_grid(&mut self) -> Result<GcellGrid> {
+        let axis = self.axis()?;
+        let start = self.integer()?;
+        self.tokens.expect("DO")?;
+        let count_token = self.tokens.next();
+        let count = integer(count_token)?;
+        if count <= 0 {
+            return Err(count_token.span.error(WriteError::InvalidGcellGridCount));
+        }
+        self.tokens.expect("STEP")?;
+        let step = self.integer()?;
+        self.tokens.expect(";")?;
+        Ok(GcellGrid {
+            axis,
+            start,
+            count,
+            step,
         })
     }
 
