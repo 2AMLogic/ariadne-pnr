@@ -271,7 +271,7 @@
     },
     "drc": {
      "merge_exit_status": 0,
-     "merged_gds_sha256": "19a0a1d0b2d799829191dd415c730e367a1e5a36bd01993e161d2092bdda011e",
+     "merged_gds_sha256": "a9ea0e7755dadc9d2603107fc01680259e7dc26918140dc620ab1e7a8ffa5b53",
      "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
      "status": "unverified"
     },
@@ -444,7 +444,7 @@
     },
     "drc": {
      "merge_exit_status": 0,
-     "merged_gds_sha256": "1075194cefd1f0b3776b74407ea4bad0c83cf3eb3d1c7570b6464229f6d6f4b5",
+     "merged_gds_sha256": "6102c3aa0ee2fe166efe93760a258140490c5d2a913ff248338e38846ebea5e4",
      "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
      "status": "unverified"
     },

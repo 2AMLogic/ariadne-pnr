@@ -152,8 +152,8 @@
      {
       "findings": [
        {
-        "code": "tool_missing",
-        "message": "`openroad -version` did not run",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
         "status": "unverified",
         "subject": "check_placement"
        }
@@ -182,7 +182,7 @@
     "status": "unverified"
    }
   },
-  "report_sha256": "245d56034618a79468ab2511dd6ef650fbb7bcf674e83dfc96c89295cdc76558",
+  "report_sha256": "0a4dcb9812e0e6068d254768c1152cbfe1abcdcb96340e31bec666720cf684c9",
   "status": "verified",
   "tools": {
    "klt": {
@@ -193,7 +193,7 @@
    "openroad": {
     "binary": "openroad",
     "pin": null,
-    "version": null
+    "version": "26Q3-1510-g6cb3f2b704"
    },
    "openroad_sta": {
     "binary": "openroad",
@@ -227,7 +227,7 @@
  },
  "klayout": {
   "merge_exit_status": 0,
-  "merged_gds_sha256": "1075194cefd1f0b3776b74407ea4bad0c83cf3eb3d1c7570b6464229f6d6f4b5",
+  "merged_gds_sha256": "6102c3aa0ee2fe166efe93760a258140490c5d2a913ff248338e38846ebea5e4",
   "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
   "status": "unverified"
  },
@@ -681,8 +681,8 @@
  },
  "schema_version": 1,
  "seconds": {
-  "ariadne_check": 2.1,
-  "openroad": 13.7
+  "ariadne_check": 4.5,
+  "openroad": 29.4
  },
  "source": "release",
  "tools": {

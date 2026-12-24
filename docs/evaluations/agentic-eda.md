@@ -15,7 +15,9 @@ the raw results are under [`agentic-eda/`](agentic-eda/). The layouts
 themselves are not committed. The `ng45-bp_fe` record was then scored once
 more on 2026-12-24 with the checker of #97 (see [`ng45-bp_fe`](#ng45-bp_fe));
 apart from its `ariadne_check` entry, its timings and the digest of the merged
-GDS, that run wrote the same values.
+GDS, that run wrote the same values. Both records were scored again on
+2026-12-24 once the scorer put `openroad` on the checker's path, again with
+only those three changed.
 
 ## Summary
 
@@ -63,7 +65,7 @@ Every tool that reads a download ran in a container with no network, no
 capabilities, a read-only root filesystem, two CPUs and no credentials.
 Nothing under `solver/` was opened. The commands are in the
 [README](../../scripts/agentic-eda/README.md); on 2026-12-24 scoring
-`ng45-bp_fe` took 14 s in OpenROAD and 2 s in `ariadne-check` on a shared
+`ng45-bp_fe` took 29 s in OpenROAD and 4.5 s in `ariadne-check` on a shared
 worker.
 
 Conditions the paper names and whether this run matches them: typical
@@ -166,8 +168,12 @@ from the tree that closes #97. The LEF files read. The checker stops one
 statement later, in the DEF: every check that reads the submitted DEF
 reports `expected ( at bytes 2113661..2113662`, the `+ SHAPE STRIPE` of the
 first `SPECIALNETS` wire (#113). The other gates are `unverified` because
-`klt` and `openroad` did not run, the request names no DRC deck, and the
-release has no input netlist or reference floorplan.
+`klt` did not run, the request names no DRC deck, and the release has no
+input netlist or reference floorplan. `placement_legal` used to stop
+earlier, with `tool_missing`: the scorer ran the checker without the flow's
+`env.sh`, so `openroad` was not on its path. It sources it now, the entry
+records OpenROAD `26Q3-1510-g6cb3f2b704`, and the gate stops at the same DEF
+statement as the other checks.
 
 **The text comparison stays for now.** The checker's `def_netlist_agree`
 gate has not yet returned a verdict on this layout, so replacing the only
@@ -256,9 +262,10 @@ the paper's area for 11 macros; whether that is right cannot be checked.
 ## OpenROAD baseline
 
 The flow in the pinned image ran `bp_fe_top` on Nangate45 (`make`, two
-CPUs, 1739 s for the whole flow; re-run on 2026-12-24 in 1734 s with a
-byte-identical DEF and Verilog) and its result was scored with the same
-scripts ([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.json)).
+CPUs, 1739 s for the whole flow; re-run on 2026-12-24 in 1734 s and again in
+2367 s on a loaded worker, each with a byte-identical DEF and Verilog) and
+its result was scored with the same scripts
+([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.json)).
 
 | Metric | Table 3, OpenROAD row | Pinned flow, this scorer | Pinned flow, its own report |
 |---|---|---|---|
@@ -270,12 +277,14 @@ scripts ([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.jso
 | Max-transition violations | 768 | 0 | |
 | Max-capacitance violations | 144 | 0 | |
 
-The repository's checker reports the same `unverified` gates on this
-baseline as on the released layout, as of the checker before #97. That record
-was not scored again after #97: its checker entry still reports the LEF
-version. The max-fanout check is `unverified` here too: no fanout limit is
-loaded, and the two violator counts above are against limits the tool confirms
-it applied.
+The repository's checker reports every gate `unverified` on this baseline
+too. The record was scored again on 2026-12-24 with the checker of #97 and
+the scorer that puts `openroad` on its path: the LEF files read, and the
+checker stops at `GCELLGRID`, which the released layout does not carry
+(`unsupported DEF statement at bytes 95638..95647`), before the
+`+ SHAPE STRIPE` that stops it there. The max-fanout check is `unverified`
+here too: no fanout limit is loaded, and the two violator counts above are
+against limits the tool confirms it applied.
 
 The paper's OpenROAD numbers are not reproduced. The pinned flow closes
 timing where the paper's run does not, with fewer wires and no electrical

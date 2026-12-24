@@ -7,8 +7,8 @@
      {
       "findings": [
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -19,8 +19,8 @@
      {
       "findings": [
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -76,8 +76,8 @@
         "subject": "reference_def"
        },
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -106,8 +106,8 @@
         "subject": "reference_def"
        },
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -135,8 +135,8 @@
      {
       "findings": [
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -152,8 +152,8 @@
      {
       "findings": [
        {
-        "code": "tool_missing",
-        "message": "`openroad -version` did not run",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
         "status": "unverified",
         "subject": "check_placement"
        }
@@ -169,8 +169,8 @@
      {
       "findings": [
        {
-        "code": "input_unreadable",
-        "message": "the LEF does not read: a LEF file does not read: unsupported LEF version: expected 5.7 or 5.8 at bytes 2113..2116",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -182,7 +182,7 @@
     "status": "unverified"
    }
   },
-  "report_sha256": "e8b32ded6f1e4c8429767abb3a8cef98f0249a2f45b7fb707e16d135e43b9c08",
+  "report_sha256": "a8adf93de7efa831b7e1e5466e959b817a82536ce357fd169b8f4f7511521ffa",
   "status": "verified",
   "tools": {
    "klt": {
@@ -193,7 +193,7 @@
    "openroad": {
     "binary": "openroad",
     "pin": null,
-    "version": null
+    "version": "26Q3-1510-g6cb3f2b704"
    },
    "openroad_sta": {
     "binary": "openroad",
@@ -227,7 +227,7 @@
  },
  "klayout": {
   "merge_exit_status": 0,
-  "merged_gds_sha256": "19a0a1d0b2d799829191dd415c730e367a1e5a36bd01993e161d2092bdda011e",
+  "merged_gds_sha256": "a9ea0e7755dadc9d2603107fc01680259e7dc26918140dc620ab1e7a8ffa5b53",
   "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
   "status": "unverified"
  },
@@ -699,8 +699,8 @@
  },
  "schema_version": 1,
  "seconds": {
-  "ariadne_check": 3.5,
-  "openroad": 36.4
+  "ariadne_check": 5.6,
+  "openroad": 52.6
  },
  "source": "baseline",
  "tools": {
