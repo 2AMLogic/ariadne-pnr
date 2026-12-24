@@ -787,6 +787,182 @@ fn a_latch_is_unverified_never_a_pass() {
     assert_eq!(report.verdict(), Status::Unverified);
 }
 
+/// The fixture's library with every `ff` group an `ff_bank` of one bit.
+fn ff_bank(name: &str) -> PathBuf {
+    let dir = fixture(name);
+    edit(
+        &dir,
+        "cells.lib",
+        "ff (IQ, IQN) {",
+        "ff_bank (IQ, IQN, 1) {",
+    );
+    dir
+}
+
+/// The fixture with `u_dff0` a `LC_LAT_1` in both netlists and in the DEF,
+/// and every `latch` group of its library a `latch_bank` of one bit.
+fn latch_bank(name: &str) -> PathBuf {
+    let dir = fixture(name);
+    for file in ["input.v", "output.v"] {
+        edit(
+            &dir,
+            file,
+            "LC_DFF_1 u_dff0 (.D(n0), .CLK(clk), .Q(q[0]));",
+            "LC_LAT_1 u_dff0 (.D(n0), .EN(clk), .Q(q[0]));",
+        );
+    }
+    edit(&dir, "output.def", "u_dff0 LC_DFF_1", "u_dff0 LC_LAT_1");
+    edit(&dir, "output.def", "( u_dff0 CLK )", "( u_dff0 EN )");
+    edit(
+        &dir,
+        "cells.lib",
+        "latch (IQ, IQN) {",
+        "latch_bank (IQ, IQN, 1) {",
+    );
+    dir
+}
+
+/// The request's `tools` member naming the stand-in `klt` of the metrics
+/// tests, which answers `--version` and refuses everything else, `equiv`
+/// included: `equivalence` comes out `unsupported_sequential_cell` only if
+/// `klt equiv` is never asked for.
+fn refusing_klt() -> String {
+    let script = Path::new(FIXTURE)
+        .canonicalize()
+        .expect("the fixtures")
+        .join("sta-klt.sh");
+    format!(
+        r#", "tools": {{"klt": {{"binary": "{}"}}}} "#,
+        script.display()
+    )
+}
+
+/// That `sequential_cells` passed on the fixture's two sequential
+/// instances, the resize of `u_dff1` included, and that `equivalence`
+/// stopped before `klt equiv`.
+fn kept_as_banks(report: &Report) {
+    let inputs = gate(report, "inputs_unchanged");
+    assert_eq!(inputs.status(), Status::Pass, "{:?}", inputs.checks);
+    assert_eq!(
+        inputs.checks[3].counts,
+        [("sequential", 2), ("resized", 1)],
+        "both banks are counted and the resize of u_dff1 is not a fault"
+    );
+    let equivalence = gate(report, "equivalence");
+    assert_eq!(equivalence.status(), Status::Unverified);
+    assert!(has(
+        equivalence,
+        Status::Unverified,
+        "unsupported_sequential_cell",
+        "klt equiv"
+    ));
+}
+
+/// A flip-flop described by an `ff_bank` group is judged as one described
+/// by an `ff` group is.
+#[test]
+fn an_ff_bank_cell_is_judged_as_sequential() {
+    if !with_tools() {
+        return;
+    }
+    let tools = refusing_klt();
+    kept_as_banks(&check::run(&request(&ff_bank("ff-bank"), &tools, "")));
+
+    let dir = ff_bank("ff-bank-width");
+    edit(
+        &dir,
+        "cells.lib",
+        "area : 6.0;\n    ff_bank (IQ, IQN, 1) {",
+        "area : 6.0;\n    ff_bank (IQ, IQN, 2) {",
+    );
+    let report = check::run(&request(&dir, &tools, ""));
+    assert!(has(
+        gate(&report, "inputs_unchanged"),
+        Status::Fail,
+        "sequential_instance_retyped",
+        "u_dff1"
+    ));
+
+    let dir = ff_bank("ff-bank-retyped");
+    edit(&dir, "output.v", "LC_DFF_2 u_dff1", "LC_DFFR_1 u_dff1");
+    let report = check::run(&request(&dir, &tools, ""));
+    assert!(has(
+        gate(&report, "inputs_unchanged"),
+        Status::Fail,
+        "sequential_instance_retyped",
+        "u_dff1"
+    ));
+
+    let dir = ff_bank("ff-bank-removed");
+    edit(
+        &dir,
+        "output.v",
+        "  LC_DFF_2 u_dff1 (.D(d[1]), .CLK(clk), .Q(n1));\n",
+        "",
+    );
+    let report = check::run(&request(&dir, &tools, ""));
+    assert!(has(
+        gate(&report, "inputs_unchanged"),
+        Status::Fail,
+        "sequential_instance_removed",
+        "u_dff1"
+    ));
+}
+
+/// A latch described by a `latch_bank` group is judged as one described by
+/// a `latch` group is.
+#[test]
+fn a_latch_bank_cell_is_judged_as_sequential() {
+    if !with_tools() {
+        return;
+    }
+    let tools = refusing_klt();
+    kept_as_banks(&check::run(&request(&latch_bank("latch-bank"), &tools, "")));
+
+    // Retyped to a second latch bank, of the inverted function. The DEF
+    // still names the first: `sequential_cells` reads neither DEF.
+    let dir = latch_bank("latch-bank-retyped");
+    edit(
+        &dir,
+        "cells.lib",
+        "  cell (LC_CAP) {",
+        "  cell (LC_LAT_X) {
+    area : 3.0;
+    latch_bank (IQ, IQN, 1) {
+      enable : \"EN\";
+      data_in : \"!D\";
+    }
+    pin (EN) { direction : input; }
+    pin (D) { direction : input; }
+    pin (Q) { direction : output; function : \"IQ\"; }
+  }
+  cell (LC_CAP) {",
+    );
+    edit(&dir, "output.v", "LC_LAT_1 u_dff0", "LC_LAT_X u_dff0");
+    let report = check::run(&request(&dir, &tools, ""));
+    assert!(has(
+        gate(&report, "inputs_unchanged"),
+        Status::Fail,
+        "sequential_instance_retyped",
+        "u_dff0"
+    ));
+
+    let dir = latch_bank("latch-bank-removed");
+    edit(
+        &dir,
+        "output.v",
+        "  LC_LAT_1 u_dff0 (.D(n0), .EN(clk), .Q(q[0]));\n",
+        "",
+    );
+    let report = check::run(&request(&dir, &tools, ""));
+    assert!(has(
+        gate(&report, "inputs_unchanged"),
+        Status::Fail,
+        "sequential_instance_removed",
+        "u_dff0"
+    ));
+}
+
 #[test]
 fn a_missing_tool_leaves_only_its_gates_unverified() {
     if !with_tools() {

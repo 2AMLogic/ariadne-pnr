@@ -9,13 +9,15 @@
 //! the group's `direction`. A `pg_pin` is not: a cell with only power pins
 //! has no signal pin.
 //!
-//! A cell holds state when it has an `ff`, `latch`, `memory` or `statetable`
-//! group. Its state is identified by that group's kind and by its attributes
-//! with every space removed, so that two drive strengths of one function read
-//! alike and a flip-flop with a clear reads differently from one without.
-//! Every other group and attribute is read through its terminator and kept
-//! out of the model. A document that ends inside a group, a string or a
-//! comment is an error, never a shorter library.
+//! A cell holds state when it has an `ff`, `latch`, `memory`, `statetable`,
+//! `ff_bank` or `latch_bank` group. Its state is identified by that group's
+//! kind, by its attributes with every space removed and, for a bank, by its
+//! width, so that two drive strengths of one function read alike, a
+//! flip-flop with a clear reads differently from one without, and a two-bit
+//! bank differently from a one-bit one. Every other group and attribute is
+//! read through its terminator and kept out of the model. A document that
+//! ends inside a group, a string or a comment is an error, never a shorter
+//! library.
 use std::collections::BTreeMap;
 
 /// One `cell` group.
@@ -24,8 +26,21 @@ pub(crate) struct Cell {
     pub name: String,
     /// Each signal `pin`, `bus` or `bundle` with its `direction`, lowercased.
     pub pins: Vec<(String, String)>,
-    /// The kind of the state group and its attributes, by name.
-    pub state: Option<(&'static str, BTreeMap<String, String>)>,
+    /// The cell's state group, when it holds one.
+    pub state: Option<State>,
+}
+
+/// The state group of a cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct State {
+    /// The kind of the group, as [`STATE_KINDS`] names it.
+    pub kind: &'static str,
+    /// The group's attributes, by lowercased name.
+    pub attributes: BTreeMap<String, String>,
+    /// The width of an `ff_bank` or `latch_bank` group: the number of bits
+    /// it holds, its third argument. `None` for any other kind, and for a
+    /// bank that states none.
+    pub width: Option<String>,
 }
 
 impl Cell {
@@ -55,7 +70,14 @@ enum Token {
     Str(String),
 }
 
-const STATE_KINDS: [&str; 4] = ["ff", "latch", "memory", "statetable"];
+const STATE_KINDS: [&str; 6] = [
+    "ff",
+    "latch",
+    "memory",
+    "statetable",
+    "ff_bank",
+    "latch_bank",
+];
 const PIN_KINDS: [&str; 3] = ["pin", "bus", "bundle"];
 
 pub(crate) fn parse(source: &str) -> Result<Library, String> {
@@ -103,7 +125,11 @@ fn read_cell(name: &str, body: &[Token]) -> Result<Cell, String> {
             .copied()
             .find(|kind| keyword.eq_ignore_ascii_case(kind))
         {
-            state = Some((kind, attributes(&body)?));
+            state = Some(State {
+                kind,
+                attributes: attributes(&body)?,
+                width: width(kind, &argument),
+            });
         }
     }
     Ok(Cell {
@@ -111,6 +137,17 @@ fn read_cell(name: &str, body: &[Token]) -> Result<Cell, String> {
         pins,
         state,
     })
+}
+
+/// The width of an `ff_bank` or `latch_bank` group, the third of its
+/// arguments, or `None` for any other kind of state group and for a bank
+/// that states none.
+fn width(kind: &str, argument: &str) -> Option<String> {
+    if !matches!(kind, "ff_bank" | "latch_bank") {
+        return None;
+    }
+    let width = argument.split(',').nth(2)?.trim();
+    (!width.is_empty()).then(|| width.to_owned())
 }
 
 /// The value of the attribute `wanted` among a group's direct statements.
@@ -352,13 +389,13 @@ mod tests {
             ]
         );
         let dff = library.get("DFF_1").unwrap();
-        let (kind, attributes) = dff.state.as_ref().unwrap();
-        assert_eq!(*kind, "ff");
-        assert_eq!(attributes["clocked_on"], "CK");
-        assert_eq!(attributes["next_state"], "D");
+        let state = dff.state.as_ref().unwrap();
+        assert_eq!(state.kind, "ff");
+        assert_eq!(state.attributes["clocked_on"], "CK");
+        assert_eq!(state.attributes["next_state"], "D");
         assert!(library.get("FILL").unwrap().physical_only());
         assert_eq!(
-            library.get("LATCH").unwrap().state.as_ref().unwrap().0,
+            library.get("LATCH").unwrap().state.as_ref().unwrap().kind,
             "latch"
         );
         assert!(!dff.physical_only());
@@ -411,5 +448,48 @@ mod tests {
         );
         assert!(!library.get("BARE").unwrap().physical_only());
         assert!(library.get("POWER").unwrap().physical_only());
+    }
+
+    #[test]
+    fn reads_bank_groups_as_state_of_a_width() {
+        let library = parse(
+            "library (L) {\n\
+             cell (FFB1) { ff_bank (IQ, IQN, 1) { clocked_on : \"CK\"; next_state : \"D\"; } pin (Q) { direction : output; } }\n\
+             cell (FFB1_AGAIN) { ff_bank ( Q , QN , 1 ) { next_state : D; clocked_on : \"CK\"; } pin (Q) { direction : output; } }\n\
+             cell (FFB2) { ff_bank (IQ, IQN, 2) { clocked_on : \"CK\"; next_state : \"D\"; } pin (Q) { direction : output; } }\n\
+             cell (LATB1) { latch_bank (IQ, IQN, 1) { enable : \"EN\"; data_in : \"D\"; } pin (Q) { direction : output; } }\n\
+             cell (LATB2) { latch_bank (IQ, IQN, 2) { enable : \"EN\"; data_in : \"D\"; } pin (Q) { direction : output; } }\n\
+             cell (FF) { ff (IQ, IQN) { clocked_on : \"CK\"; next_state : \"D\"; } pin (Q) { direction : output; } }\n\
+             cell (BANK_UNSAID) { ff_bank (IQ, IQN) { clocked_on : \"CK\"; next_state : \"D\"; } pin (Q) { direction : output; } }\n\
+             }\n",
+        )
+        .unwrap();
+        let state = |name: &str| library.get(name).unwrap().state.clone().unwrap();
+        for (name, kind, width) in [
+            ("FFB1", "ff_bank", Some("1")),
+            ("FFB2", "ff_bank", Some("2")),
+            ("LATB1", "latch_bank", Some("1")),
+            ("FF", "ff", None),
+            ("BANK_UNSAID", "ff_bank", None),
+        ] {
+            let found = state(name);
+            assert_eq!(
+                (found.kind, found.width.as_deref()),
+                (kind, width),
+                "{name}"
+            );
+        }
+        assert_eq!(state("FFB1").attributes["next_state"], "D");
+        assert_eq!(state("LATB1").attributes["data_in"], "D");
+        assert_eq!(
+            state("FFB1"),
+            state("FFB1_AGAIN"),
+            "the internal variable names are not part of the state"
+        );
+        assert_ne!(state("FFB1"), state("FFB2"), "the width is");
+        assert_ne!(state("LATB1"), state("LATB2"), "the width is");
+        assert_ne!(state("FFB1"), state("BANK_UNSAID"), "the width is");
+        assert_ne!(state("FFB1"), state("FF"), "the kind is");
+        assert_ne!(state("FFB1"), state("LATB1"), "the kind is");
     }
 }
