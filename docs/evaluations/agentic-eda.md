@@ -53,7 +53,7 @@ records. Nothing reads that field, and the record was not scored again.
 - Routed wirelength on all 14 layouts: within 0.013 % of Table 3 (0.0025 % or
   less on Nangate45), against a tolerance of 0.05 %.
 - Cell area on the eight layouts whose library the pinned flow holds: all seven
-  Nangate45 layouts within 0.0002 %, and `asap7-swerv_wrapper` within
+  Nangate45 layouts within 0.00021 %, and `asap7-swerv_wrapper` within
   0.0005 % once its DEF is read in the unit its coordinates are counted in.
 - No max-transition or max-capacitance violator on any Nangate45 layout, where
   Table 3 reports none.

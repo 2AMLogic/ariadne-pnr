@@ -181,6 +181,52 @@ def unread_score(reason):
     return unread
 
 
+def compare_main(table, scores):
+    """Run compare.main() on `scores`, each slug with its score: the exit
+    status, the printed text and the comparison it wrote."""
+    with tempfile.TemporaryDirectory() as directory:
+        table_path = os.path.join(directory, "table3.json")
+        scores_dir = os.path.join(directory, "scores")
+        out = os.path.join(directory, "comparison.json")
+        os.makedirs(scores_dir)
+        for path, document in [(table_path, table)] + [
+            (os.path.join(scores_dir, slug + ".json"), document)
+            for slug, document in scores.items()
+        ]:
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(document, handle)
+        argv, sys.argv = (
+            sys.argv,
+            [
+                "compare.py",
+                *scores,
+                "--table3",
+                table_path,
+                "--scores",
+                scores_dir,
+                "--out",
+                out,
+            ],
+        )
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as printed:
+                status = compare.main()
+        finally:
+            sys.argv = argv
+        with open(out, encoding="utf-8") as handle:
+            comparison = json.load(handle)
+    return status, printed.getvalue(), comparison
+
+
+def unpropagated(mine, reason):
+    """A score whose propagated-clock pass failed after the ideal one ran."""
+    mine["openroad"]["result"]["timing"]["propagated"] = {
+        "status": "unverified",
+        "reason": reason,
+    }
+    return mine
+
+
 class MeasuredTest(unittest.TestCase):
     def test_wirelength_is_scaled_by_the_derived_unit(self):
         metric = compare.measured(score(sites()))["routed_wirelength_mm"]
@@ -225,6 +271,24 @@ class MeasuredTest(unittest.TestCase):
         for name in ("setup_ns", "hold_ns", "power_mw", "max_capacitance_violations"):
             self.assertEqual(values[name]["status"], "unverified")
             self.assertIn("timed no setup path", values[name]["reason"])
+
+    def test_a_propagated_pass_that_failed_leaves_the_slack_unverified(self):
+        reason = "OpenROAD timed no setup path, so the worst setup slack is infinite"
+        values = compare.measured(unpropagated(score(electrical={}), reason))
+        for name, slack in (("setup_ns", 0.816), ("hold_ns", 0.042)):
+            self.assertEqual(
+                values[name],
+                {
+                    "status": "unverified",
+                    "reason": reason,
+                    "value": None,
+                    "ideal_clock_value": slack,
+                    "wns": None,
+                    "constraints": "as the flow wrote them",
+                },
+            )
+            self.assertEqual(compare.judge(name, 0.1, values[name]), "unverified")
+        self.assertEqual(compare.judge("setup_ns", 0.1, {"value": None}), "unverified")
 
     def test_the_periods_the_tool_held_and_the_other_constraints(self):
         clocks = [{"name": "CLK", "period_ns": 2.0}, {"name": "vclk", "period_ns": 2.0}]
@@ -391,38 +455,11 @@ class MainTest(unittest.TestCase):
             ]
         }
         unread = dict(unread_score(reason), klayout={"status": "unverified"})
-        with tempfile.TemporaryDirectory() as directory:
-            table_path = os.path.join(directory, "table3.json")
-            scores = os.path.join(directory, "scores")
-            out = os.path.join(directory, "comparison.json")
-            os.makedirs(scores)
-            for path, document in (
-                (table_path, table),
-                (os.path.join(scores, "asap7-black_parrot.json"), unread),
-            ):
-                with open(path, "w", encoding="utf-8") as handle:
-                    json.dump(document, handle)
-            argv, sys.argv = (
-                sys.argv,
-                [
-                    "compare.py",
-                    "asap7-black_parrot",
-                    "--table3",
-                    table_path,
-                    "--scores",
-                    scores,
-                    "--out",
-                    out,
-                ],
-            )
-            try:
-                with contextlib.redirect_stdout(io.StringIO()) as printed:
-                    status = compare.main()
-            finally:
-                sys.argv = argv
-            with open(out, encoding="utf-8") as handle:
-                metrics = json.load(handle)["layouts"]["asap7-black_parrot"]["metrics"]
+        status, printed, comparison = compare_main(
+            table, {"asap7-black_parrot": unread}
+        )
         self.assertEqual(status, 0)
+        metrics = comparison["layouts"]["asap7-black_parrot"]["metrics"]
         self.assertEqual(
             metrics["routed_wirelength_mm"],
             {
@@ -432,7 +469,39 @@ class MainTest(unittest.TestCase):
                 "table3": 922.2,
             },
         )
-        self.assertIn("unverified: " + reason, printed.getvalue())
+        self.assertIn("unverified: " + reason, printed)
+
+    def test_a_layout_whose_propagated_pass_failed_compares_as_unverified(self):
+        reason = "OpenROAD timed no setup path, so the worst setup slack is infinite"
+        table = {
+            "nodes": [
+                {
+                    "id": "asap7",
+                    "designs": [
+                        {
+                            "design": "black_parrot",
+                            "ours": {"setup_ns": 0.143, "hold_ns": 0.089},
+                            "openroad": {"setup_ns": None, "hold_ns": None},
+                            "t_clk_ns": 6.0,
+                            "macros": 3,
+                        }
+                    ],
+                }
+            ]
+        }
+        mine = unpropagated(score(electrical={}), reason)
+        mine["klayout"] = {"status": "unverified"}
+        mine["openroad"]["result"]["placement"] = {"status": "verified", "violations": 0}
+        status, printed, comparison = compare_main(table, {"asap7-black_parrot": mine})
+        self.assertEqual(status, 0)
+        metrics = comparison["layouts"]["asap7-black_parrot"]["metrics"]
+        for name, paper in (("setup_ns", 0.143), ("hold_ns", 0.089)):
+            self.assertEqual(metrics[name]["verdict"], "unverified")
+            self.assertEqual(metrics[name]["status"], "unverified")
+            self.assertEqual(metrics[name]["reason"], reason)
+            self.assertIsNone(metrics[name]["value"])
+            self.assertEqual(metrics[name]["table3"], paper)
+            self.assertIn("  %-28s unverified: %s" % (name, reason), printed)
 
 
 if __name__ == "__main__":
