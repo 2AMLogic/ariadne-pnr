@@ -6,8 +6,6 @@
 //! weighted-average analytical wirelength gradients (`ariadne_pnr::place`),
 //! and emits one bounded JSON document for the interactive die workbench.
 
-pub mod json;
-
 use ariadne_pnr::def::{
     self, Connection, Design, NetKind, PinDirection as DefPinDirection, PinShape, Placement,
     Position, RouteStatus, Use,
@@ -18,9 +16,9 @@ use ariadne_pnr::lef::{
     self, AxisValues, Direction as LefDirection, LayerKind, Macro, MacroClass, PinUse as LefPinUse,
     Shape as LefShape, Technology,
 };
+use ariadne_pnr::metrics::json::Writer;
 use ariadne_pnr::metrics::{self, MetricsOptions, MAX_GRID_AXIS};
 use ariadne_pnr::place::wirelength::{self, Net as WaNet, Pin as WaPin};
-use json::JsonWriter;
 use std::collections::HashMap;
 
 pub const WORKBENCH_SCHEMA: &str = "ariadne-pnr/workbench/1";
@@ -1131,13 +1129,20 @@ fn route_status_str(status: RouteStatus) -> &'static str {
 
 // --- JSON Formatting ---
 
+/// Writes a float with a negative zero printed as `0`, as the workbench has
+/// always done; the engine's writer would print `-0`. Adding `0.0` turns
+/// `-0.0` into `0.0` and leaves every other value unchanged.
+fn float(w: &mut Writer<'_>, value: f64) {
+    w.float(value + 0.0);
+}
+
 fn format_success(
     layout: &LayoutView,
     wa: Option<&WaSummary>,
     metrics_report_json: &str,
 ) -> String {
     let mut out = String::with_capacity(metrics_report_json.len() + 8192);
-    let mut w = JsonWriter::new(&mut out);
+    let mut w = Writer::new(&mut out);
     w.begin_object();
     w.key("schema");
     w.string(WORKBENCH_SCHEMA);
@@ -1166,7 +1171,7 @@ fn format_failure(
     metrics_error_json: Option<&str>,
 ) -> String {
     let mut out = String::with_capacity(4096);
-    let mut w = JsonWriter::new(&mut out);
+    let mut w = Writer::new(&mut out);
     w.begin_object();
     w.key("schema");
     w.string(WORKBENCH_SCHEMA);
@@ -1230,27 +1235,27 @@ fn format_failure(
     out
 }
 
-fn write_wa(w: &mut JsonWriter<'_>, wa: Option<&WaSummary>) {
+fn write_wa(w: &mut Writer<'_>, wa: Option<&WaSummary>) {
     match wa {
         Some(summary) => {
             w.begin_object();
             w.key("gamma");
-            w.float(summary.gamma);
+            float(w, summary.gamma);
             w.key("objective");
-            w.float(summary.objective);
+            float(w, summary.objective);
             w.key("movable_cells");
             w.usize(summary.movable_cells);
             w.key("evaluated_nets");
             w.usize(summary.evaluated_nets);
             w.key("max_force");
-            w.float(summary.max_force);
+            float(w, summary.max_force);
             w.end_object();
         }
         None => w.null(),
     }
 }
 
-fn write_layout(w: &mut JsonWriter<'_>, layout: &LayoutView) {
+fn write_layout(w: &mut Writer<'_>, layout: &LayoutView) {
     w.begin_object();
     w.key("design");
     w.string(&layout.design_name);
@@ -1368,9 +1373,9 @@ fn write_layout(w: &mut JsonWriter<'_>, layout: &LayoutView) {
             w.key("use");
             w.string(p.purpose);
             w.key("x");
-            w.float(p.x);
+            float(w, p.x);
             w.key("y");
-            w.float(p.y);
+            float(w, p.y);
             w.end_object();
         }
         w.end_array();
@@ -1378,8 +1383,8 @@ fn write_layout(w: &mut JsonWriter<'_>, layout: &LayoutView) {
         match comp.wa_grad {
             Some((gx, gy)) => {
                 w.begin_array();
-                w.float(gx);
-                w.float(gy);
+                float(w, gx);
+                float(w, gy);
                 w.end_array();
             }
             None => w.null(),
@@ -1388,8 +1393,8 @@ fn write_layout(w: &mut JsonWriter<'_>, layout: &LayoutView) {
         match comp.wa_force {
             Some((fx, fy)) => {
                 w.begin_array();
-                w.float(fx);
-                w.float(fy);
+                float(w, fx);
+                float(w, fy);
                 w.end_array();
             }
             None => w.null(),
@@ -1415,9 +1420,9 @@ fn write_layout(w: &mut JsonWriter<'_>, layout: &LayoutView) {
         w.key("placed");
         w.boolean(pin.placed);
         w.key("x");
-        w.float(pin.x);
+        float(w, pin.x);
         w.key("y");
-        w.float(pin.y);
+        float(w, pin.y);
         w.key("bbox");
         match pin.bbox {
             Some([x0, y0, x1, y1]) => {
@@ -1451,9 +1456,9 @@ fn write_layout(w: &mut JsonWriter<'_>, layout: &LayoutView) {
             w.key("label");
             w.string(&ep.label);
             w.key("x");
-            w.float(ep.x);
+            float(w, ep.x);
             w.key("y");
-            w.float(ep.y);
+            float(w, ep.y);
             w.end_object();
         }
         w.end_array();
@@ -1656,5 +1661,26 @@ END DESIGN
         assert!(json.contains("\"token\":\"MISSING_CELL_X9\""));
         // Partial layout is still emitted so the viewport can highlight the offending instance.
         assert!(json.contains("\"known_macro\":false"));
+    }
+
+    #[test]
+    fn writes_a_negative_zero_float_as_zero() {
+        let wa = WaSummary {
+            gamma: -0.0,
+            objective: -0.0,
+            movable_cells: 2,
+            evaluated_nets: 3,
+            max_force: -0.0,
+        };
+        let mut out = String::new();
+        let mut w = Writer::new(&mut out);
+        w.begin_object();
+        w.key("wa");
+        write_wa(&mut w, Some(&wa));
+        w.end_object();
+        assert_eq!(
+            out,
+            r#"{"wa":{"gamma":0,"objective":0,"movable_cells":2,"evaluated_nets":3,"max_force":0}}"#
+        );
     }
 }
