@@ -122,18 +122,6 @@ const REQUEST_SCHEMA: &str = "ariadne-pnr/check-request/1";
 pub const DEFAULT_MAX_FINDINGS: usize = 100;
 /// The largest `max_findings` a request may name.
 pub const MAX_FINDINGS: usize = 1000;
-/// The metrics of the report, in its order, with their unit.
-pub const METRICS: [(&str, &str); 9] = [
-    ("setup_wns_s", "s"),
-    ("setup_tns_s", "s"),
-    ("hold_wns_s", "s"),
-    ("hold_tns_s", "s"),
-    ("power_w", "W"),
-    ("cell_area_um2", "um^2"),
-    ("routed_wirelength_um", "um"),
-    ("max_capacitance_violations", "count"),
-    ("max_transition_violations", "count"),
-];
 
 /// The outcome of a gate, a check or the whole report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1065,24 +1053,8 @@ impl Run<'_> {
         scratch: &Result<PathBuf, Failure>,
     ) -> Result<Netlist, Failure> {
         let _ = self.texts(role);
-        if !yosys.available() {
-            return Err(Failure {
-                code: "tool_missing",
-                message: format!(
-                    "`{} -V` did not run, so no netlist can be read",
-                    yosys.binary
-                ),
-            });
-        }
-        if yosys.matches_pin() == Some(false) {
-            return Err(Failure {
-                code: "tool_version_mismatch",
-                message: format!(
-                    "yosys reports {} and the request pins {}",
-                    yosys.reported_version(),
-                    yosys.pinned_version()
-                ),
-            });
+        if let Some(failure) = yosys.rejected(", so no netlist can be read") {
+            return Err(failure);
         }
         library.as_ref().map_err(|failure| failure.clone())?;
         let liberty = self.absolute_paths("liberty")?;
@@ -1158,20 +1130,8 @@ impl Run<'_> {
         let mut part = Part::new("yosys-sequential", self.request.max_findings);
         let stop =
             |code, message: String| Finding::new(Status::Unverified, code, "klt equiv", message);
-        if !klt.available() {
-            part.add(stop(
-                "tool_missing",
-                format!("`{} --version` did not run", klt.binary),
-            ));
-        } else if klt.matches_pin() == Some(false) {
-            part.add(stop(
-                "tool_version_mismatch",
-                format!(
-                    "klt reports {} and the request pins {}",
-                    klt.reported_version(),
-                    klt.pinned_version()
-                ),
-            ));
+        if let Some(failure) = klt.rejected("") {
+            part.add(stop(failure.code, failure.message));
         } else if let Some(failure) = [&sides.input, &sides.output]
             .into_iter()
             .find_map(|netlist| netlist.as_ref().err())
@@ -1226,20 +1186,8 @@ impl Run<'_> {
             )
         };
         let from_failure = |failure: &Failure| stop(failure.code, &failure.message);
-        if !openroad.available() {
-            part.add(stop(
-                "tool_missing",
-                &format!("`{} -version` did not run", openroad.binary),
-            ));
-        } else if openroad.matches_pin() == Some(false) {
-            part.add(stop(
-                "tool_version_mismatch",
-                &format!(
-                    "openroad reports {} and the request pins {}",
-                    openroad.reported_version(),
-                    openroad.pinned_version()
-                ),
-            ));
+        if let Some(failure) = openroad.rejected("") {
+            part.add(from_failure(&failure));
         } else if let Err(failure) = &sides.submission {
             part.add(from_failure(failure));
         } else if let Err(failure) = &sides.technology {
@@ -1363,20 +1311,8 @@ impl Run<'_> {
             },
         };
         if let Some(deck) = ready {
-            if !klt.available() {
-                part.add(stop(
-                    "tool_missing",
-                    &format!("`{} --version` did not run", klt.binary),
-                ));
-            } else if klt.matches_pin() == Some(false) {
-                part.add(stop(
-                    "tool_version_mismatch",
-                    &format!(
-                        "klt reports {} and the request pins {}",
-                        klt.reported_version(),
-                        klt.pinned_version()
-                    ),
-                ));
+            if let Some(failure) = klt.rejected("") {
+                part.add(from_failure(&failure));
             } else {
                 match scratch {
                     Err(failure) => part.add(from_failure(failure)),
@@ -1450,22 +1386,8 @@ impl Run<'_> {
         if self.request.gds.is_none() {
             return Some(reach);
         }
-        if !klt.available() {
-            reach.report = Err(Failure {
-                code: "tool_missing",
-                message: format!("`{} --version` did not run", klt.binary),
-            });
-            return Some(reach);
-        }
-        if klt.matches_pin() == Some(false) {
-            reach.report = Err(Failure {
-                code: "tool_version_mismatch",
-                message: format!(
-                    "klt reports {} and the request pins {}",
-                    klt.reported_version(),
-                    klt.pinned_version()
-                ),
-            });
+        if let Some(failure) = klt.rejected("") {
+            reach.report = Err(failure);
             return Some(reach);
         }
         let scratch = match scratch {
@@ -1576,30 +1498,8 @@ impl Run<'_> {
                 ),
             );
         };
-        if !klt.available() {
-            return metrics::StaMetrics::unverified(
-                "klt sta",
-                &stop(
-                    "tool_missing",
-                    format!(
-                        "`{} --version` did not run, so the submission cannot be timed",
-                        klt.binary
-                    ),
-                ),
-            );
-        }
-        if klt.matches_pin() == Some(false) {
-            return metrics::StaMetrics::unverified(
-                "klt sta",
-                &stop(
-                    "tool_version_mismatch",
-                    format!(
-                        "klt reports {} and the request pins {}",
-                        klt.reported_version(),
-                        klt.pinned_version()
-                    ),
-                ),
-            );
+        if let Some(failure) = klt.rejected(", so the submission cannot be timed") {
+            return metrics::StaMetrics::unverified("klt sta", &failure);
         }
         if let Err(failure) = submission {
             return metrics::StaMetrics::unverified("submission_def", failure);

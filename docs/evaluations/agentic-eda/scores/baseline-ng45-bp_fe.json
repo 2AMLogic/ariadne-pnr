@@ -8,7 +8,7 @@
       "findings": [
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -20,7 +20,7 @@
       "findings": [
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -77,7 +77,7 @@
        },
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -107,7 +107,7 @@
        },
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -136,7 +136,7 @@
       "findings": [
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -153,7 +153,7 @@
       "findings": [
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "check_placement"
        }
@@ -170,7 +170,7 @@
       "findings": [
        {
         "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 98211..98226",
         "status": "unverified",
         "subject": "submission_def"
        }
@@ -182,7 +182,7 @@
     "status": "unverified"
    }
   },
-  "report_sha256": "a8adf93de7efa831b7e1e5466e959b817a82536ce357fd169b8f4f7511521ffa",
+  "report_sha256": "91221cf388fee80fb50a8ae148bc4866e915b638b9fb3b737cca460c6c277851",
   "status": "verified",
   "tools": {
    "klt": {
@@ -776,7 +776,7 @@
  },
  "schema_version": 1,
  "seconds": {
-  "ariadne_check": 5.6,
+  "ariadne_check": 8.4,
   "openroad": 82.2
  },
  "source": "baseline",

@@ -17,14 +17,18 @@ Two rewrites exist, and a score records which one it used:
 
 Only two spellings of the period are accepted: a number in `create_clock
 -period`, and a variable named `clk_period` that every `create_clock` in the
-file uses. Anything else is refused, never guessed.
+file uses. A `-waveform` is accepted as `{0 t}` with `t` half the period,
+wherever it sits on the `create_clock` line, and becomes half the new one;
+one written in terms of `clk_period` follows that variable. Anything else
+is refused, never guessed.
 """
 
 import re
 
 NUMBER = r"[0-9]+(?:\.[0-9]+)?"
 CREATE_CLOCK = re.compile(r"^(\s*create_clock\b[^#\n]*?\s-period\s+)(%s)(.*)$" % NUMBER)
-WAVEFORM = re.compile(r"^(\s+-waveform\s+\{\s*0\s+)(%s)(\s*\}(.*)|)$" % NUMBER)
+WAVEFORM = re.compile(r"(\s+-waveform\s+\{\s*0\s+)(%s)(\s*\})" % NUMBER)
+PERIOD_OPTION = re.compile(r"\s-period\s+\$clk_period\b")
 PERIOD_VARIABLE = re.compile(r"^(\s*set\s+clk_period\s+)(%s)(\s*(?:#.*)?)$" % NUMBER)
 USES_VARIABLE = re.compile(r"^\s*create_clock\b[^#\n]*?\s-period\s+\$clk_period\b")
 STATED_DELAY = re.compile(
@@ -56,30 +60,65 @@ def _fmt(value):
     return text
 
 
+def _clk_period(text):
+    """The number the file sets `clk_period` to, or None when it does not."""
+    for line in text.splitlines():
+        match = PERIOD_VARIABLE.match(line)
+        if match:
+            return float(match.group(2))
+    return None
+
+
+def _retarget_waveform(line, old, period):
+    """Rewrite the waveform a `create_clock` line states, wherever it sits.
+
+    The waveform is `{0 t}` with `t` half the period `old` the line is
+    written for, and becomes half of `period`. One written in terms of
+    `clk_period` follows that variable and is left as it is. A waveform in
+    any other form is refused.
+    """
+    statement = line.partition("#")[0]
+    match = WAVEFORM.search(statement)
+    if match is None:
+        if "-waveform" not in line:
+            return line
+        if "$clk_period" in PERIOD_OPTION.sub("", statement):
+            return line
+        raise Refused("create_clock states a waveform in no accepted form")
+    if old is None:
+        raise Refused(
+            "create_clock states a waveform, but the file states no clk_period"
+        )
+    if abs(float(match.group(2)) - old / 2.0) > 1e-9:
+        raise Refused("create_clock states a waveform that is not half the period")
+    return "".join(
+        (
+            line[: match.start()],
+            match.group(1),
+            _fmt(period / 2.0),
+            match.group(3),
+            line[match.end() :],
+        )
+    )
+
+
 def _rewrite(text, period, scale):
-    """Replace the period, and with `scale` also every stated delay."""
+    """Replace the period and every stated waveform, and with `scale` also
+    every stated delay."""
     changes = {"create_clock": 0, "clk_period": 0, "delays": 0}
     out = []
     seen_clock = False
     seen_variable = False
+    variable = _clk_period(text)
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("#") or not stripped:
             out.append(line)
             continue
-        if CREATE_CLOCK.match(line):
-            old = CREATE_CLOCK.match(line)
-            tail = old.group(3)
-            wave = WAVEFORM.match(tail)
-            if wave:
-                if abs(float(wave.group(2)) - float(old.group(2)) / 2.0) > 1e-9:
-                    raise Refused(
-                        "create_clock states a waveform that is not half the period"
-                    )
-                tail = wave.group(1) + _fmt(period / 2.0) + (wave.group(3) or "")
-            elif "-waveform" in tail:
-                raise Refused("create_clock states a waveform in no accepted form")
-            out.append(old.group(1) + _fmt(period) + tail)
+        clock = CREATE_CLOCK.match(line)
+        if clock:
+            retimed = clock.group(1) + _fmt(period) + clock.group(3)
+            out.append(_retarget_waveform(retimed, float(clock.group(2)), period))
             changes["create_clock"] += 1
             seen_clock = True
             continue
@@ -92,7 +131,7 @@ def _rewrite(text, period, scale):
             seen_variable = True
             continue
         if USES_VARIABLE.match(line):
-            out.append(line)
+            out.append(_retarget_waveform(line, variable, period))
             continue
         if re.match(r"^\s*create_clock\b", line):
             raise Refused(

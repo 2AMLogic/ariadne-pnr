@@ -8,7 +8,7 @@ use super::{BinDensity, Displacement, NetMetrics, UnsupportedTracks, SCHEMA};
 use std::fmt::Write as _;
 
 /// Writes one JSON value, keeping one comma state per open container.
-pub(crate) struct Writer<'a> {
+pub struct Writer<'a> {
     out: &'a mut String,
     commas: Vec<bool>,
 }
@@ -62,6 +62,20 @@ impl<'a> Writer<'a> {
     pub fn string(&mut self, value: &str) {
         self.separate();
         self.write_string(value);
+    }
+
+    pub fn optional_string(&mut self, value: Option<&str>) {
+        match value {
+            Some(value) => self.string(value),
+            None => self.null(),
+        }
+    }
+
+    /// Appends `raw` as written: a complete JSON value this crate has
+    /// already produced, such as [`super::Report::to_json`] returns.
+    pub fn raw_json(&mut self, raw: &str) {
+        self.separate();
+        self.out.push_str(raw);
     }
 
     fn write_string(&mut self, value: &str) {

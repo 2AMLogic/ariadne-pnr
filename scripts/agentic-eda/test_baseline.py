@@ -56,6 +56,13 @@ class ProgressTest(unittest.TestCase):
             (None, "2_1_floorplan.log", ""),
         )
 
+    def test_a_cut_off_in_the_first_step_has_ended_none(self):
+        record = self.progress({"1_1_yosys.tmp.log": ("Running synthesis\n", 5)})
+        self.assertEqual(
+            (record["status"], record["step_cut_off"], record["last_step_ended"]),
+            ("verified", "1_1_yosys", None),
+        )
+
     def test_no_log_is_unverified(self):
         self.assertEqual(self.progress({})["status"], "unverified")
         with tempfile.TemporaryDirectory() as directory:

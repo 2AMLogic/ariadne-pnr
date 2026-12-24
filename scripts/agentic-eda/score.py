@@ -779,6 +779,7 @@ def score_klayout(layout, args, mounts, log_dir):
     result["deck"] = os.path.basename(deck)
     return result
 
+
 def score_ariadne_check(layout, args, mounts, log_dir):
     """Run this repository's checker on the same DEF and netlist.
 

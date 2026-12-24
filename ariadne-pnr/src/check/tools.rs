@@ -9,6 +9,7 @@
 //! every failure is a [`ToolError`] that the gate or the metric reports,
 //! never a verdict of its own.
 use super::json::{self, Value};
+use super::Failure;
 use crate::metrics::json::Writer;
 use std::io::Read;
 use std::path::Path;
@@ -24,18 +25,22 @@ pub(crate) struct Tool {
     pub version: Option<String>,
     /// The version the request requires, when it requires one.
     pub pin: Option<String>,
+    /// What the request and a finding call the tool.
+    name: &'static str,
+    /// The flag that asks the program for its version.
+    version_flag: &'static str,
 }
 
 impl Tool {
-    /// Resolves `binary`, or `default` when none is named, and asks it for
+    /// Resolves `binary`, or `name` when none is named, and asks it for
     /// its version: `-V` for Yosys, `--version` otherwise.
     pub(crate) fn new(
         binary: Option<&str>,
         pin: Option<&str>,
-        default: &'static str,
+        name: &'static str,
         version_flag: &'static str,
     ) -> Self {
-        let binary = binary.unwrap_or(default).to_owned();
+        let binary = binary.unwrap_or(name).to_owned();
         let version = run(
             Command::new(&binary).arg(version_flag),
             Duration::from_secs(60),
@@ -49,15 +54,47 @@ impl Tool {
             binary,
             version,
             pin: pin.map(str::to_owned),
+            name,
+            version_flag,
         }
     }
 
-    pub(crate) fn available(&self) -> bool {
+    /// Why no gate may use this tool, when its version flag did not run or
+    /// its version does not start with the pin: `tool_missing` or
+    /// `tool_version_mismatch`. `consequence` ends a `tool_missing`
+    /// message with what cannot be done without the tool. That message
+    /// names `binary`, which the request may give as a path; the mismatch
+    /// names the tool.
+    pub(crate) fn rejected(&self, consequence: &str) -> Option<Failure> {
+        if !self.available() {
+            return Some(Failure {
+                code: "tool_missing",
+                message: format!(
+                    "`{} {}` did not run{consequence}",
+                    self.binary, self.version_flag
+                ),
+            });
+        }
+        if self.matches_pin() == Some(false) {
+            return Some(Failure {
+                code: "tool_version_mismatch",
+                message: format!(
+                    "{} reports {} and the request pins {}",
+                    self.name,
+                    self.reported_version(),
+                    self.pinned_version()
+                ),
+            });
+        }
+        None
+    }
+
+    fn available(&self) -> bool {
         self.version.is_some()
     }
 
     /// Whether the version starts with the pin. `None` when nothing is pinned.
-    pub(crate) fn matches_pin(&self) -> Option<bool> {
+    fn matches_pin(&self) -> Option<bool> {
         self.pin.as_ref().map(|pin| {
             self.version
                 .as_deref()
@@ -67,12 +104,12 @@ impl Tool {
 
     /// The version the tool reported, as a finding says it: in quotes, or
     /// that there is none.
-    pub(crate) fn reported_version(&self) -> String {
+    fn reported_version(&self) -> String {
         quoted(self.version.as_deref())
     }
 
     /// The version the request pins, as [`Self::reported_version`] says it.
-    pub(crate) fn pinned_version(&self) -> String {
+    fn pinned_version(&self) -> String {
         quoted(self.pin.as_deref())
     }
 }
@@ -593,6 +630,8 @@ mod tests {
             binary: "yosys".to_owned(),
             version: version.map(str::to_owned),
             pin: pin.map(str::to_owned),
+            name: "yosys",
+            version_flag: "-V",
         };
         let version = Some("Yosys 0.67+post (git sha1 b8e7da6f)");
         assert_eq!(tool(version, Some("Yosys 0.67")).matches_pin(), Some(true));
@@ -609,6 +648,8 @@ mod tests {
             binary: "klt".to_owned(),
             version: version.map(str::to_owned),
             pin: pin.map(str::to_owned),
+            name: "klt",
+            version_flag: "--version",
         };
         let both = tool(Some("klt 0.0 (stand-in)"), Some("klt 9"));
         assert_eq!(both.reported_version(), "\"klt 0.0 (stand-in)\"");
@@ -616,6 +657,60 @@ mod tests {
         let neither = tool(None, None);
         assert_eq!(neither.reported_version(), "no version");
         assert_eq!(neither.pinned_version(), "no version");
+    }
+
+    #[test]
+    fn a_tool_that_did_not_run_or_misses_the_pin_is_rejected() {
+        let klt = |version: Option<&str>, pin: Option<&str>| Tool {
+            binary: "/opt/klt/bin/klt".to_owned(),
+            version: version.map(str::to_owned),
+            pin: pin.map(str::to_owned),
+            name: "klt",
+            version_flag: "--version",
+        };
+        let missing = || Failure {
+            code: "tool_missing",
+            message: "`/opt/klt/bin/klt --version` did not run".to_owned(),
+        };
+        assert_eq!(klt(None, Some("klt 0.10")).rejected(""), Some(missing()));
+        assert_eq!(klt(None, None).rejected(""), Some(missing()));
+        assert_eq!(
+            klt(None, None).rejected(", so the submission cannot be timed"),
+            Some(Failure {
+                code: "tool_missing",
+                message:
+                    "`/opt/klt/bin/klt --version` did not run, so the submission cannot be timed"
+                        .to_owned(),
+            })
+        );
+        assert_eq!(
+            klt(Some("klt 0.9 (stand-in)"), Some("klt 0.10")).rejected(""),
+            Some(Failure {
+                code: "tool_version_mismatch",
+                message: "klt reports \"klt 0.9 (stand-in)\" and the request pins \"klt 0.10\""
+                    .to_owned(),
+            })
+        );
+        assert_eq!(
+            klt(Some("klt 0.10.11"), Some("klt 0.10")).rejected(""),
+            None
+        );
+        assert_eq!(klt(Some("klt 0.0"), None).rejected(""), None);
+        let yosys = Tool {
+            binary: "/opt/yosys/bin/yosys".to_owned(),
+            version: None,
+            pin: Some("Yosys 0.67".to_owned()),
+            name: "yosys",
+            version_flag: "-V",
+        };
+        assert_eq!(
+            yosys.rejected(", so no netlist can be read"),
+            Some(Failure {
+                code: "tool_missing",
+                message: "`/opt/yosys/bin/yosys -V` did not run, so no netlist can be read"
+                    .to_owned(),
+            })
+        );
     }
 
     #[test]

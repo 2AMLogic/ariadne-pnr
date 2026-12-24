@@ -227,14 +227,19 @@ def measured(score):
 
     for mode in ("setup", "hold"):
         propagated = timing.get("propagated") or {}
+        slack = worst(timing, mode, "propagated")
         values["%s_ns" % mode] = dict(
-            value=worst(timing, mode, "propagated"),
+            value=slack,
             ideal_clock_value=worst(timing, mode, "ideal"),
             wns=propagated["slack"]["%s-wns" % mode]
             if propagated.get("status") == "verified"
             else None,
             constraints=chosen,
         )
+        if slack is None:
+            values["%s_ns" % mode].update(
+                status="unverified", reason=propagated.get("reason")
+            )
         # Table 3's period was wanted and the flow's file could not be
         # rewritten: the slack is not the retimed one.
         if "retarget" in clock:
@@ -291,7 +296,7 @@ def measured(score):
 
 
 def judge(name, paper, mine):
-    if "value" not in mine:
+    if mine.get("value") is None:
         return "unverified"
     if paper is None:
         return "no paper value"
@@ -389,7 +394,7 @@ def main():
     for slug, entry in output["layouts"].items():
         print(slug, "(Table 3 row: %s)" % entry["table3_row"])
         for name, metric in entry["metrics"].items():
-            if "table3" in metric and "value" in metric:
+            if "table3" in metric and metric.get("value") is not None:
                 print(
                     "  %-28s table %-9s measured %-12s %s"
                     % (

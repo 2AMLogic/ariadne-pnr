@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write a KLayout DRC deck of the width and spacing the tech LEF states.
 
-  lef_deck.py --lef tech.lef --lyt klayout.lyt --out deck.lydrc [--threads N]
+  lef_deck.py --lef tech.lef --lyt klayout.lyt --out deck.drc [--threads N]
 
 The deck checks, on a merged GDS, what the router had to hold: that each
 routing layer's wires are as wide as the LEF's WIDTH and as far apart as its

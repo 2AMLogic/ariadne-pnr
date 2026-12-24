@@ -91,10 +91,11 @@ def progress(directory, started):
         return {"status": "unverified", "reason": "the flow wrote no step log"}
     logs.sort(key=lambda entry: entry.pop("_written"))
     newest = logs[-1]["file"]
+    finished = [entry["file"] for entry in logs if not entry["file"].endswith(".tmp.log")]
     return {
         "status": "verified",
         "step_cut_off": newest[: -len(".tmp.log")] if newest.endswith(".tmp.log") else None,
-        "last_step_ended": [entry["file"] for entry in logs if not entry["file"].endswith(".tmp.log")][-1],
+        "last_step_ended": finished[-1] if finished else None,
         "newest_log_last_line": tail(os.path.join(directory, newest)),
         "logs": logs,
     }
