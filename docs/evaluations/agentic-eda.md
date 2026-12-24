@@ -31,11 +31,16 @@ unrouted (#127). That changed the two via counts of `ng45-bp_fe`, added
 `ng45-bp_fe`, nothing else (see [`ng45-bp_fe`](#ng45-bp_fe)). Once the scorer
 put `openroad` on the checker's path, `ng45-bp_fe` was scored again, which
 changed its `ariadne_check` entry and timings. The baseline record was not
-scored again after #127 (see [OpenROAD baseline](#openroad-baseline)), nor
-with the content digest and `openroad` on the checker's path together: it takes
-the `ariadne_check` entry and timing from a run with `openroad` on the path,
-and everything else from the run with the content digest, both on the same DEF
-and netlist in the same image. The other 12 layouts were
+scored again after #127, nor with the content digest and `openroad` on the
+checker's path together, until the flow ran once more on 2026-12-24 and its
+result, the same DEF and netlist bytes, was scored once more in one pass with
+the checker built from `main` at `e3126d3`, whose DEF reader takes `GCELLGRID`
+(#130). That replaced its `ariadne_check` entry, its timings and its `wiring`
+entry, which the first pass had read with 2,669 points unresolved, and added
+the fields the scorer has written since #128; its OpenROAD and KLayout values
+are the same (see [OpenROAD baseline](#openroad-baseline)). The same checker
+ran on `ng45-bp_fe` and wrote the same report, byte for byte, so that record
+was not rewritten. The other 12 layouts were
 first scored with the scanner as it was before #127, so their DEFs, each
 matching the SHA-256 in its record, were read once more on 2026-12-24 with the
 corrected `layout_stats.py` alone, on the host and without LEF or Verilog.
@@ -381,10 +386,14 @@ reported every gate `unverified` because the cell LEF declares version 5.6,
 which the LEF reader refused. Since #97 the reader reads that version, the
 library-level `SPACING` block and the macro statement orders the platform
 writes, and the record holds a run from 2026-12-24 with the checker built
-from the tree that closes #97. The LEF files read. The checker stops one
-statement later, in the DEF: every check that reads the submitted DEF
-reports `expected ( at bytes 2113661..2113662`, the `+ SHAPE STRIPE` of the
-first `SPECIALNETS` wire (#113). The other gates are `unverified` because
+from the tree that closes #97. The checker was built again on 2026-12-24 from
+`main` at `e3126d3`, whose DEF reader takes `GCELLGRID` (#130), and ran on the
+same two files: it wrote the same report, byte for byte, because the released
+DEF has no `GCELLGRID` statement, so the record keeps its `ariadne_check`
+entry. The LEF files read. The checker stops one statement later, in the DEF:
+every check that reads the submitted DEF reports `expected ( at bytes
+2113661..2113662`, the `+ SHAPE STRIPE` of the first `SPECIALNETS` wire
+(#113). The other gates are `unverified` because
 `klt` did not run, the request names no DRC deck, and the release has no
 input netlist or reference floorplan. `placement_legal` used to stop
 earlier, with `tool_missing`: the scorer ran the checker without the flow's
@@ -426,16 +435,26 @@ under [ASAP7](#asap7): the flow holds no model for `fakeram7_512x64`,
 ## OpenROAD baseline
 
 The flow in the pinned image ran `bp_fe_top` on Nangate45 (`make`, two
-CPUs, 1739 s for the whole flow; re-run on 2026-12-24 in 1734 s and again in
-2367 s on a loaded worker, each with a byte-identical DEF and Verilog) and
+CPUs, 1739 s for the whole flow; re-run on 2026-12-24 in 1734 s, in 2367 s on
+a loaded worker and in 3339 s while three other designs of the same flow ran
+beside it on the same worker, each with a byte-identical DEF and Verilog) and
 its result was scored with the same scripts
 ([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.json)).
 
-The record's two via counts were read with the scanner as it was before
-#127, which counts a net's closing `;` as a via. It was not scored again:
-the baseline's DEF is not committed, and the flow, re-run in the pinned
-image for #127, stopped twice at `clock_tree_synthesis` with
-`illegal instruction`.
+The record is the score of the last of those runs' DEF and netlist, written
+on 2026-12-24 by `score.py --source baseline` in one pass, with the scripts
+and the checker of `e3126d3`. Until then its `wiring` entry was the first
+pass's: the flow, re-run in the pinned image for #127 so that the record
+could be scored again, stopped twice at `clock_tree_synthesis` with
+`illegal instruction`. That entry came from a scanner that left 2,669 points
+of this routing unresolved and measured 1579.5 mm of signal wire. The
+current scanner, which #116, #127 and #131 changed after that pass, resolves
+every point and measures 1639.8 mm, 3.8 % more, all of it on metal3, metal5
+and metal6; the two via counts are the same, 306,171 and 282,189. The DEF
+and the netlist carry the SHA-256 the record has always named. Everything
+else is what the earlier runs wrote, apart from the timings and the fields
+the scorer has written since #128: `openroad.clock`, the clocks of each
+timing mode and `inputs.def.recounted`.
 
 | Metric | Table 3, OpenROAD row | Pinned flow, this scorer | Pinned flow, its own report |
 |---|---|---|---|
@@ -443,7 +462,7 @@ image for #127, stopped twice at `clock_tree_synthesis` with
 | Hold slack | −0.062 ns | 0.080 ns | |
 | Power | 129.37 mW | 146.0 mW | 142 mW |
 | Cell area, no tap or filler cells | 211032 µm² | 217757 µm² | |
-| Routed wirelength | 1738.1 mm | 1579.5 mm | |
+| Routed wirelength | 1738.1 mm | 1639.8 mm | |
 | Max-transition violations | 768 | 0 | |
 | Max-capacitance violations | 144 | 0 | |
 
@@ -454,12 +473,18 @@ of setup slack on this baseline, so the timing numbers above carry that
 calibration gap. No baseline was run for the other designs.
 
 The repository's checker reports every gate `unverified` on this baseline
-too, here with the checker of #97. Its LEF files read, and every check that
-reads the DEF stops earlier than on the released layout, at the `GCELLGRID`
-statement of the header, which that checker's reader does not take
-(`unsupported DEF statement at bytes 95638..95647`). The max-fanout check is `unverified`
-here too: no fanout limit is loaded, and the two violator counts above are
-against limits the tool confirms it applied.
+too. Its LEF files read. With the checker of #97, every check that reads the
+DEF stopped at the `GCELLGRID` statements of the header, which that reader
+did not take (`unsupported DEF statement at bytes 95638..95647`). The reader
+of `e3126d3` takes both, and the 15 via definitions after them, and stops at
+`NONDEFAULTRULES`, the section that names the layout's one non-default rule,
+`CTS_NDR_0`, with a width and a spacing per layer: every check that reads
+the DEF reports `unsupported DEF statement at bytes 98211..98226`. The
+released layout has neither statement and stops at `+ SHAPE STRIPE` in its
+`SPECIALNETS` (#113). The other gates are `unverified` for the reasons they
+are on that layout. The max-fanout check is `unverified` here too: no fanout
+limit is loaded, and the two violator counts above are against limits the
+tool confirms it applied.
 
 ### The digest of the merged GDS
 
@@ -497,7 +522,8 @@ anywhere but those dates: geometry, cell or library names, or the units.
 - The OpenROAD baseline for the other six designs.
 - `ariadne-check` reading the released Nangate45 DEF. It stops at
   `+ SHAPE STRIPE` in a `SPECIALNETS` wire (#113); the LEF side is done
-  (#97). Retire the text comparison in `layout_stats.py` once
-  `def_netlist_agree` returns a verdict on that layout and its
-  port-direction and module-name checks have a home. The 12 layouts of the
-  second pass were not run through the checker.
+  (#97) and the header's `GCELLGRID` is read (#130), so on the baseline DEF
+  the reader now stops at `NONDEFAULTRULES`. Retire the text comparison in
+  `layout_stats.py` once `def_netlist_agree` returns a verdict on that
+  layout and its port-direction and module-name checks have a home. The 12
+  layouts of the second pass were not run through the checker.
