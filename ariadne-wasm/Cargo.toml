@@ -1,0 +1,13 @@
+[package]
+name = "ariadne-wasm"
+description = "WASI WebAssembly physical-design workbench evaluator for ariadne-pnr."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+ariadne-pnr = { path = "../ariadne-pnr" }
