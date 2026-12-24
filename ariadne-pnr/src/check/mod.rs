@@ -66,7 +66,8 @@
 //! The DEF reader of this crate reads a subset of DEF 5.8 and refuses what it
 //! does not model, so a submission that uses another construct is
 //! `unverified`, never `pass`. Equivalence is register-correspondence
-//! equivalence: a latch, a memory or a renamed register is `unverified`.
+//! equivalence: any state group other than `ff`, or a renamed register,
+//! is `unverified`.
 //! A port declared `[0:0]` reads as a scalar, so `def_netlist_agree` fails a
 //! correct submission whose DEF names it `name[0]`. Power nets, routing,
 //! placement legality and signal integrity are not judged yet. `klt sta`
