@@ -152,8 +152,8 @@
      {
       "findings": [
        {
-        "code": "tool_missing",
-        "message": "`openroad -version` did not run",
+        "code": "submission_unreadable",
+        "message": "the submitted DEF does not read against the LEF: unsupported DEF statement at bytes 95638..95647",
         "status": "unverified",
         "subject": "check_placement"
        }
@@ -182,7 +182,7 @@
     "status": "unverified"
    }
   },
-  "report_sha256": "13de107abd1b87f2f557af67cb43f662f49c74aef94958514f071c0e847738ba",
+  "report_sha256": "a8adf93de7efa831b7e1e5466e959b817a82536ce357fd169b8f4f7511521ffa",
   "status": "verified",
   "tools": {
    "klt": {
@@ -193,7 +193,7 @@
    "openroad": {
     "binary": "openroad",
     "pin": null,
-    "version": null
+    "version": "26Q3-1510-g6cb3f2b704"
    },
    "openroad_sta": {
     "binary": "openroad",

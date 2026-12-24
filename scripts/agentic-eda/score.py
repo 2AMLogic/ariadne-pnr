@@ -668,7 +668,8 @@ def score_ariadne_check(layout, args, mounts, log_dir):
     command = [
         "bash",
         "-c",
-        "%s && /tool/ariadne-check %s/request.json --output %s/report.json"
+        "source /OpenROAD-flow-scripts/env.sh >/dev/null 2>&1 && %s && "
+        "/tool/ariadne-check %s/request.json --output %s/report.json"
         % (copies, guest, guest),
     ]
     started = time.time()

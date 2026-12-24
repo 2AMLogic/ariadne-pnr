@@ -28,9 +28,14 @@ were then scored once more, after the scanner stopped counting a net's
 closing `;` as a via and started counting a net without a wire statement as
 unrouted (#127). That changed the two via counts of `ng45-bp_fe`, added
 `points_with_an_extension` to both records and changed the timings of
-`ng45-bp_fe`, nothing else (see [`ng45-bp_fe`](#ng45-bp_fe)). The baseline
-record was not scored again
-([OpenROAD baseline](#openroad-baseline)). The other 12 layouts were
+`ng45-bp_fe`, nothing else (see [`ng45-bp_fe`](#ng45-bp_fe)). Once the scorer
+put `openroad` on the checker's path, `ng45-bp_fe` was scored again, which
+changed its `ariadne_check` entry and timings. The baseline record was not
+scored again after #127 (see [OpenROAD baseline](#openroad-baseline)), nor
+with the content digest and `openroad` on the checker's path together: it takes
+the `ariadne_check` entry and timing from a run with `openroad` on the path,
+and everything else from the run with the content digest, both on the same DEF
+and netlist in the same image. The other 12 layouts were
 first scored with the scanner as it was before #127, so their DEFs, each
 matching the SHA-256 in its record, were read once more on 2026-12-24 with the
 corrected `layout_stats.py` alone, on the host and without LEF or Verilog.
@@ -100,7 +105,8 @@ capabilities, a read-only root filesystem, two CPUs and no credentials.
 Nothing under `solver/` was opened. The commands are in the
 [README](../../scripts/agentic-eda/README.md). OpenROAD takes 54 s on
 `bp_be` and up to 400 s on `ariane136`, per constraints file, on a shared
-worker; the text measures take under a minute per layout.
+worker; the text measures take under a minute per layout. On 2026-12-24
+scoring `ng45-bp_fe` took 38 s in OpenROAD and 4.8 s in `ariadne-check`.
 
 Conditions the paper names and whether this run matches them: typical
 corner, yes; 0.2 switching activity, yes; coupled RC extraction, partly
@@ -377,8 +383,12 @@ from the tree that closes #97. The LEF files read. The checker stops one
 statement later, in the DEF: every check that reads the submitted DEF
 reports `expected ( at bytes 2113661..2113662`, the `+ SHAPE STRIPE` of the
 first `SPECIALNETS` wire (#113). The other gates are `unverified` because
-`klt` and `openroad` did not run, the request names no DRC deck, and the
-release has no input netlist or reference floorplan.
+`klt` did not run, the request names no DRC deck, and the release has no
+input netlist or reference floorplan. `placement_legal` used to stop
+earlier, with `tool_missing`: the scorer ran the checker without the flow's
+`env.sh`, so `openroad` was not on its path. It sources it now, the entry
+records OpenROAD `26Q3-1510-g6cb3f2b704`, and the gate stops at the same DEF
+statement as the other checks.
 
 **The text comparison stays for now.** The checker's `def_netlist_agree`
 gate has not yet returned a verdict on this layout, so replacing the only
@@ -414,8 +424,10 @@ under [ASAP7](#asap7): the flow holds no model for `fakeram7_512x64`,
 ## OpenROAD baseline
 
 The flow in the pinned image ran `bp_fe_top` on Nangate45 (`make`, two
-CPUs, 1739 s for the whole flow) and its result was scored with the same
-scripts ([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.json)).
+CPUs, 1739 s for the whole flow; re-run on 2026-12-24 in 1734 s and again in
+2367 s on a loaded worker, each with a byte-identical DEF and Verilog) and
+its result was scored with the same scripts
+([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.json)).
 
 The record's two via counts were read with the scanner as it was before
 #127, which counts a net's closing `;` as a via. It was not scored again:
@@ -439,11 +451,11 @@ violators. The scorer still disagrees with the flow's own report by 0.27 ns
 of setup slack on this baseline, so the timing numbers above carry that
 calibration gap. No baseline was run for the other designs.
 
-The repository's checker reports the same `unverified` gates on this
-baseline as on the released layout, here with the checker of #97. Its LEF
-files read, and every check that reads the DEF stops earlier than on the
-released layout, at the `GCELLGRID` statement of the header, which the reader
-does not take (bytes 95638..95647). The max-fanout check is `unverified`
+The repository's checker reports every gate `unverified` on this baseline
+too, here with the checker of #97. Its LEF files read, and every check that
+reads the DEF stops earlier than on the released layout, at the `GCELLGRID`
+statement of the header, which that checker's reader does not take
+(`unsupported DEF statement at bytes 95638..95647`). The max-fanout check is `unverified`
 here too: no fanout limit is loaded, and the two violator counts above are
 against limits the tool confirms it applied.
 
