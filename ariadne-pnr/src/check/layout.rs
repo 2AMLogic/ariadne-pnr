@@ -281,13 +281,23 @@ pub(crate) fn drc_verdict(report: &Value, limit: usize) -> Part {
             part.detail(name, &scalar(value));
         }
     }
-    for key in ["klt_version", "klayout_version"] {
+    // On the `klayout` engine the deck runs under the standalone
+    // application, `klayout_version`, and the wheel beside it is
+    // `klayout_module_version`; the mismatch flag says whether that
+    // application is the one this `klt` was tested against.
+    for key in [
+        "klt_version",
+        "klayout_version",
+        "klayout_module_version",
+        "klayout_version_mismatch",
+    ] {
         if let Some(value) = report
             .get("provenance")
             .and_then(|p| p.get(key))
-            .and_then(Value::as_str)
+            .map(scalar)
+            .filter(|value| !value.is_empty())
         {
-            part.detail(key, value);
+            part.detail(key, &value);
         }
     }
     let coverage = report.get("coverage");

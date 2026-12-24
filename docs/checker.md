@@ -166,6 +166,33 @@ and `layers_without_rules` details say which deck ran and what it did not
 look at; the gate passes on what the deck checked, and the deck is the
 request's choice.
 
+**A deck named by file** (`drc.deck_file`) runs on `--engine klayout`: `klt`
+starts the standalone `klayout` application with the deck, as
+`klayout -b -r DECK -rd input=LAYOUT -rd report=FILE.lyrdb`, and reads the
+report the deck writes. The path ran end to end on 2026-12-24 with `klt
+0.10.11.dev996+gb83f9a0a2bd5` and the `klayout` application `0.30.12`: the
+fixture's own two-rule deck, `tests/fixtures/check/layout/met1.drc`, reports
+`met1.space.1` on `met1_crowded.gds`, and `sky130A.lydrc`, the default deck of
+an installed sky130A (`klt pdk decks --pdk sky130A`), reports `m1.2` on the
+same layout; each run took about 10 s on that host. Three things hold for a
+deck given by file:
+
+- The deck names its report in the two-argument form,
+  `report(description, file)`. With `report(file)` alone, KLayout `0.30.12`
+  opened the report and never wrote the file, and `klt` ended with `did not
+  produce a report file`. PR #90 recorded that the host `klayout` wrote no
+  `.lyrdb` under `-b -r`; a deck written that way reproduces it.
+- `klt` cannot read which rules a native deck holds, so a run that found
+  nothing is `coverage_unknown` and the gate is `unverified`. A deck given by
+  file can fail `drc_clean`, never pass it: a `pass` needs a curated deck
+  whose coverage `klt` knows. Its `rules_checked` counts the rules that
+  reported.
+- The report records `deck_hash`, the SHA-256 of the deck file, beside
+  `klt_version`, `klayout_version` (the application that ran the deck),
+  `klayout_module_version` (the KLayout wheel in `klt`'s own environment) and
+  `klayout_version_mismatch`, `klt`'s own flag that the two differ. They
+  differed on that host, `0.30.12` against a `klt` tested on `0.30.14`.
+
 ## Metrics
 
 Each metric is `measured`, with a value and the basis it holds under, or
@@ -242,8 +269,17 @@ installation, is quoted as it is.
   that the wiring joins its pins: a net wired up to an open passes.
   `power_connected` sees that a supply net names each supply pin, not that
   the net's wiring reaches it: a pin named but never wired to passes.
-  OpenROAD's `check_power_grid -net` and `klt lvs` on a layout judge that,
-  and need a layout or a supply network the fixture here does not have.
+  OpenROAD's `check_power_grid -net NET` is not used for that yet. Measured
+  on 2026-12-24 with OpenROAD `26Q3-1510-g6cb3f2b704` on this fixture, with
+  `-error_file`: it reports every instance whose pin the wiring does not
+  reach but one, the instance that comes first in its own order, and moving
+  another instance in front of it moves the omission; with every instance
+  reached it still reports the top-level supply pin as an unconnected shape
+  and fails the check, whatever the pin's rectangle, its `SPECIAL` mark or
+  its placement; and without a top-level supply pin it refuses with
+  `PSM-0025`. It can fail a net, then, but cannot pass one on this design.
+  `klt components` with point probes and `klt lvs` judge both nets on a
+  layout, which the fixture here does not have.
 - **A DEF OpenROAD will not read** leaves `placement_legal` `unverified` as
   `tool_failed`, whatever this crate's reader made of it.
 - **Timing at other corners.** The report times one corner, the one the
@@ -260,8 +296,10 @@ installation, is quoted as it is.
 
 `cargo test -p ariadne-pnr --test check` seeds one fault per gate into a copy
 of the fixture. The tests that need `yosys` and `klt` print `SKIPPED` and
-return when either is not on `PATH`, and those that need OpenROAD when it is
-not; CI installs none of the three, so a skipped run is not evidence of a
+return when either is not on `PATH`, those that need OpenROAD when it is not,
+and the `deck_file` tests when no standalone `klayout` application is; the
+one that runs a PDK's deck is skipped again without an installed sky130A. CI
+installs none of these, so a skipped run is not evidence of a
 verdict. The unit tests of `src/check/netlist.rs` need no tool: they read JSON
 in the form Yosys writes for buses declared `[2:1]`, `[1:2]`, `[-1:0]`,
 `[3:3]` and `[4:3]`, and hold the endpoints to the declared indices. Recorded
@@ -275,7 +313,11 @@ After merging `main` at `89d3098` the same target has 38 tests, which passed in
 139 s with `--test-threads=2` on a 16-vCPU host with the same Yosys and
 OpenROAD, `klt 0.10.11.dev670+ge2af956e0845` and the `klayout` CLI `0.30.12`.
 After merging `main` at `2143cd9` the target has 39 tests, which passed in
-197 s with the same command on an 8-vCPU Linux host with all three installed:
+197 s with the same command on an 8-vCPU Linux host with all three installed.
+Later on 2026-12-24, with Yosys as above, `klt 0.10.11.dev996+gb83f9a0a2bd5`,
+the `klayout` application `0.30.12`, OpenROAD `26Q3-1510-g6cb3f2b704` and a
+sky130A install under `~/.ciel`, the six DRC tests passed in 64 s and the
+whole target, 42 tests, in 299 s, with `--test-threads=2`, none skipped:
 
 | Test | Result |
 |---|---|
@@ -290,6 +332,10 @@ After merging `main` at `2143cd9` the target has 39 tests, which passed in
 | `u_inv2 VPWR` added to the signal net `n_6` | `power_connected` `fail`, `power_pin_wrong_use` on `u_inv2/VPWR` |
 | `layout/met1_crowded.gds`, two met1 runs 0.05 µm apart, with deck `sky130` | `drc_clean` `fail`, `drc_violation` on `met1.space.1` at `(1000 0)-(1050 1000)` DBU |
 | `layout/met1_spaced.gds`, the same runs 0.35 µm apart | `drc_clean` `pass`; `rules_checked` 6, `layers_without_rules` 0, the deck hash above recorded |
+| `layout/met1.drc` by `deck_file`, on `layout/met1_crowded.gds` | `drc_clean` `fail`, `drc_violation` on `met1.space.1` at `(1000 0)-(1050 1000)` DBU; the layout byte-identical before and after the run and nothing left beside it |
+| the same deck on `layout/met1_spaced.gds` | `drc_clean` `unverified`, `coverage_unknown`; `deck` `met1.drc` and `deck_hash` the digest of that file |
+| `sky130A.lydrc` by `deck_file`, on the crowded and then the spaced layout | `fail`, `drc_violation` on `m1.2`; then `unverified`, `coverage_unknown` |
+| a deck that writes no report, by `deck_file` | `unverified`, `tool_failed`, quoting the application's own error and naming the deck as the request does; the deck's digest still recorded under `inputs` |
 | no layout, no deck, an absent layout, deck `nope`, no `klt`, a `klt` pin of `0.0`; no OpenROAD, an OpenROAD pin of `0.0` | `unverified`: `layout_missing`, `deck_missing`, `input_unreadable`, `tool_failed` quoting `unknown deck 'nope'`, `tool_missing`, `tool_version_mismatch`; never `pass` |
 | clean submission | `inputs_unchanged`, `def_netlist_agree`, `equivalence` all `pass` |
 | two runs of the same request | byte-identical reports |

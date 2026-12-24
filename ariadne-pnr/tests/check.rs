@@ -1,8 +1,9 @@
 //! The checker on the `tests/fixtures/check` fixture: a clean submission, a
 //! seeded fault per gate, and every way a run has too little to judge.
-//! Tests that name [`with_tools`] need `yosys` and `klt` on `PATH`, and those
-//! that name [`with_openroad`] need `openroad` too; without them they print
-//! `SKIPPED` and return, which is not evidence of a verdict.
+//! Tests that name [`with_tools`] need `yosys` and `klt` on `PATH`, those
+//! that name [`with_openroad`] need `openroad` too, and those that name
+//! [`with_klayout`] a standalone `klayout` application; without them they
+//! print `SKIPPED` and return, which is not evidence of a verdict.
 use ariadne_pnr::check::{self, Gate, Report, Request, Status};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1521,6 +1522,214 @@ fn drc_judges_the_layout_the_request_names() {
         )));
     assert!(details.iter().any(|(name, _)| *name == "klt_version"));
     assert_ne!(report.verdict(), Status::Fail);
+}
+
+/// Whether `klt` and a standalone `klayout` answer their version flags, after
+/// [`with_tools`]: a deck named by file runs through the application.
+fn with_klayout() -> bool {
+    let ready = with_tools()
+        && Command::new("klayout")
+            .arg("-v")
+            .output()
+            .is_ok_and(|output| output.status.success());
+    if !ready {
+        eprintln!(
+            "SKIPPED: this test needs klt and a standalone klayout on PATH and they are not installed"
+        );
+    }
+    ready
+}
+
+/// The default KLayout DRC deck of an installed sky130A, as `klt pdk decks`
+/// resolves it, or `None` without one.
+fn sky130_deck() -> Option<PathBuf> {
+    let output = Command::new("klt")
+        .args(["pdk", "decks", "--pdk", "sky130A", "--format", "json"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    // Each deck's `path` is written before its other members, so the text
+    // from one path to the next describes one deck. The LVS runset is a
+    // default too, so the kind decides.
+    text.split("\"path\": \"")
+        .skip(1)
+        .find(|deck| deck.contains("\"kind\": \"lydrc\"") && deck.contains("\"is_default\": true"))
+        .and_then(|deck| deck.split('"').next())
+        .map(PathBuf::from)
+}
+
+/// The details of a gate's first check, as `(name, value)`.
+fn details(gate: &Gate) -> Vec<(&'static str, &str)> {
+    gate.checks[0]
+        .details
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect()
+}
+
+/// The `drc` member naming the deck `deck` by file, which runs on
+/// `--engine klayout`. A PDK deck takes longer than the 300 s default.
+fn native_deck(deck: &str) -> String {
+    format!(r#", "drc": {{"deck_file": "{deck}", "timeout_s": 600}} "#)
+}
+
+#[test]
+fn a_deck_file_runs_end_to_end_on_the_klayout_engine() {
+    if !with_klayout() {
+        return;
+    }
+    let dir = fixture("deck-file");
+    layouts(&dir);
+    std::fs::copy(
+        format!("{FIXTURE}/layout/met1.drc"),
+        dir.join("layout").join("met1.drc"),
+    )
+    .expect("the deck copies");
+    let deck = native_deck("layout/met1.drc");
+    let crowded = dir.join("layout").join("met1_crowded.gds");
+    let before = std::fs::read(&crowded).expect("the layout");
+    let report = check::run(&layout_request(
+        &dir,
+        r#", "gds": "layout/met1_crowded.gds""#,
+        &deck,
+        "",
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Fail, "{:?}", drc.checks);
+    assert!(has(drc, Status::Fail, "drc_violation", "met1.space.1"));
+    assert_eq!(
+        drc.checks[0].findings[0].message,
+        "met1.space.1: met1.space.1 in top at (1000 0)-(1050 1000) DBU"
+    );
+    assert_eq!(drc.checks[0].counts, [("violations", 1)]);
+    assert_eq!(report.verdict(), Status::Fail);
+    assert_eq!(
+        before,
+        std::fs::read(&crowded).expect("the layout"),
+        "the checker altered the layout"
+    );
+    let left: Vec<_> = std::fs::read_dir(dir.join("layout"))
+        .expect("the layout directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(left.len(), 3, "a file was left beside the layout: {left:?}");
+    let json = report.to_json();
+    assert!(!json.contains(&dir.display().to_string()), "{json}");
+
+    // A deck `klt` cannot read says nothing about what it covered, so a run
+    // that found nothing leaves the gate unverified.
+    let report = check::run(&layout_request(
+        &dir,
+        r#", "gds": "layout/met1_spaced.gds""#,
+        &deck,
+        "",
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Unverified, "{:?}", drc.checks);
+    assert!(has(drc, Status::Unverified, "coverage_unknown", "klt drc"));
+    assert_eq!(codes(drc, Status::Fail, "drc_violation"), 0);
+    let found = details(drc);
+    for (name, value) in [
+        ("deck", "met1.drc"),
+        ("deck_released", "false"),
+        // The digest of `layout/met1.drc`.
+        (
+            "deck_hash",
+            "sha256:566503fecbaebe92a6b9d0e15873714a028df9f14e580e1590632dd873f9159d",
+        ),
+        ("rules_checked", "0"),
+        ("layers_without_rules", "0"),
+    ] {
+        assert!(found.contains(&(name, value)), "{name}: {found:?}");
+    }
+    for name in [
+        "klt_version",
+        "klayout_version",
+        "klayout_module_version",
+        "klayout_version_mismatch",
+    ] {
+        assert!(
+            found.iter().any(|(found, _)| *found == name),
+            "{name}: {found:?}"
+        );
+    }
+    assert_ne!(report.verdict(), Status::Fail);
+}
+
+#[test]
+fn a_pdk_drc_deck_runs_end_to_end() {
+    if !with_klayout() {
+        return;
+    }
+    let Some(deck) = sky130_deck() else {
+        eprintln!("SKIPPED: no sky130A install has a KLayout DRC deck");
+        return;
+    };
+    let dir = fixture("pdk-deck");
+    layouts(&dir);
+    std::fs::copy(&deck, dir.join("layout").join("sky130A.lydrc")).expect("the PDK deck copies");
+    let deck = native_deck("layout/sky130A.lydrc");
+    let report = check::run(&layout_request(
+        &dir,
+        r#", "gds": "layout/met1_crowded.gds""#,
+        &deck,
+        "",
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Fail, "{:?}", drc.checks);
+    assert!(has(drc, Status::Fail, "drc_violation", "m1.2"));
+    assert_eq!(drc.checks[0].counts, [("violations", 1)]);
+    assert!(details(drc).contains(&("deck", "sky130A.lydrc")));
+
+    let report = check::run(&layout_request(
+        &dir,
+        r#", "gds": "layout/met1_spaced.gds""#,
+        &deck,
+        "",
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Unverified, "{:?}", drc.checks);
+    assert!(has(drc, Status::Unverified, "coverage_unknown", "klt drc"));
+}
+
+#[test]
+fn a_deck_file_that_writes_no_report_is_unverified() {
+    if !with_klayout() {
+        return;
+    }
+    let dir = fixture("deck-no-report");
+    layouts(&dir);
+    std::fs::write(
+        dir.join("layout").join("silent.drc"),
+        "source($input)\ninput(68, 20).space(0.14.um).output(\"met1.space.1\", \"Met1 spacing < 0.14\")\n",
+    )
+    .expect("the deck writes");
+    let report = check::run(&layout_request(
+        &dir,
+        r#", "gds": "layout/met1_crowded.gds""#,
+        &native_deck("layout/silent.drc"),
+        "",
+    ));
+    let drc = gate(&report, "drc_clean");
+    assert_eq!(drc.status(), Status::Unverified, "{:?}", drc.checks);
+    assert!(has(drc, Status::Unverified, "tool_failed", "klt drc"));
+    let message = &drc.checks[0].findings[0].message;
+    // `klt` quotes the application's own error, which is what explains
+    // why no report was written; the deck is named as the request names it.
+    assert!(
+        message.contains("silent.drc") && message.contains("TypeError"),
+        "{message}"
+    );
+    assert_eq!(codes(drc, Status::Fail, "drc_violation"), 0);
+    assert!(report
+        .files
+        .iter()
+        .any(|file| file.role == "drc_deck" && file.sha256.is_some()));
+    let json = report.to_json();
+    assert!(!json.contains(&dir.display().to_string()), "{json}");
 }
 
 #[test]
