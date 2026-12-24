@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #108**: fix(check): say why no scratch directory could be made in prose
+- **PR #106**: docs(check): say any non-ff state group leaves equivalence unverified
+- **Issue #103** (closed): Checker: the scratch-directory failure message still renders a Rust Option
+- **Issue #105** (closed): Checker rustdoc: 'what the verdict does not cover' omits statetable and bank cells
 - **PR #104**: fix(check): read ff_bank and latch_bank Liberty groups as state
 - **PR #102**: fix(check): say tool versions in prose and bound klt sta report text
 - **Issue #100** (closed): Checker: ff_bank / latch_bank cells read as stateless, so sequential_cells passes a changed function
