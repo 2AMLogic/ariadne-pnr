@@ -116,6 +116,7 @@ class WireScanner:
         self.unresolved_points = 0
         self.diagonal = 0
         self.rects = 0
+        self.wire_statements = 0
 
     def scan(self, text):
         tokens = re.findall(r"\([^()]*\)|[^\s()]+", text)
@@ -125,6 +126,7 @@ class WireScanner:
         while index < len(tokens):
             token = tokens[index]
             if token == "NEW":
+                self.wire_statements += 1
                 index, layer = index + 2, tokens[index + 1]
                 previous = None
                 if index < len(tokens) and is_number(tokens[index]):
@@ -142,6 +144,7 @@ class WireScanner:
         """Handle "+ NAME ..." at `index`; return the next index and wire state."""
         name = tokens[index + 1]
         if name in ("ROUTED", "FIXED", "COVER"):
+            self.wire_statements += 1
             index += 3
             layer = tokens[index - 1]
             if index < len(tokens) and is_number(tokens[index]):
@@ -187,6 +190,7 @@ class WireScanner:
         following = tokens[index + 1] if index + 1 < len(tokens) else ""
         if (
             following
+            and following != ";"
             and not following.startswith("(")
             and following not in WIRE_KEYWORDS
         ):
@@ -216,9 +220,13 @@ def parse_net(nets, name, text, scanner):
         if not is_number(first) and "*" not in (first, second):
             connections.add((first, second))
     body = text[len(head) :]
-    nets[name] = {"connections": connections, "routed": bool(body.strip())}
+    statements = scanner.wire_statements
     if body:
         scanner.scan(body)
+    nets[name] = {
+        "connections": connections,
+        "routed": scanner.wire_statements > statements,
+    }
 
 
 def read_def(path):
