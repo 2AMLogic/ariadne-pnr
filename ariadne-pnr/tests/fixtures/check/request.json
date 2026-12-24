@@ -8,7 +8,7 @@
     "liberty": ["cells.lib"]
   },
   "submission": {
-    "def": "output.def",
+    "def": "routed.def",
     "netlist": "output.v"
   }
 }

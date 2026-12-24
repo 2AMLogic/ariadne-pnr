@@ -15,11 +15,12 @@ gradients for continuous cell coordinates.
 
 The `ariadne-check` command judges a finished place-and-route submission
 from any tool against its design inputs: die, ports, macros and sequential
-cells unchanged, DEF and netlist in agreement, and netlist equivalence by
-`klt equiv`, each gate `pass`, `fail` or `unverified` in one deterministic
-JSON report, with cell area and routed wirelength from the DEF and LEF and
-timing, power and electrical limit checks from `klt sta` on the submission
-with its SPEF, each metric `measured` with its basis or `unverified` with
+cells unchanged, DEF and netlist in agreement, netlist equivalence by
+`klt equiv`, placement legality by OpenROAD, nets routed, power pins
+connected and DRC by `klt drc`, each gate `pass`, `fail` or `unverified`
+in one deterministic JSON report, with cell area and routed wirelength from
+the DEF and LEF and timing, power and electrical limit checks from `klt sta`
+on the submission with its SPEF, each metric `measured` with its basis or `unverified` with
 the reason ([`docs/checker.md`](docs/checker.md)).
 
 ## Why build this

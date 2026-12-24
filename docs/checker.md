@@ -2,8 +2,7 @@
 
 `ariadne-check` judges a finished place-and-route submission against the
 design inputs it came from, whatever tool made the submission. It is the
-command, the report, the first three gates (#80) and the metrics (#82) of
-#78. The layout gates (#81) extend the same report.
+command, report, gates (#80, #81) and metrics (#82) of #78.
 
 ```
 cargo run -p ariadne-pnr --bin ariadne-check -- tests/fixtures/check/request.json
@@ -23,11 +22,14 @@ and the decision is recorded here and on #80.
   netlist with its input, and a search of the klayout-tools issues for a
   place-and-route checker, a submission checker and `ariadne` found none open.
   So there is nothing to reuse whole, and nothing here is a second version of.
-- **What `klt` does, the checker runs.** Equivalence is `klt equiv` with
-  `engine: "yosys-sequential"`, run as an external program at a pinned
-  version; its request and response are used as documented in its own
-  `equiv.md`, not redefined. The layout gates do the same with `klt drc`,
-  `klt lvs`, `klt extract` and `klt sta`.
+- **What `klt` and OpenROAD do, the checker runs.** Equivalence is `klt
+  equiv` with `engine: "yosys-sequential"`, run as an external program at a
+  pinned version; its request and response are used as documented in its own
+  `equiv.md`, not redefined. DRC is `klt drc` on the layout the request names,
+  gated on the `status` of its report as its `drc.md` documents it. Placement
+  legality is OpenROAD's `check_placement`, whose `-report_file_name` JSON
+  names every violating instance by category. The checker writes no DRC deck
+  and no placement checker of its own.
 - **This repository is the consumer.** #78 needs the checker to measure
   `ariadne-pnr` end to end, and the report is a bounded, deterministic JSON
   surface, the contract of every command here. It reads DEF with the crate's
@@ -56,6 +58,20 @@ the submission alike, such as a misread coordinate, would pass both. #83
 compares an OpenROAD baseline through the same reader, which is the first
 check against that risk.
 
+The layout gates are held to this in different degrees.
+
+- **`placement_legal` is independent.** OpenROAD reads the DEF and the LEF
+  files from the paths the request names, and the checker never writes a DEF
+  of its own for it: the submission is judged as written, never repaired or
+  legalised first. A cell off its site, which a repair pass would snap back,
+  is reported as `off_site`.
+- **`nets_routed` and `power_connected` are the crate's own reader judging
+  the submission with no reference side.** They read wiring and net
+  membership, which a reader bug could misread the same way the engine's
+  writer wrote it. The independent check of where wiring reaches is `klt
+  lvs` on a layout, which needs the geometry merge #81 asks klayout-tools
+  for; until then these two gates say only what the DEF declares.
+
 ## Request
 
 `ariadne-check REQUEST [--output FILE]`. The request is an
@@ -71,6 +87,8 @@ relative to the request file.
 | `inputs.lef[]` | `lef`: the technology LEF, then cell LEFs |
 | `inputs.liberty[]` | `liberty` |
 | `submission.def`, `submission.netlist`, `submission.spef` | `submission_def`, `submission_netlist`, `spef` |
+| `submission.gds` | `submission_gds`: the layout `drc_clean` runs on, a GDSII or OASIS stream; optional |
+| `drc.deck_file` | `drc_deck`: a PDK's native deck for `--engine klayout`; optional |
 
 Every file is recorded in the report under `inputs` by role, by the path the
 request names and by the SHA-256 of its content. `submission.spef` is the
@@ -99,8 +117,14 @@ ports; without them a design whose paths all begin or end at a port is
 unconstrained. `propagated_clock` is for a post-CTS DEF: the clock is ideal
 otherwise, and hold leaves out the clock tree. `activity` and `duty` are
 OpenSTA's global switching activity; without them the power is estimated
-under the engine's own default, and the report says so. `tools.openroad`
-pins the engine `klt sta` reports, which `klt` runs from `PATH`.
+under the engine's own default, and the report says so. The `tools.openroad`
+pin binds the engine `klt sta` reports, which `klt` runs from `PATH`.
+
+`tools.openroad` names the OpenROAD binary like the other tools, `-version`
+answering for it. `drc` names the deck: `deck` is a curated `klt drc` deck
+(`sky130`, `gf180mcu`, ...), `deck_file` a native deck for
+`--engine klayout`, never both; `top` is the cell to check when the stream
+has more than one, and `timeout_s` bounds the run, 300 by default.
 
 ## Gates
 
@@ -117,7 +141,10 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | `def_netlist_agree` | `instances` | Every netlist instance is a DEF component with the same name and cell. A DEF component the netlist does not instantiate fails unless its Liberty cell has no signal pin, that is no `pin`, `bus` or `bundle` group (`physical_only`); a cell the Liberty files do not describe is `unverified` |
 | | `connectivity` | Every regular DEF net joins the same endpoints as a netlist net and the other way round. Net names are not compared |
 | `equivalence` | `yosys-sequential` | `klt equiv` proves the submitted netlist equivalent to the input. `equivalent` passes; a `counterexample` that the engine's simulation reproduced fails; a counterexample nobody reproduced, `inconclusive`, a scope error, a timeout or a missing `klt` is `unverified` |
-| `placement_legal`, `nets_routed`, `power_connected`, `drc_clean` | | Reserved for #81: `unverified`, `not_implemented` |
+| `placement_legal` | `check_placement` | OpenROAD's `check_placement` on the submitted DEF and LEF files finds nothing: no cell unplaced (`unplaced`), off a site (`off_site`), outside the rows (`outside_rows`), overlapping another (`overlap`, naming both cells) or violating its padding (`padding`). A legal placement counts `instances`. Without OpenROAD, or with a version that differs from its pin, `unverified` |
+| `nets_routed` | `wired` | Every regular net with two or more connections carries wiring (`+ ROUTED`, `+ FIXED` or `+ COVER`); one without fails as `net_unrouted`. Nets of one connection are counted `single_pin` (a lone `( * pinName )` is not one: unwired, it is `unverified` as `wildcard_unrouted`), a regular net of `USE POWER` or `GROUND` is left to the power gate and counted `supply`, and a routed net counts `routed` |
+| `power_connected` | `pins` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`, either outright or as `( * pinName )`, and so is every such top-level pin. An outright connection takes precedence over a wildcard one. A pin no net names fails as `power_pin_disconnected`; one on a net of another use, or of no declared use, as `power_pin_wrong_use`. Each pin counts `pins` and each matched one `connected` |
+| `drc_clean` | `klt_drc` | `klt drc` on `submission.gds` with the request's deck. `status: clean` passes and records the deck's name, content hash, release state, the `klt` and KLayout versions, the rules checked and skipped and the layers in the stream no rule covers; `violations` fails, one `drc_violation` per finding up to `max_findings`, subject the rule, with `violations` counting the deck's own total. `clean_partial` is `coverage_partial`, `coverage_unknown` and `not_checked` are `coverage_unknown`, and a deck that does not run is `tool_failed`: all `unverified`. No deck named is `deck_missing`, no layout `layout_missing`, a layout that cannot be read `input_unreadable`, no `klt` `tool_missing` |
 
 A bus bit is compared by the index its declaration gives it, so a bus that
 is not numbered from 0 is neither a fault nor left unverified. Yosys records
@@ -131,6 +158,13 @@ a cell's module numbers the pins of its instances: a cell with the bus
 Liberty cell or a Verilog black box. A scalar port is named bare, as before.
 The DEF must use these names; one that numbers the same bits from 0 fails
 `connectivity`.
+
+A curated `clean` is not "zero DRC violations" on its own: the curated
+sky130 deck of `klt 0.10.11` enforces 156 rules and leaves 346 unenforced
+(`klt deck info --deck sky130`). The report's `deck_hash`, `deck_released`
+and `layers_without_rules` details say which deck ran and what it did not
+look at; the gate passes on what the deck checked, and the deck is the
+request's choice.
 
 ## Metrics
 
@@ -172,8 +206,10 @@ metric is never a fault of its own; an `unverified` one holds the verdict at
 
 A tool whose reported version does not start with the `version` the request
 pins leaves every gate and metric that needs it `unverified`. The report
-records each tool's binary name, reported version and pin under `tools`;
-`openroad`'s version is the one `klt sta` reported, `null` when no run did.
+records each tool's binary name, reported version and pin under `tools`:
+`yosys`, `klt`, `openroad` (the binary that ran `check_placement`) and
+`openroad_sta`, whose version is the one `klt sta` reported, `null` when no
+run did. The `tools.openroad` pin binds both.
 
 A failed tool's message is quoted in its finding, with the paths of the input
 files and of the scratch directory rewritten to the names the request uses and
@@ -197,9 +233,19 @@ installation, is quoted as it is.
   checker names it `name` where the DEF names it `name[0]`, and
   `connectivity` fails a correct submission. Declare a one-bit port as a
   scalar, or with another index such as `[3:3]`.
+- **`( * pinName )` outside the two layout gates.** `def_netlist_agree` and the
+  metrics read the `*` as a component name, so a regular net written that way
+  fails `connectivity` on a correct submission.
 - **A cell with a bus pin** leaves `equivalence` `unverified`: `klt equiv`
   proves nothing for it. `def_netlist_agree` still holds.
-- **Everything reserved above:** routing, placement legality, power and DRC.
+- **Where wiring reaches.** `nets_routed` sees that a net has wiring, not
+  that the wiring joins its pins: a net wired up to an open passes.
+  `power_connected` sees that a supply net names each supply pin, not that
+  the net's wiring reaches it: a pin named but never wired to passes.
+  OpenROAD's `check_power_grid -net` and `klt lvs` on a layout judge that,
+  and need a layout or a supply network the fixture here does not have.
+- **A DEF OpenROAD will not read** leaves `placement_legal` `unverified` as
+  `tool_failed`, whatever this crate's reader made of it.
 - **Timing at other corners.** The report times one corner, the one the
   request names, with the clock and the activity the request states.
 - **Signal integrity**, and the parasitics themselves: the checker reads the
@@ -214,17 +260,38 @@ installation, is quoted as it is.
 
 `cargo test -p ariadne-pnr --test check` seeds one fault per gate into a copy
 of the fixture. The tests that need `yosys` and `klt` print `SKIPPED` and
-return when either is not on `PATH`; CI installs neither, so a skipped run is
-not evidence of a verdict. The unit tests of `src/check/netlist.rs` need no
-tool: they read JSON in the form Yosys writes for buses declared `[2:1]`,
-`[1:2]`, `[-1:0]`, `[3:3]` and `[4:3]`, and hold the endpoints to the declared
-indices. Recorded locally on 2026-12-23 with Yosys
-`0.67+post (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159)` and `klt
-0.10.11.dev670+ge2af956e0845`, on a Linux host with both installed:
+return when either is not on `PATH`, and those that need OpenROAD when it is
+not; CI installs none of the three, so a skipped run is not evidence of a
+verdict. The unit tests of `src/check/netlist.rs` need no tool: they read JSON
+in the form Yosys writes for buses declared `[2:1]`, `[1:2]`, `[-1:0]`,
+`[3:3]` and `[4:3]`, and hold the endpoints to the declared indices. Recorded
+locally on 2026-12-24 with Yosys `0.67+post (git sha1
+b8e7da6f40ae8f552c116bf6c359b07c6533e159)`, `klt 0.10.11.dev938+gcd3c57e858b3`
+with KLayout `0.30.14` (curated sky130 deck content hash
+`sha256:9ed4b5a05d05973cbf151d76ae5b7afc538110d59a448b83aa5c6b73deedb084`,
+156 rules enforced) and OpenROAD `26Q3-1510-g6cb3f2b704`, on an 8-vCPU Linux
+host with all three installed; 35 tests in 179 s with `--test-threads=2`.
+After merging `main` at `89d3098` the same target has 38 tests, which passed in
+139 s with `--test-threads=2` on a 16-vCPU host with the same Yosys and
+OpenROAD, `klt 0.10.11.dev670+ge2af956e0845` and the `klayout` CLI `0.30.12`.
+After merging `main` at `2143cd9` the target has 39 tests, which passed in
+197 s with the same command on an 8-vCPU Linux host with all three installed:
 
 | Test | Result |
 |---|---|
-| clean submission | `inputs_unchanged`, `def_netlist_agree`, `equivalence` all `pass`; verdict `unverified` because the reserved gates are |
+| `routed.def`, the complete submission | every gate `pass` except `drc_clean`, `unverified` with `deck_missing` since no layout or deck is named; verdict `unverified`. `placement_legal` counts 7 instances, `nets_routed` 8 routed nets, `power_connected` 16 pins of 16 |
+| `output.def`, the floorplan with no wiring and no supply nets | `nets_routed` `fail`, 8 `net_unrouted`; `power_connected` `fail`, 14 `power_pin_disconnected`; verdict `fail` |
+| `u_inv0` placed on `u_dff0` | `placement_legal` `fail`, `overlap` on `u_inv0`, naming `u_dff0`; the wiring is untouched, so `nets_routed` still `pass` |
+| `u_inv0` at x = 4500, off its site | `placement_legal` `fail`, `off_site`; `routed.def` byte-identical before and after the run and no file added beside it |
+| `u_inv0` at x = 20000, outside the die; `u_inv0` unplaced | `placement_legal` `fail`, `outside_rows`; `unplaced` |
+| the wiring of `n_5` removed | `nets_routed` `fail`, `net_unrouted` on `n_5`; 7 routed |
+| both supply nets written `( * VPWR )` and `( * VGND )` | `power_connected` `pass`, 16 pins of 16 |
+| `u_inv2/VPWR` removed from the `VPWR` net | `power_connected` `fail`, `power_pin_disconnected` on `u_inv2/VPWR`; 15 of 16 connected |
+| `u_inv2 VPWR` added to the signal net `n_6` | `power_connected` `fail`, `power_pin_wrong_use` on `u_inv2/VPWR` |
+| `layout/met1_crowded.gds`, two met1 runs 0.05 µm apart, with deck `sky130` | `drc_clean` `fail`, `drc_violation` on `met1.space.1` at `(1000 0)-(1050 1000)` DBU |
+| `layout/met1_spaced.gds`, the same runs 0.35 µm apart | `drc_clean` `pass`; `rules_checked` 6, `layers_without_rules` 0, the deck hash above recorded |
+| no layout, no deck, an absent layout, deck `nope`, no `klt`, a `klt` pin of `0.0`; no OpenROAD, an OpenROAD pin of `0.0` | `unverified`: `layout_missing`, `deck_missing`, `input_unreadable`, `tool_failed` quoting `unknown deck 'nope'`, `tool_missing`, `tool_version_mismatch`; never `pass` |
+| clean submission | `inputs_unchanged`, `def_netlist_agree`, `equivalence` all `pass` |
 | two runs of the same request | byte-identical reports |
 | `u_dff1` removed from the netlist and the DEF | `inputs_unchanged` `fail`, `sequential_instance_removed` |
 | `q[1]` moved in the DEF | `inputs_unchanged` `fail`, `port_moved` |
