@@ -1640,9 +1640,10 @@ fn a_missing_scratch_directory_is_reported_in_prose() {
             r#"{{ "schema": "ariadne-pnr/check-request/1", "top": "chip",
                  "inputs": {{ "netlist": "input.v", "def": "floorplan.def",
                              "lef": ["technology.lef", "cells.lef"], "liberty": ["cells.lib"] }},
-                 "submission": {{ "def": "output.def", "netlist": "output.v" }}
+                 "submission": {{ "def": "routed.def", "netlist": "output.v" }}
                  , "tools": {{"yosys": {{"binary": "{scripts}/failing-yosys.sh"}},
-                              "klt": {{"binary": "ariadne-no-klt"}}}} }}"#
+                              "klt": {{"binary": "ariadne-no-klt"}},
+                              "openroad": {{"binary": "ariadne-no-openroad"}}}} }}"#
         ),
     )
     .expect("the request writes");

@@ -331,9 +331,14 @@ fn word(text: &str) -> Result<String, ToolError> {
 }
 
 /// A path as one brace-quoted word of a Tcl script, which keeps a path with
-/// spaces one word. A brace or a line break has no spelling there.
+/// spaces one word. A brace or a line break has no spelling there, and a
+/// backslash can escape the closing brace.
 fn tcl_path(text: &str) -> Result<String, ToolError> {
-    if text.is_empty() || text.chars().any(|c| matches!(c, '{' | '}' | '\n' | '\r')) {
+    if text.is_empty()
+        || text
+            .chars()
+            .any(|c| matches!(c, '{' | '}' | '\\' | '\n' | '\r'))
+    {
         Err(ToolError::Failed(format!(
             "cannot pass {text:?} to openroad: it needs a plain path"
         )))

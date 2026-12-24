@@ -273,7 +273,9 @@ with KLayout `0.30.14` (curated sky130 deck content hash
 host with all three installed; 35 tests in 179 s with `--test-threads=2`.
 After merging `main` at `89d3098` the same target has 38 tests, which passed in
 139 s with `--test-threads=2` on a 16-vCPU host with the same Yosys and
-OpenROAD, `klt 0.10.11.dev670+ge2af956e0845` and the `klayout` CLI `0.30.12`:
+OpenROAD, `klt 0.10.11.dev670+ge2af956e0845` and the `klayout` CLI `0.30.12`.
+After merging `main` at `2143cd9` the target has 39 tests, which passed in
+197 s with the same command on an 8-vCPU Linux host with all three installed:
 
 | Test | Result |
 |---|---|
