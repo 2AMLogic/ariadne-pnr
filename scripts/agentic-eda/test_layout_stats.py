@@ -72,6 +72,33 @@ END NETS
 END DESIGN
 """
 
+TWO_NETS = """VERSION 5.8 ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+NETS 2 ;
+   - wired ( PIN a ) ( PIN b ) + USE SIGNAL
+     + ROUTED M2 ( 0 0 ) ( 0 500 ) ;
+   - open ( PIN c ) ( PIN d ) + USE SIGNAL ;
+END NETS
+END DESIGN
+"""
+
+WIRED = """VERSION 5.8 ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+NETS 1 ;
+   - wired ( PIN a ) ( PIN b ) + USE SIGNAL
+     + ROUTED M2 ( 0 0 ) ( 0 500 )%(via)s ;
+END NETS
+SPECIALNETS 1 ;
+   - vdd ( PIN vdd ) + USE POWER
+     + ROUTED M1 200 ( 0 0 ) ( 1000 0 )%(via)s ;
+END SPECIALNETS
+END DESIGN
+"""
+
 
 def stats(def_text, lef_text=None):
     """Run layout_stats.py on the given texts and return what it wrote."""
@@ -215,6 +242,43 @@ class RoutedPointTest(unittest.TestCase):
 
     def test_a_def_without_nets_has_no_wire_to_read(self):
         wiring = stats(DEF)["wiring"]
+        self.assertNotIn("signal_wire", wiring)
+        self.assertEqual(wiring["signal_wire_um_total"], 0.0)
+
+
+class WiringTest(unittest.TestCase):
+    def vias(self, text):
+        wiring = stats(text)["wiring"]
+        return wiring["via_placements"], wiring["signal_via_placements"]
+
+    def test_a_net_without_a_wire_statement_is_unrouted(self):
+        unrouted = stats(TWO_NETS)["wiring"]["unrouted_signal_nets"]
+        self.assertEqual(unrouted, {"count": 1, "examples": ["open"]})
+
+    def test_fixed_and_cover_wires_count_as_routed(self):
+        for keyword in ("FIXED", "COVER"):
+            with self.subTest(keyword=keyword):
+                text = TWO_NETS.replace(
+                    "+ USE SIGNAL ;",
+                    "+ USE SIGNAL + %s M2 ( 0 0 ) ( 0 500 ) ;" % keyword,
+                )
+                unrouted = stats(text)["wiring"]["unrouted_signal_nets"]
+                self.assertEqual(unrouted, {"count": 0, "examples": []})
+
+    def test_the_end_of_an_entry_is_not_a_via(self):
+        self.assertEqual(self.vias(WIRED % {"via": ""}), (0, 0))
+
+    def test_a_via_named_before_the_end_of_an_entry_is_counted(self):
+        self.assertEqual(self.vias(WIRED % {"via": "via1"}), (2, 1))
+
+    def test_a_def_of_unrouted_nets_has_no_wire_to_read(self):
+        text = TWO_NETS.replace(
+            "   - wired ( PIN a ) ( PIN b ) + USE SIGNAL\n"
+            "     + ROUTED M2 ( 0 0 ) ( 0 500 ) ;\n",
+            "   - wired ( PIN a ) ( PIN b ) + USE SIGNAL ;\n",
+        )
+        wiring = stats(text)["wiring"]
+        self.assertEqual(wiring["unrouted_signal_nets"]["count"], 2)
         self.assertNotIn("signal_wire", wiring)
         self.assertEqual(wiring["signal_wire_um_total"], 0.0)
 
