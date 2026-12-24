@@ -1,0 +1,649 @@
+{
+ "ariadne_check": {
+  "reason": "not requested (--ariadne-check DIR)",
+  "status": "unverified"
+ },
+ "design": "bp_multi",
+ "id": "ng45-bp_multi",
+ "image": {
+  "created": "2026-08-24T15:20:28.996968879Z",
+  "id": "sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b",
+  "reference": "openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b"
+ },
+ "inputs": {
+  "def": {
+   "container_path": "/data/work/unpacked/ng45-bp_multi.def",
+   "recounted": {
+    "declared_per_micron": 2000,
+    "status": "not needed"
+   },
+   "sha256": "7c935ee386cde5607695216e92d24b7703d7ba769f3141724e11dbfdeb645053"
+  },
+  "verilog": {
+   "container_path": "/data/work/unpacked/ng45-bp_multi.v",
+   "sha256": "ed32c96c024efb81004b785f25d7725ec3981f318df5d002651c791744c51aa1"
+  }
+ },
+ "klayout": {
+  "merge_exit_status": 0,
+  "merged_gds_sha256": "c1665ccf84013afbb2889145080aec08d42d1a10c9a3c476fd12aed95e1389ce",
+  "reason": "the flow's KLayout DRC deck was not run: pass --drc SECONDS; it takes longer than an hour on two cores even for the smallest design",
+  "status": "unverified"
+ },
+ "layout": {
+  "area": {
+   "die_area_um2": 1210000.0,
+   "instance_area_over_die": 0.4442975702479144,
+   "instance_area_um2": 537600.0599999764,
+   "instance_area_um2_by_class": {
+    "BLOCK": 332943.11799999996,
+    "CORE": 202785.6319999761,
+    "CORE WELLTAP": 1871.310000000187
+   },
+   "library_masters": 161,
+   "masters_missing_from_library": {
+    "count": 0,
+    "examples": []
+   },
+   "status": "verified"
+  },
+  "design": {
+   "blockages": 0,
+   "dbu_per_micron": 2000,
+   "die_um": [
+    1100.0,
+    1100.0
+   ],
+   "name": "bp_multi_top",
+   "rows": 1915,
+   "tracks_statements_per_layer": {
+    "metal1": 2,
+    "metal10": 2,
+    "metal2": 2,
+    "metal3": 2,
+    "metal4": 2,
+    "metal5": 2,
+    "metal6": 2,
+    "metal7": 2,
+    "metal8": 2,
+    "metal9": 2
+   },
+   "via_definitions": 0
+  },
+  "grid": {
+   "macro_origin_not_on_a_row": {
+    "count": 26,
+    "examples": [
+     "me/genblk1_0__bp_cce_top/bp_cce/directory/wg_ram/macro_mem0/mem",
+     "me/genblk1_0__bp_cce_top/bp_cce/directory/wg_ram/macro_mem1/mem",
+     "me/genblk1_0__bp_cce_top/bp_cce/pc_inst_ram/cce_inst_ram/macro_mem/mem",
+     "rof1_0__core/be/be_calculator/int_regfile/rf/macro_mem0/mem",
+     "rof1_0__core/be/be_calculator/int_regfile/rf/macro_mem1/mem",
+     "rof1_0__core/be/be_mmu/dcache/data_mem_0__data_mem/macro_mem/mem",
+     "rof1_0__core/be/be_mmu/dcache/data_mem_1__data_mem/macro_mem/mem",
+     "rof1_0__core/be/be_mmu/dcache/data_mem_2__data_mem/macro_mem/mem",
+     "rof1_0__core/be/be_mmu/dcache/data_mem_3__data_mem/macro_mem/mem",
+     "rof1_0__core/be/be_mmu/dcache/data_mem_4__data_mem/macro_mem/mem",
+     "rof1_0__core/be/be_mmu/dcache/data_mem_5__data_mem/macro_mem/mem",
+     "rof1_0__core/be/be_mmu/dcache/data_mem_6__data_mem/macro_mem/mem",
+     "rof1_0__core/be/be_mmu/dcache/data_mem_7__data_mem/macro_mem/mem",
+     "rof1_0__core/be/be_mmu/dcache/stat_mem/macro_mem/mem",
+     "rof1_0__core/be/be_mmu/dcache/tag_mem/macro_mem/mem",
+     "rof1_0__core/fe/bp_fe_pc_gen_1/genblk1_branch_prediction_1/btb_1/btb_mem/macro_mem/mem",
+     "rof1_0__core/fe/icache_1/data_mem_banks_0__data_mem_bank/macro_mem/mem",
+     "rof1_0__core/fe/icache_1/data_mem_banks_1__data_mem_bank/macro_mem/mem",
+     "rof1_0__core/fe/icache_1/data_mem_banks_2__data_mem_bank/macro_mem/mem",
+     "rof1_0__core/fe/icache_1/data_mem_banks_3__data_mem_bank/macro_mem/mem"
+    ]
+   },
+   "macro_origin_not_on_a_site_step": {
+    "count": 0,
+    "examples": []
+   },
+   "note": "origins only; cell sizes, overlaps and keep-outs need the LEF library",
+   "origin_not_on_a_row": {
+    "count": 0,
+    "examples": []
+   },
+   "origin_not_on_a_site_step": {
+    "count": 0,
+    "examples": []
+   },
+   "outside_die": {
+    "count": 0,
+    "examples": []
+   },
+   "placed_instances": 109571,
+   "row_pitch_um": [
+    1.4
+   ],
+   "status": "verified"
+  },
+  "instances": {
+   "by_master": {
+    "AND2_X1": 1818,
+    "AND2_X2": 69,
+    "AND2_X4": 27,
+    "AND3_X1": 729,
+    "AND3_X2": 190,
+    "AND3_X4": 29,
+    "AND4_X1": 105,
+    "AND4_X2": 45,
+    "AND4_X4": 14,
+    "AOI211_X1": 374,
+    "AOI211_X2": 93,
+    "AOI211_X4": 11,
+    "AOI21_X1": 1714,
+    "AOI21_X2": 156,
+    "AOI21_X4": 86,
+    "AOI221_X1": 459,
+    "AOI221_X2": 71,
+    "AOI221_X4": 13,
+    "AOI222_X1": 88,
+    "AOI222_X2": 5,
+    "AOI222_X4": 1,
+    "AOI22_X1": 5069,
+    "AOI22_X2": 854,
+    "AOI22_X4": 51,
+    "BUF_X1": 3238,
+    "BUF_X16": 55,
+    "BUF_X2": 4244,
+    "BUF_X32": 3,
+    "BUF_X4": 1081,
+    "BUF_X8": 219,
+    "DFF_X1": 20383,
+    "INV_X1": 6367,
+    "INV_X16": 76,
+    "INV_X2": 950,
+    "INV_X32": 19,
+    "INV_X4": 1926,
+    "INV_X8": 523,
+    "LOGIC0_X1": 225,
+    "LOGIC1_X1": 539,
+    "MUX2_X1": 21939,
+    "MUX2_X2": 283,
+    "NAND2_X1": 8158,
+    "NAND2_X2": 433,
+    "NAND2_X4": 192,
+    "NAND3_X1": 1842,
+    "NAND3_X2": 304,
+    "NAND3_X4": 64,
+    "NAND4_X1": 1237,
+    "NAND4_X2": 98,
+    "NAND4_X4": 62,
+    "NOR2_X1": 2662,
+    "NOR2_X2": 212,
+    "NOR2_X4": 107,
+    "NOR3_X1": 395,
+    "NOR3_X2": 53,
+    "NOR3_X4": 25,
+    "NOR4_X1": 257,
+    "NOR4_X2": 9,
+    "NOR4_X4": 1,
+    "OAI211_X1": 516,
+    "OAI211_X2": 55,
+    "OAI211_X4": 19,
+    "OAI21_X1": 5085,
+    "OAI21_X2": 274,
+    "OAI21_X4": 132,
+    "OAI221_X1": 1917,
+    "OAI221_X2": 30,
+    "OAI221_X4": 4,
+    "OAI222_X1": 108,
+    "OAI222_X2": 7,
+    "OAI22_X1": 1883,
+    "OAI22_X2": 209,
+    "OAI22_X4": 34,
+    "OR2_X1": 476,
+    "OR2_X2": 435,
+    "OR2_X4": 20,
+    "OR3_X1": 98,
+    "OR3_X2": 8,
+    "OR3_X4": 5,
+    "OR4_X1": 46,
+    "OR4_X2": 2,
+    "OR4_X4": 1,
+    "TAPCELL_X1": 7035,
+    "XNOR2_X1": 536,
+    "XNOR2_X2": 34,
+    "XOR2_X1": 313,
+    "XOR2_X2": 11,
+    "fakeram45_256x96": 1,
+    "fakeram45_32x64": 2,
+    "fakeram45_512x64": 17,
+    "fakeram45_64x15": 1,
+    "fakeram45_64x7": 1,
+    "fakeram45_64x96": 4
+   },
+   "count": 109571,
+   "distinct_masters": 93,
+   "placement_status": {
+    "FIXED": 7061,
+    "PLACED": 102510
+   }
+  },
+  "netlist_agreement": {
+   "concatenated_pins": {
+    "bit_order_or_member_differs": {
+     "count": 0,
+     "examples": []
+    },
+    "checked_in_bit_order": 104
+   },
+   "instances": {
+    "def": 109571,
+    "master_differs": {
+     "count": 0,
+     "examples": []
+    },
+    "only_in_def": {
+     "count": 7035,
+     "examples": [
+      "pt0",
+      "pt1",
+      "pt10",
+      "pt100",
+      "pt1000",
+      "pt1001",
+      "pt1002",
+      "pt1003",
+      "pt1004",
+      "pt1005",
+      "pt1006",
+      "pt1007",
+      "pt1008",
+      "pt1009",
+      "pt101",
+      "pt1010",
+      "pt1011",
+      "pt1012",
+      "pt1013",
+      "pt1014"
+     ]
+    },
+    "only_in_def_by_master": {
+     "TAPCELL_X1": 7035
+    },
+    "only_in_verilog": {
+     "count": 0,
+     "examples": []
+    },
+    "verilog": 102536
+   },
+   "module_matches_design": true,
+   "nets": {
+    "connections_differ": {
+     "count": 0,
+     "examples": []
+    },
+    "def": 125313,
+    "only_in_def": {
+     "count": 0,
+     "examples": []
+    },
+    "only_in_verilog": {
+     "count": 0,
+     "examples": []
+    },
+    "verilog": 125313
+   },
+   "ports": {
+    "def_power_ground": 2,
+    "def_signal": 1453,
+    "direction_differs": {
+     "count": 0,
+     "examples": []
+    },
+    "only_in_def": {
+     "count": 0,
+     "examples": []
+    },
+    "only_in_verilog": {
+     "count": 0,
+     "examples": []
+    },
+    "verilog": 1453
+   },
+   "status": "verified"
+  },
+  "schema_version": 1,
+  "sites": {
+   "def": {
+    "by_name": {
+     "FreePDK45_38x28_10R_NP_162NW_34O": {
+      "rows": 1915,
+      "step_um": [
+       0.19
+      ]
+     }
+    },
+    "row_pitch_um": [
+     1.4
+    ],
+    "status": "verified"
+   },
+   "library": {
+    "status": "verified",
+    "um": {
+     "FreePDK45_38x28_10R_NP_162NW_34O": [
+      0.19,
+      1.4
+     ]
+    }
+   }
+  },
+  "wiring": {
+   "definition": "sum over signal nets of each drawn segment's longer side; vias and rectangles excluded",
+   "non_rectilinear_segments": 0,
+   "points_with_an_extension": 0,
+   "rectangle_extensions": 0,
+   "signal_nets": 125313,
+   "signal_nets_with_fewer_than_two_connections": 20341,
+   "signal_via_placements": 1028529,
+   "signal_wire_um": {
+    "metal10": 61770.24,
+    "metal2": 485780.4,
+    "metal3": 711441.02,
+    "metal4": 357375.2,
+    "metal5": 614541.46,
+    "metal6": 442620.86,
+    "metal7": 147442.66,
+    "metal8": 153134.52,
+    "metal9": 45914.64
+   },
+   "signal_wire_um_total": 3020021.0,
+   "special_wire_um": {
+    "metal1": 512893.41,
+    "metal4": 78762.9,
+    "metal5": 107016.0,
+    "metal6": 4301.36
+   },
+   "status": "verified",
+   "unresolved_extension_points": 0,
+   "unrouted_signal_nets": {
+    "count": 0,
+    "examples": []
+   },
+   "via_placements": 1113574
+  }
+ },
+ "node": "ng45",
+ "openroad": {
+  "clock": {
+   "file_time_unit_ns": 1.0,
+   "files": [
+    {
+     "container_path": "/OpenROAD-flow-scripts/flow/designs/nangate45/bp_multi_top/constraint.sdc",
+     "file": "sdc-as-written.sdc",
+     "sha256": "567d1c0f81e4f3d61b4802e3a06d10387cbfe4d6b2b0ec678d7ac098c1d485cb"
+    }
+   ],
+   "period_as_written_ns": 3.4,
+   "ratio": 0.23529411764705885,
+   "retimed": true,
+   "rewritten": {
+    "table3-period": {
+     "changes": {
+      "clk_period": 0,
+      "create_clock": 2,
+      "delays": 0
+     },
+     "sha256": "1033f49194327de894faf3ce04fe399b38485f1be56154a00250600dd629f2bd"
+    },
+    "table3-scaled": {
+     "changes": {
+      "clk_period": 0,
+      "create_clock": 2,
+      "delays": 2906
+     },
+     "sha256": "14f46c8e71a93c29004b4443d8c0c5beb0a147f086fd727ffb3e6cba25c8dc2b"
+    }
+   },
+   "table3_period_ns": 0.8
+  },
+  "exit_status": 0,
+  "result": {
+   "area": {
+    "report": "Design area 537600 um^2 47% utilization.",
+    "status": "verified"
+   },
+   "design": {
+    "dbu_per_micron": 2000,
+    "die_um": [
+     1100.0,
+     1100.0
+    ],
+    "instances": 109571,
+    "matches_expected_top": true,
+    "name": "bp_multi_top",
+    "nets": 125315,
+    "ports": 1455
+   },
+   "electrical": {
+    "max_capacitance": {
+     "limit_probe": {
+      "limit": 10.47,
+      "pin": "zm50465/ZN",
+      "slack": 1.8,
+      "value": 8.67,
+      "verdict": "MET"
+     },
+     "report": "drv_max_capacitance.rpt",
+     "status": "verified",
+     "violators": 0
+    },
+    "max_fanout": {
+     "reason": "no max fanout limit is loaded: the check compared no pin, so its empty report is no result",
+     "status": "unverified"
+    },
+    "max_transition": {
+     "limit_probe": {
+      "limit": 0.2,
+      "pin": "zm50465/ZN",
+      "slack": 0.09,
+      "value": 0.11,
+      "verdict": "MET"
+     },
+     "report": "drv_max_transition.rpt",
+     "status": "verified",
+     "violators": 0
+    }
+   },
+   "floating_nets": {
+    "report": "floating_nets.rpt",
+    "report_lines": 0,
+    "status": "verified"
+   },
+   "netlist_axioms": {
+    "exit_status": 0,
+    "message": "",
+    "status": "verified"
+   },
+   "parasitics": {
+    "coupling_model": 101,
+    "rule_deck": "rcx_patterns.rules",
+    "status": "verified",
+    "tool_message": ""
+   },
+   "placement": {
+    "report": "placement_violations.rpt",
+    "status": "verified",
+    "tool_message": "",
+    "violations": 0
+   },
+   "power": {
+    "input_activity": 0.2,
+    "input_duty": 0.5,
+    "report": "{\n  \"Sequential\": {\n    \"internal\": 1.79e-01,\n    \"switching\": 2.20e-03,\n    \"leakage\": 1.56e-03,\n    \"total\": 1.82e-01\n  },\n  \"Combinational\": {\n    \"internal\": 1.08e-02,\n    \"switching\": 9.57e-03,\n    \"leakage\": 2.51e-03,\n    \"total\": 2.29e-02\n  },\n  \"Clock\": {\n    \"internal\": 2.44e-02,\n    \"switching\": 4.30e-02,\n    \"leakage\": 1.16e-04,\n    \"total\": 6.75e-02\n  },\n  \"Macro\": {\n    \"internal\": 2.79e-01,\n    \"switching\": 0.00e+00,\n    \"leakage\": 1.56e-02,\n    \"total\": 2.95e-01\n  },\n  \"Pad\": {\n    \"internal\": 0.00e+00,\n    \"switching\": 0.00e+00,\n    \"leakage\": 0.00e+00,\n    \"total\": 0.00e+00\n  },\n  \"Total\": {\n    \"internal\": 4.93e-01,\n    \"switching\": 5.47e-02,\n    \"leakage\": 1.98e-02,\n    \"total\": 5.67e-01\n  }\n}",
+    "status": "verified"
+   },
+   "routing": {
+    "nets_with_fewer_than_two_connections": 20341,
+    "signal_nets": 125313,
+    "status": "verified",
+    "tool_reports_fully_routed": "1",
+    "unrouted_examples": [],
+    "unrouted_signal_nets": 0
+   },
+   "timing": {
+    "conditions": {
+     "corner": "typical liberty only",
+     "derating": "none: single corner, no variation tables"
+    },
+    "constraint_check": "Warning: There are 4 input ports missing set_input_delay.\nWarning: There are 4 output ports missing set_output_delay.\nWarning: There are 4 unconstrained endpoints.",
+    "ideal": {
+     "clock": "ideal, as written in the SDC",
+     "clocks": [
+      {
+       "name": "CLK",
+       "period_ns": 0.8,
+       "propagated": false,
+       "sources": [
+        "clk_i"
+       ]
+      },
+      {
+       "name": "vclk",
+       "period_ns": 0.8,
+       "propagated": false,
+       "sources": []
+      }
+     ],
+     "slack": {
+      "hold-tns": 0.0,
+      "hold-wns": 0.0,
+      "hold-worst_slack": 0.03795,
+      "setup-tns": -11075.118164,
+      "setup-wns": -1.085717,
+      "setup-worst_slack": -1.085717
+     },
+     "status": "verified",
+     "worst_hold_path_report": "worst_ideal_hold.rpt",
+     "worst_setup_path_report": "worst_ideal_setup.rpt"
+    },
+    "propagated": {
+     "clock": "propagated through the routed tree",
+     "clocks": [
+      {
+       "name": "CLK",
+       "period_ns": 0.8,
+       "propagated": true,
+       "sources": [
+        "clk_i"
+       ]
+      },
+      {
+       "name": "vclk",
+       "period_ns": 0.8,
+       "propagated": false,
+       "sources": []
+      }
+     ],
+     "slack": {
+      "hold-tns": -0.003529,
+      "hold-wns": -0.001764,
+      "hold-worst_slack": -0.001764,
+      "setup-tns": -13453.69043,
+      "setup-wns": -1.282417,
+      "setup-worst_slack": -1.282417
+     },
+     "status": "verified",
+     "worst_hold_path_report": "worst_propagated_hold.rpt",
+     "worst_setup_path_report": "worst_propagated_setup.rpt"
+    },
+    "status": "verified"
+   },
+   "wire_length": {
+    "report": "wire_length_by_layer.rpt",
+    "source": "OpenROAD report_wire_length -detailed_route",
+    "status": "verified"
+   }
+  },
+  "status": "verified",
+  "variants": {
+   "table3-scaled": {
+    "exit_status": 0,
+    "status": "verified",
+    "timing": {
+     "conditions": {
+      "corner": "typical liberty only",
+      "derating": "none: single corner, no variation tables"
+     },
+     "constraint_check": "Warning: There are 4 input ports missing set_input_delay.\nWarning: There are 4 output ports missing set_output_delay.\nWarning: There are 4 unconstrained endpoints.",
+     "ideal": {
+      "clock": "ideal, as written in the SDC",
+      "clocks": [
+       {
+        "name": "CLK",
+        "period_ns": 0.8,
+        "propagated": false,
+        "sources": [
+         "clk_i"
+        ]
+       },
+       {
+        "name": "vclk",
+        "period_ns": 0.8,
+        "propagated": false,
+        "sources": []
+       }
+      ],
+      "slack": {
+       "hold-tns": 0.0,
+       "hold-wns": 0.0,
+       "hold-worst_slack": 0.03795,
+       "setup-tns": -157.819656,
+       "setup-wns": -0.35884,
+       "setup-worst_slack": -0.35884
+      },
+      "status": "verified",
+      "worst_hold_path_report": "worst_ideal_hold.rpt",
+      "worst_setup_path_report": "worst_ideal_setup.rpt"
+     },
+     "propagated": {
+      "clock": "propagated through the routed tree",
+      "clocks": [
+       {
+        "name": "CLK",
+        "period_ns": 0.8,
+        "propagated": true,
+        "sources": [
+         "clk_i"
+        ]
+       },
+       {
+        "name": "vclk",
+        "period_ns": 0.8,
+        "propagated": false,
+        "sources": []
+       }
+      ],
+      "slack": {
+       "hold-tns": -0.716022,
+       "hold-wns": -0.026128,
+       "hold-worst_slack": -0.026128,
+       "setup-tns": -47.287365,
+       "setup-wns": -0.19427,
+       "setup-worst_slack": -0.19427
+      },
+      "status": "verified",
+      "worst_hold_path_report": "worst_propagated_hold.rpt",
+      "worst_setup_path_report": "worst_propagated_setup.rpt"
+     },
+     "status": "verified"
+    }
+   }
+  }
+ },
+ "schema_version": 1,
+ "seconds": {
+  "openroad": 121.5,
+  "openroad-table3-scaled": 127.5
+ },
+ "source": "release",
+ "tools": {
+  "klayout": "KLayout 0.30.7",
+  "openroad": "26Q3-1510-g6cb3f2b704",
+  "yosys": "Yosys 0.68+post (git sha1 UNKNOWN, Release, GNU /usr/local/bin/wrapped-cc/g++ 11.4.0)"
+ }
+}

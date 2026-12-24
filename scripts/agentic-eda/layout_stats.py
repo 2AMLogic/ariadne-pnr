@@ -37,6 +37,9 @@ import sys
 
 NUM = r"-?\d+"
 FLOAT = r"-?\d+(?:\.\d+)?"
+# A wiring point is "( x y [ext] )": the third number, when present, is an
+# extension the writer states for the wire. It is not a length and is counted
+# apart, never dropped.
 POINT = re.compile(r"\(\s*(\*|%s)\s+(\*|%s)(?:\s+(%s))?\s*\)" % (NUM, NUM, NUM))
 RECT = re.compile(r"\(\s*(%s)\s+(%s)\s*\)" % (NUM, NUM))
 RECT_DELTAS = re.compile(r"\(\s*(%s)\s+(%s)\s+(%s)\s+(%s)\s*\)" % (NUM, NUM, NUM, NUM))

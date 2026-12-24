@@ -27,12 +27,42 @@ import subprocess
 import sys
 import time
 
+import compare
+from constraints import (
+    Refused,
+    clock_period,
+    inline_platform,
+    retarget,
+    sourced_platform_files,
+)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 FLOW = "/OpenROAD-flow-scripts/flow"
 DEFAULT_IMAGE = "openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b"
 DESIGN_DIRS = {"bp_fe": "bp_fe_top", "bp_be": "bp_be_top", "bp_multi": "bp_multi_top"}
 SDC_FILES = {"ariane133": "ariane.sdc"}
+# The DEF names its block after the design, which some layouts share.
+TOP_NAMES = {"ariane133": "ariane", "ariane136": "ariane"}
 CONFIGURED = {("asap7", "swerv_wrapper")}
+# Table 3 of the paper states the period each layout was timed at, in ns. The
+# flow's constraints files carry other periods for some designs; see
+# constraints.py. test_constraints.py checks this against table3.json.
+TABLE3_CLOCK_NS = {
+    "ng45-bp_fe": 1.8,
+    "ng45-bp_be": 2.6,
+    "ng45-swerv_wrapper": 2.0,
+    "ng45-black_parrot": 2.0,
+    "ng45-bp_multi": 0.8,
+    "ng45-ariane133": 4.0,
+    "ng45-ariane136": 3.0,
+    "asap7-bp_fe": 1.8,
+    "asap7-bp_be": 2.6,
+    "asap7-swerv_wrapper": 2.0,
+    "asap7-black_parrot": 2.0,
+    "asap7-bp_multi": 0.8,
+    "asap7-ariane133": 4.0,
+    "asap7-ariane136": 3.0,
+}
 YOSYS = {
     "binary": "/OpenROAD-flow-scripts/tools/install/yosys/bin/yosys",
     "version": "Yosys 0.68",
@@ -55,6 +85,8 @@ NODES = {
         "rcx_rules": "rcx_patterns.rules",
         "drc_deck": "drc/FreePDK45.lydrc",
         "has_design_config": True,
+        "tech_dbu_per_micron": 2000,
+        "liberty_time_unit_ns": 1.0,
     },
     "asap7": {
         "platform": "asap7",
@@ -74,6 +106,8 @@ NODES = {
         "rcx_rules": "rcx_patterns.rules",
         "drc_deck": "drc/asap7.lydrc",
         "has_design_config": False,
+        "tech_dbu_per_micron": 1000,
+        "liberty_time_unit_ns": 0.001,
     },
 }
 IMAGE = {}
@@ -186,9 +220,10 @@ def design_dir(node, design):
     )
 
 
-def collateral(node, masters):
+def collateral(node, masters, directory=None):
     """LEF and Liberty files for the masters a layout uses, and the ones the
-    pinned platform cannot supply."""
+    pinned flow cannot supply. A design may carry its own macro models next to
+    its configuration (`lef/` and `lib/`); they come before the platform's."""
     table = NODES[node]
     platform = platform_dir(node)
     lefs = [os.path.join(platform, table["tech_lef"])]
@@ -201,17 +236,31 @@ def collateral(node, masters):
         if not MACRO_FILE.match(master):
             missing.append(master)
             continue
-        lef = os.path.join(platform, table["macro_lef"].format(macro=master))
-        lib = (
-            os.path.join(platform, table["macro_lib"].format(macro=master))
-            if table["macro_lib"]
-            else None
+        candidates = []
+        if directory:
+            candidates.append(
+                (
+                    os.path.join(directory, "lef", "%s.lef" % master),
+                    os.path.join(directory, "lib", "%s.lib" % master),
+                )
+            )
+        candidates.append(
+            (
+                os.path.join(platform, table["macro_lef"].format(macro=master)),
+                os.path.join(platform, table["macro_lib"].format(macro=master))
+                if table["macro_lib"]
+                else None,
+            )
         )
-        if lef not in IN_IMAGE or lib is None or lib not in IN_IMAGE:
+        found = next(
+            (pair for pair in candidates if all(path in IN_IMAGE for path in pair)),
+            None,
+        )
+        if found is None:
             missing.append(master)
             continue
-        lefs.append(lef)
-        libs.append(lib)
+        lefs.append(found[0])
+        libs.append(found[1])
     return lefs, libs, missing
 
 
@@ -259,19 +308,30 @@ def measure_image(args):
         }
     )
     mounts = [("ro", HERE, "/data/scripts")]
-    listing = (
-        "find %s/platforms -name '*.lef' -o -name '*.lib' -o -name '*.gz' | sort" % FLOW
+    # Two scorers may share one work directory; the listings are per process.
+    listing = os.path.join(args.work, "image-files.%d.log" % os.getpid())
+    run(
+        container(
+            mounts,
+            [
+                "bash",
+                "-c",
+                "find %s/platforms -name '*.lef' -o -name '*.lib' -o -name '*.gz' | sort; "
+                "find %s/designs \\( -path '*/lef/*.lef' -o -path '*/lib/*.lib' \\) | sort"
+                % (FLOW, FLOW),
+            ],
+        ),
+        listing,
     )
-    log = os.path.join(args.work, "image-files.log")
-    run(container(mounts, ["bash", "-c", listing]), log)
-    with open(log, encoding="utf-8") as handle:
+    with open(listing, encoding="utf-8") as handle:
         IN_IMAGE.update(line.strip() for line in handle if line.startswith(FLOW))
+    os.remove(listing)
     versions = (
         "source /OpenROAD-flow-scripts/env.sh >/dev/null 2>&1; "
         "echo openroad=$(openroad -version 2>&1 | head -1); "
         "echo yosys=$(yosys -V); echo klayout=$(klayout -v)"
     )
-    log = os.path.join(args.work, "tool-versions.log")
+    log = os.path.join(args.work, "tool-versions.%d.log" % os.getpid())
     run(container(mounts, ["bash", "-c", versions]), log)
     with open(log, encoding="utf-8") as handle:
         for line in handle:
@@ -282,31 +342,33 @@ def measure_image(args):
             ):
                 name, value = line.strip().split("=", 1)
                 TOOLS[name] = value
+    os.remove(log)
 
 
-def score_openroad(layout, args, mounts, log_dir):
-    lefs, libs, missing = collateral(layout["node"], layout["masters"])
+def score_openroad(layout, args, mounts, log_dir, variant):
+    """One OpenROAD session on the layout under one constraints file."""
+    lefs, libs, missing = collateral(
+        layout["node"], layout["masters"], design_dir(layout["node"], layout["design"])
+    )
     if missing:
         return unverified(
             "the pinned platform cannot supply %s, and the library the layout "
             "was built against is not released" % ", ".join(missing)
         )
-    directory = design_dir(layout["node"], layout["design"])
-    sdc = (
-        [os.path.join(directory, SDC_FILES.get(layout["design"], "constraint.sdc"))]
-        if directory
-        else []
-    )
-    guest = "/data/work/%s/openroad" % layout["slug"]
+    # The headline file writes where earlier scores kept their reports; each
+    # further constraints file gets a directory of its own.
+    tag = "" if variant["label"] == variant["headline"] else "-" + variant["label"]
+    root = os.path.join(args.work, layout["slug"], "openroad" + tag)
+    guest = "/data/work/%s/openroad%s" % (layout["slug"], tag)
     write_caller(
-        os.path.join(args.work, layout["slug"], "openroad", "caller.tcl"),
+        os.path.join(root, "caller.tcl"),
         {
             "lef": lefs,
             "lib": libs,
-            "def": [layout["def_guest"]],
+            "def": [layout.get("def_scored_guest") or layout["def_guest"]],
             "out": [guest + "/score.json"],
             "report-dir": [guest],
-            "sdc": sdc,
+            "sdc": [variant["path"]],
             "rcx-rules": [
                 os.path.join(
                     platform_dir(layout["node"]), NODES[layout["node"]]["rcx_rules"]
@@ -325,19 +387,125 @@ def score_openroad(layout, args, mounts, log_dir):
     started = time.time()
     code = run(
         container(mounts, command),
-        os.path.join(log_dir, "openroad.log"),
+        os.path.join(log_dir, "openroad%s.log" % tag),
         args.openroad_timeout,
     )
-    layout["seconds"]["openroad"] = round(time.time() - started, 1)
-    path = os.path.join(args.work, layout["slug"], "openroad", "score.json")
+    layout["seconds"]["openroad" + tag] = round(time.time() - started, 1)
+    path = os.path.join(root, "score.json")
     if code == "timeout":
         return unverified("OpenROAD did not finish within %s s" % args.openroad_timeout)
     if not os.path.exists(path):
         return unverified("OpenROAD wrote no result (exit %s)" % code)
-    result = load(path)
+    try:
+        result = load(path)
+    except ValueError as error:
+        return unverified(
+            "OpenROAD wrote a result this script cannot read (%s): %s"
+            % (error, os.path.basename(path))
+        )
     if "error" in result:
         return unverified("OpenROAD stopped: %s" % result["error"])
     return {"status": "verified", "exit_status": code, "result": result}
+
+
+def constraints_for(layout, args, mounts, log_dir):
+    """The constraints files OpenROAD reads, and the record of where each is from.
+
+    The flow's file is copied out of the image and hashed. Under --clock table3
+    a layout the paper timed at another period is scored on a rewritten copy
+    (constraints.py); the flow's own file is never touched. A file that sources
+    the platform's constraints is inlined first, because `read_sdc` has no
+    PLATFORM_DIR. Returns the files, the first being the headline, or None with
+    an `unverified` entry when the flow has no constraints for the design.
+    """
+    directory = design_dir(layout["node"], layout["design"])
+    if directory is None:
+        return None, unverified("the pinned flow has no constraints for this design")
+    root = os.path.join(args.work, layout["slug"], "openroad")
+    os.makedirs(root, exist_ok=True)
+    guest = "/data/work/%s/openroad" % layout["slug"]
+    exported = []
+
+    def export(container_path, name):
+        path = os.path.join(root, name)
+        code = run(
+            container(mounts, ["cp", container_path, guest + "/" + name]),
+            os.path.join(log_dir, "sdc-export.log"),
+        )
+        if code != 0 or not os.path.exists(path):
+            raise Refused("%s could not be copied out of the image" % container_path)
+        exported.append(
+            {"container_path": container_path, "file": name, "sha256": sha256(path)}
+        )
+        return path
+
+    flow_sdc = os.path.join(
+        directory, SDC_FILES.get(layout["design"], "constraint.sdc")
+    )
+    period = TABLE3_CLOCK_NS[layout["id"]]
+    unit = NODES[layout["node"]]["liberty_time_unit_ns"]
+    record = {
+        "table3_period_ns": period,
+        "retimed": False,
+        "file_time_unit_ns": unit,
+    }
+    try:
+        path = export(flow_sdc, "sdc-as-written.sdc")
+        text = open(path, encoding="utf-8").read()
+        platform_text = {}
+        for name in sourced_platform_files(text):
+            platform_path = export(
+                os.path.join(platform_dir(layout["node"]), name), "platform-" + name
+            )
+            platform_text[name] = open(platform_path, encoding="utf-8").read()
+        text, _ = inline_platform(text, platform_text)
+        record["files"] = exported
+        written = clock_period(text)
+        record["period_as_written_ns"] = None if written is None else written * unit
+        record["retimed"] = (
+            written is None or abs(record["period_as_written_ns"] - period) > 1e-9
+        )
+    except Refused as refused:
+        record["retarget"] = unverified(str(refused))
+        return None, record
+    files = []
+    if record["retimed"] and args.clock == "table3":
+        try:
+            rewritten, _, _ = retarget(text, period / unit)
+            record["ratio"] = period / record["period_as_written_ns"]
+        except Refused as refused:
+            record["retarget"] = unverified(str(refused))
+            rewritten = {}
+        for name, entry in rewritten.items():
+            files.append(
+                {
+                    "label": "table3-" + name,
+                    "file": "constraint-table3-%s.sdc" % name,
+                    "text": entry["text"],
+                    "changes": entry["changes"],
+                }
+            )
+    if not files:
+        files.append(
+            {"label": "as-written", "file": "sdc-as-written.sdc", "text": None}
+        )
+    headline = files[0]["label"]
+    # The file the reported slack is from; compare.py reads it.
+    record["headline"] = headline
+    for entry in files:
+        if entry["text"] is not None:
+            with open(
+                os.path.join(root, entry["file"]), "w", encoding="utf-8"
+            ) as handle:
+                handle.write(entry["text"])
+        entry["sha256"] = sha256(os.path.join(root, entry["file"]))
+        entry["path"] = guest + "/" + entry["file"]
+        entry["headline"] = headline
+    record["rewritten"] = {
+        entry["label"]: {"sha256": entry["sha256"], "changes": entry.get("changes")}
+        for entry in files
+    }
+    return files, record
 
 
 def score_klayout(layout, args, mounts, log_dir):
@@ -548,6 +716,131 @@ def score_ariadne_check(layout, args, mounts, log_dir):
     }
 
 
+def recount(layout, args, mounts, log_dir, text):
+    """A copy of the DEF re-counted in the LEF's unit, for OpenROAD to read it.
+
+    compare.def_unit reads the DEF's site against the platform's: a site n
+    stock sites wide means the integers count n times the units the header
+    declares. rescale_def.py writes the copy inside the container and its own
+    record; the released file is never touched. Returns the copy's container
+    path, or None when there is nothing to do or no copy was written, with the
+    record either way.
+    """
+    unit = compare.def_unit(text.get("sites"))
+    declared = text["design"]["dbu_per_micron"]
+    record = {"declared_per_micron": declared, "status": "not needed"}
+    if unit["status"] != "derived" or unit["site_ratio"] == 1:
+        return None, record
+    counted = declared * unit["site_ratio"]
+    record.update(
+        {
+            "counted_in_per_micron": counted,
+            "def_unit": unit,
+            "status": "not requested",
+        }
+    )
+    if not args.recount:
+        return None, record
+    guest = "/data/work/%s/recounted" % layout["slug"]
+    root = os.path.join(args.work, layout["slug"], "recounted")
+    for stale in ("def-recounted.def", "record.json", "def-recounted.def.part"):
+        if os.path.exists(os.path.join(root, stale)):
+            os.remove(os.path.join(root, stale))
+    os.makedirs(root, exist_ok=True)
+    code = run(
+        container(
+            mounts,
+            [
+                "python3",
+                "/data/scripts/rescale_def.py",
+                "--def",
+                layout["def_guest"],
+                "--counted-in",
+                str(counted),
+                "--units",
+                str(NODES[layout["node"]]["tech_dbu_per_micron"]),
+                "--round",
+                "--out",
+                guest + "/def-recounted.def",
+                "--record",
+                guest + "/record.json",
+            ],
+        ),
+        os.path.join(log_dir, "rescale.log"),
+    )
+    path = os.path.join(root, "record.json")
+    if not os.path.exists(path):
+        return None, dict(
+            record,
+            status="failed",
+            reason="rescale_def.py wrote no record (exit %s)" % code,
+        )
+    record.update(load(path))
+    if record["status"] != "written":
+        return None, dict(record, status="refused")
+    return guest + "/def-recounted.def", record
+
+
+def openroad_scores(layout, args, mounts, log_dir):
+    """OpenROAD under each constraints file; the first is the headline.
+
+    Each file gets its own session: reading a second constraints file into a
+    session leaves the first behind (measured on bp_be: re-reading the same
+    file after another gave a different worst slack), so nothing is shared.
+    Power, the electrical checks and area are reported for the headline only.
+    """
+    # The models come first: without them no constraint can be applied, and
+    # that is the reason to report.
+    _, _, missing = collateral(
+        layout["node"], layout["masters"], design_dir(layout["node"], layout["design"])
+    )
+    if missing:
+        return unverified(
+            "the pinned platform cannot supply %s, and the library the layout "
+            "was built against is not released" % ", ".join(missing)
+        )
+    files, record = constraints_for(layout, args, mounts, log_dir)
+    if files is None:
+        if "retarget" in record:
+            return unverified(
+                "the flow's constraints could not be prepared for OpenROAD: %s"
+                % record["retarget"]["reason"]
+            )
+        return unverified(
+            "the pinned flow has no constraints for this design, so timing, power "
+            "and the electrical checks have no input"
+        )
+    recount = layout.get("recount") or {}
+    if recount.get("status") in ("not requested", "failed", "refused"):
+        return unverified(
+            "the DEF declares %s units per micron but counts in %s, finer than the "
+            "LEF's %s, which OpenROAD refuses; no copy re-counted in the LEF's unit "
+            "was read: %s"
+            % (
+                recount["declared_per_micron"],
+                recount["counted_in_per_micron"],
+                NODES[layout["node"]]["tech_dbu_per_micron"],
+                "pass --recount to write one"
+                if recount["status"] == "not requested"
+                else recount.get("reason", "rescale_def.py wrote no copy"),
+            )
+        )
+    headline = score_openroad(layout, args, mounts, log_dir, files[0])
+    headline["clock"] = record
+    if headline["status"] == "verified" and len(files) > 1:
+        headline["variants"] = {}
+        for variant in files[1:]:
+            extra = score_openroad(layout, args, mounts, log_dir, variant)
+            if extra["status"] == "verified":
+                extra = {
+                    "status": "verified",
+                    "exit_status": extra["exit_status"],
+                    "timing": extra["result"]["timing"],
+                }
+            headline["variants"][variant["label"]] = extra
+    return headline
+
+
 def score(layout, args):
     mounts = [("ro", HERE, "/data/scripts"), ("rw", args.work, "/data/work")]
     log_dir = os.path.join(args.work, layout["slug"], "logs")
@@ -572,14 +865,18 @@ def score(layout, args):
     stats_path = os.path.join(args.work, layout["slug"], "stats", "stats.json")
     os.rename(stats_path, stats_path + ".no-lef")
     layout["masters"] = load(stats_path + ".no-lef")["instances"]["by_master"]
-    lefs, _, missing = collateral(layout["node"], layout["masters"])
+    directory = design_dir(layout["node"], layout["design"])
+    lefs, _, missing = collateral(layout["node"], layout["masters"], directory)
     # Every macro LEF the platform has goes to the area sum; the masters the
     # library lacks are then reported inside the result.
     macro_lefs = sorted(
         path
         for path in IN_IMAGE
-        if path.startswith(platform_dir(layout["node"]) + "/lef/fakeram")
-        and path.endswith(".lef")
+        if path.endswith(".lef")
+        and (
+            path.startswith(platform_dir(layout["node"]) + "/lef/fakeram")
+            or (directory and path.startswith(directory + "/lef/"))
+        )
     )
     for lef in lefs + macro_lefs:
         command += ["--lef", lef]
@@ -599,14 +896,20 @@ def score(layout, args):
             partial_instance_area_um2_of_known_masters=area["instance_area_um2"],
             die_in_declared_def_units_um2=area["die_area_um2"],
         )
+    layout["recount"] = None
     if args.structure_only:
         tools = {
             name: unverified("not requested (--structure-only)")
             for name in ("openroad", "klayout", "ariadne_check")
         }
     else:
+        if not missing:
+            scored, layout["recount"] = recount(
+                layout, args, mounts, log_dir, layout_text
+            )
+            layout["def_scored_guest"] = scored
         tools = {
-            "openroad": score_openroad(layout, args, mounts, log_dir),
+            "openroad": openroad_scores(layout, args, mounts, log_dir),
             "klayout": (
                 unverified("not requested (--skip-klayout)")
                 if args.skip_klayout
@@ -636,6 +939,8 @@ def score(layout, args):
         "layout": layout_text,
         **tools,
     }
+    if layout.get("recount"):
+        result["inputs"]["def"]["recounted"] = layout["recount"]
     out = os.path.join(args.work, layout["slug"], "score.json")
     targets = [out] + (
         [os.path.join(args.results, "%s.json" % layout["slug"])] if args.results else []
@@ -651,6 +956,8 @@ def score(layout, args):
             out,
         )
     )
+    if layout.get("recount") and layout["recount"]["status"] != "not needed":
+        print("  DEF re-counted: %s" % layout["recount"]["status"])
     for name in ("openroad", "klayout", "ariadne_check"):
         if result[name]["status"] == "unverified":
             print("  %s unverified: %s" % (name, result[name]["reason"]))
@@ -681,6 +988,13 @@ def main():
     )
     parser.add_argument("--skip-klayout", action="store_true")
     parser.add_argument(
+        "--recount",
+        action="store_true",
+        help="read a DEF whose header understates its unit through a copy re-counted "
+        "in the LEF's unit (rescale_def.py); the copy rounds the wire centrelines the "
+        "DEF states in half-units and the record counts them",
+    )
+    parser.add_argument(
         "--structure-only",
         action="store_true",
         help="measure only what the DEF, LEF and Verilog text states; run no tool",
@@ -699,7 +1013,16 @@ def main():
         help="OpenRCX coupling model: 101 keeps coupling caps, 10 grounds them (the "
         "flow's default)",
     )
+    parser.add_argument(
+        "--clock",
+        choices=("table3", "file"),
+        help="period to time a released layout at: table3 (default) rewrites the "
+        "flow's constraints to the paper's period where they differ and records "
+        "the rewrite; file times it as the flow wrote it. A baseline is always "
+        "timed as the flow wrote it, because the flow ran on that file",
+    )
     args = parser.parse_args()
+    args.clock = args.clock or ("table3" if args.source == "release" else "file")
     args.work = os.path.abspath(args.work)
     args.results = os.path.abspath(args.results) if args.results else None
     os.makedirs(args.work, exist_ok=True)
@@ -738,7 +1061,7 @@ def main():
                 "source": args.source,
                 "node": node,
                 "design": design,
-                "top": DESIGN_DIRS.get(design, design),
+                "top": TOP_NAMES.get(design, DESIGN_DIRS.get(design, design)),
                 "def_path": paths[0],
                 "verilog_path": paths[1],
                 "def_guest": guests[0],

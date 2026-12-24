@@ -48,8 +48,17 @@ proc jstr {text} {
     return "\"$text\""
 }
 
+proc infinite {value} {
+    # The tool prints INF, or -Inf, when it timed no path.
+    return [string match -nocase inf* [string trimleft $value +-]]
+}
+
 proc jnum {value} {
-    if {[string is double -strict $value]} {
+    # Tcl counts Inf and NaN as doubles; JSON has neither.
+    set magnitude [string trimleft $value +-]
+    if {[string is double -strict $value]
+        && ![infinite $value]
+        && ![string match -nocase nan* $magnitude]} {
         return $value
     }
     return null
@@ -105,8 +114,11 @@ proc slack_metrics {} {
             [jnum [tail_number [report_to_variable report_wns {*}$arguments -digits 6]]]
         dict set metrics $label-tns \
             [jnum [tail_number [report_to_variable report_tns {*}$arguments -digits 6]]]
-        dict set metrics $label-worst_slack \
-            [jnum [tail_number [report_to_variable report_worst_slack {*}$arguments -digits 6]]]
+        set worst [tail_number [report_to_variable report_worst_slack {*}$arguments -digits 6]]
+        if {[infinite $worst]} {
+            error "OpenROAD timed no $label path, so the worst $label slack is infinite"
+        }
+        dict set metrics $label-worst_slack [jnum $worst]
     }
     return $metrics
 }
@@ -137,11 +149,29 @@ proc count_lines {path} {
     return $count
 }
 
+proc clock_table {} {
+    # What the tool holds after read_sdc: the period every slack below used.
+    set rows {}
+    foreach clock [all_clocks] {
+        set sources {}
+        foreach pin [$clock sources] {
+            lappend sources [get_full_name $pin]
+        }
+        lappend rows [jobj [dict create \
+            name [jstr [get_property $clock name]] \
+            period_ns [jnum [expr {round([$clock period] * 1e15) / 1e6}]] \
+            propagated [expr {[$clock is_propagated] ? "true" : "false"}] \
+            sources [jarr [lmap source $sources {jstr $source}]]]]
+    }
+    return [jarr $rows]
+}
+
 proc timing_stage {sdc label report_dir} {
     read_sdc $sdc
     set metrics [dict create \
         status [jstr verified] \
         clock [jstr [expr { $label eq "ideal" ? "ideal, as written in the SDC" : "propagated through the routed tree" }]]]
+    dict set metrics clocks [clock_table]
     dict set metrics slack [jobj [slack_metrics]]
     foreach {corner tag} {max setup min hold} {
         set path [file join $report_dir "worst_${label}_$tag.rpt"]
@@ -190,8 +220,21 @@ proc main {opts} {
     set tool_ok [catch {check_placement -report_file_name $placement_report} message]
     set violations 0
     set placement_status verified
+    set placement_extra {}
     if {[file exists $placement_report]} {
-        set violations [count_lines $placement_report]
+        set text [file_text $placement_report]
+        # 123 is the code point of the opening brace.
+        set is_json [string equal [string index [string trimleft $text] 0] [format %c 123]]
+        if {$is_json} {
+            # With many markers the tool writes JSON, one shape per marker,
+            # and stops at the maximum it names; a line count is no count.
+            set violations [regexp -all {"shape"} $text]
+            dict set placement_extra report_format [jstr json]
+            dict set placement_extra markers_capped \
+                [expr {$violations >= 10000 ? "true" : "false"}]
+        } else {
+            set violations [count_lines $placement_report]
+        }
     }
     if {$tool_ok && $violations == 0} {
         set placement_status [unverified "check_placement failed without a report: $message"]
@@ -200,7 +243,8 @@ proc main {opts} {
         ? [verified [dict create \
             violations [jnum $violations] \
             tool_message [jstr $message] \
-            report [jstr [file tail $placement_report]]]]
+            report [jstr [file tail $placement_report]] \
+            {*}$placement_extra]]
         : $placement_status}]
 
     # Routing completeness, from the wires in the DEF. A net with a single
@@ -288,13 +332,14 @@ proc main {opts} {
     } else {
         set ideal_status [catch {timing_stage $sdc ideal $report_dir} ideal_value]
         if {$ideal_status} {
-            set constraints [unverified "constraints did not load: $ideal_value"]
+            set constraints [unverified "timing under the constraints as written failed: $ideal_value"]
         } else {
             set propagated_status [catch {
                 set_propagated_clock [all_clocks]
                 set stage [dict create \
                     status [jstr verified] \
                     clock [jstr "propagated through the routed tree"]]
+                dict set stage clocks [clock_table]
                 dict set stage slack [jobj [slack_metrics]]
                 foreach {corner tag} {max setup min hold} {
                     set path [file join $report_dir "worst_propagated_$tag.rpt"]
@@ -324,7 +369,14 @@ proc main {opts} {
 
     dict set result power [unverified "power needs constraints and parasitics"]
     dict set result electrical [unverified "electrical checks need constraints and parasitics"]
-    dict set result area [unverified "area needs constraints and parasitics"]
+    # The instance area comes from the LEF alone.
+    if {[catch {
+        set area_text [report_to_variable report_design_area]
+    } area_message]} {
+        dict set result area [unverified $area_message]
+    } else {
+        dict set result area [verified [dict create report [jstr [string trim $area_text]]]]
+    }
     if {$timing_ok} {
         set activity [dict get $opts activity]
         if {[catch {
@@ -379,14 +431,6 @@ proc main {opts} {
                 report [jstr [file tail $path]]]]
         }
         dict set result electrical [jobj $electrical]
-
-        if {[catch {
-            set area_text [report_to_variable report_design_area]
-        } area_message]} {
-            dict set result area [unverified $area_message]
-        } else {
-            dict set result area [verified [dict create report [jstr [string trim $area_text]]]]
-        }
     }
 
     set handle [open [dict get $opts out] w]

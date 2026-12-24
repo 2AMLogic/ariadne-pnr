@@ -118,6 +118,34 @@ def stats(def_text, lef_text=None):
             return json.load(handle)
 
 
+EXTENDED = DEF.replace(
+    "END COMPONENTS\nEND DESIGN",
+    "END COMPONENTS\n"
+    "NETS 2 ;\n"
+    "- wide ( u1 Z ) ( PIN o )\n"
+    " + ROUTED M2 ( 4000 0 224 ) ( 4000 8000 224 )\n"
+    " NEW M3 ( 4000 8000 256 ) ( 12000 8000 256 ) ;\n"
+    "- plain ( u1 Z ) ( PIN p )\n"
+    " + ROUTED M2 ( 4000 16000 ) ( 4000 20000 ) ;\n"
+    "END NETS\n"
+    "END DESIGN",
+)
+
+
+class ExtendedPointWiringTest(unittest.TestCase):
+    def test_a_point_that_states_an_extension_still_has_a_length(self):
+        wiring = stats(EXTENDED)["wiring"]
+        self.assertEqual(wiring["status"], "verified")
+        self.assertAlmostEqual(wiring["signal_wire_um"]["M2"], 2.0 + 1.0)
+        self.assertAlmostEqual(wiring["signal_wire_um"]["M3"], 2.0)
+        self.assertAlmostEqual(wiring["signal_wire_um_total"], 5.0)
+        self.assertEqual(wiring["points_with_an_extension"], 4)
+        self.assertEqual(wiring["unrouted_signal_nets"]["count"], 0)
+
+    def test_points_without_an_extension_count_none(self):
+        self.assertEqual(stats(DEF)["wiring"]["points_with_an_extension"], 0)
+
+
 class SitesTest(unittest.TestCase):
     def test_the_def_site_is_recorded_in_declared_microns(self):
         sites = stats(DEF)["sites"]["def"]
