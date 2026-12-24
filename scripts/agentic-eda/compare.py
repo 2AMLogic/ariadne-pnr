@@ -170,22 +170,77 @@ def measured(score):
         ):
             values[name] = {"status": "unverified", "reason": reason}
         return values
-    slack = {}
+    timing = result["timing"]
+    if timing.get("status", "verified") != "verified":
+        # The tool ran but timed nothing: the constraints failed, or
+        # there is no path it can time.
+        for name in (
+            "setup_ns",
+            "hold_ns",
+            "power_mw",
+            "max_capacitance_violations",
+            "max_transition_violations",
+        ):
+            values[name] = {"status": "unverified", "reason": timing["reason"]}
+        return values
+    # A layout the paper timed at another period was scored under two files.
+    # The one that keeps the flow's stated delays can state an input delay
+    # longer than the period, which no flow runs with; the one that scales
+    # them with the period is judged, and the other is kept alongside.
+    variants = score["openroad"].get("variants") or {}
+    scaled = variants.get("table3-scaled")
+    chosen = None
+    if scaled and scaled.get("status") == "verified":
+        chosen, timing = "table3-scaled", scaled["timing"]
+    else:
+        retimed = (score["openroad"].get("clock") or {}).get("retimed")
+        chosen = "table3-period" if retimed else "as the flow wrote them"
+
+    def worst(under, mode, clock_mode):
+        stage = under.get(clock_mode) or {}
+        if stage.get("status") != "verified":
+            return None
+        return stage["slack"]["%s-worst_slack" % mode]
+
     for mode in ("setup", "hold"):
-        for clock in ("ideal", "propagated"):
-            stage = result["timing"].get(clock)
-            slack["%s_%s_ns" % (mode, clock)] = (
-                None
-                if stage["status"] != "verified"
-                else stage["slack"]["%s-worst_slack" % mode]
-            )
+        propagated = timing.get("propagated") or {}
         values["%s_ns" % mode] = dict(
-            value=slack["%s_propagated_ns" % mode],
-            ideal_clock_value=slack["%s_ideal_ns" % mode],
-            wns=result["timing"]["propagated"]["slack"]["%s-wns" % mode]
-            if result["timing"]["propagated"]["status"] == "verified"
+            value=worst(timing, mode, "propagated"),
+            ideal_clock_value=worst(timing, mode, "ideal"),
+            wns=propagated["slack"]["%s-wns" % mode]
+            if propagated.get("status") == "verified"
             else None,
+            constraints=chosen,
         )
+    # The periods the tool held, and the slack under the other file.
+    clocks = (timing.get("ideal") or {}).get("clocks") or []
+    periods = sorted(
+        {clock["period_ns"] for clock in clocks if clock.get("period_ns") is not None}
+    )
+    others = dict(variants)
+    if chosen == "table3-scaled":
+        others.pop("table3-scaled")
+        others["table3-period"] = {"status": "verified", "timing": result["timing"]}
+    other = {}
+    for label, extra in sorted(others.items()):
+        if extra.get("status") != "verified":
+            other[label] = {"status": "unverified", "reason": extra.get("reason")}
+            continue
+        other[label] = dict(
+            {"status": "verified"},
+            **{
+                "%s_%s_ns" % (mode, clock_mode): worst(
+                    extra["timing"], mode, clock_mode
+                )
+                for mode in ("setup", "hold")
+                for clock_mode in ("ideal", "propagated")
+            },
+        )
+    for name in ("setup_ns", "hold_ns"):
+        if periods:
+            values[name]["clock_periods_ns"] = periods
+        if other:
+            values[name]["other_constraints"] = other
     power = result["power"]
     if power["status"] == "verified":
         total = re.search(
@@ -277,6 +332,10 @@ def main():
             metrics["clock_period_ns"] = {
                 "table3": paper_rows[layout_id]["clock_period_ns"]
             }
+            if "clock_periods_ns" in mine["setup_ns"]:
+                metrics["clock_period_ns"]["openroad"] = mine["setup_ns"][
+                    "clock_periods_ns"
+                ]
             gates = {
                 "placement_violations": score["layout"]["grid"],
                 "def_verilog_agreement": score["layout"]["netlist_agreement"],
@@ -315,6 +374,20 @@ def main():
                 )
             elif "status" in metric:
                 print("  %-28s unverified: %s" % (name, metric["reason"]))
+        clock = entry["metrics"]["clock_period_ns"]
+        if "openroad" in clock:
+            print(
+                "  %-28s table %-9s openroad %s"
+                % (
+                    "clock_period_ns",
+                    clock["table3"],
+                    ", ".join("%g" % period for period in clock["openroad"]),
+                )
+            )
+        for label, other in sorted(
+            entry["metrics"]["setup_ns"].get("other_constraints", {}).items()
+        ):
+            print("  %-28s %s" % (label, json.dumps(other, sort_keys=True)))
     return 0
 
 

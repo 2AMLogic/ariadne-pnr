@@ -1,0 +1,502 @@
+{
+ "ariadne_check": {
+  "reason": "not requested (--ariadne-check DIR)",
+  "status": "unverified"
+ },
+ "design": "bp_multi",
+ "id": "asap7-bp_multi",
+ "image": {
+  "created": "2026-08-24T15:20:28.996968879Z",
+  "id": "sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b",
+  "reference": "openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b"
+ },
+ "inputs": {
+  "def": {
+   "container_path": "/data/work/unpacked/asap7-bp_multi.def",
+   "sha256": "e58f8968e4642bc2ed3ab9a808ca2a5b45f24a458ce621411ccc340353587e2d"
+  },
+  "verilog": {
+   "container_path": "/data/work/unpacked/asap7-bp_multi.v",
+   "sha256": "682568b5eedcfd977761920bc129272591fcbeeefad3f995a7aa91841947292d"
+  }
+ },
+ "klayout": {
+  "reason": "the pinned flow has no asap7 configuration for this design, so its library GDS and DRC deck cannot be applied",
+  "status": "unverified"
+ },
+ "layout": {
+  "area": {
+   "die_in_declared_def_units_um2": 1066014.9504,
+   "partial_instance_area_um2_of_known_masters": 9747.925560000413,
+   "reason": "cell area needs the LEF of fakeram7_256x96, fakeram7_32x64, fakeram7_512x64, fakeram7_64x15, fakeram7_64x7, which the pinned platform lacks",
+   "status": "unverified"
+  },
+  "design": {
+   "blockages": 0,
+   "dbu_per_micron": 4000,
+   "die_um": [
+    1032.48,
+    1032.48
+   ],
+   "name": "bp_multi_top",
+   "rows": 948,
+   "tracks_statements_per_layer": {
+    "M2": 6,
+    "M3": 1,
+    "M4": 1,
+    "M5": 1,
+    "M6": 1,
+    "M7": 1
+   },
+   "via_definitions": 8
+  },
+  "grid": {
+   "macro_origin_not_on_a_row": {
+    "count": 0,
+    "examples": []
+   },
+   "macro_origin_not_on_a_site_step": {
+    "count": 0,
+    "examples": []
+   },
+   "note": "origins only; cell sizes, overlaps and keep-outs need the LEF library",
+   "origin_not_on_a_row": {
+    "count": 0,
+    "examples": []
+   },
+   "origin_not_on_a_site_step": {
+    "count": 0,
+    "examples": []
+   },
+   "outside_die": {
+    "count": 0,
+    "examples": []
+   },
+   "placed_instances": 85399,
+   "row_pitch_um": [
+    1.08
+   ],
+   "status": "verified"
+  },
+  "instances": {
+   "by_master": {
+    "A2O1A1Ixp33_ASAP7_75t_L": 110,
+    "A2O1A1Ixp33_ASAP7_75t_R": 1555,
+    "A2O1A1Ixp33_ASAP7_75t_SL": 178,
+    "A2O1A1O1Ixp25_ASAP7_75t_L": 12,
+    "A2O1A1O1Ixp25_ASAP7_75t_R": 87,
+    "A2O1A1O1Ixp25_ASAP7_75t_SL": 37,
+    "AND2x2_ASAP7_75t_L": 44,
+    "AND2x2_ASAP7_75t_R": 574,
+    "AND2x2_ASAP7_75t_SL": 51,
+    "AND2x4_ASAP7_75t_L": 1,
+    "AND2x4_ASAP7_75t_SL": 9,
+    "AND3x1_ASAP7_75t_L": 11,
+    "AND3x1_ASAP7_75t_R": 104,
+    "AND3x1_ASAP7_75t_SL": 10,
+    "AND3x2_ASAP7_75t_L": 3,
+    "AND3x2_ASAP7_75t_R": 4,
+    "AND3x2_ASAP7_75t_SL": 13,
+    "AND4x1_ASAP7_75t_L": 5,
+    "AND4x1_ASAP7_75t_R": 18,
+    "AND4x1_ASAP7_75t_SL": 2,
+    "AND4x2_ASAP7_75t_SL": 2,
+    "AND5x1_ASAP7_75t_L": 1,
+    "AND5x1_ASAP7_75t_R": 7,
+    "AND5x1_ASAP7_75t_SL": 4,
+    "AO211x2_ASAP7_75t_L": 1,
+    "AO211x2_ASAP7_75t_R": 2,
+    "AO211x2_ASAP7_75t_SL": 1,
+    "AO21x1_ASAP7_75t_L": 61,
+    "AO21x1_ASAP7_75t_R": 1803,
+    "AO21x1_ASAP7_75t_SL": 49,
+    "AO21x2_ASAP7_75t_L": 1,
+    "AO21x2_ASAP7_75t_R": 2,
+    "AO21x2_ASAP7_75t_SL": 19,
+    "AO221x1_ASAP7_75t_L": 4,
+    "AO221x1_ASAP7_75t_R": 3,
+    "AO221x1_ASAP7_75t_SL": 3,
+    "AO222x2_ASAP7_75t_L": 1,
+    "AO222x2_ASAP7_75t_SL": 1,
+    "AO22x1_ASAP7_75t_L": 1,
+    "AO22x1_ASAP7_75t_R": 139,
+    "AO31x2_ASAP7_75t_R": 1,
+    "AO32x1_ASAP7_75t_L": 7,
+    "AO32x1_ASAP7_75t_R": 40,
+    "AO32x1_ASAP7_75t_SL": 1,
+    "AO32x2_ASAP7_75t_L": 1,
+    "AO32x2_ASAP7_75t_SL": 3,
+    "AOI211x1_ASAP7_75t_L": 1,
+    "AOI211x1_ASAP7_75t_SL": 1,
+    "AOI211xp5_ASAP7_75t_L": 70,
+    "AOI211xp5_ASAP7_75t_R": 753,
+    "AOI211xp5_ASAP7_75t_SL": 111,
+    "AOI21x1_ASAP7_75t_SL": 3,
+    "AOI21xp33_ASAP7_75t_L": 346,
+    "AOI21xp33_ASAP7_75t_R": 5256,
+    "AOI21xp33_ASAP7_75t_SL": 259,
+    "AOI21xp5_ASAP7_75t_L": 26,
+    "AOI21xp5_ASAP7_75t_R": 77,
+    "AOI21xp5_ASAP7_75t_SL": 86,
+    "AOI221xp5_ASAP7_75t_L": 57,
+    "AOI221xp5_ASAP7_75t_R": 133,
+    "AOI221xp5_ASAP7_75t_SL": 45,
+    "AOI222xp33_ASAP7_75t_L": 3,
+    "AOI222xp33_ASAP7_75t_R": 2,
+    "AOI22x1_ASAP7_75t_SL": 23,
+    "AOI22xp33_ASAP7_75t_L": 105,
+    "AOI22xp33_ASAP7_75t_R": 1193,
+    "AOI22xp33_ASAP7_75t_SL": 349,
+    "AOI22xp5_ASAP7_75t_L": 2,
+    "AOI22xp5_ASAP7_75t_R": 6,
+    "AOI22xp5_ASAP7_75t_SL": 288,
+    "AOI311xp33_ASAP7_75t_L": 9,
+    "AOI311xp33_ASAP7_75t_R": 17,
+    "AOI311xp33_ASAP7_75t_SL": 19,
+    "AOI31xp33_ASAP7_75t_L": 109,
+    "AOI31xp33_ASAP7_75t_R": 393,
+    "AOI31xp33_ASAP7_75t_SL": 67,
+    "AOI31xp67_ASAP7_75t_SL": 2,
+    "AOI321xp33_ASAP7_75t_L": 2,
+    "AOI321xp33_ASAP7_75t_R": 15,
+    "AOI321xp33_ASAP7_75t_SL": 1,
+    "AOI32xp33_ASAP7_75t_L": 8,
+    "AOI32xp33_ASAP7_75t_R": 93,
+    "AOI32xp33_ASAP7_75t_SL": 19,
+    "AOI33xp33_ASAP7_75t_L": 1,
+    "AOI33xp33_ASAP7_75t_R": 4,
+    "AOI33xp33_ASAP7_75t_SL": 3,
+    "BUFx10_ASAP7_75t_L": 4,
+    "BUFx10_ASAP7_75t_R": 3,
+    "BUFx10_ASAP7_75t_SL": 1,
+    "BUFx12f_ASAP7_75t_SL": 8,
+    "BUFx2_ASAP7_75t_L": 765,
+    "BUFx2_ASAP7_75t_R": 2937,
+    "BUFx2_ASAP7_75t_SL": 627,
+    "BUFx3_ASAP7_75t_L": 499,
+    "BUFx3_ASAP7_75t_R": 316,
+    "BUFx3_ASAP7_75t_SL": 739,
+    "BUFx4_ASAP7_75t_L": 110,
+    "BUFx4_ASAP7_75t_R": 120,
+    "BUFx4_ASAP7_75t_SL": 8,
+    "BUFx4f_ASAP7_75t_SL": 28,
+    "BUFx5_ASAP7_75t_L": 18,
+    "BUFx5_ASAP7_75t_R": 8,
+    "BUFx5_ASAP7_75t_SL": 40,
+    "BUFx6f_ASAP7_75t_L": 27,
+    "BUFx6f_ASAP7_75t_R": 19,
+    "BUFx6f_ASAP7_75t_SL": 675,
+    "BUFx8_ASAP7_75t_L": 1,
+    "BUFx8_ASAP7_75t_R": 7,
+    "BUFx8_ASAP7_75t_SL": 2,
+    "CKINVDCx5p33_ASAP7_75t_R": 20,
+    "CKINVDCx5p33_ASAP7_75t_SL": 1,
+    "DFFHQNx1_ASAP7_75t_L": 224,
+    "DFFHQNx1_ASAP7_75t_R": 13457,
+    "DFFHQNx1_ASAP7_75t_SL": 1252,
+    "INVx1_ASAP7_75t_L": 56,
+    "INVx1_ASAP7_75t_R": 319,
+    "INVx1_ASAP7_75t_SL": 180,
+    "INVx2_ASAP7_75t_L": 15,
+    "INVx2_ASAP7_75t_R": 10,
+    "INVx2_ASAP7_75t_SL": 107,
+    "INVx3_ASAP7_75t_L": 11,
+    "INVx3_ASAP7_75t_R": 320,
+    "INVx3_ASAP7_75t_SL": 83,
+    "INVx4_ASAP7_75t_L": 3,
+    "INVx4_ASAP7_75t_R": 36,
+    "INVx4_ASAP7_75t_SL": 53,
+    "INVx5_ASAP7_75t_SL": 24,
+    "INVx6_ASAP7_75t_L": 1,
+    "INVx6_ASAP7_75t_R": 25,
+    "INVx6_ASAP7_75t_SL": 22,
+    "INVx8_ASAP7_75t_SL": 4,
+    "INVxp33_ASAP7_75t_L": 174,
+    "INVxp33_ASAP7_75t_R": 4833,
+    "INVxp33_ASAP7_75t_SL": 192,
+    "INVxp67_ASAP7_75t_L": 53,
+    "INVxp67_ASAP7_75t_R": 392,
+    "INVxp67_ASAP7_75t_SL": 117,
+    "MAJIxp5_ASAP7_75t_L": 11,
+    "MAJIxp5_ASAP7_75t_R": 42,
+    "MAJIxp5_ASAP7_75t_SL": 28,
+    "MAJx2_ASAP7_75t_L": 4,
+    "MAJx2_ASAP7_75t_R": 13,
+    "MAJx2_ASAP7_75t_SL": 5,
+    "NAND2x1_ASAP7_75t_R": 1,
+    "NAND2x1_ASAP7_75t_SL": 14,
+    "NAND2x1p5_ASAP7_75t_R": 1,
+    "NAND2x1p5_ASAP7_75t_SL": 1,
+    "NAND2x2_ASAP7_75t_SL": 6,
+    "NAND2xp33_ASAP7_75t_L": 246,
+    "NAND2xp33_ASAP7_75t_R": 5703,
+    "NAND2xp33_ASAP7_75t_SL": 323,
+    "NAND2xp5_ASAP7_75t_L": 73,
+    "NAND2xp5_ASAP7_75t_R": 353,
+    "NAND2xp5_ASAP7_75t_SL": 212,
+    "NAND3x1_ASAP7_75t_SL": 6,
+    "NAND3x2_ASAP7_75t_SL": 1,
+    "NAND3xp33_ASAP7_75t_L": 50,
+    "NAND3xp33_ASAP7_75t_R": 443,
+    "NAND3xp33_ASAP7_75t_SL": 88,
+    "NAND4xp25_ASAP7_75t_L": 14,
+    "NAND4xp25_ASAP7_75t_R": 132,
+    "NAND4xp25_ASAP7_75t_SL": 32,
+    "NAND5xp2_ASAP7_75t_L": 8,
+    "NAND5xp2_ASAP7_75t_R": 44,
+    "NAND5xp2_ASAP7_75t_SL": 11,
+    "NOR2x1_ASAP7_75t_L": 7,
+    "NOR2x1_ASAP7_75t_R": 8,
+    "NOR2x1_ASAP7_75t_SL": 46,
+    "NOR2x1p5_ASAP7_75t_SL": 5,
+    "NOR2x2_ASAP7_75t_SL": 3,
+    "NOR2xp33_ASAP7_75t_L": 403,
+    "NOR2xp33_ASAP7_75t_R": 5492,
+    "NOR2xp33_ASAP7_75t_SL": 401,
+    "NOR2xp67_ASAP7_75t_L": 10,
+    "NOR2xp67_ASAP7_75t_SL": 109,
+    "NOR3x1_ASAP7_75t_SL": 3,
+    "NOR3xp33_ASAP7_75t_L": 71,
+    "NOR3xp33_ASAP7_75t_R": 628,
+    "NOR3xp33_ASAP7_75t_SL": 106,
+    "NOR4xp25_ASAP7_75t_L": 16,
+    "NOR4xp25_ASAP7_75t_R": 159,
+    "NOR4xp25_ASAP7_75t_SL": 32,
+    "NOR5xp2_ASAP7_75t_L": 15,
+    "NOR5xp2_ASAP7_75t_R": 94,
+    "NOR5xp2_ASAP7_75t_SL": 36,
+    "O2A1O1Ixp33_ASAP7_75t_L": 130,
+    "O2A1O1Ixp33_ASAP7_75t_R": 2025,
+    "O2A1O1Ixp33_ASAP7_75t_SL": 100,
+    "O2A1O1Ixp5_ASAP7_75t_SL": 4,
+    "OA211x2_ASAP7_75t_L": 13,
+    "OA211x2_ASAP7_75t_R": 50,
+    "OA211x2_ASAP7_75t_SL": 9,
+    "OA21x2_ASAP7_75t_L": 22,
+    "OA21x2_ASAP7_75t_R": 601,
+    "OA21x2_ASAP7_75t_SL": 24,
+    "OA222x2_ASAP7_75t_L": 2,
+    "OA222x2_ASAP7_75t_R": 28,
+    "OA22x2_ASAP7_75t_R": 3,
+    "OA22x2_ASAP7_75t_SL": 8,
+    "OA33x2_ASAP7_75t_L": 2,
+    "OA33x2_ASAP7_75t_R": 8,
+    "OA33x2_ASAP7_75t_SL": 3,
+    "OAI211xp5_ASAP7_75t_L": 54,
+    "OAI211xp5_ASAP7_75t_R": 721,
+    "OAI211xp5_ASAP7_75t_SL": 151,
+    "OAI21x1_ASAP7_75t_L": 2,
+    "OAI21x1_ASAP7_75t_SL": 6,
+    "OAI21xp33_ASAP7_75t_L": 404,
+    "OAI21xp33_ASAP7_75t_R": 6206,
+    "OAI21xp33_ASAP7_75t_SL": 411,
+    "OAI21xp5_ASAP7_75t_L": 39,
+    "OAI21xp5_ASAP7_75t_R": 55,
+    "OAI21xp5_ASAP7_75t_SL": 77,
+    "OAI221xp5_ASAP7_75t_L": 110,
+    "OAI221xp5_ASAP7_75t_R": 311,
+    "OAI221xp5_ASAP7_75t_SL": 130,
+    "OAI222xp33_ASAP7_75t_L": 38,
+    "OAI222xp33_ASAP7_75t_R": 213,
+    "OAI222xp33_ASAP7_75t_SL": 11,
+    "OAI22x1_ASAP7_75t_SL": 1,
+    "OAI22xp33_ASAP7_75t_L": 749,
+    "OAI22xp33_ASAP7_75t_R": 8620,
+    "OAI22xp33_ASAP7_75t_SL": 195,
+    "OAI22xp5_ASAP7_75t_L": 20,
+    "OAI22xp5_ASAP7_75t_R": 14,
+    "OAI22xp5_ASAP7_75t_SL": 9,
+    "OAI311xp33_ASAP7_75t_L": 9,
+    "OAI311xp33_ASAP7_75t_R": 21,
+    "OAI311xp33_ASAP7_75t_SL": 16,
+    "OAI31xp33_ASAP7_75t_L": 277,
+    "OAI31xp33_ASAP7_75t_R": 725,
+    "OAI31xp33_ASAP7_75t_SL": 218,
+    "OAI321xp33_ASAP7_75t_L": 3,
+    "OAI321xp33_ASAP7_75t_R": 64,
+    "OAI321xp33_ASAP7_75t_SL": 3,
+    "OAI32xp33_ASAP7_75t_L": 12,
+    "OAI32xp33_ASAP7_75t_R": 696,
+    "OAI32xp33_ASAP7_75t_SL": 14,
+    "OAI33xp33_ASAP7_75t_R": 1,
+    "OAI33xp33_ASAP7_75t_SL": 1,
+    "OR2x2_ASAP7_75t_L": 125,
+    "OR2x2_ASAP7_75t_R": 271,
+    "OR2x2_ASAP7_75t_SL": 72,
+    "OR2x4_ASAP7_75t_R": 1,
+    "OR2x4_ASAP7_75t_SL": 5,
+    "OR2x6_ASAP7_75t_L": 1,
+    "OR3x1_ASAP7_75t_L": 12,
+    "OR3x1_ASAP7_75t_R": 634,
+    "OR3x1_ASAP7_75t_SL": 12,
+    "OR3x2_ASAP7_75t_L": 2,
+    "OR3x2_ASAP7_75t_R": 7,
+    "OR3x2_ASAP7_75t_SL": 5,
+    "OR4x1_ASAP7_75t_L": 12,
+    "OR4x1_ASAP7_75t_R": 83,
+    "OR4x1_ASAP7_75t_SL": 5,
+    "OR4x2_ASAP7_75t_L": 1,
+    "OR4x2_ASAP7_75t_SL": 3,
+    "OR5x1_ASAP7_75t_R": 15,
+    "OR5x1_ASAP7_75t_SL": 4,
+    "OR5x2_ASAP7_75t_SL": 3,
+    "TIEHIx1_ASAP7_75t_R": 26,
+    "TIELOx1_ASAP7_75t_R": 140,
+    "XNOR2x2_ASAP7_75t_L": 1,
+    "XNOR2x2_ASAP7_75t_R": 2,
+    "XNOR2x2_ASAP7_75t_SL": 3,
+    "XNOR2xp5_ASAP7_75t_L": 41,
+    "XNOR2xp5_ASAP7_75t_R": 471,
+    "XNOR2xp5_ASAP7_75t_SL": 66,
+    "XOR2x2_ASAP7_75t_L": 6,
+    "XOR2x2_ASAP7_75t_R": 10,
+    "XOR2x2_ASAP7_75t_SL": 6,
+    "XOR2xp5_ASAP7_75t_L": 16,
+    "XOR2xp5_ASAP7_75t_R": 229,
+    "XOR2xp5_ASAP7_75t_SL": 46,
+    "fakeram7_256x96": 1,
+    "fakeram7_32x64": 2,
+    "fakeram7_512x64": 17,
+    "fakeram7_64x15": 1,
+    "fakeram7_64x7": 1,
+    "fakeram7_64x96": 4
+   },
+   "count": 85399,
+   "distinct_masters": 280,
+   "placement_status": {
+    "FIXED": 26,
+    "PLACED": 85373
+   }
+  },
+  "netlist_agreement": {
+   "concatenated_pins": {
+    "bit_order_or_member_differs": {
+     "count": 0,
+     "examples": []
+    },
+    "checked_in_bit_order": 78
+   },
+   "instances": {
+    "def": 85399,
+    "master_differs": {
+     "count": 0,
+     "examples": []
+    },
+    "only_in_def": {
+     "count": 0,
+     "examples": []
+    },
+    "only_in_def_by_master": {},
+    "only_in_verilog": {
+     "count": 0,
+     "examples": []
+    },
+    "verilog": 85399
+   },
+   "module_matches_design": true,
+   "nets": {
+    "connections_differ": {
+     "count": 0,
+     "examples": []
+    },
+    "def": 87793,
+    "only_in_def": {
+     "count": 0,
+     "examples": []
+    },
+    "only_in_verilog": {
+     "count": 0,
+     "examples": []
+    },
+    "verilog": 87793
+   },
+   "ports": {
+    "def_power_ground": 0,
+    "def_signal": 1453,
+    "direction_differs": {
+     "count": 0,
+     "examples": []
+    },
+    "only_in_def": {
+     "count": 0,
+     "examples": []
+    },
+    "only_in_verilog": {
+     "count": 0,
+     "examples": []
+    },
+    "verilog": 1453
+   },
+   "status": "verified"
+  },
+  "schema_version": 1,
+  "sites": {
+   "def": {
+    "by_name": {
+     "asap7sc7p5t": {
+      "rows": 948,
+      "step_um": [
+       0.216
+      ]
+     }
+    },
+    "row_pitch_um": [
+     1.08
+    ],
+    "status": "verified"
+   },
+   "library": {
+    "status": "verified",
+    "um": {
+     "asap7sc7p5t": [
+      0.054,
+      0.27
+     ]
+    }
+   }
+  },
+  "wiring": {
+   "definition": "sum over signal nets of each drawn segment's longer side; vias excluded",
+   "non_rectilinear_segments": 0,
+   "rectangle_extensions": 0,
+   "signal_nets": 87793,
+   "signal_nets_with_fewer_than_two_connections": 22,
+   "signal_via_placements": 907785,
+   "signal_wire_um": {
+    "M2": 340336.052,
+    "M3": 499526.4,
+    "M4": 228492.992,
+    "M5": 316719.352,
+    "M6": 978714.816,
+    "M7": 870531.072
+   },
+   "signal_wire_um_total": 3234320.684,
+   "special_wire_um": {
+    "M1": 586377.63,
+    "M3": 56912.4,
+    "M5": 86479.2,
+    "M6": 34983.96
+   },
+   "status": "verified",
+   "unresolved_extension_points": 0,
+   "unrouted_signal_nets": {
+    "count": 0,
+    "examples": []
+   },
+   "via_placements": 976303
+  }
+ },
+ "node": "asap7",
+ "openroad": {
+  "reason": "the pinned platform cannot supply fakeram7_256x96, fakeram7_32x64, fakeram7_512x64, fakeram7_64x15, fakeram7_64x7, fakeram7_64x96, and the library the layout was built against is not released",
+  "status": "unverified"
+ },
+ "schema_version": 1,
+ "seconds": {},
+ "source": "release",
+ "tools": {
+  "klayout": "KLayout 0.30.7",
+  "openroad": "26Q3-1510-g6cb3f2b704",
+  "yosys": "Yosys 0.68+post (git sha1 UNKNOWN, Release, GNU /usr/local/bin/wrapped-cc/g++ 11.4.0)"
+ }
+}

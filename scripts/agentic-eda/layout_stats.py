@@ -30,7 +30,10 @@ import sys
 
 NUM = r"-?\d+"
 FLOAT = r"-?\d+(?:\.\d+)?"
-POINT = re.compile(r"\(\s*(\*|%s)\s+(\*|%s)\s*\)" % (NUM, NUM))
+# A wiring point is "( x y [ext] )": the third number, when present, is an
+# extension the writer states for the wire. It is not a length and is counted
+# apart, never dropped.
+POINT = re.compile(r"\(\s*(\*|%s)\s+(\*|%s)(?:\s+(%s))?\s*\)" % (NUM, NUM, NUM))
 RECT = re.compile(r"\(\s*(%s)\s+(%s)\s*\)" % (NUM, NUM))
 COMPONENT = re.compile(
     r"^\s*-\s+(\S+)\s+(\S+)"
@@ -114,6 +117,7 @@ class WireScanner:
         self.vias = 0
         self.via_names = collections.Counter()
         self.unresolved_points = 0
+        self.extended_points = 0
         self.diagonal = 0
         self.rects = 0
 
@@ -170,8 +174,10 @@ class WireScanner:
         match = POINT.fullmatch(tokens[index])
         if match is None:
             return None
+        if match.group(3) is not None:
+            self.extended_points += 1
         here = list(previous or (None, None))
-        for axis, value in enumerate(match.groups()):
+        for axis, value in enumerate(match.groups()[:2]):
             if value != "*":
                 here[axis] = int(value)
         if None in here:
@@ -760,6 +766,7 @@ def main():
         non_rectilinear_segments=signal.diagonal,
         rectangle_extensions=signal.rects,
         unresolved_extension_points=signal.unresolved_points,
+        points_with_an_extension=signal.extended_points,
         definition="sum over signal nets of each drawn segment's longer side; vias excluded",
     )
 

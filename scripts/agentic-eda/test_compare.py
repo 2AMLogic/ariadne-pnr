@@ -194,6 +194,85 @@ class MeasuredTest(unittest.TestCase):
             self.assertIn("limit is loaded", values[name]["reason"])
             self.assertEqual(compare.judge(name, 0, values[name]), "unverified")
 
+    def test_timing_that_timed_nothing_is_unverified(self):
+        result = {
+            "status": "verified",
+            "result": {
+                "timing": {
+                    "status": "unverified",
+                    "reason": "timing under the constraints as written failed: OpenROAD timed no setup path",
+                }
+            },
+        }
+        values = compare.measured({"layout": score()["layout"], "openroad": result})
+        for name in ("setup_ns", "hold_ns", "power_mw", "max_capacitance_violations"):
+            self.assertEqual(values[name]["status"], "unverified")
+            self.assertIn("timed no setup path", values[name]["reason"])
+
+    def test_the_periods_the_tool_held_and_the_other_constraints(self):
+        clocks = [{"name": "CLK", "period_ns": 2.0}, {"name": "vclk", "period_ns": 2.0}]
+
+        def stage(setup, hold):
+            return {
+                "status": "verified",
+                "clocks": clocks,
+                "slack": {
+                    "setup-worst_slack": setup,
+                    "hold-worst_slack": hold,
+                    "setup-wns": 0.0,
+                    "hold-wns": 0.0,
+                },
+            }
+
+        mine = score(electrical={})
+        mine["openroad"]["result"]["timing"] = {
+            "ideal": stage(0.816, 0.042),
+            "propagated": stage(0.816, 0.042),
+        }
+        scaled = {
+            "status": "verified",
+            "timing": {
+                "ideal": stage(0.202, 0.038),
+                "propagated": {"status": "unverified", "reason": "clock tree failed"},
+            },
+        }
+        mine["openroad"]["variants"] = {
+            "table3-scaled": scaled,
+            "table3-other": {"status": "unverified", "reason": "OpenROAD stopped"},
+        }
+        values = compare.measured(mine)
+        # The scaled file is the one judged; the period-only one stays alongside.
+        self.assertEqual(values["setup_ns"]["constraints"], "table3-scaled")
+        self.assertIsNone(values["setup_ns"]["value"])
+        self.assertEqual(values["setup_ns"]["ideal_clock_value"], 0.202)
+        self.assertEqual(values["hold_ns"]["clock_periods_ns"], [2.0])
+        other = values["hold_ns"]["other_constraints"]
+        self.assertEqual(
+            other["table3-period"],
+            {
+                "status": "verified",
+                "setup_ideal_ns": 0.816,
+                "setup_propagated_ns": 0.816,
+                "hold_ideal_ns": 0.042,
+                "hold_propagated_ns": 0.042,
+            },
+        )
+        self.assertEqual(
+            other["table3-other"],
+            {"status": "unverified", "reason": "OpenROAD stopped"},
+        )
+        # Under one file only, that file's slack is the value.
+        mine["openroad"]["variants"] = {}
+        mine["openroad"]["clock"] = {"retimed": True}
+        values = compare.measured(mine)
+        self.assertEqual(values["setup_ns"]["constraints"], "table3-period")
+        self.assertEqual(values["setup_ns"]["value"], 0.816)
+        self.assertNotIn("other_constraints", values["setup_ns"])
+        mine["openroad"]["clock"] = {"retimed": False}
+        self.assertEqual(
+            compare.measured(mine)["setup_ns"]["constraints"], "as the flow wrote them"
+        )
+
     def test_violator_counts_are_compared_as_they_are(self):
         electrical = {
             "max_transition": {"status": "verified", "violators": 768},

@@ -2,45 +2,55 @@
 
 This records what open tools can confirm of the 14 routed layouts that
 [Agentic-EDA](https://github.com/lamda-bbo/Agentic-EDA) released as `v1.0.0`
-and reports in Table 3 of its paper. It is the evidence for issue #77. This
-first pass scores `bp_fe` on both nodes. Of the other 12 layouts, the six on
-ASAP7 have their DEF unit derived and their wirelength read at it
-([DEF units on ASAP7](#def-units-on-asap7)); none is scored yet (see
-[Remaining work](#remaining-work)).
+and reports in Table 3 of its paper. It is the evidence for issue #77. The two
+`bp_fe` layouts were scored on 2026-12-23; the other 12 on 2026-12-24, in the
+same container with the same conditions. [Remaining work](#remaining-work)
+lists what is still open.
 
-Everything here was measured on 2026-12-23 with the scripts in
-[`scripts/agentic-eda/`](../../scripts/agentic-eda/README.md) and regenerated
-on 2026-12-24, after the scorer's violator count and DEF unit were corrected;
-the raw results are under [`agentic-eda/`](agentic-eda/). The layouts
-themselves are not committed.
+Everything here was measured with the scripts in
+[`scripts/agentic-eda/`](../../scripts/agentic-eda/README.md); the raw results
+are under [`agentic-eda/`](agentic-eda/). The layouts themselves are not
+committed.
 
 ## Summary
 
-**Consistent with the paper** for `ng45-bp_fe`: every Table 3 number that
-could be measured falls within the stated tolerance. Routed wirelength and
-cell area agree to four and six significant digits, power to within 1 %, and
-setup and hold slack to within 0.04 ns. The placement is legal, no signal
-net is unrouted, there are no max-transition or max-capacitance violators
-against limits the tool confirms it applied, and the released DEF and Verilog
-describe the same netlist. The max-fanout check is `unverified`: no fanout
-limit is loaded.
+**Consistent with the paper.**
 
-**Consistent under one derived scale** for `asap7-bp_fe`: wirelength is
-4.0005 times the paper's value in the microns the DEF declares, and the DEF's
-site is four stock ASAP7 sites in each direction, so one declared micron is
-0.25 µm. The placement sits on its grid, no net is unrouted, and the DEF and
-Verilog agree. Nothing else on this node could be measured.
+- Routed wirelength on all 14 layouts: within 0.013 % of Table 3 (0.0025 % or
+  less on Nangate45), against a tolerance of 0.05 %.
+- Cell area on the eight layouts whose library the pinned flow holds: all seven
+  Nangate45 layouts within 0.0002 %, and `asap7-swerv_wrapper` within
+  0.0005 % once its DEF is read in the unit its coordinates are counted in.
+- No max-transition or max-capacitance violator on any Nangate45 layout, where
+  Table 3 reports none.
+- Setup slack within 0.05 ns on `bp_fe` and `ariane136`; hold slack within
+  0.05 ns on `bp_fe`, `bp_be`, `black_parrot` and `ariane133`.
+- Every standard cell of every layout stands on a row origin and a site step;
+  no signal net is unrouted; the DEF and the Verilog of every layout name the
+  same instances, ports and connections.
 
-**Differed**: the paper's OpenROAD row for `bp_fe` is not reproduced by the
-pinned OpenROAD-flow-scripts. Its own run meets 1.8 ns with 0.21 ns of setup
-slack and no electrical violators, where the paper reports −1.138 ns, 768
-max-transition and 144 max-capacitance violations. The paper's run used
-another version and settings that are not released.
+**Differed.**
 
-**Could not be checked**: DRC on both nodes (the open deck did not finish in
-85 minutes on the smallest design), logical equivalence against the input
-netlist (not released), and on ASAP7 timing, power, area and electrical
-checks (the library the layout was built against is not released).
+- Power on six of the seven Nangate45 layouts: 13 % to 23 % below Table 3 on
+  `bp_be`, `swerv_wrapper`, `black_parrot` and `bp_multi`, and 11 % to 13 %
+  above it on `ariane133` and `ariane136`. `bp_fe` agrees within 1 %.
+- Setup slack on five Nangate45 layouts, by 0.05 ns to 0.77 ns. On four of them
+  the paper's clock period differs from the flow's constraints file, so the
+  slack depends on I/O delays the authors did not release;
+  [Clock period](#clock-period) gives both readings.
+- Hold slack below zero with the clock tree propagated on four Nangate45
+  layouts (`swerv_wrapper` −0.107 ns, `bp_multi` −0.026 ns, `ariane133`
+  −0.020 ns, `ariane136` −0.026 ns) where Table 3 reports 0.021 ns to 0.091 ns.
+- The paper's OpenROAD row for `bp_fe`, as before ([OpenROAD baseline](#openroad-baseline)).
+
+**Could not be checked.**
+
+- DRC on both nodes: the flow's KLayout deck still has not been run to the end.
+- Logical equivalence against the input netlist: the input netlist is not
+  released.
+- Timing, power and the electrical checks on ASAP7: the flow's Liberty has no
+  timing for the registers these layouts use, and six of the seven layouts use
+  macro models the flow does not hold ([ASAP7](#asap7)).
 
 ## How the layouts were scored
 
@@ -50,26 +60,76 @@ checks (the library the layout was built against is not released).
 | OpenROAD | `26Q3-1510-g6cb3f2b704` (includes OpenSTA and OpenRCX) |
 | KLayout | 0.30.7 |
 | OpenROAD-flow-scripts in the image | tree identical to `205191eb` (2026-08-24), inferred from 351 file hashes |
-| Constraints | the flow's `bp_fe_top/constraint.sdc`: 1.8 ns clock, 0.355 ns ideal clock latency, 20 % I/O delays |
+| Constraints | the flow's own file for each design, with Table 3's clock period where the file states another |
 | Liberty | Nangate45 typical only, no derating |
 | Parasitics | OpenRCX, `rcx_patterns.rules`, coupling model 101 |
 | Power | 0.2 activity, 0.5 duty on the inputs |
-| Electrical limits | the Liberty `max_transition` and `max_capacitance` of each cell; no fanout limit is loaded |
+| Electrical limits | the Liberty `max_transition` and `max_capacitance` of each cell |
 
-Every tool that reads a download ran in a container with no network, no
+Every tool that reads a download runs in a container with no network, no
 capabilities, a read-only root filesystem, two CPUs and no credentials.
 Nothing under `solver/` was opened. The commands are in the
-[README](../../scripts/agentic-eda/README.md); on 2026-12-24 scoring
-`ng45-bp_fe` took 20 s in OpenROAD and 3 s in `ariadne-check` on a shared
-worker.
+[README](../../scripts/agentic-eda/README.md). OpenROAD takes 54 s on
+`bp_be` and up to 400 s on `ariane136`, per constraints file, on a shared
+worker; the text measures take under a minute per layout.
 
 Conditions the paper names and whether this run matches them: typical
 corner, yes; 0.2 switching activity, yes; coupled RC extraction, partly
 (coupling capacitors are extracted, but the single-corner delay calculation
 treats them as grounded); SI/OCV analysis with CPPR, no (one corner, no
-variation tables). Timing is therefore reported twice: under the
-constraints file as written, with an ideal clock, and again with the clock
-tree in the layout propagated. Table 3's numbers sit between the two.
+variation tables). Timing is therefore reported twice: under the constraints
+as written, with an ideal clock, and again with the clock tree in the layout
+propagated. The number compared with Table 3 is the propagated one.
+
+### Clock period
+
+Table 3 states the clock period each layout was timed at. For five layouts the
+flow's constraints file states another, and the authors' files are not
+released:
+
+| Layout | Table 3 | The flow's file |
+|---|---|---|
+| `ng45-bp_multi` | 0.8 ns | 3.4 ns |
+| `ng45-black_parrot` | 2.0 ns | 6.0 ns |
+| `ng45-ariane133` | 4.0 ns | 3.0 ns |
+| `ng45-ariane136` | 3.0 ns | 6 ns |
+| `asap7-swerv_wrapper` | 2.0 ns | 1600 ps |
+
+The scorer copies the flow's file out of the image and rewrites the copy; the
+flow's own file is never touched, and each score names every file it read with
+a SHA-256 and records the period OpenROAD held, which matches Table 3 on all
+five.
+
+The I/O delays are the open question. Two of these files state them as
+numbers written for the longer clock: `bp_multi` an input delay of 1.275 ns,
+which is beyond the 0.8 ns period, and `black_parrot` one of 3.42 ns. So each
+of the four Nangate45 layouts is timed under two files, each in its own
+OpenROAD session (reading a second file into a session leaves the first
+behind: on `bp_be`, the flow's file read again after another file and a
+propagated-clock stage gave a worst setup slack of 0.604 ns where the same
+session had given 0.614 ns on first reading it):
+
+- **period only**: the period replaced, every delay kept as the flow has it;
+- **scaled**: the period replaced and the stated delays multiplied by the ratio
+  of the periods, which is what the files that derive them from the period do.
+
+This report compares the **scaled** file with Table 3, because it is the
+consistent set, and gives the other beside it. `ariane133`'s file derives its
+I/O delays from the period, so its two files differ only in the clock latency.
+
+| Layout | Setup, scaled | Setup, period only | Hold, scaled | Hold, period only |
+|---|---|---|---|---|
+| `bp_multi` | −0.194 (−0.359) | −1.282 (−1.086) | −0.026 (0.038) | −0.002 (0.038) |
+| `black_parrot` | 0.202 (0.208) | −2.481 (−2.072) | 0.038 (0.060) | 0.026 (0.060) |
+| `ariane133` | 0.224 (−0.210) | 0.180 (−0.210) | −0.020 (0.079) | −0.020 (0.079) |
+| `ariane136` | 0.784 (0.783) | 0.501 (0.783) | −0.026 (0.083) | −0.309 (0.083) |
+
+Slack in ns, propagated, with the ideal-clock value in brackets. Under the
+period-only file `black_parrot`'s worst path is `reset_i` into a register,
+which cannot meet a 2.0 ns clock with a 3.42 ns input delay; under the scaled
+file it meets it with 0.20 ns. `bp_multi`'s worst setup path is
+register to register under the scaled file, so its negative slack does not
+depend on the I/O delays.
 
 ## Digests
 
@@ -78,6 +138,7 @@ compressed and unpacked SHA-256 and sizes in `manifest.json`, the release's
 `SHA256SUMS` and `SHA256SUMS.raw`, and the digests GitHub holds for each
 release asset ([`digests.json`](agentic-eda/digests.json), 224 checks). The
 four other release assets, including the paper PDF, match GitHub's digests.
+The check was repeated on a second worker on 2026-12-24 with the same result.
 
 ## Inputs
 
@@ -89,24 +150,145 @@ four other release assets, including the paper PDF, match GitHub's digests.
 [`inputs.json`](agentic-eda/inputs.json) records each design's resolved
 settings with the SHA-256 of its RTL, constraints and macro models.
 
-- **Commit.** The image holds OpenROAD-flow-scripts at `205191eb`, and its
+- **Commit.** The image holds OpenROAD-flow-scripts at `205191eb`, whose
   `bp_fe_top` configuration (die 800 × 600 µm, clock 1.8 ns) is the one the
   released DEF and the paper's period match. The issue cites master at
   `80323dca` (2026-12-23), where the same design has no fixed die, a core
   utilization of 50 % and a 1.62 ns clock. That configuration does not match
   the release, so the image's was used.
 - **Clock periods.** For `bp_fe`, `bp_be` and `swerv_wrapper` the image's
-  constraints match Table 3 (1.8, 2.6 and 2.0 ns). For the other four they do
-  not: the image says 6.0, 3.4, 3.0 and 6 ns where Table 3 says 2.0, 0.8,
-  4.0 and 3.0 ns for `black_parrot`, `bp_multi`, `ariane133` and `ariane136`.
+  Nangate45 constraints match Table 3 (1.8, 2.6 and 2.0 ns). The other four
+  Nangate45 designs and `asap7-swerv_wrapper` do not; see
+  [Clock period](#clock-period).
 - **Not recoverable.** The synthesized input netlist, the initial floorplan,
   the constraints and the flow revision the authors ran, and on ASAP7 the
-  LEF, Liberty and rules for `fakeram7_512x64`, `fakeram7_64x7` and
-  `fakeram7_64x96`.
+  LEF, Liberty and rules for most macros ([ASAP7](#asap7)).
+
+## Nangate45
+
+Table 3 ("ours") against the measurement. Setup and hold are the propagated
+slack, with the ideal-clock value in brackets.
+
+| Design | Wirelength, mm | Cell area, µm² | Power, mW | Setup, ns | Hold, ns | Max-transition / max-capacitance |
+|---|---|---|---|---|---|---|
+| `bp_fe` | 1406.0 / 1406.03 ✓ | 204718 / 204718.1 ✓ | 113.99 / 113.0 ✓ | 0.143 / 0.130 (0.180) ✓ | 0.089 / 0.058 (0.082) ✓ | 0 / 0 ✓ |
+| `bp_be` | 2254.6 / 2254.56 ✓ | 238751 / 238751.5 ✓ | 116.09 / 101.0 ✗ | 0.054 / 0.819 (0.614) ✗ | 0.064 / 0.065 (0.076) ✓ | 0 / 0 ✓ |
+| `swerv_wrapper` | 3068.7 / 3068.74 ✓ | 641835 / 641835.4 ✓ | 265.71 / 221.0 ✗ | 0.228 / 0.279 (0.294) ✗ | 0.051 / −0.107 (0.043) ✗ | 0 / 0 ✓ |
+| `black_parrot` | 3458.1 / 3458.14 ✓ | 589058 / 589057.5 ✓ | 358.92 / 283.0 ✗ | 0.428 / 0.202 (0.208) ✗ | 0.079 / 0.038 (0.060) ✓ | 0 / 0 ✓ |
+| `bp_multi` | 3020.0 / 3020.02 ✓ | 535729 / 535728.7 ✓ | 741.14 / 567.0 ✗ | −0.254 / −0.194 (−0.359) ✗ | 0.058 / −0.026 (0.038) ✗ | 0 / 0 ✓ |
+| `ariane133` | 3922.7 / 3922.74 ✓ | 710033 / 710033.3 ✓ | 212.56 / 241.0 ✗ | 0.781 / 0.224 (−0.210) ✗ | 0.021 / −0.020 (0.079) ✓ | 0 / 0 ✓ |
+| `ariane136` | 4012.7 / 4012.67 ✓ | 717189 / 717189.2 ✓ | 272.94 / 304.0 ✗ | 0.789 / 0.784 (0.783) ✓ | 0.091 / −0.026 (0.083) ✗ | 0 / 0 ✓ |
+
+✓ is within the tolerance in [`comparison.json`](agentic-eda/comparison.json):
+0.05 % for wirelength and area, 1 % for power, 0.05 ns for slack. The four
+designs whose clock period was replaced are compared under the scaled file.
+
+Gates Table 3 has no column for:
+
+| Design | Instances | Signal nets | Unrouted | OpenROAD `check_placement` | DEF against Verilog |
+|---|---|---|---|---|---|
+| `bp_be` | 46,720 | 55,551 | 0 | 0 violations | same instances, ports and connections |
+| `swerv_wrapper` | 98,890 | 109,057 | 0 | 0 violations | same |
+| `black_parrot` | 139,817 | 159,222 | 0 | 0 violations | same |
+| `bp_multi` | 109,571 | 125,313 | 0 | 0 violations | same |
+| `ariane133` | 165,650 | 180,935 | 0 | 0 violations | same |
+| `ariane136` | 162,681 | 177,257 | 0 | 0 violations | same |
+
+The text check agrees with OpenROAD on the unrouted count for each. In every
+layout each standard-cell origin is on a row and a site step.
+
+Notes on the differences:
+
+- **`bp_be`**: the worst setup path under the flow's file is an output path
+  (`fe_cmd_o[80]`, 0.819 ns); the worst register-to-register path shown has
+  1.069 ns. The paper's 0.054 ns would need a constraint the flow's file does
+  not state.
+- **`swerv_wrapper`**: the negative hold slack is on a removal check of an
+  asynchronous reset (`swerv/dbg/dmcontrolff` into `dec/tlu/flush_lower_ff`);
+  with an ideal clock the worst hold slack is 0.043 ns, within 0.05 ns of the
+  paper's 0.051. Setup differs from Table 3 by 0.051 ns, just outside the
+  tolerance.
+- **`ariane133`**: with an ideal clock a setup path fails by 0.210 ns under
+  either file; with the clock tree propagated the worst slack is 0.224 ns.
+- **`ariane136`**: the paper's setup slack is reproduced to 0.005 ns. Hold
+  differs: −0.026 ns propagated.
+
+Power is not reproduced except on `bp_fe`. The open flow's figure is below
+the paper's on four layouts and above it on two, under the same 0.2 input
+activity, so the difference is not one scale factor. The paper names SI/OCV
+analysis and coupled RC, which this run does not match.
+
+## ASAP7
+
+| Design | Wirelength, mm | Cell area, µm² | Instances | Signal nets | Unrouted | DEF against Verilog |
+|---|---|---|---|---|---|---|---|
+| `bp_fe` | 359.5 / 359.55 ✓ | unverified | 20,489 | 22,393 | 0 | same |
+| `bp_be` | 557.5 / 557.55 ✓ | unverified | 44,392 | 46,268 | 0 | same |
+| `swerv_wrapper` | 906.8 / 906.76 ✓ | 44888 / 44887.8 ✓ | 87,419 | 89,412 | 0 | same |
+| `black_parrot` | 922.2 / 922.21 ✓ | unverified | 125,041 | 127,206 | 0 | same |
+| `bp_multi` | 808.6 / 808.58 ✓ | unverified | 85,399 | 87,793 | 0 | same |
+| `ariane133` | 995.2 / 995.25 ✓ | unverified | 154,241 | 159,794 | 0 | same |
+| `ariane136` | 1016.2 / 1016.22 ✓ | unverified | 135,172 | 139,777 | 0 | same |
+
+Wirelength is the DEF's own sum divided by four, Table 3 against the
+measurement; see [Units](#units). Timing, power and the electrical checks
+are unverified on all seven, and DRC and logical equivalence as on
+Nangate45.
+
+### Units
+
+The released DEFs declare 4000 database units per micron but count in
+16000ths. Three facts of the layouts themselves agree on that. The site
+step is 864 units, which is the stock 0.054 µm site the tech LEF declares
+only at 16000 per micron. The via cuts are 288, 384 and 512 units square,
+which at 16000 per micron are 18, 24 and 32 nm, sizes for a 7 nm process,
+where the declared unit would make them 72, 96 and 128 nm. Table 3's
+wirelength is the DEF's declared sum divided by four on every layout, within
+0.02 %. The standard cells are stock-sized, so the die
+of `asap7-swerv_wrapper` is 297 × 297 µm, not 1188 × 1188 µm. OpenROAD refuses
+a DEF whose unit is finer than the LEF's (1000 per micron for ASAP7), so
+`score.py --recount` has `rescale_def.py` write a copy divided by 16 in every
+coordinate. The DEF states some wire centrelines in half-units, which no unit
+OpenROAD accepts carries, so those are rounded half up by at most half a
+written unit: 72,161 of 3.1 million wiring integers in `swerv_wrapper`, and
+2,194 of its supply-grid integers. The copy's record counts them; the
+released file is never modified.
+
+**`swerv_wrapper`** is the one ASAP7 layout whose macro models the flow
+holds: the design carries LEF and Liberty for `fakeram7_2048x39`,
+`fakeram7_256x34` and `fakeram7_64x21` beside its configuration. Read through
+the re-counted copy, OpenROAD confirms the cell area (44887.8 µm² against the
+paper's 44888) and that no signal net is unrouted. Two results are open:
+
+- *Placement.* `check_placement` flags 5,830 cells under "blocked layers" and
+  nothing else. None of them lies inside a macro as the flow's LEF sizes it,
+  and the block holds no placement blockage, so the cause is not established
+  and this is recorded as measured, not as a verdict.
+- *Timing.* The layout's registers are `DFFASRHQNx1_ASAP7_75t_R`, `_L` and
+  `_SL` (13,986 cells) and one `DFFLQNx1_ASAP7_75t_R`. The flow's three NLDM Liberty files hold 42 cells each and
+  none of these; its CCS sequential library is the fast corner only, and the
+  design's configuration selects CCS. With no timing for its registers,
+  OpenROAD times no path through them, so setup, hold, power and the
+  electrical checks are unverified. The missing input is a typical-corner
+  Liberty with timing for these cells.
+
+**The other six layouts** use macros the flow holds no LEF or Liberty for:
+`bp_fe` (`fakeram7_512x64`, `64x7`, `64x96`), `bp_be` (`512x64`, `64x15`,
+`64x96`), `bp_multi` (`256x96`, `32x64`, `512x64`, `64x15`, `64x7`, `64x96`),
+`black_parrot` (`256x95`, `512x64`, `64x15`, `64x7`, `64x96`), and
+`ariane133` and `ariane136` (`256x16`). Nothing beyond the text measures can
+be scored on them until that library is released.
+
+`asap7-black_parrot` writes a third number in 1.8 million of its 3.1 million
+wiring points, and `asap7-swerv_wrapper` in 2,204; the other twelve layouts
+write none. The scorer dropped such a point without counting it, which read
+as a wirelength of zero for `black_parrot` and 0.06 % low for
+`swerv_wrapper`; it now counts the points and their length.
 
 ## `ng45-bp_fe`
 
-Against Table 3 ("ours"):
+The first pass scored this layout in detail; the record is unchanged
+([`ng45-bp_fe.json`](agentic-eda/scores/ng45-bp_fe.json)).
 
 | Metric | Table 3 | Measured | Verdict |
 |---|---|---|---|
@@ -119,30 +301,10 @@ Against Table 3 ("ours"):
 | Max-capacitance violations | 0 | 0 | consistent |
 | DRC violations | 0 | not measured | unverified |
 
-The tolerances are in [`comparison.json`](agentic-eda/comparison.json).
 Worst negative slack and total negative slack are 0 for setup and hold in
 both clock modes. The paper's area is the instance area without the 3424
 tap cells; OpenROAD's `report_design_area`, which includes them, prints
 205629 µm².
-
-**Electrical checks.** A violator count is the number of violator rows in the
-tool's report. A report with k violators has k + 3 non-blank lines (a title,
-a column heading and a rule), so the line count the scorer used until
-2026-12-23 would have read three too many. The tool writes nothing both for
-a check that finds no violator and for one that has no limit to compare
-against, so an empty report is now a result only when `report_check_types
--verbose` names a pin the tool compared with a limit. Here it compares
-`_43614_/ZN` with a 0.2 ns slew limit and `_36065_/ZN` with a 16.02 fF
-capacitance limit, both met. No fanout limit is loaded, because the Nangate45
-library states none and the flow's constraints set none: the earlier
-`max_fanout: 0` was not a result, and the check is `unverified`.
-`scripts/agentic-eda/forced_violations.py` proves both paths: it routes a
-five-gate Nangate45 design in the pinned image and scores it under limits
-the design cannot meet, and the scorer returns the 2 max-transition,
-2 max-capacitance and 1 max-fanout violator its netlist gives, with the
-fanout check `unverified` under the plain constraints.
-
-Gates Table 3 has no column for:
 
 | Gate | Result |
 |---|---|
@@ -150,21 +312,13 @@ Gates Table 3 has no column for:
 | Routing | 0 unrouted of 30,148 signal nets; 320,694 vias |
 | DEF against Verilog | same 23,853 logical instances with the same masters, same 2,511 signal ports and directions, same 30,148 nets and connections; the DEF adds 3424 `TAPCELL_X1`; 44 concatenated macro bus pins checked bit by bit |
 | Logical equivalence with the input netlist | unverified: the input netlist is not released |
-| `ariadne-check`, the checker of this repository | unverified at `def_netlist_agree`: the platform's cell LEF declares version 5.6, which the checker's LEF reader refuses |
-
-The checker landed on `main` while this pass ran, so it was also run on the
-same two files in the same container
-([`ariadne_check`](agentic-eda/scores/ng45-bp_fe.json)). It reports every
-gate `unverified`: the LEF version above, no `openroad` on the checker's
-path for `placement_legal`, no `klt` or input netlist for `equivalence`, and
-no deck for `drc_clean`. The text comparison in the table is therefore kept
-until the reader accepts that file; then it should give way to the checker.
+| `ariadne-check`, the checker of this repository | unverified at `def_netlist_agree`: the platform's cell LEF declares version 5.6, which the checker's LEF reader refuses (#97) |
 
 Details: 27,277 instances of 88 masters (11 macros), 1398 rows, wirelength
 245.3 / 347.5 / 189.9 / 292.7 / 330.7 mm on metal2 to metal6, power 25.5 mW
 sequential, 18.7 mW combinational, 4.7 mW clock and 64.4 mW macro. One input
 port of the constraints file (`icache_id_i[0]`) does not exist in the
-layout, and one endpoint is unconstrained ([`ng45-bp_fe.json`](agentic-eda/scores/ng45-bp_fe.json)).
+layout, and one endpoint is unconstrained.
 
 A re-synthesized netlist cannot stand in for the golden one: the flow's own
 synthesis of `bp_fe_top` in this image names all 4391 of its sequential
@@ -172,71 +326,23 @@ cells differently from the released netlist, so no register correspondence
 exists to prove against. The paper's equivalence claim is therefore
 unconfirmed, not contradicted.
 
+The other 12 layouts were not run through `ariadne-check` in this pass; each
+record says so.
+
 ## `asap7-bp_fe`
 
-| Metric | Table 3 | Measured | Verdict |
-|---|---|---|---|
-| Routed wirelength | 359.5 mm | 359.55 mm at 0.25 µm per declared micron; 1438.18 mm as declared | consistent at the derived scale |
-| Placement | | all 20,489 origins on the row and site grid; sizes and overlaps not checked | partly measured |
-| Routing | | 0 unrouted of 22,393 signal nets | measured |
-| DEF against Verilog | | same 20,489 instances, 2,511 ports, 22,393 nets and connections; 33 bus pins checked | measured |
-| Cell area | 15471 µm² | | unverified |
-| Setup / hold slack | 0.816 / 0.042 ns | | unverified |
-| Power | 23.87 mW | | unverified |
-| Max-transition / max-capacitance | 0 / 0 | | unverified |
-| DRC violations | 0 | | unverified |
-
-**Units.** The DEF declares 4000 database units per micron, but its 566 rows
-sit on site `asap7sc7p5t` with a step of 864 units and a pitch of 4320, a
-site of 0.216 × 1.080 µm as declared: four times the stock ASAP7 site of
-0.054 × 0.270 µm in each direction, and every instance sits on a multiple of
-it. A site that spans a whole number of stock sites in both directions means
-the DEF declares every length that number of times too large, so one
-declared micron is 0.25 µm here. `compare.py` derives this from each score's
-`layout.sites` (`step_um`, `row_pitch_um` and the LEF's site sizes), and
-leaves the wirelength `unverified` with the reason for any other shape: a
-ratio that differs in the two directions, is not a whole number, or rests on
-a score that records no site. The die is then 192.8 × 155.0 µm, not 771 ×
-620. The metal grid is not the stock one (36 nm pitch on M2 and M3 against
-40 and 48 nm), so the stock DRC deck cannot be assumed to apply.
-
-### DEF units on ASAP7
-
-The factor is derived per layout, since each layout could sit on another
-site. All seven are on `asap7sc7p5t` (stock 0.054 × 0.270 µm) at 4000 units
-per micron with a step of 864 and a pitch of 4320, so each declares a
-0.216 × 1.080 µm site and gets the same answer by its own measurement:
-
-| Layout | Rows | Stock sites per DEF site | One declared micron | Wirelength at it | Table 3 | Gap |
-|---|---|---|---|---|---|---|
-| `asap7-bp_fe` | 566 | 4 × 4 | 0.25 µm | 359.55 mm | 359.5 mm | 0.01 % |
-| `asap7-bp_be` | 604 | 4 × 4 | 0.25 µm | 557.55 mm | 557.5 mm | 0.01 % |
-| `asap7-swerv_wrapper` | 1092 | 4 × 4 | 0.25 µm | 906.23 mm | 906.8 mm | 0.06 % |
-| `asap7-black_parrot` | 976 | 4 × 4 | 0.25 µm | not read | 922.2 mm | |
-| `asap7-bp_multi` | 948 | 4 × 4 | 0.25 µm | 808.58 mm | 808.6 mm | 0.002 % |
-| `asap7-ariane133` | 1024 | 4 × 4 | 0.25 µm | 995.25 mm | 995.2 mm | 0.005 % |
-| `asap7-ariane136` | 1002 | 4 × 4 | 0.25 µm | 1016.22 mm | 1016.2 mm | 0.002 % |
-
-Measured on 2026-12-24 with `score.py --structure-only`, which reads the DEF
-and the platform LEF and runs no tool, then `compare.py`; the six scores
-other than `asap7-bp_fe` are not committed. Five of the wirelengths agree
-with Table 3 within the 0.05 % tolerance and `asap7-swerv_wrapper` misses it
-by 0.06 %; 2,204 of its routed points, 0.07 % of them, carry the third value
-below and are skipped like the others. `asap7-black_parrot` reads 0 mm: the
-ends of its routed segments all carry that third value, which
-`layout_stats.py` does not match, so it counts no segment (see
-[Remaining work](#remaining-work)).
-
-**What blocks the rest.** The pinned platform has no LEF or Liberty for the
-three macros, and no configuration for `bp_fe`. The 163 standard-cell masters
-the layout uses sum to 2603.9 µm² at stock sizes, which leaves 12,867 µm² of
-the paper's area for 11 macros; whether that is right cannot be checked.
+Wirelength 359.55 mm against the paper's 359.5 (consistent); every one of
+the 20,489 instance origins is on the row and site grid; 0 unrouted of 22,393
+signal nets; the DEF and the Verilog agree. Cell area, setup and hold slack,
+power, the electrical checks and DRC are unverified for the reason given
+under [ASAP7](#asap7): the flow holds no model for `fakeram7_512x64`,
+`fakeram7_64x7` and `fakeram7_64x96`. The 163 standard-cell masters sum to
+2603.9 µm² at stock sizes.
 
 ## OpenROAD baseline
 
 The flow in the pinned image ran `bp_fe_top` on Nangate45 (`make`, two
-CPUs, 1739 s for the whole flow; re-run on 2026-12-24 in 1734 s with a
-byte-identical DEF and Verilog) and its result was scored with the same
+CPUs, 1739 s for the whole flow) and its result was scored with the same
 scripts ([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.json)).
 
 | Metric | Table 3, OpenROAD row | Pinned flow, this scorer | Pinned flow, its own report |
@@ -249,43 +355,24 @@ scripts ([`baseline-ng45-bp_fe.json`](agentic-eda/scores/baseline-ng45-bp_fe.jso
 | Max-transition violations | 768 | 0 | |
 | Max-capacitance violations | 144 | 0 | |
 
-The repository's checker reports the same `unverified` gates on this
-baseline as on the released layout. So does the max-fanout check: no fanout
-limit is loaded here either, and the two violator counts above are against
-limits the tool confirms it applied.
-
 The paper's OpenROAD numbers are not reproduced. The pinned flow closes
 timing where the paper's run does not, with fewer wires and no electrical
-violators.
-
-**The scorer is not yet calibrated on timing.** On this same baseline the
-flow's own final report finds a setup violation that this scorer does not
-see. The clock tree is about 30 % faster per stage when the DEF is re-read
-and re-extracted here (0.0225 ns against 0.03 ns for the first clock
-buffer), so the two parasitic models differ. Changing the coupling model
-made no difference. Which model the paper's sign-off used is not known, so
-the timing agreement above is a consistency check, not a confirmation.
+violators. The scorer still disagrees with the flow's own report by 0.27 ns
+of setup slack on this baseline, so the timing numbers above carry that
+calibration gap. No baseline was run for the other designs.
 
 ## Remaining work
 
-- Score the other 12 layouts with the same commands; the six on ASAP7 have
-  so far only the structure run behind the table above. The constraints for
-  four Nangate45 designs have to come from Table 3's periods, since the
-  image's differ.
-- Teach `layout_stats.py` the routed points that carry a third value
-  (`( x y ext )` in the DEF grammar): every segment of `asap7-black_parrot`
-  is written with them and its wirelength reads 0 mm, and 2,204 points of
-  `asap7-swerv_wrapper` are skipped the same way. Until then a wirelength of
-  0 on a routed layout should read `unverified`, not `differs`.
-- Find a DRC that finishes: a deck restricted to the routing metals, or a
-  longer budget. Until then "zero DRC" is unconfirmed on both nodes.
-- Establish the ASAP7 macro models before reporting anything beyond the
-  structural checks on that node.
-- Let `ariadne-check` read the Nangate45 cell LEF (version 5.6) and retire
-  the text comparison in `layout_stats.py` once it does.
-
-## Out-of-scope notes
-
-- The issue's curator notes describe master at `80323dca` as matching the
-  released die and clock; that holds for the image's tree, not for that
-  commit (see [Inputs](#inputs)).
+- DRC on both nodes. The flow's KLayout deck ran 85 minutes on the smallest
+  design without finishing; each layout's merged GDS is in place for a deck
+  that does.
+- The timing calibration against the flow's own report (0.27 ns on the
+  baseline above).
+- Register-to-register slack on its own, which does not depend on the
+  unreleased I/O delays; it would settle the four retimed designs.
+- ASAP7: a typical-corner Liberty with timing for `DFFASRHQNx1_ASAP7_75t_*`,
+  the macro models of the six other layouts, and the cause of the 5,830
+  blocked-layer markers on `swerv_wrapper`.
+- The OpenROAD baseline for the other six designs.
+- `ariadne-check` on the 12 layouts scored on 2026-12-24 (#117 removes the
+  harness reason; #97 the LEF one).
