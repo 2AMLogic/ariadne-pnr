@@ -242,6 +242,8 @@ class RoutedPointTest(unittest.TestCase):
 
     def test_a_def_without_nets_has_no_wire_to_read(self):
         wiring = stats(DEF)["wiring"]
+        self.assertNotIn("signal_wire", wiring)
+        self.assertEqual(wiring["signal_wire_um_total"], 0.0)
 
 
 class WiringTest(unittest.TestCase):
