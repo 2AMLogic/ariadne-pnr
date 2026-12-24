@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T06:50:00Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T10:05:00Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -45,12 +45,8 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#38**: Implement Abacus row/site standard-cell legalization and independent placement verifier
-- **#77**: Score the 14 published Agentic-EDA layouts with open tools
-- **#81**: Checker: placement, routing, power and DRC gates on a finished DEF
 - **#86**: Checker: a DEF bus-bit or power-net convention turns a correct submission into a fail
-- **#116**: scorer reads 0 mm of wire from asap7-black_parrot: routed points with a third value are skipped
-- **#117**: score.py runs ariadne-check without openroad on PATH, so placement_legal is always unverified
-- **#122**: DEF reader refuses GCELLGRID, so ariadne-check cannot read the flow's own bp_fe DEF
+- **#127**: layout_stats.py counts a + USE SIGNAL-only net as routed and a net's closing ; as a via
 
 ## PRs Awaiting Review
 
@@ -64,28 +60,30 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#67**: feat: add Abacus row legalization and an independent placement verifier — closes #38 *(held: champion critical-file hold)*
 - **#94**: fix(check): honour DEF bus bit characters and set supplies aside — closes #86 *(held: champion merge-risk hold)*
-- **#125**: fix: source env.sh before ariadne-check in the layout scorer — closes #117
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
 - **#38**: Implement Abacus row/site standard-cell legalization and independent placement verifier *(curated)*
-- **#77**: Score the 14 published Agentic-EDA layouts with open tools *(curated)*
 - **#79**: Trial: one agent builds an end-to-end place-and-route flow against the independent checker *(curated)* *(held)*
-- **#81**: Checker: placement, routing, power and DRC gates on a finished DEF *(curated)*
-- **#83**: Checker: pinned designs, OpenROAD baselines, seeded faults and coverage limits *(curated)* *(held)*
+- **#83**: Checker: pinned designs, OpenROAD baselines, seeded faults and coverage limits *(curated)*
 - **#86**: Checker: a DEF bus-bit or power-net convention turns a correct submission into a fail *(curated)*
 - **#97**: LEF reader refuses VERSION 5.6, so ariadne-check cannot read the Nangate45 cell LEF *(curated)* *(held)*
-- **#116**: scorer reads 0 mm of wire from asap7-black_parrot: routed points with a third value are skipped *(curated)*
-- **#117**: score.py runs ariadne-check without openroad on PATH, so placement_legal is always unverified *(curated)*
+- **#116**: scorer reads 0 mm of wire from asap7-black_parrot: routed points with a third value are skipped *(curated)* *(held)*
 - **#120**: Check the library SPACING block and the MACRO statement order against the published LEF/DEF reference *(curated)* *(held)*
-- **#122**: DEF reader refuses GCELLGRID, so ariadne-check cannot read the flow's own bp_fe DEF *(curated)*
+- **#127**: layout_stats.py counts a + USE SIGNAL-only net as routed and a net's closing ; as a via *(curated)* *(held)*
+- **#132**: Agentic-EDA scorer: waveform ordering escapes the constraints rewrite guard, a None slack crashes compare.py, and one area figure in the report is overstated *(curated)*
+- **#136**: Agentic-EDA scores: the committed ariadne_check records predate the GCELLGRID reader *(curated)*
+- **#140**: Agentic-EDA: DRC, timing calibration, baselines and ASAP7 gaps left after #77 *(curated)*
 
 ## Proposed (Architect / Hermit)
 
 - **#74**: Nest DEF Row step inside its DO repetition: the type allows partial STEP records that every reader must refuse *(hermit)* *(held)*
 - **#76**: Remove the Omissions kind cap and unlisted(): the statement table already bounds the record, so the overflow cannot happen *(hermit)* *(held)*
+- **#134**: Consolidate the six copies of the tool availability and version-pin check in ariadne-check *(hermit)*
+- **#137**: Remove the duplicate JSON writer in ariadne-wasm and reuse the ariadne-pnr writer *(hermit)*
+- **#139**: Remove the unused check::METRICS constant: a second copy of the metric list that nothing checks *(hermit)*
 
 ## Epics
 
@@ -99,11 +97,10 @@ _None._
 | Very important | 1 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 7 |
-| Held, no other bucket | 4 |
+| In Progress (`loom:building`) | 3 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 3 |
+| Approved PRs awaiting merge | 2 |
 | Curated | 11 |
-| Architect / Hermit proposals | 2 |
+| Architect / Hermit proposals | 5 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

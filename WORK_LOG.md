@@ -12,6 +12,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #128**: feat: score the other twelve Agentic-EDA layouts at Table 3's clock
+- **PR #125**: fix: source env.sh before ariadne-check in the layout scorer
+- **PR #138**: fix: read a routing path's RECT in the layout scanner
+- **PR #135**: fix(agentic-eda): correct the layout scanner's via and unrouted-net counts
+- **Issue #77** (closed): Score the 14 published Agentic-EDA layouts with open tools
+- **Issue #117** (closed): score.py runs ariadne-check without openroad on PATH, so placement_legal is always unverified
+- **Issue #131** (closed): layout_stats.py cannot read a routing path's RECT, so any DEF using it reports no wirelength
 - **PR #129**: fix: read routed points with a third value in the layout scanner
 - **PR #130**: feat(def): read and write GCELLGRID statements
 - **PR #123**: fix: digest the merged GDS by its content instead of its bytes
