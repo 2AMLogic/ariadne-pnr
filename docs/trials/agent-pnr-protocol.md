@@ -255,11 +255,12 @@ weak basis. The share of the weekly quota is that estimate over the plan's
 allowance, which the operator supplies.
 
 Its results are not a trial result: the design was seen, the run was short,
-and its agent was whoever ran it.
+and its agent was whoever ran it. It ran on 2026-12-25, for 25 minutes:
+[`agent-pnr-results.md`](agent-pnr-results.md#the-pilot).
 
 ## Before the full run
 
-- [ ] The protocol is committed.
+- [x] The protocol is committed.
 - [ ] The pilot has run, its token estimate is posted, and the operator's
   decision is recorded.
 - [ ] Every entry of `papers.json` has a URL and a SHA-256.

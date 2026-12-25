@@ -1,0 +1,6 @@
+{
+  "1.1.1.1": "unreachable: OSError",
+  "github.com": "unreachable: gaierror",
+  "static.crates.io": "unreachable: gaierror",
+  "pypi.org": "unreachable: gaierror"
+}
