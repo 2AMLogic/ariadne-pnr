@@ -1,0 +1,1147 @@
+//! Analytical global placement of a floorplanned design, and the handoff to
+//! row legalization.
+//!
+//! [`global_place`] moves the standard cells of a [`Design`] to overlapping
+//! but evenly spread positions of short wirelength. [`place`] does the same
+//! and then legalizes the result with [`legalize()`].
+//!
+//! # Sources
+//!
+//! The formulation and the Nesterov loop, with its fillers and its `gamma`
+//! schedule, follow J. Lu et al., "ePlace: Electrostatics-Based Placement
+//! Using Fast Fourier Transform and Nesterov's Method", ACM TODAES 20(2),
+//! 2015. The step estimate is that of J. Barzilai and J. Borwein, "Two-point
+//! step size gradient methods", IMA Journal of Numerical Analysis, 1988, in
+//! its `|dv| / |dg|` form. The diagonal preconditioner, the backtracking
+//! that keeps the step below the estimate, and the multiplicative `lambda`
+//! update are in the spirit of the same papers; their constants were chosen
+//! on the benchmarks in `tests/global_place.rs`.
+//!
+//! # Model
+//!
+//! The objective is `W(v) + lambda * D(v)`: the weighted-average wirelength
+//! of [`super::wirelength`] over the regular nets, all of weight one, plus
+//! the electrostatic energy of [`super::density`].
+//!
+//! - Movable components are those `PLACED` or unplaced, as for the
+//!   legalizer. `FIXED` and `COVER` components never move.
+//! - The density region is the bounding box of the free site intervals of
+//!   the rows. Every part of it outside those intervals, such as a macro or a
+//!   gap between rows, is a fixed charge.
+//! - A movable pin sits at the centre of its LEF port shapes with the cell
+//!   oriented `N`. The legalizer may mirror the cell afterwards.
+//! - Fillers of the mean cell width take up `target * free - movable` area.
+//!   A target below the utilization is raised to it.
+//! - Lengths are divided by the largest power of two not above the row
+//!   height, which is exact in binary floating point.
+//!
+//! The start is a few Gauss-Seidel sweeps that put each cell at the mean of
+//! the centres of its nets, plus a seeded jitter. The loop stops when the
+//! overflow is at most the threshold, or at the iteration limit;
+//! [`Telemetry::stop`] says which.
+//!
+//! # Unsupported input
+//!
+//! Placement blockages, component halos and `REGION` constraints are not
+//! honoured by the legalizer, so a design that has one is refused with
+//! [`GlobalPlaceError::Unsupported`] instead of being placed as if it had
+//! none. Movable cells must satisfy the legalizer's limits (one row high).
+//!
+//! # Telemetry schema `ariadne-pnr/global-place/1`
+//!
+//! [`Telemetry::to_json`] writes one object with these keys, in order.
+//! Lengths are DEF database units.
+//!
+//! - `schema`, `design`;
+//! - `seed`, `target_density` (after raising), `overflow_threshold`,
+//!   `max_iterations`;
+//! - `movable`, `fillers`, `nets`, `bins` (per axis);
+//! - `stop`: `"overflow_reached"`, `"iteration_limit"` or
+//!   `"no_movable_cells"`;
+//! - `iterations`: iterations run; `final_overflow`; `final_hpwl`, the
+//!   half-perimeter wirelength of the model's pins at the final positions,
+//!   before legalization;
+//! - `records`: `total`, `returned`, `omitted` and `items`. An item has
+//!   `iteration`, `hpwl`, `wirelength` (smoothed), `overflow`, `energy` (in
+//!   scaled units), `lambda`, `gamma`, `step` (in scaled units) and
+//!   `backtracks`, as [`Record`] describes them. Record 0 is the start.
+//!   `final_overflow` and `final_hpwl` repeat those of the last item.
+//!
+//! At most [`GlobalPlaceOptions::max_records`] items are kept, itself at most
+//! [`MAX_RECORDS`]. A longer run keeps the first half and the last half and
+//! counts the rest as `omitted`.
+//!
+//! # Determinism
+//!
+//! Every sum runs in a fixed order and the only randomness is the seeded
+//! generator, so equal inputs give identical results on one platform.
+
+use crate::def::{Connection, Design, Orientation, Placement};
+use crate::lef::Technology;
+use crate::legalize::{self, legalize, site_intervals, LegalizeError, Legalized, SiteInterval};
+use crate::metrics::json::Writer;
+use crate::metrics::{macro_library, pin_bounds, MetricsError};
+use crate::place::density::{self, DensityError, Rect};
+use crate::place::wirelength::{self, Net, Pin, WirelengthError};
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+
+/// The telemetry schema spelling.
+pub const SCHEMA: &str = "ariadne-pnr/global-place/1";
+/// The largest permitted [`GlobalPlaceOptions::max_records`].
+pub const MAX_RECORDS: usize = 10_000;
+
+/// Settings of one global placement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobalPlaceOptions {
+    /// The wanted fill of the free area, in `(0, 1]`.
+    pub target_density: f64,
+    /// Stop once the density overflow is at most this, in `(0, 1)`.
+    pub overflow_threshold: f64,
+    /// Stop after this many iterations.
+    pub max_iterations: usize,
+    /// Seeds the initial jitter and the filler positions.
+    pub seed: u64,
+    /// Telemetry records to keep, 2 to [`MAX_RECORDS`].
+    pub max_records: usize,
+}
+
+impl Default for GlobalPlaceOptions {
+    fn default() -> Self {
+        Self {
+            target_density: 1.0,
+            overflow_threshold: 0.10,
+            max_iterations: 1000,
+            seed: 1,
+            max_records: 1000,
+        }
+    }
+}
+
+/// Why the loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    OverflowReached,
+    IterationLimit,
+    NoMovableCells,
+}
+
+impl StopReason {
+    /// The spelling in the telemetry.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OverflowReached => "overflow_reached",
+            Self::IterationLimit => "iteration_limit",
+            Self::NoMovableCells => "no_movable_cells",
+        }
+    }
+}
+
+/// The state after one iteration.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Record {
+    /// The iteration, 0 at the start.
+    pub iteration: usize,
+    /// The half-perimeter wirelength of the model's pins at the returned
+    /// positions, in DEF database units.
+    pub hpwl: f64,
+    /// The smoothed wirelength at the look-ahead positions, in DEF
+    /// database units.
+    pub wirelength: f64,
+    /// The overflow at the returned positions.
+    pub overflow: f64,
+    /// The electrostatic energy at the look-ahead positions, in scaled
+    /// units.
+    pub energy: f64,
+    /// The density weight the iteration ran with.
+    pub lambda: f64,
+    /// The smoothing parameter the iteration ran with, in DEF database
+    /// units.
+    pub gamma: f64,
+    /// The step the iteration took, in scaled units.
+    pub step: f64,
+    /// Step reductions before the iteration was accepted.
+    pub backtracks: u32,
+}
+
+/// The bounded convergence history of one run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Telemetry {
+    pub design: String,
+    pub seed: u64,
+    pub target_density: f64,
+    pub overflow_threshold: f64,
+    pub max_iterations: usize,
+    pub movable: usize,
+    pub fillers: usize,
+    pub nets: usize,
+    pub bins: usize,
+    pub stop: StopReason,
+    pub iterations: usize,
+    pub final_overflow: f64,
+    pub final_hpwl: f64,
+    /// Records made, kept or not.
+    pub total_records: usize,
+    /// The kept records in iteration order.
+    pub records: Vec<Record>,
+}
+
+impl Telemetry {
+    /// Records dropped to honour the bound.
+    pub fn omitted(&self) -> usize {
+        self.total_records - self.records.len()
+    }
+
+    /// The JSON of the module's schema.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        let mut w = Writer::new(&mut out);
+        w.begin_object();
+        w.key("schema");
+        w.string(SCHEMA);
+        w.key("design");
+        w.string(&self.design);
+        w.key("seed");
+        w.int(i128::from(self.seed));
+        w.key("target_density");
+        w.float(self.target_density);
+        w.key("overflow_threshold");
+        w.float(self.overflow_threshold);
+        for (key, value) in [
+            ("max_iterations", self.max_iterations),
+            ("movable", self.movable),
+            ("fillers", self.fillers),
+            ("nets", self.nets),
+            ("bins", self.bins),
+        ] {
+            w.key(key);
+            w.usize(value);
+        }
+        w.key("stop");
+        w.string(self.stop.as_str());
+        w.key("iterations");
+        w.usize(self.iterations);
+        w.key("final_overflow");
+        w.float(self.final_overflow);
+        w.key("final_hpwl");
+        w.float(self.final_hpwl);
+        w.key("records");
+        w.begin_object();
+        w.key("total");
+        w.usize(self.total_records);
+        w.key("returned");
+        w.usize(self.records.len());
+        w.key("omitted");
+        w.usize(self.omitted());
+        w.key("items");
+        w.begin_array();
+        for record in &self.records {
+            w.begin_object();
+            w.key("iteration");
+            w.usize(record.iteration);
+            for (key, value) in [
+                ("hpwl", record.hpwl),
+                ("wirelength", record.wirelength),
+                ("overflow", record.overflow),
+                ("energy", record.energy),
+                ("lambda", record.lambda),
+                ("gamma", record.gamma),
+                ("step", record.step),
+            ] {
+                w.key(key);
+                w.float(value);
+            }
+            w.key("backtracks");
+            w.int(i128::from(record.backtracks));
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+        w.end_object();
+        out
+    }
+}
+
+/// Continuous positions for the movable components, not yet legal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobalPlacement {
+    /// The wanted lower left corner of each movable component in DEF
+    /// database units, as [`legalize()`] takes them.
+    pub targets: HashMap<String, (f64, f64)>,
+    pub telemetry: Telemetry,
+}
+
+/// A global placement and its legalization.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placed {
+    pub global: GlobalPlacement,
+    pub legalized: Legalized,
+}
+
+/// Why a design could not be placed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GlobalPlaceError {
+    /// The named option is out of its range.
+    InvalidOption(&'static str),
+    /// The design holds a constraint the placer would have to ignore.
+    Unsupported(String),
+    /// A net names a pin that has no position.
+    Connectivity {
+        net: String,
+        reason: String,
+    },
+    /// The movable cells need more area than the rows have free.
+    InsufficientArea,
+    /// The rows, cells or macros are outside what legalization supports.
+    Legalize(LegalizeError),
+    /// The macro library could not be converted.
+    Library(MetricsError),
+    Wirelength(WirelengthError),
+    Density(DensityError),
+}
+
+impl fmt::Display for GlobalPlaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidOption(name) => write!(f, "option {name} is out of range"),
+            Self::Unsupported(what) => write!(f, "{what} is not supported by placement"),
+            Self::Connectivity { net, reason } => write!(f, "net {net}: {reason}"),
+            Self::InsufficientArea => f.write_str("movable cells exceed the free row area"),
+            Self::Legalize(error) => error.fmt(f),
+            Self::Library(error) => error.fmt(f),
+            Self::Wirelength(error) => error.fmt(f),
+            Self::Density(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for GlobalPlaceError {}
+
+impl From<LegalizeError> for GlobalPlaceError {
+    fn from(error: LegalizeError) -> Self {
+        Self::Legalize(error)
+    }
+}
+impl From<WirelengthError> for GlobalPlaceError {
+    fn from(error: WirelengthError) -> Self {
+        Self::Wirelength(error)
+    }
+}
+impl From<DensityError> for GlobalPlaceError {
+    fn from(error: DensityError) -> Self {
+        Self::Density(error)
+    }
+}
+
+/// Runs [`global_place`] and legalizes its targets.
+///
+/// # Errors
+///
+/// As [`global_place`], and [`GlobalPlaceError::Legalize`] when the greedy
+/// legalizer cannot assign every cell.
+pub fn place(
+    design: &Design,
+    technology: &Technology,
+    options: &GlobalPlaceOptions,
+) -> Result<Placed, GlobalPlaceError> {
+    let global = global_place(design, technology, options)?;
+    let legalized = legalize(design, technology, &global.targets)?;
+    Ok(Placed { global, legalized })
+}
+
+/// Places the movable components of `design` without regard to overlap.
+///
+/// The input is not modified. A design without movable components gives no
+/// targets and [`StopReason::NoMovableCells`].
+///
+/// # Errors
+///
+/// Rejects options out of range, the unsupported constraints of the module
+/// documentation, whatever [`legalize::verify`] cannot read, a net endpoint
+/// without a position, and any error of the two kernels.
+pub fn global_place(
+    design: &Design,
+    technology: &Technology,
+    options: &GlobalPlaceOptions,
+) -> Result<GlobalPlacement, GlobalPlaceError> {
+    check_options(options)?;
+    check_constraints(design)?;
+    // Rejects multi-row movable cells and every other unreadable input.
+    legalize::verify(design, technology)?;
+
+    let mut telemetry = Telemetry {
+        design: design.name.clone(),
+        seed: options.seed,
+        target_density: options.target_density,
+        overflow_threshold: options.overflow_threshold,
+        max_iterations: options.max_iterations,
+        movable: 0,
+        fillers: 0,
+        nets: 0,
+        bins: 0,
+        stop: StopReason::NoMovableCells,
+        iterations: 0,
+        final_overflow: 0.0,
+        final_hpwl: 0.0,
+        total_records: 0,
+        records: Vec::new(),
+    };
+    if design
+        .components
+        .iter()
+        .all(|c| matches!(c.placement, Placement::Fixed(_) | Placement::Cover(_)))
+    {
+        return Ok(GlobalPlacement {
+            targets: HashMap::new(),
+            telemetry,
+        });
+    }
+
+    let intervals = site_intervals(design, technology)?;
+    let model = Model::build(design, technology, &intervals, options)?;
+    telemetry.target_density = model.target;
+    telemetry.movable = model.names.len();
+    telemetry.fillers = model.sizes.len() - model.names.len();
+    telemetry.nets = model.nets.len();
+    telemetry.bins = model.bins;
+
+    let positions = model.optimize(options, &mut telemetry)?;
+    let targets = model
+        .names
+        .iter()
+        .zip(&positions)
+        .map(|(name, &(x, y))| {
+            (
+                name.to_string(),
+                (
+                    model.origin.0 + x * model.unit,
+                    model.origin.1 + y * model.unit,
+                ),
+            )
+        })
+        .collect();
+    Ok(GlobalPlacement { targets, telemetry })
+}
+
+fn check_options(options: &GlobalPlaceOptions) -> Result<(), GlobalPlaceError> {
+    let invalid = GlobalPlaceError::InvalidOption;
+    if !(options.target_density > 0.0 && options.target_density <= 1.0) {
+        return Err(invalid("target_density"));
+    }
+    if !(options.overflow_threshold > 0.0 && options.overflow_threshold < 1.0) {
+        return Err(invalid("overflow_threshold"));
+    }
+    if !(2..=MAX_RECORDS).contains(&options.max_records) {
+        return Err(invalid("max_records"));
+    }
+    Ok(())
+}
+
+fn check_constraints(design: &Design) -> Result<(), GlobalPlaceError> {
+    use crate::def::Blockage;
+    let unsupported = |what: String| Err(GlobalPlaceError::Unsupported(what));
+    if design
+        .blockages
+        .iter()
+        .any(|blockage| matches!(blockage, Blockage::Placement(_)))
+    {
+        return unsupported("a placement blockage".into());
+    }
+    for component in &design.components {
+        if component.options.halo.is_some() {
+            return unsupported(format!("the HALO of component {}", component.name));
+        }
+        if component.options.region.is_some() {
+            return unsupported(format!("the REGION of component {}", component.name));
+        }
+    }
+    if let Some(group) = design.groups.iter().find(|group| group.region.is_some()) {
+        return unsupported(format!("the REGION of group {}", group.name));
+    }
+    Ok(())
+}
+
+/// A splitmix64 generator of numbers in `[0, 1)`.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        (z >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// The optimizer's view of the design, in scaled units from `origin`.
+struct Model<'a> {
+    /// The lower left corner of the region in DEF DBU.
+    origin: (f64, f64),
+    /// DEF DBU per scaled unit: a power of two.
+    unit: f64,
+    region: Rect,
+    bins: usize,
+    target: f64,
+    /// Movable component names, in declaration order.
+    names: Vec<&'a str>,
+    /// Sizes of the movable cells and then of the fillers.
+    sizes: Vec<(f64, f64)>,
+    /// Pins per movable cell.
+    degrees: Vec<f64>,
+    fixed: Vec<Rect>,
+    nets: Vec<Net>,
+}
+
+/// One evaluation of both kernels.
+struct Evaluation {
+    wirelength: f64,
+    energy: f64,
+    overflow: f64,
+    wire_gradient: Vec<(f64, f64)>,
+    density_gradient: Vec<(f64, f64)>,
+}
+
+/// The parts of `[0, width] x [0, height]` that no interval covers.
+fn blocked(width: f64, height: f64, free: &[Rect]) -> Vec<Rect> {
+    let mut edges = vec![0.0, height];
+    edges.extend(free.iter().flat_map(|r| [r.y, r.y + r.height]));
+    edges.sort_by(f64::total_cmp);
+    edges.dedup();
+    let mut by_y: Vec<&Rect> = free.iter().collect();
+    by_y.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+    let tallest = free.iter().map(|r| r.height).fold(0.0, f64::max);
+    let mut blocked = Vec::new();
+    let mut covering: Vec<(f64, f64)> = Vec::new();
+    for slab in edges.windows(2) {
+        let (low, high) = (slab[0], slab[1]);
+        let first = by_y.partition_point(|r| r.y + tallest < high);
+        covering.clear();
+        covering.extend(
+            by_y[first..]
+                .iter()
+                .take_while(|r| r.y <= low)
+                .filter(|r| r.y + r.height >= high)
+                .map(|r| (r.x, r.x + r.width)),
+        );
+        covering.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut at = 0.0;
+        for &(from, to) in covering.iter().chain([&(width, width)]) {
+            if from > at {
+                blocked.push(Rect {
+                    x: at,
+                    y: low,
+                    width: from - at,
+                    height: high - low,
+                });
+            }
+            at = f64::max(at, to);
+        }
+    }
+    blocked
+}
+
+impl<'a> Model<'a> {
+    fn build(
+        design: &'a Design,
+        technology: &'a Technology,
+        intervals: &[SiteInterval],
+        options: &GlobalPlaceOptions,
+    ) -> Result<Self, GlobalPlaceError> {
+        if intervals.is_empty() {
+            return Err(GlobalPlaceError::InsufficientArea);
+        }
+        let def_dbu = design
+            .scale
+            .ok_or(LegalizeError::MissingUnits)?
+            .dbu_per_micron();
+        let library =
+            macro_library(design, technology, def_dbu).map_err(GlobalPlaceError::Library)?;
+
+        let right = |i: &SiteInterval| i.x + i.sites * i.site_width;
+        let x0 = intervals.iter().map(|i| i.x).min().unwrap_or(0);
+        let y0 = intervals.iter().map(|i| i.y).min().unwrap_or(0);
+        let x1 = intervals.iter().map(right).max().unwrap_or(0);
+        let y1 = intervals.iter().map(|i| i.y + i.site_height).max();
+        let y1 = y1.unwrap_or(0);
+        let row_height = intervals.iter().map(|i| i.site_height).min().unwrap_or(1);
+        let unit = (1u64 << row_height.max(1).ilog2()) as f64;
+        let scaled = |value: i64, from: i64| (i128::from(value) - i128::from(from)) as f64 / unit;
+        let region = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: scaled(x1, x0),
+            height: scaled(y1, y0),
+        };
+        let free: Vec<Rect> = intervals
+            .iter()
+            .map(|i| Rect {
+                x: scaled(i.x, x0),
+                y: scaled(i.y, y0),
+                width: scaled(right(i), i.x),
+                height: i.site_height as f64 / unit,
+            })
+            .collect();
+        let free_area: f64 = free.iter().map(|r| r.width * r.height).sum();
+        let fixed = blocked(region.width, region.height, &free);
+
+        let mut names = Vec::new();
+        let mut sizes = Vec::new();
+        // Per component name: its movable index, if it moves.
+        let mut components = HashMap::with_capacity(design.components.len());
+        for component in &design.components {
+            let movable = match component.placement {
+                Placement::Placed(_) | Placement::Unplaced => {
+                    let size = library.macros[component.model.as_str()].size;
+                    let size = (size.0 as f64 / unit, size.1 as f64 / unit);
+                    if size.0 > region.width || size.1 > region.height {
+                        return Err(GlobalPlaceError::InsufficientArea);
+                    }
+                    names.push(component.name.as_str());
+                    sizes.push(size);
+                    Some(names.len() - 1)
+                }
+                Placement::Fixed(_) | Placement::Cover(_) => None,
+            };
+            components.insert(component.name.as_str(), (component, movable));
+        }
+        let movable_area: f64 = sizes.iter().map(|s| s.0 * s.1).sum();
+        if movable_area > free_area {
+            return Err(GlobalPlaceError::InsufficientArea);
+        }
+
+        let top: HashMap<&str, &crate::def::Pin> = design
+            .pins
+            .iter()
+            .map(|pin| (pin.name.as_str(), pin))
+            .collect();
+        let mut nets = Vec::with_capacity(design.nets.len());
+        let mut degrees = vec![0.0; names.len()];
+        for net in &design.nets {
+            let fail = |reason: String| GlobalPlaceError::Connectivity {
+                net: net.name.clone(),
+                reason,
+            };
+            let component_pin = |name: &str, pin: &str| -> Result<Pin, GlobalPlaceError> {
+                let &(component, movable) = components
+                    .get(name)
+                    .ok_or_else(|| fail(format!("no component {name}")))?;
+                let (position, orientation) = match component.placement {
+                    Placement::Fixed(p) | Placement::Cover(p) => (p.location, p.orientation),
+                    Placement::Placed(_) | Placement::Unplaced => ((0, 0), Orientation::N),
+                };
+                let at = crate::def::Position {
+                    location: position,
+                    orientation,
+                };
+                let (x, y) = library.macros[component.model.as_str()]
+                    .pin_center(pin, at)
+                    .ok_or_else(|| fail(format!("pin {pin} of {name} has no geometry")))?;
+                let (x, y) = (x as f64 / 2.0, y as f64 / 2.0);
+                Ok(match movable {
+                    Some(cell) => Pin::Movable {
+                        cell,
+                        offset: (x / unit, y / unit),
+                    },
+                    None => Pin::Fixed {
+                        position: ((x - x0 as f64) / unit, (y - y0 as f64) / unit),
+                    },
+                })
+            };
+            let mut pins = Vec::with_capacity(net.connections.len());
+            for connection in &net.connections {
+                if let Some(pin) = connection.wildcard_pin() {
+                    let found = design
+                        .wildcard_components(pin, |c, p| {
+                            library.macros[c.model.as_str()].declares(p)
+                        })
+                        .ok_or_else(|| fail(format!("no component has pin {pin}")))?;
+                    for component in found {
+                        pins.push(component_pin(&component.name, pin)?);
+                    }
+                    continue;
+                }
+                pins.push(match connection {
+                    Connection::Component { component, pin } => component_pin(component, pin)?,
+                    Connection::Pin(name) => {
+                        let pin = top
+                            .get(name.as_str())
+                            .ok_or_else(|| fail(format!("no top-level pin {name}")))?;
+                        let [a, b, c, d] = pin_bounds(pin)
+                            .map_err(|reason| fail(format!("pin {name}: {reason}")))?;
+                        Pin::Fixed {
+                            position: (
+                                ((a + c) as f64 / 2.0 - x0 as f64) / unit,
+                                ((b + d) as f64 / 2.0 - y0 as f64) / unit,
+                            ),
+                        }
+                    }
+                });
+            }
+            // A net without a movable pin, or of one pin, cannot change.
+            let moves = pins.iter().any(|p| matches!(p, Pin::Movable { .. }));
+            if pins.len() > 1 && moves {
+                for pin in &pins {
+                    if let Pin::Movable { cell, .. } = *pin {
+                        degrees[cell] += 1.0;
+                    }
+                }
+                nets.push(Net { weight: 1.0, pins });
+            }
+        }
+
+        let movable = names.len();
+        // About one cell per bin, but no bin much finer than a row: a cell
+        // larger than a bin overfills it wherever the target is below one.
+        let rows = (region.height / (row_height as f64 / unit)) as usize;
+        let bins = ((movable as f64).sqrt().ceil() as usize)
+            .next_power_of_two()
+            .min(rows.max(1).next_power_of_two())
+            .clamp(16, 256);
+        let target = options.target_density.max(movable_area / free_area);
+        // A multiple of 1/1024, so a filler at the far wall fits exactly.
+        let width = sizes.iter().map(|s| s.0).sum::<f64>() / movable as f64;
+        let width = (width * 1024.0).round() / 1024.0;
+        let width = width.min(region.width);
+        let height = row_height as f64 / unit;
+        let filler_area = target * free_area - movable_area;
+        let count = (filler_area / (width * height)).floor().max(0.0) as usize;
+        sizes.extend(std::iter::repeat_n((width, height), count));
+
+        Ok(Self {
+            origin: (x0 as f64, y0 as f64),
+            unit,
+            region,
+            bins,
+            target,
+            names,
+            sizes,
+            degrees,
+            fixed,
+            nets,
+        })
+    }
+
+    /// The nearest position of cell `index` that keeps it in the region and
+    /// keeps its density gradient.
+    ///
+    /// The density kernel widens a cell narrower than a bin to one bin and
+    /// slides that footprint inside the region, so a cell within half the
+    /// difference of a wall has no gradient across the wall and would stay
+    /// there however crowded it is. Cells are kept just outside that margin.
+    fn clamp(&self, index: usize, (x, y): (f64, f64)) -> (f64, f64) {
+        let (width, height) = self.sizes[index];
+        let along = |at: f64, size: f64, extent: f64| {
+            let margin = (extent / self.bins as f64 - size) / 2.0;
+            let margin = if margin > 0.0 {
+                (margin + 1.0 / 4096.0).min((extent - size) / 2.0)
+            } else {
+                0.0
+            };
+            at.clamp(margin, extent - size - margin)
+        };
+        (
+            along(x, width, self.region.width),
+            along(y, height, self.region.height),
+        )
+    }
+
+    /// Cells at the mean of their nets, fillers uniformly over the region.
+    fn start(&self, seed: u64) -> Vec<(f64, f64)> {
+        let movable = self.names.len();
+        let mut random = Random(seed);
+        let centre = (self.region.width / 2.0, self.region.height / 2.0);
+        let mut cells = vec![centre; movable];
+        // The nets of each cell.
+        let mut of_cell = vec![Vec::new(); movable];
+        for (net, n) in self.nets.iter().enumerate() {
+            for pin in &n.pins {
+                if let Pin::Movable { cell, .. } = *pin {
+                    of_cell[cell].push(net);
+                }
+            }
+        }
+        let position = |pin: &Pin, cells: &[(f64, f64)]| match *pin {
+            Pin::Movable { cell, offset } => (cells[cell].0 + offset.0, cells[cell].1 + offset.1),
+            Pin::Fixed { position } => position,
+        };
+        // Running sums of each net's pin positions.
+        let mut sums: Vec<(f64, f64)> = self
+            .nets
+            .iter()
+            .map(|net| {
+                net.pins.iter().fold((0.0, 0.0), |sum, pin| {
+                    let p = position(pin, &cells);
+                    (sum.0 + p.0, sum.1 + p.1)
+                })
+            })
+            .collect();
+        for _ in 0..20 {
+            for cell in 0..movable {
+                let (mut x, mut y, mut count) = (0.0, 0.0, 0.0);
+                for &net in &of_cell[cell] {
+                    let pins = self.nets[net].pins.len() as f64;
+                    x += sums[net].0 / pins;
+                    y += sums[net].1 / pins;
+                    count += 1.0;
+                }
+                if count == 0.0 {
+                    continue;
+                }
+                let size = self.sizes[cell];
+                let next = self.clamp(cell, (x / count - size.0 / 2.0, y / count - size.1 / 2.0));
+                for &net in &of_cell[cell] {
+                    sums[net].0 += next.0 - cells[cell].0;
+                    sums[net].1 += next.1 - cells[cell].1;
+                }
+                cells[cell] = next;
+            }
+        }
+        let jitter = self.region.width.min(self.region.height) / self.bins as f64;
+        for (index, cell) in cells.iter_mut().enumerate() {
+            let dx = (random.next() - 0.5) * jitter;
+            let dy = (random.next() - 0.5) * jitter;
+            *cell = self.clamp(index, (cell.0 + dx, cell.1 + dy));
+        }
+        for (index, &(width, height)) in self.sizes.iter().enumerate().skip(movable) {
+            let at = (
+                random.next() * (self.region.width - width),
+                random.next() * (self.region.height - height),
+            );
+            cells.push(self.clamp(index, at));
+        }
+        cells
+    }
+
+    fn evaluate(&self, at: &[(f64, f64)], gamma: f64) -> Result<Evaluation, GlobalPlaceError> {
+        let movable = self.names.len();
+        let rects: Vec<Rect> = at
+            .iter()
+            .zip(&self.sizes)
+            .map(|(&(x, y), &(width, height))| Rect {
+                x,
+                y,
+                width,
+                height,
+            })
+            .collect();
+        let wire = wirelength::evaluate(&at[..movable], &self.nets, gamma)?;
+        let density = density::evaluate(
+            self.region,
+            (self.bins, self.bins),
+            &rects[..movable],
+            &self.fixed,
+            &rects[movable..],
+            self.target,
+        )?;
+        let mut wire_gradient = wire.gradient;
+        wire_gradient.resize(at.len(), (0.0, 0.0));
+        let mut density_gradient = density.movable_gradient;
+        density_gradient.extend(density.filler_gradient);
+        Ok(Evaluation {
+            wirelength: wire.value,
+            energy: density.energy,
+            overflow: density.overflow,
+            wire_gradient,
+            density_gradient,
+        })
+    }
+
+    /// The preconditioned gradient of `W + lambda D`.
+    fn direction(&self, evaluation: &Evaluation, lambda: f64) -> Vec<(f64, f64)> {
+        evaluation
+            .wire_gradient
+            .iter()
+            .zip(&evaluation.density_gradient)
+            .enumerate()
+            .map(|(index, (w, d))| {
+                let (width, height) = self.sizes[index];
+                let degree = self.degrees.get(index).copied().unwrap_or(0.0);
+                let scale = (degree + lambda * width * height).max(1.0);
+                ((w.0 + lambda * d.0) / scale, (w.1 + lambda * d.1) / scale)
+            })
+            .collect()
+    }
+
+    /// The half-perimeter wirelength of the nets in DEF DBU.
+    fn hpwl(&self, at: &[(f64, f64)]) -> f64 {
+        let mut total = 0.0;
+        for net in &self.nets {
+            let mut low = (f64::INFINITY, f64::INFINITY);
+            let mut high = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for pin in &net.pins {
+                let (x, y) = match *pin {
+                    Pin::Movable { cell, offset } => (at[cell].0 + offset.0, at[cell].1 + offset.1),
+                    Pin::Fixed { position } => position,
+                };
+                low = (low.0.min(x), low.1.min(y));
+                high = (high.0.max(x), high.1.max(y));
+            }
+            total += high.0 - low.0 + high.1 - low.1;
+        }
+        total * self.unit
+    }
+
+    /// ePlace's schedule: smooth while cells overlap, sharp once spread.
+    fn gamma(&self, overflow: f64) -> f64 {
+        let bin = (self.region.width + self.region.height) / (2.0 * self.bins as f64);
+        let exponent = (overflow.clamp(0.1, 1.0) - 0.1) * 20.0 / 9.0 - 1.0;
+        4.0 * bin * 10f64.powf(exponent)
+    }
+
+    /// The Nesterov loop. Returns the lower left corners of all cells.
+    fn optimize(
+        &self,
+        options: &GlobalPlaceOptions,
+        telemetry: &mut Telemetry,
+    ) -> Result<Vec<(f64, f64)>, GlobalPlaceError> {
+        // `u` is the solution sequence and `v` the look-ahead one.
+        let mut u = self.start(options.seed);
+        let mut v = u.clone();
+        let mut gamma = self.gamma(1.0);
+        let mut at_v = self.evaluate(&v, gamma)?;
+
+        let norm = |g: &[(f64, f64)]| g.iter().map(|g| g.0.abs() + g.1.abs()).sum::<f64>();
+        let ratio = norm(&at_v.wire_gradient) / norm(&at_v.density_gradient);
+        let mut lambda = if ratio.is_finite() && ratio > 0.0 {
+            1e-3 * ratio
+        } else {
+            1e-3
+        };
+
+        // The first step moves the fastest cell by a tenth of a bin.
+        let mut g = self.direction(&at_v, lambda);
+        let largest = g.iter().fold(0.0, |m, g| f64::max(m, g.0.hypot(g.1)));
+        let bin = self.region.width.min(self.region.height) / self.bins as f64;
+        let mut step = if largest > 0.0 {
+            0.1 * bin / largest
+        } else {
+            1.0
+        };
+
+        let mut records = Records::new(options.max_records);
+        let mut momentum: f64 = 1.0;
+        let mut hpwl = self.hpwl(&u);
+        let mut overflow = at_v.overflow;
+        records.push(Record {
+            iteration: 0,
+            hpwl,
+            wirelength: at_v.wirelength * self.unit,
+            overflow,
+            energy: at_v.energy,
+            lambda,
+            gamma: gamma * self.unit,
+            step,
+            backtracks: 0,
+        });
+        let mut iteration = 0;
+        // Overflow is judged at `u`, the positions that are returned.
+        let mut overflow_u = overflow;
+        while overflow_u > options.overflow_threshold && iteration < options.max_iterations {
+            iteration += 1;
+            let next_momentum = (1.0 + (4.0 * momentum * momentum + 1.0).sqrt()) / 2.0;
+            let extrapolation = (momentum - 1.0) / next_momentum;
+            let mut backtracks = 0;
+            let (next_u, next_v, next_at_v, next_step) = loop {
+                let next_u: Vec<_> = v
+                    .iter()
+                    .zip(&g)
+                    .enumerate()
+                    .map(|(i, (v, g))| self.clamp(i, (v.0 - step * g.0, v.1 - step * g.1)))
+                    .collect();
+                let next_v: Vec<_> = next_u
+                    .iter()
+                    .zip(&u)
+                    .enumerate()
+                    .map(|(i, (a, b))| {
+                        self.clamp(
+                            i,
+                            (
+                                a.0 + extrapolation * (a.0 - b.0),
+                                a.1 + extrapolation * (a.1 - b.1),
+                            ),
+                        )
+                    })
+                    .collect();
+                let next_at_v = self.evaluate(&next_v, gamma)?;
+                let next_g = self.direction(&next_at_v, lambda);
+                let length = |a: &[(f64, f64)], b: &[(f64, f64)]| {
+                    a.iter()
+                        .zip(b)
+                        .map(|(a, b)| (a.0 - b.0).powi(2) + (a.1 - b.1).powi(2))
+                        .sum::<f64>()
+                        .sqrt()
+                };
+                let change = length(&next_g, &g);
+                let moved = length(&next_v, &v);
+                let estimate = if change > 0.0 && moved > 0.0 {
+                    moved / change
+                } else {
+                    step
+                };
+                if step <= estimate / 0.95 || backtracks == 3 {
+                    break (next_u, next_v, next_at_v, estimate);
+                }
+                backtracks += 1;
+                step = estimate;
+            };
+            let used = step;
+            u = next_u;
+            v = next_v;
+            at_v = next_at_v;
+            step = next_step;
+            momentum = next_momentum;
+            overflow = at_v.overflow;
+
+            let cells: Vec<Rect> = u[..self.names.len()]
+                .iter()
+                .zip(&self.sizes)
+                .map(|(&(x, y), &(width, height))| Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                })
+                .collect();
+            overflow_u = density::evaluate(
+                self.region,
+                (self.bins, self.bins),
+                &cells,
+                &self.fixed,
+                &[],
+                self.target,
+            )?
+            .overflow;
+
+            let next_hpwl = self.hpwl(&u);
+            // Raise lambda quickly while wirelength holds, slowly when a
+            // raise costs more than half a percent of it.
+            let cost = (next_hpwl - hpwl) / (0.005 * hpwl.max(self.unit));
+            let factor = 1.1f64.powf(1.0 - cost).clamp(0.95, 1.1);
+            hpwl = next_hpwl;
+            records.push(Record {
+                iteration,
+                hpwl,
+                wirelength: at_v.wirelength * self.unit,
+                overflow: overflow_u,
+                energy: at_v.energy,
+                lambda,
+                gamma: gamma * self.unit,
+                step: used,
+                backtracks,
+            });
+            lambda *= factor;
+            gamma = self.gamma(overflow);
+            g = self.direction(&at_v, lambda);
+        }
+        telemetry.stop = if overflow_u <= options.overflow_threshold {
+            StopReason::OverflowReached
+        } else {
+            StopReason::IterationLimit
+        };
+        telemetry.iterations = iteration;
+        telemetry.final_overflow = overflow_u;
+        telemetry.final_hpwl = hpwl;
+        (telemetry.total_records, telemetry.records) = records.finish();
+        Ok(u)
+    }
+}
+
+/// The first and the last records of a run, within a bound.
+struct Records {
+    head: Vec<Record>,
+    tail: VecDeque<Record>,
+    head_limit: usize,
+    tail_limit: usize,
+    total: usize,
+}
+
+impl Records {
+    fn new(limit: usize) -> Self {
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            head_limit: limit / 2,
+            tail_limit: limit - limit / 2,
+            total: 0,
+        }
+    }
+
+    fn push(&mut self, record: Record) {
+        self.total += 1;
+        if self.head.len() < self.head_limit {
+            self.head.push(record);
+            return;
+        }
+        if self.tail.len() == self.tail_limit {
+            self.tail.pop_front();
+        }
+        self.tail.push_back(record);
+    }
+
+    fn finish(mut self) -> (usize, Vec<Record>) {
+        self.head.extend(self.tail);
+        (self.total, self.head)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(bins: usize) -> Model<'static> {
+        Model {
+            origin: (0.0, 0.0),
+            unit: 1.0,
+            region: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0,
+                height: 8.0,
+            },
+            bins,
+            target: 1.0,
+            names: vec!["a"],
+            sizes: vec![(1.0, 1.0)],
+            degrees: vec![0.0],
+            fixed: Vec::new(),
+            nets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn kernel_errors_are_surfaced() {
+        let at = [(1.0, 1.0)];
+        assert!(matches!(
+            model(3).evaluate(&at, 1.0),
+            Err(GlobalPlaceError::Density(DensityError::InvalidGrid))
+        ));
+        assert!(matches!(
+            model(4).evaluate(&at, 0.0),
+            Err(GlobalPlaceError::Wirelength(
+                WirelengthError::NonPositiveGamma
+            ))
+        ));
+    }
+
+    #[test]
+    fn blocked_is_the_complement_of_the_free_intervals() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        // Two rows with a gap above them, the upper one cut by a macro.
+        let free = [
+            rect(0.0, 0.0, 8.0, 2.0),
+            rect(0.0, 2.0, 3.0, 2.0),
+            rect(5.0, 2.0, 3.0, 2.0),
+        ];
+        assert_eq!(
+            blocked(8.0, 6.0, &free),
+            [rect(3.0, 2.0, 2.0, 2.0), rect(0.0, 4.0, 8.0, 2.0)]
+        );
+    }
+}

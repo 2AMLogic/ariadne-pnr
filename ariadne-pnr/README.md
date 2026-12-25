@@ -55,3 +55,27 @@ cargo run -p ariadne-pnr --bin ariadne-check -- tests/fixtures/check/request.jso
 
 The exit status is 0 for `pass`, 1 for `fail`, 3 for `unverified`, 2 for a
 request that does not read and 4 for a report that could not be written.
+
+## Global placement
+
+`ariadne_pnr::place::global::place` globally places the standard cells of a
+DEF design around its fixed pins and macros and legalizes the result; the
+module documentation gives the model, the inputs it refuses and the
+convergence telemetry schema `ariadne-pnr/global-place/1`, which keeps at
+most a bounded number of per-iteration records and reports how many it
+dropped. `tests/global_place.rs` generates three synthetic benchmarks from
+one fixed seed, 7: a mesh, a systolic array and random logic cones, each
+with I/O pins around the die and four fixed macros, at about 400 to 600
+cells and at about 2300 to 3100 cells. For each it asserts that the overflow
+threshold of 10% is reached before the iteration limit, that
+`legalize::verify` reports the legalized placement legal, that the written
+DEF reads back unchanged, and that the legalized HPWL is at most 65% of that
+of a seeded random placement through the same legalizer. Run it with:
+
+```
+cargo test -p ariadne-pnr --test global_place -- --nocapture --test-threads 2
+```
+
+Each benchmark then prints one line with its cell count, iterations, final
+overflow, global-placement HPWL, legalized HPWL, baseline HPWL and the ratio
+of legalized to baseline; lengths are DEF database units.
