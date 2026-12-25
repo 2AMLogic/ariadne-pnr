@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T08:45:45Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T11:45:47Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -32,7 +32,6 @@ _None._
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
 - **#3**: Add the Nesterov analytical global placer loop, legalization handoff and placement benchmarks
-- **#151**: Checker: verify from the DEF geometry that each net's wiring joins its pins, supplies included
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -44,22 +43,21 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#74**: Nest DEF Row step inside its DO repetition: the type allows partial STEP records that every reader must refuse
-- **#76**: Remove the Omissions kind cap and unlisted(): the statement table already bounds the record, so the overflow cannot happen
 - **#83**: Checker: pinned designs, OpenROAD baselines, seeded faults and coverage limits
-- **#152**: Read DEF BLOCKAGES, REGIONS, GROUPS and component options instead of refusing the file
+- **#151**: Checker: verify from the DEF geometry that each net's wiring joins its pins, supplies included
+- **#169**: Checker: a medium design exceeds the 20000 pin-shape probe limit, so klt_components judges nothing, and the reason is crowded out of the list
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#159**: refactor(def): nest ROW STEP inside its DO repetition
+- **#172**: feat(checker): pinned designs, OpenROAD baselines and seeded faults
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#171**: fix(check): probe more than 20000 pin shapes and list why none were judged — closes #169
 
 ## Proposed
 
@@ -73,7 +71,7 @@ Issues carrying `loom:curated`.
 - **#120**: Check the library SPACING block and the MACRO statement order against the published LEF/DEF reference *(curated)* *(held)*
 - **#127**: layout_stats.py counts a + USE SIGNAL-only net as routed and a net's closing ; as a via *(curated)* *(held)*
 - **#151**: Checker: verify from the DEF geometry that each net's wiring joins its pins, supplies included *(curated)*
-- **#152**: Read DEF BLOCKAGES, REGIONS, GROUPS and component options instead of refusing the file *(curated)*
+- **#169**: Checker: a medium design exceeds the 20000 pin-shape probe limit, so klt_components judges nothing, and the reason is crowded out of the list *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -90,11 +88,11 @@ _None._
 | Operator merge-risk holds | 0 |
 | Very important | 1 |
 | Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
-| In Progress (`loom:building`) | 4 |
-| Held, no other bucket | 3 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| In Progress (`loom:building`) | 3 |
+| Held, no other bucket | 4 |
 | PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 0 |
+| Approved PRs awaiting merge | 1 |
 | Curated | 9 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
