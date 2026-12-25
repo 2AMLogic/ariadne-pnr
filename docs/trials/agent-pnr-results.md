@@ -37,6 +37,11 @@ and in the order and spelling of their net names.
 | Judging | On the host, `ariadne-check` from `036a61d`, whose checker is the starting commit's |
 | Host | A shared 16-vCPU host |
 
+The ledger records `/out/DONE` at 18:55:27Z, not at 18:54:39Z: the channel's
+first loop looked for `DONE` only when it started, and did not see it. That
+is fixed in the same change as this page, and the channel was run once more
+by hand to record it.
+
 The agent was not confined: it sat on the host and could have read what the
 container hides. It kept to the rules, and the ledger is the record of what
 it submitted; nothing enforced that. The pilot measures token use. It is not
