@@ -1081,6 +1081,30 @@ fn a_one_bit_port_declared_as_a_range_agrees_with_the_def() {
     }
 }
 
+#[test]
+fn a_one_bit_port_declared_from_zero_agrees_with_the_def() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("one-bit-zero-range");
+    for file in ["input.v", "output.v"] {
+        edit(&dir, file, "input clk;", "input [0:0] clk;");
+    }
+    edit(
+        &dir,
+        "floorplan.def",
+        "- clk + NET clk",
+        "- clk[0] + NET clk",
+    );
+    edit(&dir, "output.def", "- clk + NET clk", "- clk[0] + NET clk");
+    edit(&dir, "output.def", "( PIN clk )", "( PIN clk[0] )");
+    let report = check::run(&request(&dir, "", ""));
+    for name in ["inputs_unchanged", "def_netlist_agree", "equivalence"] {
+        let found = gate(&report, name);
+        assert_eq!(found.status(), Status::Pass, "{name}: {:?}", found.checks);
+    }
+}
+
 /// `klt equiv` proves nothing for a cell with a bus pin, so `equivalence`
 /// is not judged here.
 #[test]
