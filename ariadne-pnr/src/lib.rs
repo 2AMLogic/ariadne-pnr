@@ -8,4 +8,5 @@ pub mod lef;
 pub mod legalize;
 pub mod metrics;
 pub mod place;
+pub mod route;
 mod tokens;
