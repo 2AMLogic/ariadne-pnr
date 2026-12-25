@@ -3165,3 +3165,88 @@ fn a_removed_or_shrunk_blockage_fails_inputs_unchanged() {
         );
     }
 }
+
+#[test]
+fn a_failed_run_is_listed_before_the_pins_that_got_no_probe() {
+    // Needs no tool: the stack maps `M2` alone, so every cell pin on `M1`
+    // gets no probe, and there is no `klt` to run.
+    let dir = fixture("crowded-out");
+    routed_layouts(&dir);
+    let stack = r#", "stack": { "conductors": [{"name": "M2", "layer": [3, 0]}] } "#;
+    let run = |max: usize| {
+        let tools = format!(r#"{NO_KLT}, "max_findings": {max} "#);
+        check::run(&stack_request(&dir, LAYOUT, &tools, stack))
+    };
+    let whole = run(1000);
+    for name in ["nets_routed", "power_connected"] {
+        let part = &gate(&whole, name).checks[1];
+        let unprobed = part.findings.len() - 1;
+        assert!(unprobed > 1, "{part:?}");
+        assert_eq!(part.omitted, 0);
+        for max in [1, 2] {
+            let report = run(max);
+            let short = &gate(&report, name).checks[1];
+            assert_eq!(short.findings.len(), max);
+            assert_eq!(short.findings[0].code, "tool_missing");
+            // Every finding left out is counted, not only the first.
+            assert_eq!(short.omitted, unprobed + 1 - max);
+            assert_eq!(short.counts, [("pins_unprobed", unprobed)]);
+            assert_eq!(short.status(), Status::Unverified);
+            assert_eq!(report.to_json(), run(max).to_json());
+        }
+    }
+}
+
+/// Draws the `CLK` pin of `LC_DFF_1` as `copies` rectangles in one place. Its
+/// net is the first the DEF writes, so every later probe comes after them.
+fn many_shapes(dir: &Path, copies: usize) {
+    let path = dir.join("cells.lef");
+    let cells = std::fs::read_to_string(&path).expect("the cells");
+    let (before, cell) = cells.split_once("MACRO LC_DFF_1").expect("the cell");
+    let (head, pin) = cell.split_once("PIN CLK").expect("the pin");
+    let (port, rest) = pin.split_once("RECT ").expect("its rectangle");
+    let (rect, rest) = rest.split_once(';').expect("the rectangle's end");
+    let rects = format!("RECT {rect};\n        ").repeat(copies);
+    let text = format!("{before}MACRO LC_DFF_1{head}PIN CLK{port}{rects}RECT {rect};{rest}");
+    std::fs::write(&path, text).expect("the cells write");
+}
+
+#[test]
+fn defects_past_the_twenty_thousandth_probe_are_still_judged() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("many-probes");
+    routed_layouts(&dir);
+    many_shapes(&dir, 20_000);
+    let run = |gds: &str| {
+        let gds = format!(r#", "gds": "layout/{gds}.gds""#);
+        check::run(&stack_request(&dir, &gds, NO_OPENROAD, STACK))
+    };
+
+    let report = run("routed");
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_eq!(gate.status(), Status::Pass, "{:?}", gate.checks);
+        let counts = &gate.checks[1].counts;
+        assert!(counts.contains(&("probes", 20_033)), "{counts:?}");
+        assert!(counts.contains(&("found", 20_033)), "{counts:?}");
+    }
+    assert_eq!(report.to_json(), run("routed").to_json());
+
+    let report = run("routed_open");
+    let routed = gate(&report, "nets_routed");
+    assert!(has(routed, Status::Fail, "net_open", "n_4"));
+    let report = run("routed_short");
+    let routed = gate(&report, "nets_routed");
+    assert!(has(routed, Status::Fail, "net_short", "n_2"));
+    assert!(has(routed, Status::Fail, "net_short", "n_3"));
+    let report = run("routed_power");
+    let power = gate(&report, "power_connected");
+    assert!(has(
+        power,
+        Status::Fail,
+        "power_pin_unreached",
+        "u_buf0/VPWR"
+    ));
+}

@@ -409,9 +409,10 @@ pub(crate) fn drc_verdict(report: &Value, limit: usize) -> Part {
 /// argument of about sixty bytes, so two thousand stay well within a
 /// command line.
 pub(crate) const PROBES_PER_RUN: usize = 2000;
-/// The most probes one run asks. A submission with more pin shapes than
-/// this is left `unverified` at the layout check, never partly judged.
-pub(crate) const MAX_PROBES: usize = 20000;
+/// The most probes a check asks, over all its runs: a bound on the memory
+/// and on the number of runs a submission can cost. One with more pin shapes
+/// than this is left `unverified` at the layout check, never partly judged.
+pub(crate) const MAX_PROBES: usize = 1_000_000;
 
 /// A conductor of the layout's stack: a LEF layer and the GDSII layer and
 /// datatype that draws it.
@@ -957,6 +958,13 @@ pub(crate) fn probes(
             .macro_by_name(&component.model)
             .is_some_and(|macro_| macro_.pins.iter().any(|candidate| candidate.name == pin))
     };
+    // The first component of a name, looked up once per connection.
+    let mut components: HashMap<&str, &Component> = HashMap::new();
+    for component in &design.components {
+        components
+            .entry(component.name.as_str())
+            .or_insert(component);
+    }
     for net in design.nets.iter().chain(&design.special_nets) {
         let supply = matches!(net.purpose, Some(Use::Power) | Some(Use::Ground));
         for connection in &net.connections {
@@ -989,10 +997,8 @@ pub(crate) fn probes(
                     }
                 }
                 Connection::Component { component, pin } => {
-                    let points = design
-                        .components
-                        .iter()
-                        .find(|known| known.name == *component)
+                    let points = components
+                        .get(component.as_str())
                         .ok_or_else(|| Failure {
                             code: "component_unknown",
                             message: format!("the DEF has no component {component}"),
@@ -1031,12 +1037,16 @@ pub(crate) fn probes(
             }
         }
     }
-    if reach.endpoints.len() > MAX_PROBES {
+    within_limit(reach.endpoints.len())
+}
+
+/// `probe_limit` when there are more probes than a check asks.
+fn within_limit(probes: usize) -> Result<(), Failure> {
+    if probes > MAX_PROBES {
         return Err(Failure {
             code: "probe_limit",
             message: format!(
-                "the submission has {} pin shapes to probe, more than the {MAX_PROBES} a run asks, so none were probed",
-                reach.endpoints.len()
+                "the submission has {probes} pin shapes to probe, more than the {MAX_PROBES} a check asks, so none were probed"
             ),
         });
     }
@@ -1148,66 +1158,94 @@ fn reference<'a>(pins: &[Landed<'a>]) -> Option<&'a str> {
         .map(|(component, _)| component)
 }
 
-/// For each net, the other nets that lie on a component of it, each with the
-/// least component the two share, in the order the nets were probed.
-fn shorts<'a>(nets: &'a [LandedNet<'a>]) -> Vec<Vec<(usize, &'a str)>> {
-    let mut on: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+/// The other nets that lie on a component of a net: the first few, each with
+/// the least component the two share, and how many there are in all.
+#[derive(Debug)]
+struct Shorted<'a> {
+    first: Vec<(usize, &'a str)>,
+    total: usize,
+}
+
+/// The nets a finding of a short names.
+const SHORTS_NAMED: usize = 3;
+
+/// [`Shorted`] for each net, in the order the nets were probed. A net visits
+/// only the components its own pins lie on, and only the named nets are
+/// kept, so neither time nor memory grows with nets times components.
+fn shorts<'a>(nets: &'a [LandedNet<'a>]) -> Vec<Shorted<'a>> {
+    let components = |net: &LandedNet<'a>| -> BTreeSet<&'a str> {
+        net.pins.iter().filter_map(|pin| pin.component).collect()
+    };
+    let mut on: HashMap<&str, BTreeSet<usize>> = HashMap::new();
     for (position, net) in nets.iter().enumerate() {
-        for pin in &net.pins {
-            if let Some(component) = pin.component {
-                on.entry(component).or_default().insert(position);
-            }
+        for component in components(net) {
+            on.entry(component).or_default().insert(position);
         }
     }
-    (0..nets.len())
-        .map(|position| {
+    nets.iter()
+        .enumerate()
+        .map(|(position, net)| {
             let mut others: BTreeMap<usize, &str> = BTreeMap::new();
-            for (component, members) in &on {
-                if members.contains(&position) {
-                    for other in members {
-                        if *other != position {
-                            others.entry(*other).or_insert(component);
-                        }
+            for component in components(net) {
+                for other in &on[component] {
+                    if *other != position {
+                        others.entry(*other).or_insert(component);
                     }
                 }
             }
-            others.into_iter().collect()
+            Shorted {
+                total: others.len(),
+                first: others.into_iter().take(SHORTS_NAMED).collect(),
+            }
         })
         .collect()
 }
 
 /// The nets a net is shorted to: up to three, each with a component they
 /// share, then how many more there are.
-fn shorted_text(nets: &[LandedNet<'_>], others: &[(usize, &str)]) -> String {
+fn shorted_text(nets: &[LandedNet<'_>], others: &Shorted<'_>) -> String {
     let mut text = others
+        .first
         .iter()
-        .take(3)
         .map(|(other, component)| format!("{} (on {component})", nets[*other].name))
         .collect::<Vec<_>>()
         .join(", ");
-    if others.len() > 3 {
-        text.push_str(&format!(" and {} more", others.len() - 3));
+    let more = others.total - others.first.len();
+    if more > 0 {
+        text.push_str(&format!(" and {more} more"));
     }
     text
 }
 
-/// Starts the layout check of a gate: every pin that got no probe is a
-/// finding, and the answer is read. `Err` is the part when there is none.
+/// Starts the layout check of a gate: the answer is read, and every pin that
+/// got no probe is a finding. `Err` is the part when there is no answer. Why
+/// there is none comes first, so the finding limit never crowds it out.
 fn opened(reach: &Reach, limit: usize) -> Result<(Part, Vec<Option<String>>), Part> {
     let mut part = Part::new("klt_components", limit);
+    let answer = match &reach.report {
+        Ok(report) => landings(report, &reach.endpoints)
+            .map(|components| (report, components))
+            .map_err(|message| Failure {
+                code: "tool_output_unreadable",
+                message,
+            }),
+        Err(failure) => Err(failure.clone()),
+    };
+    if let Err(failure) = &answer {
+        part.add(Finding::new(
+            Status::Unverified,
+            failure.code,
+            "klt components",
+            &failure.message,
+        ));
+    }
     for finding in &reach.unasked {
         part.add(finding.clone());
     }
-    if reach.unasked_beyond > 0 {
-        part.add(Finding::new(
-            Status::Unverified,
-            "pins_unprobed",
-            "submission.def",
-            format!(
-                "{} more pins got no probe, beyond those listed",
-                reach.unasked_beyond
-            ),
-        ));
+    part.omit(Status::Unverified, reach.unasked_beyond);
+    let unprobed = reach.unasked.len() + reach.unasked_beyond;
+    if unprobed > 0 {
+        part.count("pins_unprobed", unprobed);
     }
     // Said whatever the answer: the verdict does not cover what was set aside.
     for (name, amount) in [
@@ -1218,29 +1256,8 @@ fn opened(reach: &Reach, limit: usize) -> Result<(Part, Vec<Option<String>>), Pa
             part.count(name, amount);
         }
     }
-    let report = match &reach.report {
-        Ok(report) => report,
-        Err(failure) => {
-            part.add(Finding::new(
-                Status::Unverified,
-                failure.code,
-                "klt components",
-                &failure.message,
-            ));
-            return Err(part);
-        }
-    };
-    let components = match landings(report, &reach.endpoints) {
-        Ok(components) => components,
-        Err(message) => {
-            part.add(Finding::new(
-                Status::Unverified,
-                "tool_output_unreadable",
-                "klt components",
-                message,
-            ));
-            return Err(part);
-        }
+    let Ok((report, components)) = answer else {
+        return Err(part);
     };
     part.count(
         "components",
@@ -1313,7 +1330,7 @@ pub(crate) fn signal_reach(reach: &Reach, limit: usize) -> Part {
                 }
             }
         }
-        if !shorts[position].is_empty() {
+        if shorts[position].total > 0 {
             part.count("shorted", 1);
             part.add(Finding::new(
                 Status::Fail,
@@ -1364,7 +1381,7 @@ pub(crate) fn supply_reach(reach: &Reach, limit: usize) -> Part {
                 ));
             }
         }
-        if !shorts[position].is_empty() {
+        if shorts[position].total > 0 {
             part.count("shorted", 1);
             part.add(Finding::new(
                 Status::Fail,
@@ -1413,5 +1430,18 @@ fn scalar(value: &Value) -> String {
         Value::Float(value) => value.to_string(),
         Value::String(value) => value.clone(),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_more_probes_than_the_limit_are_refused() {
+        assert_eq!(within_limit(MAX_PROBES), Ok(()));
+        let failure = within_limit(MAX_PROBES + 1).expect_err("over the limit");
+        assert_eq!(failure.code, "probe_limit");
+        assert!(failure.message.contains("so none were probed"));
     }
 }

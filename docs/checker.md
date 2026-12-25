@@ -248,10 +248,15 @@ connected, and neither says the two describe the same wires. The layout is
 assumed to share the DEF's origin and scale. Same-layer shapes that touch
 are one component to `klt components`, and two conductors join only under a
 via the stack declares, so a layout whose cell pins abut, as the abstracts
-of a careless LEF can, is shorted whatever its wiring says. A submission
-with more than 20 000 pin shapes is `unverified` as `probe_limit`, never
-partly judged; the probes are asked in runs of 2 000, and a component's id
-is the same in each.
+of a careless LEF can, is shorted whatever its wiring says. The probes are
+asked in runs of 2 000, each a run of `klt components` on the whole layout
+under its own `stack.timeout_s`, and a component's id is the same in each, so
+the number of runs grows with the number of pin shapes. A submission with
+more than 1 000 000 pin shapes is `unverified` as `probe_limit`: none is
+probed, and it is never partly judged. A pin that gets no probe leaves the
+check `unverified` or worse; `pins_unprobed` counts all such pins, and those
+past `max_findings` are counted in `omitted`. When there is no answer from
+`klt components`, the reason is the check's first finding.
 
 **A deck named by file** (`drc.deck_file`) runs on `--engine klayout`: `klt`
 starts the standalone `klayout` application with the deck, as
@@ -512,6 +517,8 @@ has 64 tests, which passed in 320 s with the same command, none skipped, on a
 | `layout/routed_power.gds`, the via to the `VPWR` rail of `u_buf0` missing | `power_connected` `fail`, `power_pin_unreached` on `u_buf0/VPWR`; `pins` still 16 of 16 and `nets_routed` `pass` |
 | the supply nets written `( * VPWR )` and `( * VGND )`, with `layout/routed.gds` | `power_connected` `pass`, `klt_components` 16 pins of 16, the wildcards expanded to their pins |
 | `stack` and no layout; no `klt`; a `klt` pin of `0.0`; a stack of `M2` alone; `u_inv0` unplaced | `unverified` at both gates: `layout_missing`, `tool_missing`, `tool_version_mismatch`, `layer_unmapped` on `u_inv0/A`, `pin_unplaced` on `u_inv0/A`; never `pass` |
+| `LC_DFF_1`'s `CLK` drawn as 20 001 rectangles in one place, so that 20 033 pin shapes are probed, with each of the four `routed` layouts (`klt 0.10.12.dev16+g9ff9a5764e1a`, 2026-12-25) | `routed.gds`: both gates `pass`, 20 033 probes all found, byte-identical reports; the other three fail as above, on probes past the 20 000th |
+| a stack of `M2` alone, no `klt`, `max_findings` 1 and 2; needs no tool | `tool_missing` listed first at both gates, `pins_unprobed` counts every pin with no probe and `omitted` every finding left out |
 | `VPB` on `nwell` and `VNB` on `pwell` added to every cell and netted to the supplies, `wells: ["nwell", "pwell"]`, `layout/routed.gds`; run twice | `nets_routed` and `power_connected` `pass`, `well_pins_set_aside: 14`, all 33 probes found; byte-identical reports |
 | the same with `LC_BUF_1`'s `VPB` also drawn on `M2`; then `layout/routed_power.gds` | `pass` with 34 probes; then `power_pin_unreached` on `u_buf0/VPWR` and `u_buf0/VPB` |
 | the well pins with no `wells` or `wells: ["nwell"]`; `M2` unmapped and named in `wells`; a signal pin moved to `nwell` | `layer_unmapped` on the pin concerned; these need no tool |
