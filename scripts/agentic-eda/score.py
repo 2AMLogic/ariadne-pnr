@@ -549,6 +549,33 @@ def read_text(path):
         return handle.read()
 
 
+def summarise_drc(mounts, log_dir, root, guest, report_name, summary_name, log_name):
+    """Run drc_summary.py on a KLayout report inside the container.
+
+    Return its exit status and the summary it wrote, or None for the summary
+    if it failed or wrote none. root and guest name one directory, on the host
+    and in the container.
+    """
+    code = run(
+        container(
+            mounts,
+            [
+                "python3",
+                "/data/scripts/drc_summary.py",
+                "--lyrdb",
+                "%s/reports/%s" % (guest, report_name),
+                "--out",
+                "%s/%s" % (guest, summary_name),
+            ],
+        ),
+        os.path.join(log_dir, log_name),
+    )
+    summary = os.path.join(root, summary_name)
+    if code != 0 or not os.path.exists(summary):
+        return code, None
+    return code, load(summary)
+
+
 def score_lef_drc(layout, args, mounts, log_dir, root, guest):
     """The tech LEF's minimum width and spacing on the merged GDS.
 
@@ -620,25 +647,18 @@ def score_lef_drc(layout, args, mounts, log_dir, root, guest):
             ),
             seconds=seconds,
         )
-    summary = os.path.join(root, "lef-drc-summary.json")
-    code = run(
-        container(
-            mounts,
-            [
-                "python3",
-                "/data/scripts/drc_summary.py",
-                "--lyrdb",
-                "%s/reports/6_lef_drc.lyrdb" % guest,
-                "--out",
-                guest + "/lef-drc-summary.json",
-            ],
-        ),
-        os.path.join(log_dir, "klayout-lef-summary.log"),
+    code, summed = summarise_drc(
+        mounts,
+        log_dir,
+        root,
+        guest,
+        "6_lef_drc.lyrdb",
+        "lef-drc-summary.json",
+        "klayout-lef-summary.log",
     )
-    if code != 0 or not os.path.exists(summary):
+    if summed is None:
         return unverified("the tech-LEF deck's report could not be read (exit %s)" % code)
     written = load(plan)
-    summed = load(summary)
     if not written["checks"] or not summed["categories_checked"]:
         return unverified(
             "the deck holds no check: no routing or cut layer of the tech LEF is "
@@ -673,26 +693,19 @@ def score_klayout(layout, args, mounts, log_dir):
     target = os.path.join(root, "results", "6_final.def")
     merged = os.path.join(root, "results", "6_1_merged.gds")
     report = os.path.join(root, "reports", "6_drc.lyrdb")
-    summary = os.path.join(root, "drc-summary.json")
     deck_log = os.path.join(log_dir, "klayout-drc.log")
     if os.path.exists(merged) and os.path.exists(report):
         # An earlier run left a complete DRC report behind: summarise it.
-        code = run(
-            container(
-                mounts,
-                [
-                    "python3",
-                    "/data/scripts/drc_summary.py",
-                    "--lyrdb",
-                    "%s/reports/6_drc.lyrdb" % guest,
-                    "--out",
-                    guest + "/drc-summary.json",
-                ],
-            ),
-            os.path.join(log_dir, "klayout-summary.log"),
+        _, result = summarise_drc(
+            mounts,
+            log_dir,
+            root,
+            guest,
+            "6_drc.lyrdb",
+            "drc-summary.json",
+            "klayout-summary.log",
         )
-        if code == 0 and os.path.exists(summary):
-            result = load(summary)
+        if result is not None:
             result.update(
                 {
                     "merged_gds": merged_digest(merged),
@@ -756,26 +769,21 @@ def score_klayout(layout, args, mounts, log_dir):
         if os.path.exists(deck_log):
             result["drc_progress"] = drc_progress(read_text(deck_log))
         return result
-    code = run(
-        container(
-            mounts,
-            [
-                "python3",
-                "/data/scripts/drc_summary.py",
-                "--lyrdb",
-                "%s/reports/6_drc.lyrdb" % guest,
-                "--out",
-                guest + "/drc-summary.json",
-            ],
-        ),
-        os.path.join(log_dir, "klayout-summary.log"),
+    code, summed = summarise_drc(
+        mounts,
+        log_dir,
+        root,
+        guest,
+        "6_drc.lyrdb",
+        "drc-summary.json",
+        "klayout-summary.log",
     )
-    if code != 0 or not os.path.exists(summary):
+    if summed is None:
         result.update(
             unverified("the KLayout DRC report could not be read (exit %s)" % code)
         )
         return result
-    result.update(load(summary))
+    result.update(summed)
     result["deck"] = os.path.basename(deck)
     return result
 
