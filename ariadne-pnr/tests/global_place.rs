@@ -19,6 +19,7 @@ mod generate;
 use ariadne_pnr::def::{
     self, Blockage, ComponentOptions, Design, Halo, Placement, PlacementBlockage,
 };
+use ariadne_pnr::lef::{self, Technology};
 use ariadne_pnr::legalize::{legalize, verify, LegalizeError};
 use ariadne_pnr::metrics::{self, MetricsOptions};
 use ariadne_pnr::place::global::{
@@ -258,4 +259,45 @@ fn unsupported_and_invalid_inputs_are_typed_errors() {
         refused(&full, &options()),
         GlobalPlaceError::InsufficientArea
     );
+}
+
+/// One cell of `width` microns, the site width, on one long row.
+fn narrow(width: &str, height: u32, sites: u32) -> (Design, Technology) {
+    let library = lef::parse(&format!(
+        "UNITS DATABASE MICRONS 1000 ; END UNITS\n\
+         SITE thin CLASS CORE ; SIZE 0.001 BY {height} ; END thin\n\
+         MACRO C CLASS CORE ; SIZE {width} BY {height} ; SITE thin ; END C\n\
+         END LIBRARY\n"
+    ))
+    .unwrap();
+    let design = def::parse(&format!(
+        "VERSION 5.8 ;\nDESIGN narrow ;\nUNITS DISTANCE MICRONS 1000 ;\n\
+         DIEAREA ( 0 0 ) ( {sites} {die} ) ;\n\
+         ROW r thin 0 0 N DO {sites} BY 1 STEP 1 0 ;\n\
+         COMPONENTS 1 ;\n- c C ;\nEND COMPONENTS\nEND DESIGN\n",
+        die = height * 1000
+    ))
+    .unwrap();
+    (design, library)
+}
+
+#[test]
+fn cells_that_would_need_unbounded_fillers_are_typed_errors() {
+    // A cell without width is the legalizer's error.
+    let (design, library) = narrow("0", 2, 1000);
+    assert!(matches!(
+        global_place(&design, &library, &options()),
+        Err(GlobalPlaceError::Legalize(
+            LegalizeError::IncompatibleSite { .. }
+        ))
+    ));
+    // Millions of fillers of one DBU; and a width that is under 1/2048 of
+    // the scaled unit (8192 DBU), which would round to no width at all.
+    for (height, sites) in [(2, 10_000_000), (9, 100_000_000)] {
+        let (design, library) = narrow("0.001", height, sites);
+        assert_eq!(
+            global_place(&design, &library, &options()),
+            Err(GlobalPlaceError::TooManyFillers)
+        );
+    }
 }

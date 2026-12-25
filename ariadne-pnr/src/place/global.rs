@@ -31,7 +31,8 @@
 //! - A movable pin sits at the centre of its LEF port shapes with the cell
 //!   oriented `N`. The legalizer may mirror the cell afterwards.
 //! - Fillers of the mean cell width take up `target * free - movable` area.
-//!   A target below the utilization is raised to it.
+//!   A target below the utilization is raised to it. Their number is at most
+//!   [`MAX_FILLERS`].
 //! - Lengths are divided by the largest power of two not above the row
 //!   height, which is exact in binary floating point.
 //!
@@ -90,6 +91,9 @@ use std::fmt;
 pub const SCHEMA: &str = "ariadne-pnr/global-place/1";
 /// The largest permitted [`GlobalPlaceOptions::max_records`].
 pub const MAX_RECORDS: usize = 10_000;
+/// The largest number of fillers a placement may need. A design that needs
+/// more is refused with [`GlobalPlaceError::TooManyFillers`].
+pub const MAX_FILLERS: usize = 1 << 22;
 
 /// Settings of one global placement.
 #[derive(Debug, Clone, PartialEq)]
@@ -292,6 +296,9 @@ pub enum GlobalPlaceError {
     },
     /// The movable cells need more area than the rows have free.
     InsufficientArea,
+    /// The free area is too large for fillers of the mean cell width: more
+    /// than [`MAX_FILLERS`] would be needed.
+    TooManyFillers,
     /// The rows, cells or macros are outside what legalization supports.
     Legalize(LegalizeError),
     /// The macro library could not be converted.
@@ -307,6 +314,10 @@ impl fmt::Display for GlobalPlaceError {
             Self::Unsupported(what) => write!(f, "{what} is not supported by placement"),
             Self::Connectivity { net, reason } => write!(f, "net {net}: {reason}"),
             Self::InsufficientArea => f.write_str("movable cells exceed the free row area"),
+            Self::TooManyFillers => write!(
+                f,
+                "more than {MAX_FILLERS} fillers are needed; lower target_density"
+            ),
             Self::Legalize(error) => error.fmt(f),
             Self::Library(error) => error.fmt(f),
             Self::Wirelength(error) => error.fmt(f),
@@ -702,12 +713,17 @@ impl<'a> Model<'a> {
         let target = options.target_density.max(movable_area / free_area);
         // A multiple of 1/1024, so a filler at the far wall fits exactly.
         let width = sizes.iter().map(|s| s.0).sum::<f64>() / movable as f64;
-        let width = (width * 1024.0).round() / 1024.0;
+        // Never zero, however narrow the cells are beside the row height.
+        let width = (width * 1024.0).round().max(1.0) / 1024.0;
         let width = width.min(region.width);
         let height = row_height as f64 / unit;
         let filler_area = target * free_area - movable_area;
-        let count = (filler_area / (width * height)).floor().max(0.0) as usize;
-        sizes.extend(std::iter::repeat_n((width, height), count));
+        let count = (filler_area / (width * height)).floor().max(0.0);
+        // Judged before the conversion and the allocation.
+        if count > MAX_FILLERS as f64 {
+            return Err(GlobalPlaceError::TooManyFillers);
+        }
+        sizes.extend(std::iter::repeat_n((width, height), count as usize));
 
         Ok(Self {
             origin: (x0 as f64, y0 as f64),
