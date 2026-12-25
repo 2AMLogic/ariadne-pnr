@@ -6,7 +6,9 @@
 //! range whose least index is not 0 carries `offset`, and an ascending range
 //! `upto`: bit `i` of `n` is then `offset + i`, or `offset + n - 1 - i`. The
 //! connections of an instance carry no numbering, so a pin of an instance
-//! takes it from the port of the cell's module. Nothing of the Verilog itself
+//! takes it from the port of the cell's module. A `[0:0]` range has neither
+//! key: the module's `netnames` entry for the port carries the attribute
+//! `single_bit_vector` instead. Nothing of the Verilog itself
 //! is read here, so the judge of a submission shares no netlist reader with
 //! the tool that wrote it.
 use super::json::Value;
@@ -28,12 +30,16 @@ pub(crate) struct Numbering {
     /// Whether the range ascends, its last index being its least significant
     /// bit.
     pub upto: bool,
+    /// Whether a declaration of one bit is a range, such as `[0:0]`, and not
+    /// a scalar.
+    pub single_bit_vector: bool,
 }
 
 impl Numbering {
-    /// The numbering a Yosys port declares: a scalar and a range that starts
-    /// at 0 carry neither key.
-    fn of(port: &Value) -> Result<Self, String> {
+    /// The numbering the port `name` of a Yosys module declares: a scalar and
+    /// a range that starts at 0 carry neither key, and the module's net of
+    /// that name tells a one-bit range from a scalar.
+    fn of(module: &Value, name: &str, port: &Value) -> Result<Self, String> {
         let integer = |key: &str| match port.get(key) {
             None => Ok(0),
             Some(Value::Int(value)) => Ok(*value),
@@ -42,13 +48,19 @@ impl Numbering {
         Ok(Self {
             offset: integer("offset")?,
             upto: integer("upto")? != 0,
+            single_bit_vector: module
+                .get("netnames")
+                .and_then(|nets| nets.get(name))
+                .and_then(|net| net.get("attributes"))
+                .and_then(|attributes| attributes.get("single_bit_vector"))
+                .is_some(),
         })
     }
 
     /// The endpoint of bit `index` among `width` bits of `stem`: a scalar is
     /// bare, and a bit of a range is `stem[i]` at its declared index.
     fn endpoint(&self, stem: &str, index: usize, width: usize) -> String {
-        if width == 1 && self.offset == 0 && !self.upto {
+        if width == 1 && self.offset == 0 && !self.upto && !self.single_bit_vector {
             return stem.to_owned();
         }
         let index = if self.upto {
@@ -103,7 +115,7 @@ impl Netlist {
             ports.push(Port {
                 name: name.clone(),
                 direction: port.string("direction", "port")?.to_ascii_lowercase(),
-                numbering: Numbering::of(port)?,
+                numbering: Numbering::of(module, name, port)?,
                 bits: bits(port.get("bits").ok_or("port has no bits")?)?,
             });
         }
@@ -124,20 +136,21 @@ impl Netlist {
                 }
                 module => module,
             };
-            let declared = module
-                .and_then(|module| module.get("ports"))
-                .and_then(Value::as_object);
+            let declared = module.and_then(|module| {
+                let ports = module.get("ports").and_then(Value::as_object)?;
+                Some((module, ports))
+            });
             let mut connections = Vec::new();
             let list = cell.get("connections").ok_or("cell has no connections")?;
             for (pin, value) in list.as_object().ok_or("connections must be an object")? {
-                let port = declared.and_then(|ports| {
+                let port = declared.and_then(|(module, ports)| {
                     ports
                         .iter()
                         .find(|(port, _)| port == pin)
-                        .map(|(_, port)| port)
+                        .map(|(_, port)| (module, port))
                 });
                 let numbering = match port {
-                    Some(port) => Numbering::of(port)?,
+                    Some((module, port)) => Numbering::of(module, pin, port)?,
                     None => Numbering::default(),
                 };
                 connections.push(Pin {
@@ -283,6 +296,30 @@ mod tests {
         assert_eq!(nets[&10], ["PIN s"], "a scalar stays bare");
         assert_eq!(nets[&11], ["PIN z[0]"], "an index may be negative");
         assert_eq!(nets[&12], ["PIN z[-1]"]);
+    }
+
+    /// A design in the form Yosys writes for one-bit ports declared `[0:0]`
+    /// beside scalars, on the module and on a black-box cell: the two differ
+    /// only in the attributes of their `netnames` entries.
+    #[test]
+    fn a_one_bit_range_from_zero_is_not_a_scalar() {
+        let design = json::parse(
+            r#"{"modules": {
+              "BB": {"attributes": {"blackbox": "00000000000000000000000000000001"},
+                     "ports": {"A": {"direction": "input", "bits": [2]},
+                               "B": {"direction": "input", "bits": [3]}},
+                     "netnames": {"A": {"bits": [2], "attributes": {"single_bit_vector": "00000000000000000000000000000001"}},
+                                  "B": {"bits": [3], "attributes": {}}}},
+              "top": {"ports": {"a": {"direction": "input", "bits": [4]},
+                                "b": {"direction": "input", "bits": [5]}},
+                      "cells": {"u0": {"type": "BB", "connections": {"A": [4], "B": [5]}}},
+                      "netnames": {"a": {"bits": [4], "attributes": {"single_bit_vector": "00000000000000000000000000000001"}},
+                                   "b": {"bits": [5], "attributes": {}}}}}}"#,
+        )
+        .unwrap();
+        let nets = Netlist::from_yosys(&design, "top").unwrap().nets();
+        assert_eq!(nets[&4], ["PIN a[0]", "u0 A[0]"]);
+        assert_eq!(nets[&5], ["PIN b", "u0 B"]);
     }
 
     #[test]

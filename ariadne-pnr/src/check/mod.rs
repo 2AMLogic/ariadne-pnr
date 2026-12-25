@@ -49,7 +49,7 @@
 //!
 //! | Gate | What it holds | Needs |
 //! |---|---|---|
-//! | `inputs_unchanged` | Die, ports, the instances the reference DEF holds `FIXED` or `COVER` (its macros and pads), and every sequential cell by instance. A sequential cell may change drive strength, never function. | DEF reader, Yosys, Liberty |
+//! | `inputs_unchanged` | Die, ports, the instances the reference DEF holds `FIXED` or `COVER` (its macros and pads), every sequential cell by instance, and the reference's blockages. A sequential cell may change drive strength, never function. | DEF reader, Yosys, Liberty |
 //! | `def_netlist_agree` | The submitted DEF and netlist name the same instances with the same cells, except physical-only cells, and join the same endpoints. | DEF reader, Yosys, Liberty |
 //! | `equivalence` | The submitted netlist is logically equivalent to the input, by `klt equiv` with `engine: "yosys-sequential"`. | `klt`, Yosys |
 //! | `placement_legal` | OpenROAD's `check_placement` finds no cell unplaced, off a site, outside the rows or overlapping another. The DEF and LEF files are given to OpenROAD as the request names them. | OpenROAD |
@@ -89,12 +89,10 @@
 //! set aside by `stack.wells` are not asked about, so neither is whether a
 //! well is tied to its supply. Nothing compares
 //! the layout's wires with the DEF's routing, and the DEF's wiring itself
-//! is never judged as geometry. A port declared `[0:0]` reads as a scalar,
-//! so `def_netlist_agree` fails a correct submission whose DEF names it
-//! `name[0]`. Signal integrity is not judged yet. `klt sta` reads the LEF and
-//! Liberty of a PDK it resolves by `cell_library` and `corner`, not the files
-//! of the request; the deck it timed against is recorded in each metric's
-//! basis.
+//! is never judged as geometry. Signal integrity is not judged yet. `klt sta`
+//! reads the LEF and Liberty of a PDK it resolves by `cell_library` and
+//! `corner`, not the files of the request; the deck it timed against is
+//! recorded in each metric's basis.
 use crate::def;
 use crate::lef;
 use crate::metrics::json::Writer;

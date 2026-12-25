@@ -14,7 +14,8 @@ pub fn parse(source: &str) -> Result<Design> {
 
 /// Read a design file and locate the tokens that `validate` reports against:
 /// the UNITS factor, each component's model, the layers of each via and of
-/// each wire, and each via reference.
+/// each wire, each via reference, and the names that component options,
+/// blockages and groups refer to.
 pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
     let mut parser = Parser {
         tokens: Tokens::for_def(source),
@@ -29,6 +30,7 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
     let mut components = None;
     let mut pins = None;
     let mut vias = None;
+    let (mut regions, mut blockages, mut groups) = (None, None, None);
     let mut nets = Vec::new();
     let mut special_nets = Vec::new();
     let mut net_order = Vec::new();
@@ -83,7 +85,7 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
                         .error("COMPONENTS must follow the DESIGN statement"));
                 }
                 let parsed = parser.components()?;
-                if scale.is_none() && parsed.iter().any(|c| c.placement != Placement::Unplaced) {
+                if scale.is_none() && parsed.iter().any(Component::has_coordinates) {
                     return Err(key
                         .span
                         .error("placed COMPONENTS must follow the UNITS statement"));
@@ -137,6 +139,30 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
                 }
                 set_once(&mut vias, key, parsed)?;
             }
+            section @ ("REGIONS" | "BLOCKAGES" | "GROUPS") => {
+                if name.is_none() {
+                    return Err(key
+                        .span
+                        .error(format_args!("{section} must follow the DESIGN statement")));
+                }
+                if section == "GROUPS" {
+                    let parsed = parser.entries("GROUPS", "groups", Parser::group)?;
+                    set_once(&mut groups, key, parsed)?;
+                    continue;
+                }
+                if scale.is_none() {
+                    return Err(key
+                        .span
+                        .error(format_args!("{section} must follow the UNITS statement")));
+                }
+                if section == "REGIONS" {
+                    let parsed = parser.entries("REGIONS", "regions", Parser::region)?;
+                    set_once(&mut regions, key, parsed)?;
+                } else {
+                    let parsed = parser.entries("BLOCKAGES", "blockages", Parser::blockage)?;
+                    set_once(&mut blockages, key, parsed)?;
+                }
+            }
             "END" => {
                 parser.tokens.expect("DESIGN")?;
                 let trailing = parser.tokens.next();
@@ -168,6 +194,9 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
                         gcell_grids,
                         components: components.unwrap_or_default(),
                         pins: pins.unwrap_or_default(),
+                        regions: regions.unwrap_or_default(),
+                        blockages: blockages.unwrap_or_default(),
+                        groups: groups.unwrap_or_default(),
                         vias: vias.unwrap_or_default(),
                         nets,
                         special_nets,
@@ -176,7 +205,11 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
                     parser.index,
                 ));
             }
-            _ => return Err(key.span.error("unsupported DEF statement")),
+            _ => {
+                return Err(key
+                    .span
+                    .error(format_args!("unsupported DEF statement {:?}", key.text)))
+            }
         }
     }
 }
@@ -193,6 +226,26 @@ pub(super) struct SourceIndex {
     pub vias: Vec<ViaSpans>,
     /// The wiring of the regular nets, then of the special nets.
     pub nets: [Vec<NetSpans>; 2],
+    /// The names that component options, blockages and groups refer to, in
+    /// file order.
+    pub references: Vec<Reference>,
+}
+
+/// A name a record refers to, which `validate` looks up.
+pub(super) struct Reference {
+    pub kind: ReferenceKind,
+    pub name: String,
+    /// The record that holds the reference, as a diagnostic names it.
+    pub owner: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ReferenceKind {
+    Macro,
+    Layer,
+    Component,
+    Region,
 }
 
 #[derive(Default)]
@@ -497,17 +550,280 @@ impl<'a> Parser<'a> {
         let name = self.tokens.name()?.text;
         let model = self.tokens.name()?;
         self.index.component_models.push(model.span);
-        let placement = if self.tokens.eat("+") {
+        let owner = format!("component {name}");
+        let mut placement = None;
+        let mut options = ComponentOptions::default();
+        while self.tokens.eat("+") {
             let key = self.tokens.next();
-            self.status(key)?
-        } else {
-            Placement::Unplaced
-        };
+            match key.text.to_ascii_uppercase().as_str() {
+                "PLACED" | "FIXED" | "COVER" | "UNPLACED" => {
+                    let status = self.status(key)?;
+                    set_once(&mut placement, key, status)?;
+                }
+                "EEQMASTER" => {
+                    let master = self.reference(ReferenceKind::Macro, &owner)?;
+                    set_once(&mut options.eeq_master, key, master)?;
+                }
+                "SOURCE" => {
+                    let source = self.component_source()?;
+                    set_once(&mut options.source, key, source)?;
+                }
+                "HALO" => {
+                    let halo = Halo {
+                        soft: self.tokens.eat("SOFT"),
+                        left: self.integer()?,
+                        bottom: self.integer()?,
+                        right: self.integer()?,
+                        top: self.integer()?,
+                    };
+                    set_once(&mut options.halo, key, halo)?;
+                }
+                "ROUTEHALO" => {
+                    let route_halo = RouteHalo {
+                        distance: self.integer()?,
+                        min_layer: self.reference(ReferenceKind::Layer, &owner)?,
+                        max_layer: self.reference(ReferenceKind::Layer, &owner)?,
+                    };
+                    set_once(&mut options.route_halo, key, route_halo)?;
+                }
+                "WEIGHT" => {
+                    let weight = self.integer()?;
+                    set_once(&mut options.weight, key, weight)?;
+                }
+                "REGION" => {
+                    let region = self.reference(ReferenceKind::Region, &owner)?;
+                    set_once(&mut options.region, key, region)?;
+                }
+                _ => {
+                    return Err(key
+                        .span
+                        .error(format_args!("unsupported COMPONENTS option {:?}", key.text)))
+                }
+            }
+        }
         self.tokens.expect(";")?;
         Ok(Component {
             name: name.into(),
             model: model.text.into(),
-            placement,
+            placement: placement.unwrap_or(Placement::Unplaced),
+            options,
+        })
+    }
+
+    /// A name that `validate` looks up, recorded with its span.
+    fn reference(&mut self, kind: ReferenceKind, owner: &str) -> Result<String> {
+        let token = self.identifier("a name")?;
+        self.index.references.push(Reference {
+            kind,
+            name: token.text.into(),
+            owner: owner.into(),
+            span: token.span,
+        });
+        Ok(token.text.into())
+    }
+
+    fn component_source(&mut self) -> Result<ComponentSource> {
+        let token = self.tokens.next();
+        match token.text.to_ascii_uppercase().as_str() {
+            "NETLIST" => Ok(ComponentSource::Netlist),
+            "DIST" => Ok(ComponentSource::Dist),
+            "USER" => Ok(ComponentSource::User),
+            "TIMING" => Ok(ComponentSource::Timing),
+            _ => Err(token.span.error("expected NETLIST, DIST, USER or TIMING")),
+        }
+    }
+
+    fn rect(&mut self) -> Result<[(Dbu, Dbu); 2]> {
+        Ok([self.point()?, self.point()?])
+    }
+
+    fn region(&mut self) -> Result<Region> {
+        let name = self.identifier("a region name")?.text;
+        let mut rects = Vec::new();
+        while self.tokens.peek().text == "(" {
+            rects.push(self.rect()?);
+        }
+        if rects.is_empty() {
+            return Err(self.tokens.peek().span.error("a region needs a rectangle"));
+        }
+        let mut kind = None;
+        while self.tokens.eat("+") {
+            let key = self.tokens.next();
+            if !key.is_keyword("TYPE") {
+                return Err(key
+                    .span
+                    .error(format_args!("unsupported REGIONS option {:?}", key.text)));
+            }
+            let value = self.tokens.next();
+            let value = match value.text.to_ascii_uppercase().as_str() {
+                "FENCE" => RegionKind::Fence,
+                "GUIDE" => RegionKind::Guide,
+                _ => return Err(value.span.error("expected FENCE or GUIDE")),
+            };
+            set_once(&mut kind, key, value)?;
+        }
+        self.tokens.expect(";")?;
+        Ok(Region {
+            name: name.into(),
+            rects,
+            kind,
+        })
+    }
+
+    fn group(&mut self) -> Result<Group> {
+        let name = self.identifier("a group name")?.text;
+        let owner = format!("group {name}");
+        let mut members = Vec::new();
+        while !matches!(self.tokens.peek().text, "+" | ";" | "") {
+            let token = self.identifier("a component name or pattern")?;
+            if !is_pattern(token.text) {
+                self.index.references.push(Reference {
+                    kind: ReferenceKind::Component,
+                    name: token.text.into(),
+                    owner: owner.clone(),
+                    span: token.span,
+                });
+            }
+            members.push(token.text.into());
+        }
+        let mut region = None;
+        while self.tokens.eat("+") {
+            let key = self.tokens.next();
+            if !key.is_keyword("REGION") {
+                return Err(key
+                    .span
+                    .error(format_args!("unsupported GROUPS option {:?}", key.text)));
+            }
+            let value = self.reference(ReferenceKind::Region, &owner)?;
+            set_once(&mut region, key, value)?;
+        }
+        self.tokens.expect(";")?;
+        Ok(Group {
+            name: name.into(),
+            members,
+            region,
+        })
+    }
+
+    fn blockage(&mut self) -> Result<Blockage> {
+        let kind = self.tokens.next();
+        match kind.text.to_ascii_uppercase().as_str() {
+            "LAYER" => self.layer_blockage().map(Blockage::Layer),
+            "PLACEMENT" => self.placement_blockage().map(Blockage::Placement),
+            _ => Err(kind.span.error("expected LAYER or PLACEMENT")),
+        }
+    }
+
+    fn layer_blockage(&mut self) -> Result<LayerBlockage> {
+        let layer = self.reference(ReferenceKind::Layer, "a blockage")?;
+        let owner = format!("a blockage on {layer}");
+        let (mut purpose, mut pushdown, mut except_pg_net) = (None, None, None);
+        let (mut component, mut rule, mut mask) = (None, None, None);
+        while self.tokens.eat("+") {
+            let key = self.tokens.next();
+            match key.text.to_ascii_uppercase().as_str() {
+                "SLOTS" => set_once(&mut purpose, key, BlockagePurpose::Slots)?,
+                "FILLS" => set_once(&mut purpose, key, BlockagePurpose::Fills)?,
+                "PUSHDOWN" => set_once(&mut pushdown, key, true)?,
+                "EXCEPTPGNET" => set_once(&mut except_pg_net, key, true)?,
+                "COMPONENT" => {
+                    let name = self.reference(ReferenceKind::Component, &owner)?;
+                    set_once(&mut component, key, name)?;
+                }
+                "SPACING" => {
+                    let spacing = PinRule::Spacing(self.integer()?);
+                    set_once(&mut rule, key, spacing)?;
+                }
+                "DESIGNRULEWIDTH" => {
+                    let width = PinRule::DesignRuleWidth(self.integer()?);
+                    set_once(&mut rule, key, width)?;
+                }
+                "MASK" => {
+                    let token = self.tokens.next();
+                    let number = token
+                        .text
+                        .parse()
+                        .ok()
+                        .filter(|&number: &u32| number > 0)
+                        .ok_or_else(|| token.span.error("expected a positive mask number"))?;
+                    set_once(&mut mask, key, number)?;
+                }
+                _ => {
+                    return Err(key.span.error(format_args!(
+                        "unsupported LAYER blockage option {:?}",
+                        key.text
+                    )))
+                }
+            }
+        }
+        let mut shapes = Vec::new();
+        loop {
+            let keyword = self.tokens.next();
+            match keyword.text.to_ascii_uppercase().as_str() {
+                "RECT" => shapes.push(ViaGeometry::Rect(self.rect()?)),
+                "POLYGON" => shapes.push(ViaGeometry::Polygon(self.polygon(keyword)?)),
+                ";" if !shapes.is_empty() => break,
+                ";" => {
+                    return Err(keyword
+                        .span
+                        .error("a LAYER blockage needs a RECT or POLYGON"))
+                }
+                _ => return Err(keyword.span.error("expected RECT, POLYGON or ;")),
+            }
+        }
+        Ok(LayerBlockage {
+            layer,
+            purpose,
+            pushdown: pushdown.is_some(),
+            except_pg_net: except_pg_net.is_some(),
+            component,
+            rule,
+            mask,
+            shapes,
+        })
+    }
+
+    fn placement_blockage(&mut self) -> Result<PlacementBlockage> {
+        let (mut limit, mut pushdown, mut component) = (None, None, None);
+        while self.tokens.eat("+") {
+            let key = self.tokens.next();
+            match key.text.to_ascii_uppercase().as_str() {
+                "SOFT" => set_once(&mut limit, key, PlacementLimit::Soft)?,
+                "PARTIAL" => {
+                    let token = self.tokens.next();
+                    if density(token.text).is_none() {
+                        return Err(token.span.error("expected a density from 0 to 100"));
+                    }
+                    set_once(&mut limit, key, PlacementLimit::Partial(token.text.into()))?;
+                }
+                "PUSHDOWN" => set_once(&mut pushdown, key, true)?,
+                "COMPONENT" => {
+                    let name = self.reference(ReferenceKind::Component, "a placement blockage")?;
+                    set_once(&mut component, key, name)?;
+                }
+                _ => {
+                    return Err(key.span.error(format_args!(
+                        "unsupported PLACEMENT blockage option {:?}",
+                        key.text
+                    )))
+                }
+            }
+        }
+        let mut rects = Vec::new();
+        loop {
+            let keyword = self.tokens.next();
+            match keyword.text.to_ascii_uppercase().as_str() {
+                "RECT" => rects.push(self.rect()?),
+                ";" if !rects.is_empty() => break,
+                ";" => return Err(keyword.span.error("a PLACEMENT blockage needs a RECT")),
+                _ => return Err(keyword.span.error("expected RECT or ;")),
+            }
+        }
+        Ok(PlacementBlockage {
+            limit,
+            pushdown: pushdown.is_some(),
+            component,
+            rects,
         })
     }
 
@@ -653,23 +969,10 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         if keyword.text.eq_ignore_ascii_case("POLYGON") {
-            let mut points = Vec::new();
-            let mut point_starts = Vec::new();
-            while points.len() < 3 || self.tokens.peek().text == "(" {
-                point_starts.push(self.tokens.peek().span);
-                points.push(self.polygon_point(points.last().copied())?);
-            }
-            validate_pin_polygon(&points).map_err(|error| {
-                let span = match error {
-                    WriteError::InvalidPolygonEdge { point } => point_starts[point % points.len()],
-                    _ => keyword.span,
-                };
-                span.error(error)
-            })?;
             Ok(PinShape::Polygon {
                 layer: layer.into(),
                 rule,
-                points,
+                points: self.polygon(keyword)?,
             })
         } else {
             Ok(PinShape::Rect {
@@ -678,6 +981,24 @@ impl<'a> Parser<'a> {
                 corners: [self.point()?, self.point()?],
             })
         }
+    }
+
+    /// The points of a `POLYGON` with horizontal, vertical or 45-degree edges.
+    fn polygon(&mut self, keyword: Token<'_>) -> Result<Vec<(Dbu, Dbu)>> {
+        let mut points = Vec::new();
+        let mut point_starts = Vec::new();
+        while points.len() < 3 || self.tokens.peek().text == "(" {
+            point_starts.push(self.tokens.peek().span);
+            points.push(self.polygon_point(points.last().copied())?);
+        }
+        validate_pin_polygon(&points).map_err(|error| {
+            let span = match error {
+                WriteError::InvalidPolygonEdge { point } => point_starts[point % points.len()],
+                _ => keyword.span,
+            };
+            span.error(error)
+        })?;
+        Ok(points)
     }
 
     fn polygon_point(&mut self, previous: Option<(Dbu, Dbu)>) -> Result<(Dbu, Dbu)> {

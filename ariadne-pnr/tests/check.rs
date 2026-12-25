@@ -473,7 +473,7 @@ fn a_missing_input_is_unverified_never_a_pass() {
     let report = check::run(&check::parse_request(&text, &dir).expect("the request reads"));
     let inputs = gate(&report, "inputs_unchanged");
     assert_eq!(inputs.status(), Status::Unverified);
-    assert_eq!(codes(inputs, Status::Unverified, "input_unreadable"), 2);
+    assert_eq!(codes(inputs, Status::Unverified, "input_unreadable"), 3);
     assert_eq!(codes(inputs, Status::Fail, "input_unreadable"), 0);
     assert!(report
         .files
@@ -1074,6 +1074,30 @@ fn a_one_bit_port_declared_as_a_range_agrees_with_the_def() {
     );
     edit(&dir, "output.def", "- clk + NET clk", "- clk[3] + NET clk");
     edit(&dir, "output.def", "( PIN clk )", "( PIN clk[3] )");
+    let report = check::run(&request(&dir, "", ""));
+    for name in ["inputs_unchanged", "def_netlist_agree", "equivalence"] {
+        let found = gate(&report, name);
+        assert_eq!(found.status(), Status::Pass, "{name}: {:?}", found.checks);
+    }
+}
+
+#[test]
+fn a_one_bit_port_declared_from_zero_agrees_with_the_def() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("one-bit-zero-range");
+    for file in ["input.v", "output.v"] {
+        edit(&dir, file, "input clk;", "input [0:0] clk;");
+    }
+    edit(
+        &dir,
+        "floorplan.def",
+        "- clk + NET clk",
+        "- clk[0] + NET clk",
+    );
+    edit(&dir, "output.def", "- clk + NET clk", "- clk[0] + NET clk");
+    edit(&dir, "output.def", "( PIN clk )", "( PIN clk[0] )");
     let report = check::run(&request(&dir, "", ""));
     for name in ["inputs_unchanged", "def_netlist_agree", "equivalence"] {
         let found = gate(&report, name);
@@ -3051,6 +3075,70 @@ fn a_pin_with_metal_and_well_shapes_keeps_its_metal_probed() {
         assert!(
             has(power, Status::Fail, "power_pin_unreached", pin),
             "{pin}"
+        );
+    }
+}
+
+/// The fixture with `+ SOURCE` on a component and a placement blockage away
+/// from every cell, in both the floorplan and the submission.
+fn blocked(name: &str) -> PathBuf {
+    let dir = fixture(name);
+    for file in ["floorplan.def", "output.def"] {
+        edit(
+            &dir,
+            file,
+            "END DESIGN",
+            "BLOCKAGES 1 ;\n    - PLACEMENT RECT ( 0 0 ) ( 10 10 ) ;\nEND BLOCKAGES\nEND DESIGN",
+        );
+    }
+    edit(
+        &dir,
+        "output.def",
+        "LC_INV_2 +",
+        "LC_INV_2 + SOURCE TIMING +",
+    );
+    dir
+}
+
+#[test]
+fn a_def_with_blockages_and_component_options_is_judged() {
+    if !with_tools() {
+        return;
+    }
+    let dir = blocked("blockages");
+    let report = check::run(&request(&dir, "", ""));
+    for name in ["inputs_unchanged", "def_netlist_agree"] {
+        let gate = gate(&report, name);
+        assert_eq!(gate.status(), Status::Pass, "{:?}", gate.checks);
+    }
+}
+
+#[test]
+fn a_removed_or_shrunk_blockage_fails_inputs_unchanged() {
+    if !with_tools() {
+        return;
+    }
+    for (name, to) in [
+        ("blockage-shrunk", "( 0 0 ) ( 10 9 )"),
+        ("blockage-softened", "+ SOFT RECT ( 0 0 ) ( 10 10 )"),
+    ] {
+        let dir = blocked(name);
+        let from = if name == "blockage-shrunk" {
+            "( 0 0 ) ( 10 10 )"
+        } else {
+            "RECT ( 0 0 ) ( 10 10 )"
+        };
+        edit(&dir, "output.def", from, to);
+        let report = check::run(&request(&dir, "", ""));
+        assert!(
+            has(
+                gate(&report, "inputs_unchanged"),
+                Status::Fail,
+                "blockage_missing",
+                "PLACEMENT"
+            ),
+            "{:?}",
+            gate(&report, "inputs_unchanged").checks
         );
     }
 }

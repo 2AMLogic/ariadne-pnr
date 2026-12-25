@@ -8,7 +8,10 @@ use super::json::Value;
 use super::liberty::Library;
 use super::netlist::{Netlist, Port};
 use super::{Failure, Finding, Gate, Part, Status};
-use crate::def::{Component, Connection, Design, Net, Placement, Use};
+use crate::def::{
+    density, Blockage, BlockagePurpose, BlockageShape, Component, Connection, Design, Net, PinRule,
+    Placement, PlacementLimit, Use,
+};
 use crate::geometry::{Dbu, Orientation};
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
@@ -51,6 +54,7 @@ pub(crate) fn inputs_unchanged(sides: &Sides<'_>, limit: usize) -> Gate {
     gate.check(ports(sides, limit));
     gate.check(fixed_instances(sides, limit));
     gate.check(sequential_cells(sides, limit));
+    gate.check(blockages(sides, limit));
     gate
 }
 
@@ -87,15 +91,18 @@ fn die(sides: &Sides<'_>, limit: usize) -> Part {
     part
 }
 
-/// The die's vertices in the common scale, started at the least vertex and
-/// turned the way that makes its second vertex the lesser of its neighbours,
-/// with the file's own conversion factor.
+/// The die's vertices in the common scale, as [`outline`] orders them, with
+/// the file's own conversion factor.
 fn die_shape(design: &Design) -> Option<(Vec<(i128, i128)>, Dbu)> {
     let scale = design.scale?.dbu_per_micron();
-    let mut points: Vec<(i128, i128)> = design
-        .die_area
-        .as_ref()?
-        .points
+    Some((outline(&design.die_area.as_ref()?.points, scale), scale))
+}
+
+/// The vertices of a rectangle's two corners or of a polygon in the common
+/// scale, started at the least vertex and turned the way that makes its second
+/// vertex the lesser of its neighbours.
+fn outline(points: &[(Dbu, Dbu)], scale: Dbu) -> Vec<(i128, i128)> {
+    let mut points: Vec<(i128, i128)> = points
         .iter()
         .map(|&(x, y)| (common(x, scale), common(y, scale)))
         .collect();
@@ -112,7 +119,7 @@ fn die_shape(design: &Design) -> Option<(Vec<(i128, i128)>, Dbu)> {
             points[1..].reverse();
         }
     }
-    Some((points, scale))
+    points
 }
 
 /// A database unit of a file with `scale` units per micron, in the common scale.
@@ -376,6 +383,110 @@ fn fixed_instances(sides: &Sides<'_>, limit: usize) -> Part {
         }
     }
     part
+}
+
+/// Every blockage the reference floorplan declares, shape by shape: the
+/// submission must declare the same area with the same restriction. A
+/// submission may add blockages.
+fn blockages(sides: &Sides<'_>, limit: usize) -> Part {
+    let mut part = Part::new("blockages", limit);
+    let (Some(reference), Some(submission)) = (
+        load(&mut part, "reference_def", &sides.reference),
+        load(&mut part, "submission_def", &sides.submission),
+    ) else {
+        return part;
+    };
+    let found: BTreeSet<_> = blockage_shapes(submission).collect();
+    for shape in blockage_shapes(reference) {
+        part.count("checked", 1);
+        if !covered(&found, &shape) {
+            let (restriction, points) = shape;
+            part.add(Finding::new(
+                Status::Fail,
+                "blockage_missing",
+                &restriction,
+                format!(
+                    "the reference holds it at {points:?}, in units of 1/20000 micron, and the submission does not"
+                ),
+            ));
+        }
+    }
+    part
+}
+
+/// Whether `found` holds `shape` or a stricter form of it: a blockage without
+/// `EXCEPTPGNET` also keeps out what one with it lets through.
+fn covered(
+    found: &BTreeSet<(String, Vec<(i128, i128)>)>,
+    shape: &(String, Vec<(i128, i128)>),
+) -> bool {
+    let (restriction, points) = shape;
+    found.contains(shape)
+        || found.contains(&(restriction.replace(" EXCEPTPGNET", ""), points.clone()))
+}
+
+/// Each shape of each blockage of a design: what it restricts, and where in the
+/// common scale. `PUSHDOWN` restricts nothing and is left out, and so is how
+/// the shapes are grouped into `BLOCKAGES` entries.
+fn blockage_shapes(design: &Design) -> impl Iterator<Item = (String, Vec<(i128, i128)>)> + '_ {
+    let scale = design.scale.map_or(1, |scale| scale.dbu_per_micron());
+    design.blockages.iter().flat_map(move |blockage| {
+        let (restriction, shapes): (String, Vec<Vec<(i128, i128)>>) = match blockage {
+            Blockage::Layer(blockage) => {
+                let mut restriction = format!("LAYER {}", blockage.layer);
+                match blockage.purpose {
+                    Some(BlockagePurpose::Slots) => restriction.push_str(" SLOTS"),
+                    Some(BlockagePurpose::Fills) => restriction.push_str(" FILLS"),
+                    None => {}
+                }
+                if blockage.except_pg_net {
+                    restriction.push_str(" EXCEPTPGNET");
+                }
+                if let Some(component) = &blockage.component {
+                    restriction.push_str(&format!(" COMPONENT {component}"));
+                }
+                match blockage.rule {
+                    Some(PinRule::Spacing(value)) => {
+                        restriction.push_str(&format!(" SPACING {}", common(value, scale)));
+                    }
+                    Some(PinRule::DesignRuleWidth(value)) => {
+                        restriction.push_str(&format!(" DESIGNRULEWIDTH {}", common(value, scale)));
+                    }
+                    None => {}
+                }
+                if let Some(mask) = blockage.mask {
+                    restriction.push_str(&format!(" MASK {mask}"));
+                }
+                let shapes = blockage.shapes.iter().map(|shape| match shape {
+                    BlockageShape::Rect(corners) => outline(corners, scale),
+                    // A polygon with a rectangle's four corners is not told
+                    // apart from the two-corner form.
+                    BlockageShape::Polygon(points) => outline(points, scale),
+                });
+                (restriction, shapes.collect())
+            }
+            Blockage::Placement(blockage) => {
+                let mut restriction = "PLACEMENT".to_owned();
+                match &blockage.limit {
+                    Some(PlacementLimit::Soft) => restriction.push_str(" SOFT"),
+                    Some(PlacementLimit::Partial(text)) => {
+                        if let Some(value) = density(text) {
+                            restriction.push_str(&format!(" PARTIAL {value}"));
+                        }
+                    }
+                    None => {}
+                }
+                if let Some(component) = &blockage.component {
+                    restriction.push_str(&format!(" COMPONENT {component}"));
+                }
+                let shapes = blockage.rects.iter().map(|rect| outline(rect, scale));
+                (restriction, shapes.collect())
+            }
+        };
+        shapes
+            .into_iter()
+            .map(move |shape| (restriction.clone(), shape))
+    })
 }
 
 fn sequential_cells(sides: &Sides<'_>, limit: usize) -> Part {
@@ -815,6 +926,35 @@ mod tests {
             "VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS {busbit_chars} ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\nEND DESIGN\n"
         ))
         .expect("the design reads")
+    }
+
+    #[test]
+    fn blockages_compare_by_restriction_and_area() {
+        let shapes = |units: i64, body: &str| {
+            let design = crate::def::parse(&format!(
+                "DESIGN d ; UNITS DISTANCE MICRONS {units} ; BLOCKAGES {body} END BLOCKAGES END DESIGN"
+            ))
+            .expect("the DEF reads");
+            super::blockage_shapes(&design).collect::<BTreeSet<_>>()
+        };
+        let reference = shapes(
+            1000,
+            "2 ; - PLACEMENT + PARTIAL 50 RECT ( 0 0 ) ( 10 20 ) RECT ( 30 0 ) ( 40 20 ) ;
+             - LAYER m + EXCEPTPGNET + SPACING 5 RECT ( 0 0 ) ( 10 10 ) ;",
+        );
+        // Another scale, corner order, entry grouping and density spelling,
+        // `PUSHDOWN` added and `EXCEPTPGNET` dropped.
+        let same = shapes(
+            2000,
+            "3 ; - PLACEMENT + PARTIAL 50.000000 + PUSHDOWN RECT ( 80 40 ) ( 60 0 ) ;
+             - PLACEMENT + PARTIAL 50 RECT ( 0 0 ) ( 20 40 ) ;
+             - LAYER m + SPACING 10 RECT ( 0 0 ) ( 20 20 ) ;",
+        );
+        assert!(reference.iter().all(|shape| super::covered(&same, shape)));
+        // Adding `EXCEPTPGNET` loosens a blockage.
+        let loose = shapes(1000, "1 ; - LAYER m + EXCEPTPGNET RECT ( 0 0 ) ( 1 1 ) ;");
+        let strict = shapes(1000, "1 ; - LAYER m RECT ( 0 0 ) ( 1 1 ) ;");
+        assert!(!strict.iter().all(|shape| super::covered(&loose, shape)));
     }
 
     #[test]
