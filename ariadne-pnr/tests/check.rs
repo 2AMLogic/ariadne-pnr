@@ -2870,6 +2870,215 @@ fn a_missing_scratch_directory_is_reported_in_prose() {
     assert!(!stdout.contains("Some("), "{stdout}");
 }
 
+/// Gives every cell of the fixture copy in `dir` the well supply pins `VPB`
+/// on `nwell` and `VNB` on `pwell`, netted to `VPWR` and `VGND`. The layouts
+/// draw no wells, as `klt components` is never asked about them.
+fn well_pins(dir: &Path) {
+    edit(
+        dir,
+        "technology.lef",
+        "LAYER M1\n  TYPE ROUTING ;",
+        "LAYER nwell\n  TYPE MASTERSLICE ;\nEND nwell\nLAYER pwell\n  TYPE MASTERSLICE ;\nEND pwell\nLAYER M1\n  TYPE ROUTING ;",
+    );
+    let pin = |name: &str, purpose: &str, layer: &str| {
+        format!("  PIN {name}\n    DIRECTION INOUT ;\n    USE {purpose} ;\n    PORT\n      LAYER {layer} ;\n        RECT 0 0 1.0 0.1 ;\n    END\n  END {name}\n")
+    };
+    edit(
+        dir,
+        "cells.lef",
+        "  PIN VPWR\n",
+        &format!(
+            "{}{}  PIN VPWR\n",
+            pin("VPB", "POWER", "nwell"),
+            pin("VNB", "GROUND", "pwell")
+        ),
+    );
+    for (net, well) in [("VPWR", "VPB"), ("VGND", "VNB")] {
+        edit(
+            dir,
+            "routed.def",
+            &format!("- {net} ( u_cap0 {net} )"),
+            &format!("- {net} ( * {well} ) ( u_cap0 {net} )"),
+        );
+    }
+}
+
+/// [`STACK`] with `wells` as its `wells` member.
+fn well_stack(wells: &str) -> String {
+    STACK.replace(r#""vias""#, &format!(r#""wells": {wells}, "vias""#))
+}
+
+const WELLS: &str = r#"["nwell", "pwell"]"#;
+
+/// The unverified `layer_unmapped` subjects of a gate.
+fn unmapped(gate: &Gate) -> Vec<&str> {
+    findings(gate)
+        .into_iter()
+        .filter(|(_, code, _)| *code == "layer_unmapped")
+        .map(|(_, _, subject)| subject)
+        .collect()
+}
+
+/// A count of a gate's layout part.
+fn layout_count(gate: &Gate, name: &str) -> Option<usize> {
+    let part = &gate.checks[1];
+    assert_eq!(part.name, "klt_components");
+    part.counts
+        .iter()
+        .find(|count| count.0 == name)
+        .map(|count| count.1)
+}
+
+// The three tests below need no tool: which pins get a probe is settled
+// before `klt` runs, and its absence is one more finding.
+
+#[test]
+fn only_supply_pins_on_named_masterslice_wells_are_set_aside() {
+    let dir = fixture("wells-narrow");
+    well_pins(&dir);
+    let run = |stack: &str| check::run(&stack_request(&dir, LAYOUT, NO_KLT, stack));
+    routed_layouts(&dir);
+
+    let report = run(&well_stack(WELLS));
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert!(unmapped(gate).is_empty(), "{:?}", gate.checks);
+        assert_eq!(layout_count(gate, "well_pins_set_aside"), Some(14));
+        assert_eq!(layout_count(gate, "well_shapes_set_aside"), Some(14));
+    }
+
+    // Nothing is set aside that the request does not name.
+    let report = run(STACK);
+    let power = gate(&report, "power_connected");
+    assert!(unmapped(power).contains(&"u_inv0/VPB"));
+    assert_eq!(layout_count(power, "well_pins_set_aside"), None);
+    let report = run(&well_stack(r#"["nwell"]"#));
+    let power = gate(&report, "power_connected");
+    assert!(unmapped(power).contains(&"u_inv0/VNB"));
+    assert!(!unmapped(power).contains(&"u_inv0/VPB"));
+
+    // A supply pin on unmapped metal, even metal named as a well.
+    let m1_only = r#", "stack": { "conductors": [{"name": "M1", "layer": [1, 0]}], "wells": ["nwell", "pwell", "M2"] } "#;
+    let report = run(m1_only);
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_eq!(gate.status(), Status::Unverified);
+        assert!(unmapped(gate).contains(&"u_inv0/VPWR"), "{:?}", gate.checks);
+    }
+
+    // A signal pin on a well layer: pin `A`, the first of `LC_INV_2`.
+    let cells = std::fs::read_to_string(dir.join("cells.lef")).expect("the cells");
+    let (before, cell) = cells.split_once("MACRO LC_INV_2").expect("the cell");
+    let cell = cell.replacen("LAYER M1 ;", "LAYER nwell ;", 1);
+    std::fs::write(
+        dir.join("cells.lef"),
+        format!("{before}MACRO LC_INV_2{cell}"),
+    )
+    .expect("the cells write");
+    let report = run(&well_stack(WELLS));
+    let routed = gate(&report, "nets_routed");
+    assert_eq!(routed.status(), Status::Unverified);
+    assert_eq!(unmapped(routed), ["u_inv0/A"]);
+}
+
+#[test]
+fn a_well_pin_no_supply_net_names_still_fails_the_def_check() {
+    let dir = fixture("wells-unnamed");
+    well_pins(&dir);
+    routed_layouts(&dir);
+    edit(&dir, "routed.def", "( * VPB ) ", "");
+    let report = check::run(&stack_request(&dir, LAYOUT, NO_KLT, &well_stack(WELLS)));
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Fail);
+    assert!(has(
+        power,
+        Status::Fail,
+        "power_pin_disconnected",
+        "u_inv0/VPB"
+    ));
+    assert_eq!(codes(power, Status::Fail, "power_pin_disconnected"), 7);
+}
+
+#[test]
+fn a_well_that_is_also_a_conductor_is_refused() {
+    let full = std::fs::read_to_string(format!("{FIXTURE}/request.json")).expect("the request");
+    for (wells, complaint) in [
+        (r#""nwell""#, "must be an array"),
+        (r#"[""]"#, "must name LEF layers"),
+        (r#"["nwell", "nwell"]"#, "named twice"),
+        (r#"["M1"]"#, "both a conductor and a well"),
+    ] {
+        let text = with(
+            &full,
+            &format!(
+                r#""stack": {{"conductors": [{{"name": "M1", "layer": [1, 0]}}], "wells": {wells}}}"#
+            ),
+        );
+        let error = check::parse_request(&text, Path::new(".")).expect_err(complaint);
+        assert!(error.contains(complaint), "{error}");
+    }
+}
+
+#[test]
+fn a_layout_with_well_pins_passes_with_the_wells_set_aside() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("wells-pass");
+    well_pins(&dir);
+    routed_layouts(&dir);
+    let request = stack_request(&dir, LAYOUT, NO_OPENROAD, &well_stack(WELLS));
+    let report = check::run(&request);
+    for name in ["nets_routed", "power_connected"] {
+        let gate = gate(&report, name);
+        assert_eq!(gate.status(), Status::Pass, "{:?}", gate.checks);
+        assert_eq!(layout_count(gate, "well_pins_set_aside"), Some(14));
+        assert_eq!(layout_count(gate, "found"), Some(33));
+    }
+    assert_eq!(report.to_json(), check::run(&request).to_json());
+}
+
+#[test]
+fn a_pin_with_metal_and_well_shapes_keeps_its_metal_probed() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("wells-hybrid");
+    well_pins(&dir);
+    routed_layouts(&dir);
+    // `LC_BUF_1` also draws `VPB` in metal, on its `VPWR` rail.
+    let cells = std::fs::read_to_string(dir.join("cells.lef")).expect("the cells");
+    let (before, buffer) = cells.split_once("MACRO LC_BUF_1").expect("the cell");
+    let buffer = buffer.replacen(
+        "LAYER nwell ;\n        RECT 0 0 1.0 0.1 ;\n",
+        "LAYER nwell ;\n        RECT 0 0 1.0 0.1 ;\n      LAYER M2 ;\n        RECT 0 0.15 1.0 0.30 ;\n",
+        1,
+    );
+    std::fs::write(
+        dir.join("cells.lef"),
+        format!("{before}MACRO LC_BUF_1{buffer}"),
+    )
+    .expect("the cells write");
+
+    let run = |gds: &str| check::run(&stack_request(&dir, gds, NO_OPENROAD, &well_stack(WELLS)));
+    let report = run(LAYOUT);
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Pass, "{:?}", power.checks);
+    assert_eq!(layout_count(power, "probes"), Some(34));
+    assert_eq!(layout_count(power, "well_pins_set_aside"), Some(13));
+    assert_eq!(layout_count(power, "well_shapes_set_aside"), Some(14));
+
+    let report = run(r#", "gds": "layout/routed_power.gds""#);
+    let power = gate(&report, "power_connected");
+    assert_eq!(power.status(), Status::Fail);
+    for pin in ["u_buf0/VPWR", "u_buf0/VPB"] {
+        assert!(
+            has(power, Status::Fail, "power_pin_unreached", pin),
+            "{pin}"
+        );
+    }
+}
+
 /// The fixture with `+ SOURCE` on a component and a placement blockage away
 /// from every cell, in both the floorplan and the submission.
 fn blocked(name: &str) -> PathBuf {
