@@ -10,6 +10,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #67**: feat: add Abacus row legalization and an independent placement verifier
+- **Issue #2** (closed): Implement row/site Abacus standard-cell legalizer and deterministic JSON physical metrics (HPWL, density, RUDY congestion)
+- **Issue #38** (closed): Implement Abacus row/site standard-cell legalization and independent placement verifier
+
 ### 2026-12-24
 
 - **PR #149**: refactor(geometry): put the orientation maps on Orientation and drop the ariadne-wasm copies

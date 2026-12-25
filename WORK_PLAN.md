@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T01:30:55Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T06:16:21Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -19,19 +19,22 @@ _None._
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#38**: Implement Abacus row/site standard-cell legalization and independent placement verifier
+_None._
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#2**: Implement row/site Abacus standard-cell legalizer and deterministic JSON physical metrics (HPWL, density, RUDY congestion) *(held)*
+- **#3**: Implement smooth wirelength + electrostatic density analytical global placer with Nesterov optimization
+- **#83**: Checker: pinned designs, OpenROAD baselines, seeded faults and coverage limits
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
+- **#83**: Checker: pinned designs, OpenROAD baselines, seeded faults and coverage limits
 - **#151**: Checker: verify from the DEF geometry that each net's wiring joins its pins, supplies included
+- **#154**: Keep one USE keyword table per type: remove the checker's copies of the DEF and LEF writer tables
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -43,7 +46,8 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#38**: Implement Abacus row/site standard-cell legalization and independent placement verifier
+- **#76**: Remove the Omissions kind cap and unlisted(): the statement table already bounds the record, so the overflow cannot happen
+- **#152**: Read DEF BLOCKAGES, REGIONS, GROUPS and component options instead of refusing the file
 
 ## PRs Awaiting Review
 
@@ -55,13 +59,12 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#67**: feat: add Abacus row legalization and an independent placement verifier — closes #38
+_None._
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#38**: Implement Abacus row/site standard-cell legalization and independent placement verifier *(curated)*
 - **#79**: Trial: one agent builds an end-to-end place-and-route flow against the independent checker *(curated)* *(held)*
 - **#83**: Checker: pinned designs, OpenROAD baselines, seeded faults and coverage limits *(curated)*
 - **#97**: LEF reader refuses VERSION 5.6, so ariadne-check cannot read the Nangate45 cell LEF *(curated)* *(held)*
@@ -69,11 +72,12 @@ Issues carrying `loom:curated`.
 - **#120**: Check the library SPACING block and the MACRO statement order against the published LEF/DEF reference *(curated)* *(held)*
 - **#127**: layout_stats.py counts a + USE SIGNAL-only net as routed and a net's closing ; as a via *(curated)* *(held)*
 - **#151**: Checker: verify from the DEF geometry that each net's wiring joins its pins, supplies included *(curated)*
+- **#152**: Read DEF BLOCKAGES, REGIONS, GROUPS and component options instead of refusing the file *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#74**: Nest DEF Row step inside its DO repetition: the type allows partial STEP records that every reader must refuse *(hermit)* *(held)*
-- **#76**: Remove the Omissions kind cap and unlisted(): the statement table already bounds the record, so the overflow cannot happen *(hermit)* *(held)*
+- **#74**: Nest DEF Row step inside its DO repetition: the type allows partial STEP records that every reader must refuse *(hermit)*
+- **#155**: Remove ariadne-wasm's copy of the top-level pin bounding box: share the engine's *(hermit)*
 
 ## Epics
 
@@ -84,13 +88,13 @@ _None._
 | Bucket | Count |
 |------|-------|
 | Operator merge-risk holds | 0 |
-| Very important | 1 |
-| Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 1 |
-| Held, no other bucket | 4 |
+| Very important | 0 |
+| Important | 2 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 3 |
+| In Progress (`loom:building`) | 2 |
+| Held, no other bucket | 3 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 1 |
+| Approved PRs awaiting merge | 0 |
 | Curated | 8 |
 | Architect / Hermit proposals | 2 |
 | Active epics | 0 |
