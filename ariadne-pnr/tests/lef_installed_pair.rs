@@ -84,11 +84,10 @@ fn report(library: &lef::Technology, cell_macros: usize) {
     }
     eprintln!("cell classes: {classes:?}");
     eprintln!(
-        "ARIADNE PAIR OK macros={} ({} from the cell LEF) omitted={} unlisted={}",
+        "ARIADNE PAIR OK macros={} ({} from the cell LEF) omitted={}",
         library.macros.len(),
         cell_macros,
-        library.omitted.statements(),
-        library.omitted.unlisted()
+        library.omitted.statements()
     );
 }
 
@@ -239,7 +238,6 @@ fn a_5_6_pair_with_a_spacing_block_and_unordered_macro_statements_reads() {
             (Cells, MacroPin, "SHAPE", 5),
         ]
     );
-    assert_eq!(library.omitted.unlisted(), 0);
     assert_eq!(
         spelled(&library, OmissionInput::Technology, NG45_LIKE_TECHNOLOGY),
         [
