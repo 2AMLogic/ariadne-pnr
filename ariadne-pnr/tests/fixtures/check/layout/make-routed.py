@@ -17,13 +17,12 @@
 #   routed_power.gds    the via that joins u_buf0's VPWR rail to the rest of
 #                       VPWR is missing
 #
-# The signal routes follow the DEF's wires for n_1, n_2, n_4, n_5 and n_6.
-# The DEF draws clk, n_0 and n_3 all along y = 0, one on top of another, so
-# here they take tracks of their own; the layout is a drawing of the
-# design's placement and connectivity, not a merge of the DEF's wiring. The
-# supply nets are one wire each in the DEF, so the straps, bars and spines
-# below are the layout's own network. Nothing here comes from another
-# tool's test files. The GDS timestamps are zeroed so that regenerating
+# The signal routes and supply network are spelled out here rather than read
+# from routed.def, which draws the same routes and differs in two VGND stubs
+# (OpenROAD rejects a vertical special wire on M2 over a cell).
+# routed_unjoined.def keeps an earlier wiring of routed.def that did not join
+# the supplies and ran clk, n_0 and n_3 over one another. Nothing here comes
+# from another tool's test files. The GDS timestamps are zeroed so that regenerating
 # reproduces the committed bytes and the checker records the same digest.
 import os
 import re

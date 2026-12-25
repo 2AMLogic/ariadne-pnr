@@ -4,7 +4,8 @@
 //! by a program that shares no code with the engine it judges. Routing and
 //! supply connectivity are read from the DEF itself: a net is routed when it
 //! carries wiring, and a supply pin is connected when a net of its use names
-//! it. Where the wiring of a layout reaches is `klt components`, asked about
+//! it; `wiring` judges where that wiring reaches as metal. Where the wiring
+//! of a layout reaches is `klt components`, asked about
 //! one point of every pin shape the LEF and the DEF place. DRC is `klt drc`
 //! on a layout the request names. Each gate reports `unverified`, never
 //! `pass`, when something it needs is missing.
@@ -108,7 +109,12 @@ fn box_text(violation: &Value) -> String {
 /// that; [`signal_reach`] judges it on a layout when the request names a
 /// stack. A `( * pinName )` connection may stand for any number of pins, so
 /// a net with one and no wiring is never counted as joining a single pin.
-pub(crate) fn nets_routed(sides: &super::Sides<'_>, limit: usize, reach: Option<&Reach>) -> Gate {
+pub(crate) fn nets_routed(
+    sides: &super::Sides<'_>,
+    limit: usize,
+    reach: Option<&Reach>,
+    drawn: Part,
+) -> Gate {
     let mut gate = Gate::new("nets_routed");
     let mut part = Part::new("wired", limit);
     if let Some(submission) = super::gates::load(&mut part, "submission_def", &sides.submission) {
@@ -148,6 +154,7 @@ pub(crate) fn nets_routed(sides: &super::Sides<'_>, limit: usize, reach: Option<
     if let Some(reach) = reach {
         gate.check(signal_reach(reach, limit));
     }
+    gate.check(drawn);
     gate
 }
 
@@ -161,16 +168,19 @@ pub(crate) fn power_connected(
     sides: &super::Sides<'_>,
     limit: usize,
     reach: Option<&Reach>,
+    drawn: Part,
 ) -> Gate {
     let mut gate = Gate::new("power_connected");
     let mut part = Part::new("pins", limit);
     let Some(submission) = super::gates::load(&mut part, "submission_def", &sides.submission)
     else {
         gate.check(part);
+        gate.check(drawn);
         return gate;
     };
     let Some(technology) = super::gates::load(&mut part, "lef", &sides.technology) else {
         gate.check(part);
+        gate.check(drawn);
         return gate;
     };
     let use_of = |purpose: PinUse| match purpose {
@@ -265,6 +275,7 @@ pub(crate) fn power_connected(
     if let Some(reach) = reach {
         gate.check(supply_reach(reach, limit));
     }
+    gate.check(drawn);
     gate
 }
 
@@ -701,7 +712,7 @@ fn shape_points(shape: &Shape) -> Option<(i128, i128)> {
 /// units: turned by the orientation about the macro's origin, then moved to
 /// where the component's box sits. This is the placement convention the
 /// metrics use, which OpenROAD confirms as an oracle.
-fn on_component(
+pub(super) fn on_component(
     position: Position,
     size: (i64, i64),
     origin: (i64, i64),
@@ -731,7 +742,12 @@ struct Points {
 /// Whether a pin's shapes on `layer` are set aside: the request names the
 /// layer as a well, the LEF declares it `MASTERSLICE`, so it is no routing
 /// metal, and the pin is a supply pin.
-fn set_aside(technology: &Technology, stack: &Stack, purpose: PinUse, layer: &str) -> bool {
+pub(super) fn set_aside(
+    technology: &Technology,
+    stack: &Stack,
+    purpose: PinUse,
+    layer: &str,
+) -> bool {
     matches!(purpose, PinUse::Power | PinUse::Ground)
         && stack.wells.iter().any(|well| well == layer)
         && technology
@@ -858,7 +874,7 @@ fn top_points(pin: &DefPin, stack: &Stack) -> Result<Points, Failure> {
 
 /// A number of microns, `numerator / denominator`, as an exact decimal. The
 /// denominator is a DEF scale or twice one, so the decimal always ends.
-fn microns(numerator: i128, denominator: i128) -> String {
+pub(super) fn microns(numerator: i128, denominator: i128) -> String {
     let sign = if numerator < 0 { "-" } else { "" };
     let mut remainder = numerator.abs();
     let mut out = format!("{sign}{}", remainder / denominator);
@@ -1398,7 +1414,7 @@ pub(crate) fn supply_reach(reach: &Reach, limit: usize) -> Part {
 }
 
 /// Up to three entries, then how many more there are.
-fn joined(entries: &[String]) -> String {
+pub(super) fn joined(entries: &[String]) -> String {
     let mut text = entries
         .iter()
         .take(3)
