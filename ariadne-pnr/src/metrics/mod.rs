@@ -104,7 +104,7 @@ use crate::lef::Technology;
 use std::fmt;
 
 mod density;
-mod geometry;
+pub(crate) mod geometry;
 pub mod grid;
 /// The JSON writer the sibling `ariadne-wasm` crate shares. Not part of the
 /// stable API, which is why it is hidden from the documentation.
@@ -780,10 +780,11 @@ fn die_envelope(design: &Design) -> Result<Envelope, MetricsError> {
 }
 
 /// A rectangular ring follows the box's perimeter once in either direction.
-fn is_rectangle(points: &[(i64, i64)], envelope: Envelope) -> bool {
+/// The legalizer reads the die with the same check.
+pub(crate) fn is_rectangle(points: &[(i64, i64)], envelope: Envelope) -> bool {
     let (width, height) = envelope.size();
     if width == 0 || height == 0 {
-        return true; // Grid validation reports the zero-area envelope.
+        return true; // Each caller handles a box without area itself.
     }
     let mut traveled = 0_i128;
     for ((ax, ay), (bx, by)) in points.iter().zip(points.iter().cycle().skip(1)) {

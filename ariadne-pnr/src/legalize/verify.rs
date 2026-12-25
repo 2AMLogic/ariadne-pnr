@@ -1,0 +1,166 @@
+//! The placement verifier shares the input geometry and overlap sweep with
+//! the legalizer. It checks the placements independently of the free
+//! intervals and row assignment.
+use super::{flipped, overlap_witnesses, LegalizeError, Model, Rect};
+use crate::def::{Design, Placement};
+use crate::lef::Technology;
+
+/// The most violations a [`Verification`] lists. The count stays exact.
+pub const MAX_VIOLATIONS: usize = 256;
+
+/// What a placement does wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViolationKind {
+    /// The component has no location.
+    Unplaced,
+    /// The footprint is not inside the die.
+    OutsideDie,
+    /// The footprint is not inside a row that starts at its lower edge.
+    OutsideRow,
+    /// The row under the footprint uses another site than the macro.
+    WrongSite,
+    /// The footprint does not start on a site of its row.
+    OffSite,
+    /// The orientation swaps the power rails of the row, or the macro or
+    /// the site does not allow it.
+    WrongOrientation,
+    /// The footprint shares area with that of another component.
+    Overlap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    pub kind: ViolationKind,
+    /// The component at fault. For an overlap, the one declared first.
+    pub component: String,
+    /// The other component of an overlap.
+    pub other: Option<String>,
+}
+
+/// What [`verify`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verification {
+    /// Components with a location, whose footprints were compared.
+    pub placed: usize,
+    /// Every violation found, listed or not.
+    pub violation_count: u64,
+    /// The first [`MAX_VIOLATIONS`] violations: those of single components
+    /// in declaration order, then the overlaps in order of their pair.
+    pub violations: Vec<Violation>,
+    /// Footprint comparisons made by the overlap check.
+    pub overlap_tests: u64,
+}
+
+impl Verification {
+    /// Whether the placement is legal: it has no violation.
+    pub fn is_legal(&self) -> bool {
+        self.violation_count == 0
+    }
+
+    fn record(&mut self, kind: ViolationKind, component: &str, other: Option<&str>) {
+        self.violation_count += 1;
+        if self.violations.len() < MAX_VIOLATIONS {
+            self.violations.push(Violation {
+                kind,
+                component: component.to_owned(),
+                other: other.map(str::to_owned),
+            });
+        }
+    }
+}
+
+/// Checks the placement of `design` against its rows and its library.
+///
+/// A movable component, one that is `PLACED` or has no location, must lie
+/// inside the die and inside one row of its macro's site, start on a site
+/// of that row, and take an orientation that keeps its power rails on the
+/// row's and that its macro and the site allow. No two footprints may share
+/// area, whether `PLACED`, `FIXED` or `COVER`. Footprints that share only
+/// an edge are legal. `FIXED` and `COVER` components are otherwise taken as
+/// they are.
+///
+/// An overlap is reported as a pair. Every component whose footprint
+/// overlaps another is named in at least one pair, but not every
+/// overlapping pair is listed: within a horizontal slab a footprint is
+/// paired with the one that reaches farthest right before it.
+///
+/// A design that the legalizer cannot read is an error here too, including
+/// a movable component that is taller than its site.
+pub fn verify(design: &Design, technology: &Technology) -> Result<Verification, LegalizeError> {
+    let model = Model::build(design, technology)?;
+    let mut rows: Vec<(Rect, usize)> = (0..model.rows.len())
+        .map(|row| (model.row_rect(row), row))
+        .collect();
+    rows.sort_unstable_by_key(|(rect, _)| (rect.y0, rect.x0));
+
+    let mut result = Verification {
+        placed: 0,
+        violation_count: 0,
+        violations: Vec::new(),
+        overlap_tests: 0,
+    };
+    let mut footprints = Vec::with_capacity(design.components.len());
+    let mut owners = Vec::with_capacity(design.components.len());
+    for (index, component) in design.components.iter().enumerate() {
+        let name = component.name.as_str();
+        let position = match component.placement {
+            Placement::Unplaced => None,
+            Placement::Fixed(position) | Placement::Cover(position) => {
+                footprints.push(model.footprint(index, position)?);
+                owners.push(index);
+                continue;
+            }
+            Placement::Placed(position) => Some(position),
+        };
+        let (site, _) = model.movable(index)?;
+        let Some(position) = position else {
+            result.record(ViolationKind::Unplaced, name, None);
+            continue;
+        };
+        let footprint = model.footprint(index, position)?;
+        footprints.push(footprint);
+        owners.push(index);
+        if !model.die.contains(&footprint) {
+            result.record(ViolationKind::OutsideDie, name, None);
+        }
+        // Rows share no area, so at most one row of this y holds the corner.
+        let corner = (footprint.y0, footprint.x0);
+        let after = rows.partition_point(|(rect, _)| (rect.y0, rect.x0) <= corner);
+        let under = after
+            .checked_sub(1)
+            .map(|before| rows[before])
+            .filter(|(rect, _)| rect.y0 == footprint.y0 && footprint.x0 < rect.x1);
+        let Some((rect, row)) = under else {
+            result.record(ViolationKind::OutsideRow, name, None);
+            continue;
+        };
+        let row = &model.rows[row];
+        if row.site != site {
+            result.record(ViolationKind::WrongSite, name, None);
+            continue;
+        }
+        if !rect.contains(&footprint) {
+            result.record(ViolationKind::OutsideRow, name, None);
+        }
+        let site = &model.sites[site];
+        if (footprint.x0 - rect.x0) % site.width != 0 {
+            result.record(ViolationKind::OffSite, name, None);
+        }
+        // The rails stay on the row's when the cell is upside down exactly
+        // when the row is. Of the two orientations that do so, the one that
+        // is not the row's own is its mirror image about the y axis.
+        let orientation = position.orientation;
+        let rails = flipped(orientation).is_some_and(|cell| Some(cell) == flipped(row.orientation));
+        let allowed = model.cells[index].allows(orientation)
+            && (orientation == row.orientation || site.symmetric_y);
+        if !(rails && allowed) {
+            result.record(ViolationKind::WrongOrientation, name, None);
+        }
+    }
+    result.placed = footprints.len();
+    for (first, second) in overlap_witnesses(&footprints, &mut result.overlap_tests) {
+        let name = |footprint: usize| design.components[owners[footprint]].name.as_str();
+        result.record(ViolationKind::Overlap, name(first), Some(name(second)));
+    }
+    Ok(result)
+}
