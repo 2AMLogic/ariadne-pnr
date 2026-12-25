@@ -71,11 +71,6 @@ impl Region {
             high: (self.high.0 + offset.0, self.high.1 + offset.1),
         }
     }
-
-    /// Twice the center of the region.
-    fn twice_center(self) -> (i128, i128) {
-        (self.low.0 + self.high.0, self.low.1 + self.high.1)
-    }
 }
 
 /// A macro's geometry in DEF DBU.
@@ -284,9 +279,11 @@ pub(crate) fn by_name<'a>(
     index
 }
 
-/// Twice the representative point of a top-level pin: the center of the
-/// region of its port shapes, each about its own placement.
-fn pin_center(pin: &Pin) -> Result<(i128, i128), &'static str> {
+/// The box of a top-level pin in DEF DBU, as `[x_low, y_low, x_high, y_high]`:
+/// the union of its port shapes, each about its own placement. Shared with the
+/// sibling `ariadne-wasm` crate; not part of the stable API.
+#[doc(hidden)]
+pub fn pin_bounds(pin: &Pin) -> Result<[i128; 4], &'static str> {
     let mut union: Option<Region> = None;
     for port in &pin.ports {
         let position = match port.placement {
@@ -319,8 +316,14 @@ fn pin_center(pin: &Pin) -> Result<(i128, i128), &'static str> {
         });
     }
     union
-        .map(Region::twice_center)
+        .map(|region| [region.low.0, region.low.1, region.high.0, region.high.1])
         .ok_or("the pin has no port geometry")
+}
+
+/// Twice the representative point of a top-level pin: the center of its box.
+fn pin_center(pin: &Pin) -> Result<(i128, i128), &'static str> {
+    let [x_low, y_low, x_high, y_high] = pin_bounds(pin)?;
+    Ok((x_low + x_high, y_low + y_high))
 }
 
 /// A defect of one endpoint of net `net`: collected, and stopping the
