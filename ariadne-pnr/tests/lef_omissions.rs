@@ -574,8 +574,6 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
         tech.omitted.statements(),
         expected.iter().map(|kind| kind.count).sum::<usize>()
     );
-    assert_eq!(tech.omitted.unlisted(), 0);
-    assert!(expected.len() <= Omissions::MAX_KINDS);
     // The record is a function of the source alone.
     assert_eq!(lef::parse(RULES).unwrap().omitted, tech.omitted);
 }
@@ -1429,7 +1427,6 @@ fn a_cell_load_records_each_omitted_statement_with_its_count_and_first_span() {
         .collect();
     assert_eq!(record.kinds(), expected);
     assert_eq!(record.statements(), 14);
-    assert_eq!(record.unlisted(), 0);
     assert!(record
         .kinds()
         .iter()

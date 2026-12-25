@@ -93,42 +93,30 @@ pub struct Omission {
 /// inputs first used them: the technology file's kinds, then those of the cell
 /// files in load order. A kind that the technology file and a cell file both
 /// use is listed twice, once per input, each with its own count and first
-/// span. It is also bounded: [`kinds`](Self::kinds) holds at most
-/// [`MAX_KINDS`](Self::MAX_KINDS) entries however many statements and inputs
-/// there are. The statements of any further kind are counted in
-/// [`unlisted`](Self::unlisted) and in [`statements`](Self::statements), so a
-/// nonzero `unlisted` tells the caller that the detail is incomplete while the
-/// total stays exact. The kinds this reader recognises number fewer than the
-/// bound, so `unlisted` is zero for every source it reads today.
+/// span. It is also bounded, and always complete: there is at most one entry
+/// per input, block and keyword, and every keyword and block come from a row of
+/// the reader's fixed table of omitted statements. The table therefore limits
+/// the length of [`kinds`](Self::kinds), however many statements and cell files
+/// there are.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Omissions {
     kinds: Vec<Omission>,
-    unlisted: usize,
 }
 
 impl Omissions {
-    /// The most kinds listed in detail.
-    pub const MAX_KINDS: usize = 128;
-
     /// The kinds of omitted statement, in order of first use.
     pub fn kinds(&self) -> &[Omission] {
         &self.kinds
     }
 
-    /// The number of omitted statements, of listed and unlisted kinds alike.
+    /// The number of omitted statements, of every kind.
     pub fn statements(&self) -> usize {
-        self.unlisted + self.kinds.iter().map(|kind| kind.count).sum::<usize>()
-    }
-
-    /// The number of omitted statements whose kind [`kinds`](Self::kinds)
-    /// has no room for. Zero when the detail is complete.
-    pub fn unlisted(&self) -> usize {
-        self.unlisted
+        self.kinds.iter().map(|kind| kind.count).sum::<usize>()
     }
 
     /// Whether the reader modelled every statement of the source.
     pub fn is_empty(&self) -> bool {
-        self.kinds.is_empty() && self.unlisted == 0
+        self.kinds.is_empty()
     }
 
     pub(super) fn record(
@@ -144,7 +132,7 @@ impl Omissions {
             .find(|kind| kind.input == input && kind.context == context && kind.keyword == keyword);
         if let Some(kind) = listed {
             kind.count += 1;
-        } else if self.kinds.len() < Self::MAX_KINDS {
+        } else {
             self.kinds.push(Omission {
                 input,
                 context,
@@ -152,8 +140,6 @@ impl Omissions {
                 count: 1,
                 first: span,
             });
-        } else {
-            self.unlisted += 1;
         }
     }
 
@@ -169,11 +155,9 @@ impl Omissions {
             });
             match listed {
                 Some(index) => self.kinds[index].count += kind.count,
-                None if self.kinds.len() < Self::MAX_KINDS => self.kinds.push(kind),
-                None => self.unlisted += kind.count,
+                None => self.kinds.push(kind),
             }
         }
-        self.unlisted += other.unlisted;
     }
 }
 
@@ -758,17 +742,6 @@ fn is_net_expression(quoted: &str) -> bool {
 mod tests {
     use super::*;
 
-    const CONTEXTS: [OmissionContext; 8] = [
-        Library,
-        Units,
-        RoutingLayer,
-        CutLayer,
-        MastersliceLayer,
-        OverlapLayer,
-        Via,
-        MacroPin,
-    ];
-
     fn span(start: usize) -> Span {
         Span {
             start,
@@ -807,45 +780,6 @@ mod tests {
             ]
         );
         assert_eq!(omitted.statements(), 3);
-        assert_eq!(omitted.unlisted(), 0);
-    }
-
-    #[test]
-    fn detail_stops_at_the_bound_and_the_overflow_is_still_counted() {
-        // More kinds than the reader can produce: every keyword in every block.
-        let mut keywords: Vec<_> = STATEMENTS.iter().map(|row| row.keyword).collect();
-        keywords.sort_unstable();
-        keywords.dedup();
-        let kinds: Vec<_> = CONTEXTS
-            .iter()
-            .flat_map(|&context| keywords.iter().map(move |&keyword| (context, keyword)))
-            .collect();
-        let extra = kinds.len() - Omissions::MAX_KINDS;
-        assert!(extra > 1);
-        let mut omitted = Omissions::default();
-        for (start, &(context, keyword)) in kinds.iter().enumerate() {
-            omitted.record(OmissionInput::Technology, context, keyword, span(start));
-            assert_eq!(omitted.statements(), start + 1);
-        }
-        assert_eq!(omitted.kinds().len(), Omissions::MAX_KINDS);
-        assert_eq!(omitted.unlisted(), extra);
-        for (kind, &(context, keyword)) in omitted.kinds().iter().zip(&kinds) {
-            assert_eq!(
-                (kind.context, kind.keyword, kind.count),
-                (context, keyword, 1)
-            );
-        }
-        // A listed kind still aggregates. A kind past the bound stays unlisted.
-        let (context, keyword) = kinds[0];
-        omitted.record(OmissionInput::Technology, context, keyword, span(0));
-        assert_eq!(omitted.kinds()[0].count, 2);
-        assert_eq!(omitted.unlisted(), extra);
-        let (context, keyword) = kinds[kinds.len() - 1];
-        omitted.record(OmissionInput::Technology, context, keyword, span(0));
-        assert_eq!(omitted.kinds().len(), Omissions::MAX_KINDS);
-        assert_eq!(omitted.unlisted(), extra + 1);
-        assert_eq!(omitted.statements(), kinds.len() + 2);
-        assert!(!omitted.is_empty());
     }
 
     #[test]
@@ -917,14 +851,12 @@ mod tests {
             .collect();
         assert_eq!(kinds[3], (OmissionInput::Cells, "NETEXPR", 2, 60));
         assert_eq!(technology.statements(), 5);
-        assert_eq!(technology.unlisted(), 0);
     }
 
     #[test]
-    fn the_statements_the_reader_recognises_fit_within_the_bound() {
+    fn each_statement_has_one_row_per_block() {
         let kinds: usize = STATEMENTS.iter().map(|row| row.contexts.len()).sum();
         assert_eq!(kinds, 77);
-        assert!(kinds <= Omissions::MAX_KINDS);
         for (index, row) in STATEMENTS.iter().enumerate() {
             assert_eq!(row.keyword, row.keyword.to_ascii_uppercase());
             for &context in row.contexts {
