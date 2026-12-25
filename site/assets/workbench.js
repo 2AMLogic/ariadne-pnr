@@ -441,7 +441,7 @@ END LIBRARY
 const PRESETS = [
   {
     id: "datapath_routed",
-    label: "01 · Placed Datapath (Routed)",
+    label: "01 · Routed Datapath",
     fault: false,
     defaultOverlays: { cells: true, nets: true, density: false, rudy: true, wa: false },
     defaultBins: 8,
@@ -577,7 +577,7 @@ END DESIGN
   },
   {
     id: "crossbar_hotspot",
-    label: "02 · Crossbar Hotspot (RUDY)",
+    label: "02 · Crossbar RUDY",
     fault: false,
     defaultOverlays: { cells: true, nets: true, density: false, rudy: true, wa: false },
     defaultBins: 8,
@@ -679,7 +679,7 @@ END DESIGN
   },
   {
     id: "macro_channel_wa",
-    label: "03 · Macro Channel (WA ∂/∂x,y)",
+    label: "03 · Macro WA ∇",
     fault: false,
     defaultOverlays: { cells: true, nets: true, density: true, rudy: false, wa: true },
     defaultBins: 8,
@@ -766,7 +766,7 @@ END DESIGN
   },
   {
     id: "lef_def_mismatch",
-    label: "04 · LEF/DEF Mismatch (Span)",
+    label: "04 · Span Fault",
     fault: true,
     repairFrom: "NAND4_FAST_X8",
     repairTo: "NAND2_X1",
@@ -832,7 +832,7 @@ const state = {
   presetId: PRESETS[0].id,
   gridBins: 8,
   waGamma: 500,
-  activeTab: "def",
+  activeTab: "nets",
   overlays: {
     cells: true,
     nets: true,
@@ -926,7 +926,7 @@ function initWorker() {
   worker.onmessage = (ev) => {
     const msg = ev.data || {};
     if (msg.type === "ready") {
-      setStatus("status-ready", "WASM READY · wasm32-wasip1");
+      setStatus("status-ready", "WASM · READY");
       return;
     }
     if (msg.id !== state.reqSeq) {
@@ -989,7 +989,7 @@ function loadPreset(presetId) {
   state.overlays = { ...preset.defaultOverlays };
 
   syncControlButtons();
-  dom.presetCaption.textContent = preset.caption;
+  if (dom.presetCaption) dom.presetCaption.textContent = preset.caption;
   dom.editorLef.value = preset.lef;
   dom.editorDef.value = preset.def;
   resetZoom();
@@ -1037,7 +1037,7 @@ function renderRuntimeError(message) {
 
 function applyEvaluationResult(res, wallMs) {
   if (res.ok && res.metrics_report) {
-    setStatus("status-ready", `WASM READY · ${wallMs.toFixed(1)} ms`);
+    setStatus("status-ready", `WASM · READY (${wallMs.toFixed(1)} ms)`);
     dom.diagBanner.classList.add("is-hidden");
     dom.diagBanner.innerHTML = "";
     updateKpisSuccess(res, wallMs);
@@ -1074,41 +1074,37 @@ function updateKpisSuccess(res, wallMs) {
   const steiner = report.wirelength.total_steiner;
 
   dom.kpiHpwl.textContent = formatNumber(hpwl, hpwl % 1 === 0 ? 0 : 1);
-  dom.kpiHpwlSub.textContent = `${(hpwl / dbuPerUm).toFixed(2)} um (${dbuPerUm} DBU/um)`;
+  dom.kpiHpwlSub.textContent = `(${(hpwl / dbuPerUm).toFixed(1)} um)`;
 
   dom.kpiSteiner.textContent = formatNumber(steiner, steiner % 1 === 0 ? 0 : 1);
-  const methods = report.wirelength.steiner_methods || {};
-  const exactCount = methods.exact ? methods.exact.nets : 0;
-  const i1sCount = methods.iterated_1_steiner ? methods.iterated_1_steiner.nets : 0;
-  dom.kpiSteinerSub.textContent = `${(steiner / dbuPerUm).toFixed(2)} um · ${exactCount} exact, ${i1sCount} 1-Steiner`;
+  dom.kpiSteinerSub.textContent = "";
 
   const util = report.density.utilization || [];
   const peakUtil = util.length ? Math.max(...util) : 0;
   dom.kpiDensity.textContent = `${(peakUtil * 100).toFixed(1)}%`;
-  dom.kpiDensitySub.textContent = `${report.grid.columns}x${report.grid.rows} grid (${report.grid.bins} bins)`;
+  dom.kpiDensitySub.textContent = `(${report.grid.columns}x${report.grid.rows})`;
 
   const hotspots = (report.rudy && report.rudy.hotspots && report.rudy.hotspots.items) || [];
   const topHot = hotspots[0] || null;
-  const peakRatio = topHot && topHot.ratio != null ? topHot.ratio : 0;
   const isOverflow = topHot && (topHot.ratio == null || topHot.ratio > 1.0);
   dom.kpiCardRudy.classList.toggle("is-hotspot-alert", Boolean(isOverflow));
   if (topHot) {
-    dom.kpiRudy.textContent = topHot.ratio != null ? `${topHot.ratio.toFixed(2)}x` : "INF (0 supply)";
-    dom.kpiRudySub.textContent = `bin (${topHot.x}, ${topHot.y}) ${topHot.direction.slice(0, 5)}.${isOverflow ? " OVERFLOW" : ""}`;
+    dom.kpiRudy.textContent = topHot.ratio != null ? `${topHot.ratio.toFixed(2)}x` : "INF";
+    dom.kpiRudySub.textContent = `(${topHot.x},${topHot.y})${isOverflow ? " OVERFLOW" : ""}`;
   } else {
     dom.kpiRudy.textContent = "0.00x";
-    dom.kpiRudySub.textContent = "no wire demand";
+    dom.kpiRudySub.textContent = "";
   }
 
   const pop = report.population;
-  dom.kpiPop.textContent = `${pop.components.total} / ${pop.regular_nets}`;
-  dom.kpiPopSub.textContent = `${pop.components.movable} movable, ${pop.components.fixed} fixed, ${pop.top_level_pins} pins`;
+  dom.kpiPop.textContent = `${pop.components.total}c / ${pop.regular_nets}n`;
+  dom.kpiPopSub.textContent = "";
 
   dom.kpiWall.textContent = `${wallMs.toFixed(2)} ms`;
   if (res.wa) {
     dom.kpiWallSub.textContent = `WA_${Math.round(res.wa.gamma)}: ${formatNumber(res.wa.objective, 0)} DBU`;
   } else {
-    dom.kpiWallSub.textContent = "in-browser WASI execution";
+    dom.kpiWallSub.textContent = `${wallMs.toFixed(1)} ms`;
   }
 }
 
@@ -1216,24 +1212,21 @@ function renderDiagnosticsBanner(res) {
   }
 }
 
-/* --- Color Scales --- */
+/* --- Color Scales (Pure 11-token nocturnal palette stops, zero olive sRGB midpoints) --- */
 
 function densityColor(u) {
   if (u <= 0.001) return "rgba(16, 20, 27, 0.35)";
   const clamped = Math.min(1.15, Math.max(0, u));
   if (clamped < 0.5) {
     const t = clamped / 0.5;
-    return `rgba(42, 168, 176, ${(0.12 + 0.32 * t).toFixed(3)})`;
+    return `rgba(42, 168, 176, ${(0.12 + 0.30 * t).toFixed(3)})`;
   }
   if (clamped < 0.85) {
     const t = (clamped - 0.5) / 0.35;
-    const r = Math.round(62 + (255 - 62) * t);
-    const g = Math.round(224 + (160 - 224) * t);
-    const b = Math.round(232 + (40 - 232) * t);
-    return `rgba(${r}, ${g}, ${b}, ${(0.40 + 0.18 * t).toFixed(3)})`;
+    return `rgba(255, 160, 40, ${(0.24 + 0.30 * t).toFixed(3)})`;
   }
   const t = Math.min(1, (clamped - 0.85) / 0.3);
-  return `rgba(255, ${Math.round(140 - 63 * t)}, ${Math.round(40 + 37 * t)}, ${(0.58 + 0.18 * t).toFixed(3)})`;
+  return `rgba(255, 77, 77, ${(0.52 + 0.24 * t).toFixed(3)})`;
 }
 
 function rudyColor(ratio) {
@@ -1243,22 +1236,17 @@ function rudyColor(ratio) {
     const t = ratio / 0.55;
     return `rgba(62, 224, 232, ${(0.10 + 0.26 * t).toFixed(3)})`;
   }
-  if (ratio < 0.95) {
-    const t = (ratio - 0.55) / 0.4;
-    const r = Math.round(62 + (255 - 62) * t);
-    const g = Math.round(224 + (160 - 224) * t);
-    const b = Math.round(232 + (40 - 232) * t);
-    return `rgba(${r}, ${g}, ${b}, ${(0.34 + 0.22 * t).toFixed(3)})`;
+  if (ratio < 1.0) {
+    const t = (ratio - 0.55) / 0.45;
+    return `rgba(255, 160, 40, ${(0.24 + 0.30 * t).toFixed(3)})`;
   }
-  const t = Math.min(1, (ratio - 0.95) / 0.35);
-  const g = Math.round(130 - 65 * t);
-  const b = Math.round(45 + 32 * t);
-  return `rgba(255, ${g}, ${b}, ${(0.56 + 0.24 * t).toFixed(3)})`;
+  const t = Math.min(1, (ratio - 1.0) / 0.35);
+  return `rgba(255, 77, 77, ${(0.56 + 0.24 * t).toFixed(3)})`;
 }
 
 function layerColor(layerIndex, isSpecial) {
   if (isSpecial) return "rgba(141, 151, 165, 0.42)";
-  const palette = ["#2aa8b0", "#ffa028", "#3ee0e8", "#ffb85c"];
+  const palette = ["#2aa8b0", "#ffa028", "#3ee0e8", "#cc7d1a"];
   if (layerIndex == null) return "#3ee0e8";
   return palette[layerIndex % palette.length];
 }
@@ -1339,10 +1327,111 @@ function renderDieViewport(res) {
       width: drawnW,
       height: drawnH,
       fill: "#10141b",
-      stroke: "#364153",
+      stroke: "#232a36",
       "stroke-width": 1.5
     })
   );
+
+  // Precompute placed fixed-macro & I/O-pin exclusion boxes plus foreground cell/macro/pin labels
+  // so G-cell bin utilization text never intersects macro borders or foreground instance names.
+  const fixedMacroBoxes = [];
+  const ioPinBoxes = [];
+  const fgLabelBoxes = [];
+  const gLabels = svgEl("g", {
+    "data-layer": "labels",
+    "pointer-events": "none",
+    "paint-order": "stroke",
+    stroke: "#0b0e13",
+    "stroke-width": 3.5,
+    "stroke-linejoin": "round",
+    "stroke-linecap": "round",
+    style: "paint-order: stroke fill;"
+  });
+
+  function boxesIntersect(a, b) {
+    return a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0;
+  }
+
+  if (state.overlays.cells) {
+    for (const comp of layout.components || []) {
+      if (!comp.placed) continue;
+      const rx = sx(comp.x);
+      const ry = sy(comp.y + comp.height);
+      const rw = Math.max(2, comp.width * scale);
+      const rh = Math.max(2, comp.height * scale);
+      const isBlock = comp.macro_class === "block";
+      const isUnknown = !comp.known_macro;
+      const isFixed = comp.status === "fixed";
+
+      if (isBlock || isFixed) {
+        fixedMacroBoxes.push({ x0: rx - 4, y0: ry - 4, x1: rx + rw + 4, y1: ry + rh + 4 });
+      }
+
+      if (rw >= 26 && rh >= 14) {
+        const shortName = isUnknown ? `? ${comp.model}` : comp.name.replace(/^u_/, "");
+        const dispText =
+          shortName.length > Math.floor(rw / 5.4)
+            ? shortName.slice(0, Math.max(3, Math.floor(rw / 5.8)))
+            : shortName;
+        const fontSize = isBlock ? 11 : 9.2;
+        const lx = rx + rw * 0.5;
+        const ly = ry + rh * 0.5 + 3.5;
+        const label = svgEl("text", {
+          x: lx,
+          y: ly,
+          fill: isUnknown ? "#ff4d4d" : isBlock ? "#ffa028" : "#c6cdd6",
+          "font-family": "monospace",
+          "font-size": fontSize,
+          "font-weight": isBlock || isUnknown ? "700" : "600",
+          "text-anchor": "middle"
+        });
+        label.textContent = dispText;
+        gLabels.appendChild(label);
+
+        const estW = dispText.length * (fontSize * 0.62);
+        fgLabelBoxes.push({
+          x0: lx - estW * 0.5 - 3,
+          y0: ly - fontSize - 1,
+          x1: lx + estW * 0.5 + 3,
+          y1: ly + 3
+        });
+      }
+    }
+
+    for (const pin of layout.pins || []) {
+      if (!pin.placed) continue;
+      const b = pin.bbox || [pin.x - 120, pin.y - 120, pin.x + 120, pin.y + 120];
+      const px = sx(b[0]);
+      const py = sy(b[3]);
+      const pw = Math.max(7, (b[2] - b[0]) * scale);
+      const ph = Math.max(7, (b[3] - b[1]) * scale);
+      const pColor = pin.use === "clock" ? "#ffa028" : "#3ee0e8";
+
+      ioPinBoxes.push({ x0: px - 3, y0: py - 3, x1: px + pw + 3, y1: py + ph + 3 });
+
+      const lx = px + pw * 0.5;
+      const ly = py - 4;
+      const pLbl = svgEl("text", {
+        x: lx,
+        y: ly,
+        fill: pColor,
+        "font-family": "monospace",
+        "font-size": 9.5,
+        "font-weight": "700",
+        "text-anchor": "middle"
+      });
+      pLbl.textContent = pin.name;
+      gLabels.appendChild(pLbl);
+
+      const estW = pin.name.length * 6.0;
+      fgLabelBoxes.push({
+        x0: lx - estW * 0.5 - 3,
+        y0: ly - 10,
+        x1: lx + estW * 0.5 + 3,
+        y1: ly + 3
+      });
+    }
+  }
 
   // 1. Heatmap Bins (RUDY or Bin Density)
   const report = res.metrics_report;
@@ -1375,11 +1464,16 @@ function renderDieViewport(res) {
         const fill = useRudy ? rudyColor(peakR) : densityColor(util);
         const isOverflow = useRudy && (peakR === null || peakR > 1.0);
 
+        const binX = sx(xCursor);
+        const binY = sy(yCursor + bh);
+        const binW = bw * scale;
+        const binH = bh * scale;
+
         const rect = svgEl("rect", {
-          x: sx(xCursor),
-          y: sy(yCursor + bh),
-          width: bw * scale,
-          height: bh * scale,
+          x: binX,
+          y: binY,
+          width: binW,
+          height: binH,
           fill,
           stroke: isOverflow ? "rgba(255, 77, 77, 0.85)" : "rgba(35, 42, 54, 0.65)",
           "stroke-width": isOverflow ? 1.4 : 0.7
@@ -1395,7 +1489,7 @@ function renderDieViewport(res) {
         );
         gBins.appendChild(rect);
 
-        if (cols <= 8 && bw * scale > 38 && bh * scale > 24) {
+        if (cols <= 8 && binW > 38 && binH > 24) {
           const valText = useRudy
             ? peakR === null
               ? "INF"
@@ -1406,17 +1500,27 @@ function renderDieViewport(res) {
             ? `${Math.round(util * 100)}%`
             : "";
           if (valText) {
-            const lbl = svgEl("text", {
-              x: sx(xCursor + bw * 0.5),
-              y: sy(yCursor + bh) + 12,
-              fill: isOverflow ? "#ffd4d4" : "rgba(198, 205, 214, 0.55)",
-              "font-family": "monospace",
-              "font-size": 9.5,
-              "text-anchor": "middle",
-              "pointer-events": "none"
-            });
-            lbl.textContent = valText;
-            gBins.appendChild(lbl);
+            const lblX = binX + 5;
+            const lblY = binY + 11;
+            const estW = valText.length * 5.6;
+            const lblBox = { x0: lblX - 2, y0: lblY - 9, x1: lblX + estW + 2, y1: lblY + 2 };
+            const hitsMacro = fixedMacroBoxes.some((mb) => boxesIntersect(lblBox, mb));
+            const hitsPin = ioPinBoxes.some((pb) => boxesIntersect(lblBox, pb));
+            const hitsFgText = fgLabelBoxes.some((tb) => boxesIntersect(lblBox, tb));
+            if (!hitsMacro && !hitsPin && !hitsFgText) {
+              const lbl = svgEl("text", {
+                x: lblX,
+                y: lblY,
+                fill: isOverflow ? "#ff4d4d" : "#c6cdd6",
+                opacity: "0.55",
+                "font-family": "monospace",
+                "font-size": 9,
+                "text-anchor": "start",
+                "pointer-events": "none"
+              });
+              lbl.textContent = valText;
+              gBins.appendChild(lbl);
+            }
           }
         }
 
@@ -1448,7 +1552,7 @@ function renderDieViewport(res) {
     svg.appendChild(gRows);
   }
 
-  // 3. Cells & Top-Level I/O Pins
+  // 3. Cells & Top-Level I/O Pin Pads (labels rendered in foreground gLabels layer on top of wires & WA vectors)
   if (state.overlays.cells) {
     const gCells = svgEl("g", { "data-layer": "cells" });
     for (const comp of layout.components) {
@@ -1470,7 +1574,7 @@ function renderDieViewport(res) {
         stroke = "#ff4d4d";
         dash = "4 2";
       } else if (isBlock) {
-        fill = "rgba(26, 22, 30, 0.92)";
+        fill = "#10141b";
         stroke = "#cc7d1a";
       } else if (isFixed) {
         fill = "rgba(35, 42, 54, 0.90)";
@@ -1512,23 +1616,6 @@ function renderDieViewport(res) {
         })
       );
 
-      // Cell label
-      if (rw >= 26 && rh >= 14) {
-        const label = svgEl("text", {
-          x: rx + rw * 0.5,
-          y: ry + rh * 0.5 + 3.5,
-          fill: isUnknown ? "#ffb3b3" : isBlock ? "#ffa028" : "#e6ebf2",
-          "font-family": "monospace",
-          "font-size": isBlock ? 11 : 9.2,
-          "font-weight": isBlock || isUnknown ? "700" : "500",
-          "text-anchor": "middle",
-          "pointer-events": "none"
-        });
-        const shortName = isUnknown ? `? ${comp.model}` : comp.name.replace(/^u_/, "");
-        label.textContent = shortName.length > Math.floor(rw / 5.4) ? shortName.slice(0, Math.max(3, Math.floor(rw / 5.8))) : shortName;
-        gCells.appendChild(label);
-      }
-
       // Cell signal pins
       for (const pin of comp.pins) {
         if (pin.use === "power" || pin.use === "ground") continue;
@@ -1543,7 +1630,7 @@ function renderDieViewport(res) {
       }
     }
 
-    // Top-level I/O pins
+    // Top-level I/O pin pads
     for (const pin of layout.pins) {
       if (!pin.placed) continue;
       const b = pin.bbox || [pin.x - 120, pin.y - 120, pin.x + 120, pin.y + 120];
@@ -1569,19 +1656,6 @@ function renderDieViewport(res) {
         )}, ${Math.round(pin.y)}) DBU`
       );
       gCells.appendChild(pRect);
-
-      const pLbl = svgEl("text", {
-        x: px + pw * 0.5,
-        y: py - 4,
-        fill: pColor,
-        "font-family": "monospace",
-        "font-size": 9.5,
-        "font-weight": "700",
-        "text-anchor": "middle",
-        "pointer-events": "none"
-      });
-      pLbl.textContent = pin.name;
-      gCells.appendChild(pLbl);
     }
 
     svg.appendChild(gCells);
@@ -1598,7 +1672,7 @@ function renderDieViewport(res) {
       if (net.segments && net.segments.length > 0) {
         for (const seg of net.segments) {
           const pts = seg.points.map(([x, y]) => `${sx(x).toFixed(1)},${sy(y).toFixed(1)}`).join(" ");
-          const stroke = isSelected ? "#ffffff" : layerColor(seg.layer_index, isSpecial);
+          const stroke = isSelected ? "#c6cdd6" : layerColor(seg.layer_index, isSpecial);
           const strokeW = isSelected
             ? 3.2
             : isSpecial
@@ -1630,7 +1704,7 @@ function renderDieViewport(res) {
             width: 5.2,
             height: 5.2,
             fill: "#0b0e13",
-            stroke: isSelected ? "#ffffff" : "#ffa028",
+            stroke: isSelected ? "#c6cdd6" : "#ffa028",
             "stroke-width": 1.3,
             opacity: dimmed ? 0.18 : 0.95
           });
@@ -1784,6 +1858,11 @@ function renderDieViewport(res) {
   }
   svg.appendChild(gAxes);
 
+  // 7. Dedicated foreground cell, macro & I/O pin label layer (drawn above bins, wires, pins & WA vectors)
+  if (state.overlays.cells && gLabels.childNodes.length > 0) {
+    svg.appendChild(gLabels);
+  }
+
   applyViewBox();
 }
 
@@ -1804,8 +1883,8 @@ function renderLegend(res) {
   } else if (state.overlays.density && res && res.metrics_report) {
     items.push(
       `<span class="legend-swatch-item"><span class="swatch-box" style="background:rgba(42,168,176,0.32)"></span>Density &lt;50%</span>`,
-      `<span class="legend-swatch-item"><span class="swatch-box" style="background:rgba(255,160,40,0.52)"></span>50-85%</span>`,
-      `<span class="legend-swatch-item"><span class="swatch-box" style="background:rgba(255,95,65,0.72)"></span>&gt;85%</span>`
+      `<span class="legend-swatch-item"><span class="swatch-box" style="background:rgba(255,160,40,0.48)"></span>50-85%</span>`,
+      `<span class="legend-swatch-item"><span class="swatch-box" style="background:rgba(255,77,77,0.72)"></span>&gt;85%</span>`
     );
   }
   if (state.overlays.nets) {
@@ -2014,9 +2093,9 @@ function bindEvents() {
 
   document.getElementById("btn-copy-active").addEventListener("click", async () => {
     const btn = document.getElementById("btn-copy-active");
-    let text = dom.editorDef.value;
-    if (state.activeTab === "lef") text = dom.editorLef.value;
-    else if (state.activeTab === "json") text = dom.jsonReceipt.textContent;
+    let text = dom.jsonReceipt.textContent;
+    if (state.activeTab === "def") text = dom.editorDef.value;
+    else if (state.activeTab === "lef") text = dom.editorLef.value;
     try {
       await navigator.clipboard.writeText(text);
       btn.textContent = "Copied";

@@ -12,37 +12,6 @@ use crate::lef::{Macro, Shape, Technology};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
-/// The linear map of a DEF orientation, applied about the placement origin:
-/// a rotation by 0, 90, 180 or 270 degrees, composed with an optional mirror.
-pub(crate) fn rotate(orientation: Orientation, x: i128, y: i128) -> (i128, i128) {
-    match orientation {
-        Orientation::N => (x, y),
-        Orientation::S => (-x, -y),
-        Orientation::W => (-y, x),
-        Orientation::E => (y, -x),
-        Orientation::FN => (-x, y),
-        Orientation::FW => (y, x),
-        Orientation::FS => (x, -y),
-        Orientation::FE => (-y, -x),
-    }
-}
-
-/// The dimensions of a macro of `size` (width, height) once oriented, and
-/// where the origin of its `SIZE` box lies when the oriented box has its lower
-/// left corner at zero. Both follow from [`rotate`]: the image of `(1, 1)`
-/// gives the direction of each output axis, and an axis that points backwards
-/// moves the origin up by the extent along it.
-pub(crate) fn oriented(
-    orientation: Orientation,
-    size: (i128, i128),
-) -> ((i128, i128), (i128, i128)) {
-    let (sign_x, sign_y) = rotate(orientation, 1, 1);
-    let (x, y) = rotate(orientation, size.0, size.1);
-    let (w, h) = (sign_x * x, sign_y * y);
-    let offset = |sign: i128, extent| if sign < 0 { extent } else { 0 };
-    ((w, h), (offset(sign_x, w), offset(sign_y, h)))
-}
-
 /// The oriented footprint of a macro of `size` (width, height) placed with
 /// its lower left corner at `location`: the oriented box starts there.
 pub(crate) fn footprint(
@@ -51,14 +20,12 @@ pub(crate) fn footprint(
     size: (i128, i128),
 ) -> [(i128, i128); 2] {
     let (x, y) = (i128::from(location.0), i128::from(location.1));
-    let ((w, h), _) = oriented(orientation, size);
+    let (w, h) = if orientation.swaps_axes() {
+        (size.1, size.0)
+    } else {
+        size
+    };
     [(x, y), (x + w, y + h)]
-}
-
-/// Where the origin of a macro's LEF coordinate system lies once the macro
-/// of `size` is oriented with its box's lower left corner at zero.
-pub(crate) fn anchor(orientation: Orientation, size: (i128, i128)) -> (i128, i128) {
-    oriented(orientation, size).1
 }
 
 /// An axis-aligned region in DEF DBU.
@@ -89,8 +56,8 @@ impl Region {
 
     /// The same region after `orientation` about the origin.
     fn rotated(self, orientation: Orientation) -> Self {
-        let (a, b) = rotate(orientation, self.low.0, self.low.1);
-        let (c, d) = rotate(orientation, self.high.0, self.high.1);
+        let (a, b) = orientation.rotate(self.low.0, self.low.1);
+        let (c, d) = orientation.rotate(self.high.0, self.high.1);
         Self {
             low: (a.min(c), b.min(d)),
             high: (a.max(c), b.max(d)),
@@ -132,8 +99,8 @@ impl<'a> MacroGeometry<'a> {
             region.low.0 + region.high.0 + 2 * self.origin.0,
             region.low.1 + region.high.1 + 2 * self.origin.1,
         );
-        let (rx, ry) = rotate(position.orientation, sum_x, sum_y);
-        let (_, (ax, ay)) = oriented(position.orientation, self.size);
+        let (rx, ry) = position.orientation.rotate(sum_x, sum_y);
+        let (ax, ay) = position.orientation.anchor(self.size);
         Some((
             2 * (i128::from(position.location.0) + ax) + rx,
             2 * (i128::from(position.location.1) + ay) + ry,

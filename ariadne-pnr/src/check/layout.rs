@@ -15,7 +15,6 @@ use crate::def::{
     EVERY_COMPONENT,
 };
 use crate::lef::{PinUse, Shape, Technology};
-use crate::metrics::{anchor, rotate};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The codes the placement gate reports an OpenROAD category as.
@@ -682,11 +681,9 @@ fn on_component(
         point.0 + 2 * i128::from(origin.0),
         point.1 + 2 * i128::from(origin.1),
     );
-    let (x, y) = rotate(position.orientation, x, y);
-    let (ax, ay) = anchor(
-        position.orientation,
-        (i128::from(size.0), i128::from(size.1)),
-    );
+    let (x, y) = position.orientation.rotate(x, y);
+    let size = (i128::from(size.0), i128::from(size.1));
+    let (ax, ay) = position.orientation.anchor(size);
     (
         x + 2 * (i128::from(position.location.0) + ax),
         y + 2 * (i128::from(position.location.1) + ay),
@@ -791,7 +788,7 @@ fn top_points(pin: &DefPin, stack: &Stack) -> Result<Vec<Point>, Failure> {
                     ),
                 });
             };
-            let (x, y) = rotate(position.orientation, point.0, point.1);
+            let (x, y) = position.orientation.rotate(point.0, point.1);
             points.push(Point {
                 layer: conductor.name.clone(),
                 x: x + 2 * i128::from(position.location.0),

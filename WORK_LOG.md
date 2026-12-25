@@ -12,6 +12,22 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #149**: refactor(geometry): put the orientation maps on Orientation and drop the ariadne-wasm copies
+- **PR #94**: fix(check): honour DEF bus bit characters and set supplies aside
+- **PR #148**: feat(agentic-eda): measure the five open items of #77
+- **PR #147**: docs(agentic-eda): re-run the checker that reads GCELLGRID on the bp_fe records
+- **PR #143**: refactor(check): consolidate the tool availability and version-pin check
+- **PR #145**: fix(agentic-eda): rewrite a waveform wherever it sits, and survive a None slack
+- **PR #144**: refactor: remove the duplicate JSON writer in ariadne-wasm
+- **PR #142**: refactor(check): remove the unused check::METRICS constant
+- **Issue #146** (closed): Remove ariadne-wasm's copies of the orientation math and keyword table: expose them on ariadne_pnr's Orientation
+- **Issue #86** (closed): Checker: a DEF bus-bit or power-net convention turns a correct submission into a fail
+- **Issue #140** (closed): Agentic-EDA: DRC, timing calibration, baselines and ASAP7 gaps left after #77
+- **Issue #136** (closed): Agentic-EDA scores: the committed ariadne_check records predate the GCELLGRID reader
+- **Issue #134** (closed): Consolidate the six copies of the tool availability and version-pin check in ariadne-check
+- **Issue #132** (closed): Agentic-EDA scorer: waveform ordering escapes the constraints rewrite guard, a None slack crashes compare.py, and one area figure in the report is overstated
+- **Issue #137** (closed): Remove the duplicate JSON writer in ariadne-wasm and reuse the ariadne-pnr writer
+- **Issue #139** (closed): Remove the unused check::METRICS constant: a second copy of the metric list that nothing checks
 - **PR #128**: feat: score the other twelve Agentic-EDA layouts at Table 3's clock
 - **PR #125**: fix: source env.sh before ariadne-check in the layout scorer
 - **PR #138**: fix: read a routing path's RECT in the layout scanner

@@ -24,7 +24,7 @@ if [[ ! -f "${WASM_BIN}" ]]; then
 fi
 
 rm -rf "${SITE_DIST}"
-mkdir -p "${SITE_DIST}/assets/wasm"
+mkdir -p "${SITE_DIST}/assets/wasm" "${SITE_DIST}/assets/brand"
 
 cp "${SITE_SRC}/index.html" "${SITE_DIST}/index.html"
 cp "${SITE_SRC}/404.html" "${SITE_DIST}/404.html"
@@ -32,6 +32,7 @@ cp "${SITE_SRC}/favicon.svg" "${SITE_DIST}/favicon.svg"
 cp "${SITE_SRC}/assets/styles.css" "${SITE_DIST}/assets/styles.css"
 cp "${SITE_SRC}/assets/workbench.js" "${SITE_DIST}/assets/workbench.js"
 cp "${SITE_SRC}/assets/workbench-worker.js" "${SITE_DIST}/assets/workbench-worker.js"
+cp "${SITE_SRC}/assets/brand/"*.webp "${SITE_DIST}/assets/brand/"
 cp "${WASM_BIN}" "${SITE_DIST}/assets/wasm/ariadne-wasm.wasm"
 
 WASM_BYTES="$(wc -c < "${SITE_DIST}/assets/wasm/ariadne-wasm.wasm" | tr -d ' ')"

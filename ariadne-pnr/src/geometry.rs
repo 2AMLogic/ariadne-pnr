@@ -1,6 +1,7 @@
 //! Integer geometry shared by LEF and DEF. See the LEF/DEF 5.8 Language
 //! Reference, “Units” and “Units (DEF)” for the micron-to-DBU convention.
 use std::fmt;
+use std::ops::Neg;
 
 /// A physical distance in database units, interpreted at its file's scale.
 pub type Dbu = i64;
@@ -153,7 +154,7 @@ impl Orientation {
     }
 
     /// The uppercase keyword both writers emit.
-    pub(crate) fn keyword(self) -> &'static str {
+    pub fn keyword(self) -> &'static str {
         match self {
             Self::N => "N",
             Self::S => "S",
@@ -163,6 +164,43 @@ impl Orientation {
             Self::FS => "FS",
             Self::FE => "FE",
             Self::FW => "FW",
+        }
+    }
+
+    /// Whether the orientation swaps the width and the height of a macro.
+    pub fn swaps_axes(self) -> bool {
+        matches!(self, Self::W | Self::E | Self::FW | Self::FE)
+    }
+
+    /// The orientation's linear map about the origin, applied to `(x, y)`:
+    /// a rotation by 0, 90, 180 or 270 degrees composed with an optional
+    /// mirror. Negation is `T`'s own unary minus.
+    pub fn rotate<T: Neg<Output = T>>(self, x: T, y: T) -> (T, T) {
+        match self {
+            Self::N => (x, y),
+            Self::S => (-x, -y),
+            Self::W => (-y, x),
+            Self::E => (y, -x),
+            Self::FN => (-x, y),
+            Self::FW => (y, x),
+            Self::FS => (x, -y),
+            Self::FE => (-y, -x),
+        }
+    }
+
+    /// Where the origin of a macro's LEF coordinate system lies once the
+    /// macro of `size` (width, height) is oriented with its box's lower left
+    /// corner at zero. Zero is `T::default()`.
+    pub fn anchor<T: Copy + Default>(self, (w, h): (T, T)) -> (T, T) {
+        let zero = T::default();
+        match self {
+            Self::N | Self::FW => (zero, zero),
+            Self::S => (w, h),
+            Self::W => (h, zero),
+            Self::E => (zero, w),
+            Self::FN => (w, zero),
+            Self::FS => (zero, h),
+            Self::FE => (h, w),
         }
     }
 }
