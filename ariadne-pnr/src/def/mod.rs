@@ -127,10 +127,17 @@ pub struct Row {
     pub site: String,
     pub origin: (Dbu, Dbu),
     pub orientation: Orientation,
+    /// The `DO` clause. A row without one is a single site.
+    pub repeat: Option<RowRepeat>,
+}
+
+/// The `DO countX BY countY [STEP stepX stepY]` clause of a `ROW` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowRepeat {
     /// Positive site counts along x and y. At least one must be 1.
-    pub count: Option<(i64, i64)>,
-    /// An explicit STEP requires a DO count and both x and y spacings.
-    pub step: Option<(Dbu, Option<Dbu>)>,
+    pub count: (i64, i64),
+    /// The x and y spacings of an explicit `STEP`.
+    pub step: Option<(Dbu, Dbu)>,
 }
 
 fn check_row_counts(x: i64, y: i64) -> Result<(), WriteError> {
