@@ -105,6 +105,7 @@ mod metrics;
 mod netlist;
 mod sha256;
 mod tools;
+mod unused_ports;
 
 use gates::Sides;
 use json::Value;
@@ -1501,9 +1502,10 @@ impl Run<'_> {
         if let Some(failure) = klt.rejected(", so the submission cannot be timed") {
             return metrics::StaMetrics::unverified("klt sta", &failure);
         }
-        if let Err(failure) = submission {
-            return metrics::StaMetrics::unverified("submission_def", failure);
-        }
+        let design = match submission {
+            Ok(design) => design,
+            Err(failure) => return metrics::StaMetrics::unverified("submission_def", failure),
+        };
         if self.of_role("spef").is_empty() {
             return metrics::StaMetrics::unverified(
                 "spef",
@@ -1553,7 +1555,8 @@ impl Run<'_> {
             }
         };
         let hidden = self.hidden_paths(scratch);
-        let mut metrics = metrics::sta_metrics(&report, sta, extractor, &hidden);
+        let unused = unused_ports::UnusedPorts::of(design);
+        let mut metrics = metrics::sta_metrics(&report, sta, extractor, &unused, &hidden);
         if let Some(pin) = &request.openroad_pin {
             if !metrics
                 .openroad
