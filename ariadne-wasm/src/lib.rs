@@ -7,8 +7,8 @@
 //! and emits one bounded JSON document for the interactive die workbench.
 
 use ariadne_pnr::def::{
-    self, Connection, Design, NetKind, PinDirection as DefPinDirection, PinShape, Placement,
-    Position, RouteStatus, Use,
+    self, Connection, Design, NetKind, PinDirection as DefPinDirection, Placement, Position,
+    RouteStatus, Use,
 };
 use ariadne_pnr::diagnostic::{Diagnostic, Span};
 use ariadne_pnr::lef::{
@@ -948,55 +948,9 @@ fn oriented_pin_offset(
 }
 
 fn top_pin_bounds(pin: &def::Pin) -> Option<[i64; 4]> {
-    let mut union: Option<[i64; 4]> = None;
-    for port in &pin.ports {
-        let (_, Some(pos)) = placement_info(port.placement) else {
-            return None;
-        };
-        let mut port_box: Option<[i64; 4]> = None;
-        let mut include = |x: i64, y: i64| match &mut port_box {
-            None => port_box = Some([x, y, x, y]),
-            Some(b) => {
-                b[0] = b[0].min(x);
-                b[1] = b[1].min(y);
-                b[2] = b[2].max(x);
-                b[3] = b[3].max(y);
-            }
-        };
-        for shape in &port.shapes {
-            match shape {
-                PinShape::Rect { corners, .. } => {
-                    for &(x, y) in corners {
-                        include(x, y);
-                    }
-                }
-                PinShape::Polygon { points, .. } => {
-                    for &(x, y) in points {
-                        include(x, y);
-                    }
-                }
-            }
-        }
-        let b = port_box?;
-        let (ax, ay) = pos.orientation.rotate(b[0], b[1]);
-        let (cx, cy) = pos.orientation.rotate(b[2], b[3]);
-        let moved = [
-            ax.min(cx) + pos.location.0,
-            ay.min(cy) + pos.location.1,
-            ax.max(cx) + pos.location.0,
-            ay.max(cy) + pos.location.1,
-        ];
-        union = Some(match union {
-            None => moved,
-            Some(u) => [
-                u[0].min(moved[0]),
-                u[1].min(moved[1]),
-                u[2].max(moved[2]),
-                u[3].max(moved[3]),
-            ],
-        });
-    }
-    union
+    let [x0, y0, x1, y1] = metrics::pin_bounds(pin).ok()?;
+    let narrow = |value: i128| i64::try_from(value).ok();
+    Some([narrow(x0)?, narrow(y0)?, narrow(x1)?, narrow(y1)?])
 }
 
 fn placement_info(placement: Placement) -> (&'static str, Option<Position>) {

@@ -114,6 +114,10 @@ mod rudy;
 pub mod steiner;
 
 pub use density::HISTOGRAM_BUCKETS;
+/// The top-level pin box the sibling `ariadne-wasm` crate shares. Not part of
+/// the stable API, which is why it is hidden from the documentation.
+#[doc(hidden)]
+pub use geometry::pin_bounds;
 
 pub use grid::{Envelope, Grid};
 
