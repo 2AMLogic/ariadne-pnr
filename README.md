@@ -11,7 +11,9 @@ CI enforces the clean-room licence boundary. The metrics library and
 estimates, bin density, displacement and directional RUDY congestion as
 bounded, deterministic JSON. The placement
 library also provides a weighted-average wirelength objective and analytical
-gradients for continuous cell coordinates.
+gradients for continuous cell coordinates. It also provides an Abacus row
+legalizer for standard cells and a placement verifier that checks row and die
+containment, site alignment, orientation and overlaps.
 
 The `ariadne-check` command judges a finished place-and-route submission
 from any tool against its design inputs: die, ports, macros and sequential
