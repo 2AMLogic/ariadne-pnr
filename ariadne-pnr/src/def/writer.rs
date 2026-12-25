@@ -13,7 +13,6 @@ pub enum WriteError {
         point: usize,
     },
     InvalidRowCounts,
-    InvalidRowStep,
     InvalidTrackCount,
     /// A `GCELLGRID` has a nonpositive count.
     InvalidGcellGridCount,
@@ -53,7 +52,6 @@ impl fmt::Display for WriteError {
             Self::InvalidRowCounts => {
                 f.write_str("ROW counts must be positive and at least one must be 1")
             }
-            Self::InvalidRowStep => f.write_str("ROW STEP requires DO and two spacings"),
             Self::InvalidTrackCount => f.write_str("TRACKS count must be positive"),
             Self::InvalidGcellGridCount => f.write_str("GCELLGRID count must be positive"),
             Self::InvalidScale(n) => {
@@ -134,15 +132,16 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
             checked_name(&row.site)?,
             row.orientation.keyword()
         );
-        if let Some((sites_x, sites_y)) = row.count {
+        if let Some(RowRepeat {
+            count: (sites_x, sites_y),
+            step,
+        }) = row.repeat
+        {
             check_row_counts(sites_x, sites_y)?;
             line.push_str(&format!(" DO {sites_x} BY {sites_y}"));
-            if let Some((step_x, step_y)) = row.step {
-                let step_y = step_y.ok_or(WriteError::InvalidRowStep)?;
+            if let Some((step_x, step_y)) = step {
                 line.push_str(&format!(" STEP {step_x} {step_y}"));
             }
-        } else if row.step.is_some() {
-            return Err(WriteError::InvalidRowStep);
         }
         line.push_str(" ;");
         lines.push(line);

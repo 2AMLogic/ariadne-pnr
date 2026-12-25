@@ -5,7 +5,9 @@
 //! tries every placement of a row, and the first-fit baseline is written
 //! out in its test.
 
-use ariadne_pnr::def::{self, Component, Design, DieArea, Orientation, Placement, Position, Row};
+use ariadne_pnr::def::{
+    self, Component, Design, DieArea, Orientation, Placement, Position, Row, RowRepeat,
+};
 use ariadne_pnr::geometry::DbuScale;
 use ariadne_pnr::lef::{self, Technology};
 use ariadne_pnr::legalize::{
@@ -87,8 +89,10 @@ fn row(name: &str, y: i64, sites: i64, orientation: Orientation) -> Row {
         site: "unit".into(),
         origin: (0, y),
         orientation,
-        count: Some((sites, 1)),
-        step: Some((SITE, Some(0))),
+        repeat: Some(RowRepeat {
+            count: (sites, 1),
+            step: Some((SITE, 0)),
+        }),
     }
 }
 
@@ -187,7 +191,7 @@ fn audit(design: &Design) {
         );
         let row = design.rows.iter().find(|row| row.origin.1 == cell[1]);
         let row = row.unwrap_or_else(|| panic!("{name} is in no row"));
-        let sites = row.count.unwrap().0;
+        let sites = row.repeat.unwrap().count.0;
         assert!(cell[0] >= row.origin.0 && cell[2] <= row.origin.0 + sites * SITE);
         assert_eq!((cell[0] - row.origin.0) % SITE, 0, "{name} is off its site");
         assert_eq!(cell[3] - cell[1], ROW);
@@ -712,19 +716,19 @@ fn a_macro_with_a_negative_size_is_a_typed_error() {
 }
 
 #[test]
-fn a_row_step_needs_a_count_and_both_spacings() {
+fn a_row_may_leave_out_step_and_do() {
     let library = library();
-    let stepped = |count, step| {
-        let cell = vec![placed("c", "W1", 0, 0, N)];
-        let mut design = design((2 * SITE, ROW), rows(1, 2), cell);
-        (design.rows[0].count, design.rows[0].step) = (count, step);
-        design
-    };
 
     // `STEP` may be left out, with `DO` or without it. A row without `DO`
     // is one site.
-    for (count, sites) in [(Some((2, 1)), 2), (None, 1)] {
-        let design = stepped(count, None);
+    let counted = RowRepeat {
+        count: (2, 1),
+        step: None,
+    };
+    for (repeat, sites) in [(Some(counted), 2), (None, 1)] {
+        let cell = vec![placed("c", "W1", 0, 0, N)];
+        let mut design = design((2 * SITE, ROW), rows(1, 2), cell);
+        design.rows[0].repeat = repeat;
         assert!(def::write(&design).is_ok());
         let runs = site_intervals(&design, &library).unwrap();
         assert_eq!(runs.iter().map(|run| run.sites).sum::<i64>(), sites);
@@ -732,27 +736,6 @@ fn a_row_step_needs_a_count_and_both_spacings() {
         assert_eq!(legal.design, design);
         assert!(verify(&design, &library).unwrap().is_legal());
     }
-
-    // A `STEP` without its y spacing, without `DO`, and without either. The
-    // DEF writer refuses each record, and so does every placement API.
-    let error = LegalizeError::UnsupportedRow {
-        row: "row0".into(),
-        defect: RowDefect::IncompleteStep,
-    };
-    for (count, step) in [
-        (Some((2, 1)), Some((SITE, None))),
-        (None, Some((SITE, Some(0)))),
-        (None, Some((SITE, None))),
-    ] {
-        let design = stepped(count, step);
-        assert_eq!(def::write(&design), Err(def::WriteError::InvalidRowStep));
-        assert_eq!(
-            refusals(&design, &library),
-            [error.clone(), error.clone(), error.clone()],
-            "DO {count:?} STEP {step:?}"
-        );
-    }
-    assert!(!error.to_string().is_empty());
 }
 
 #[test]
@@ -983,7 +966,7 @@ fn unit_grid(
         .map(|i| {
             let mut r = row(&format!("r{i}"), y + i as i64, count, N);
             r.origin.0 = x;
-            r.step = Some((1, Some(0)));
+            r.repeat.as_mut().unwrap().step = Some((1, 0));
             r
         })
         .collect();
@@ -1085,7 +1068,7 @@ fn row_trials_charge_only_the_incremental_displacement() {
         placed("c", "W2", 3, 0, N),
     ];
     let (mut input, mut tech) = unit_grid(0, 0, 4, 2, cells);
-    input.rows[1].count = Some((1, 1));
+    input.rows[1].repeat.as_mut().unwrap().count = (1, 1);
     let mut wide = tech.macros[0].clone();
     wide.name = "W2".into();
     wide.size = Some((2, 1));
@@ -1339,18 +1322,18 @@ fn defects_are_typed_errors_and_leave_the_design_as_it_was() {
         defect,
     };
     let mut input = of("W1");
-    input.0.rows[1].count = Some((1, 3));
+    input.0.rows[1].repeat.as_mut().unwrap().count = (1, 3);
     cases.push((
         "a vertical row",
         input,
         unsupported("row1", RowDefect::Vertical),
     ));
     let mut input = of("W1");
-    input.0.rows[1].count = Some((0, 1));
+    input.0.rows[1].repeat.as_mut().unwrap().count = (0, 1);
     let error = unsupported("row1", RowDefect::InvalidCount);
     cases.push(("a row without sites", input, error));
     let mut input = of("W1");
-    input.0.rows[0].step = Some((250, Some(0)));
+    input.0.rows[0].repeat.as_mut().unwrap().step = Some((250, 0));
     let error = unsupported("row0", RowDefect::StepNotSiteWidth);
     cases.push(("a row with gaps", input, error));
     let mut input = of("W1");

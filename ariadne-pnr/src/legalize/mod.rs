@@ -188,8 +188,6 @@ impl Rect {
 pub enum RowDefect {
     /// A `DO` count is not positive.
     InvalidCount,
-    /// A `STEP` without a `DO` count, or without both of its spacings.
-    IncompleteStep,
     /// `DO 1 BY n`: the sites are stacked along y.
     Vertical,
     /// The x `STEP` differs from the site width.
@@ -329,7 +327,6 @@ impl fmt::Display for LegalizeError {
             Self::UnsupportedRow { row, defect } => {
                 let reason = match defect {
                     RowDefect::InvalidCount => "has a DO count that is not positive",
-                    RowDefect::IncompleteStep => "has a STEP without DO and two spacings",
                     RowDefect::Vertical => "is vertical",
                     RowDefect::StepNotSiteWidth => "has a STEP other than its site width",
                     RowDefect::Rotated => "turns its site by a quarter",
@@ -608,23 +605,16 @@ impl<'a> Model<'a> {
                     row: row.name.clone(),
                     site: row.site.clone(),
                 })?;
-        let (count, stacked) = row.count.unwrap_or((1, 1));
+        let (count, stacked) = row.repeat.map_or((1, 1), |repeat| repeat.count);
         if count < 1 || stacked < 1 {
             return Err(unsupported(RowDefect::InvalidCount));
-        }
-        // DEF "Rows" gives `STEP stepX stepY` only inside `DO`. A record
-        // with part of it does not say where its sites are.
-        if matches!(
-            (row.count, row.step),
-            (None, Some(_)) | (_, Some((_, None)))
-        ) {
-            return Err(unsupported(RowDefect::IncompleteStep));
         }
         if stacked != 1 {
             return Err(unsupported(RowDefect::Vertical));
         }
         let Site { width, height, .. } = self.sites[site];
-        if count > 1 && row.step.is_some_and(|(step, _)| step != width) {
+        let step = row.repeat.and_then(|repeat| repeat.step);
+        if count > 1 && step.is_some_and(|(step, _)| step != width) {
             return Err(unsupported(RowDefect::StepNotSiteWidth));
         }
         if flipped(row.orientation).is_none() {

@@ -369,8 +369,7 @@ impl<'a> Parser<'a> {
         let site = self.tokens.name()?.text;
         let origin = (self.integer()?, self.integer()?);
         let orientation = self.orientation()?;
-        let mut count = None;
-        let mut step = None;
+        let mut repeat = None;
         if self.tokens.eat("DO") {
             let x = self.tokens.next();
             let sites_x = integer(x)?;
@@ -381,10 +380,15 @@ impl<'a> Parser<'a> {
             let y = self.tokens.next();
             let sites_y = integer(y)?;
             check_row_counts(sites_x, sites_y).map_err(|e| y.span.error(e))?;
-            count = Some((sites_x, sites_y));
-            if self.tokens.eat("STEP") {
-                step = Some((self.integer()?, Some(self.integer()?)));
-            }
+            let step = if self.tokens.eat("STEP") {
+                Some((self.integer()?, self.integer()?))
+            } else {
+                None
+            };
+            repeat = Some(RowRepeat {
+                count: (sites_x, sites_y),
+                step,
+            });
         }
         self.tokens.expect(";")?;
         Ok(Row {
@@ -392,8 +396,7 @@ impl<'a> Parser<'a> {
             site: site.into(),
             origin,
             orientation,
-            count,
-            step,
+            repeat,
         })
     }
 

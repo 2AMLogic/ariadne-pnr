@@ -150,7 +150,8 @@ fn fixture_sets_round_trip_in_exact_dbus() {
         assert_eq!(design.scale.unwrap().dbu_per_micron(), scale);
         assert_eq!(design.rows.len(), rows);
         for row in &design.rows {
-            assert_eq!(row.count, Some((sites_per_row, 1)), "{}", set.name);
+            let count = row.repeat.map(|repeat| repeat.count);
+            assert_eq!(count, Some((sites_per_row, 1)), "{}", set.name);
             assert_eq!((row.origin.0, row.origin.1 % site.1), (0, 0));
         }
         assert_eq!(design.components.len(), components);
