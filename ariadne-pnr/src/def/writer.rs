@@ -204,7 +204,7 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
                 line.push_str(&format!(" + DIRECTION {}", pin_direction(direction)));
             }
             if let Some(purpose) = pin.purpose {
-                line.push_str(&format!(" + USE {}", use_keyword(purpose)));
+                line.push_str(&format!(" + USE {}", purpose.keyword()));
             }
             for port in &pin.ports {
                 if port.shapes.is_empty() {
@@ -263,7 +263,7 @@ fn write_nets(lines: &mut Vec<String>, section: &str, nets: &[Net]) -> Result<()
             block[0].push_str(&connection_text(connection)?);
         }
         if let Some(purpose) = net.purpose {
-            block[0].push_str(&format!(" + USE {}", use_keyword(purpose)));
+            block[0].push_str(&format!(" + USE {}", purpose.keyword()));
         }
         for route in &net.routes {
             write_route(&mut block, section, route)?;
@@ -453,19 +453,6 @@ fn pin_direction(direction: PinDirection) -> &'static str {
         PinDirection::Output => "OUTPUT",
         PinDirection::Inout => "INOUT",
         PinDirection::Feedthru => "FEEDTHRU",
-    }
-}
-
-fn use_keyword(purpose: Use) -> &'static str {
-    match purpose {
-        Use::Signal => "SIGNAL",
-        Use::Analog => "ANALOG",
-        Use::Power => "POWER",
-        Use::Ground => "GROUND",
-        Use::Clock => "CLOCK",
-        Use::Tieoff => "TIEOFF",
-        Use::Reset => "RESET",
-        Use::Scan => "SCAN",
     }
 }
 

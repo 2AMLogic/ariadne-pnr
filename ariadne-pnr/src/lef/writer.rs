@@ -504,16 +504,9 @@ fn write_pin(lines: &mut Vec<String>, pin: &Pin, scale: DbuScale) -> Result<(), 
         PinDirection::Inout => "INOUT",
         PinDirection::Feedthru => "FEEDTHRU",
     };
-    let purpose = match pin.purpose {
-        PinUse::Signal => "SIGNAL",
-        PinUse::Analog => "ANALOG",
-        PinUse::Power => "POWER",
-        PinUse::Ground => "GROUND",
-        PinUse::Clock => "CLOCK",
-    };
     lines.push(format!("  PIN {}", checked_name(&pin.name)?));
     lines.push(format!("    DIRECTION {direction} ;"));
-    lines.push(format!("    USE {purpose} ;"));
+    lines.push(format!("    USE {} ;", pin.purpose.keyword()));
     for port in &pin.ports {
         if port.geometry.is_empty() {
             return Err(WriteError::EmptyPort(pin.name.clone()));

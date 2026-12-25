@@ -551,6 +551,19 @@ pub enum PinUse {
     Clock,
 }
 
+impl PinUse {
+    /// The uppercase keyword of `USE`.
+    pub(crate) fn keyword(self) -> &'static str {
+        match self {
+            Self::Signal => "SIGNAL",
+            Self::Analog => "ANALOG",
+            Self::Power => "POWER",
+            Self::Ground => "GROUND",
+            Self::Clock => "CLOCK",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Port {
     pub geometry: Vec<LayerGeometry>,

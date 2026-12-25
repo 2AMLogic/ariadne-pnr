@@ -216,7 +216,7 @@ pub(crate) fn power_connected(
                     subject,
                     format!(
                         "no net names the {} pin of {}",
-                        pin.purpose.display(),
+                        pin.purpose.keyword(),
                         component.model
                     ),
                 )),
@@ -227,8 +227,8 @@ pub(crate) fn power_connected(
                     subject,
                     format!(
                         "the pin is {} and the net that names it is {}",
-                        pin.purpose.display(),
-                        purpose.map_or("of no declared use", Use::display)
+                        pin.purpose.keyword(),
+                        purpose.map_or("of no declared use", Use::keyword)
                     ),
                 )),
             }
@@ -255,8 +255,8 @@ pub(crate) fn power_connected(
                 subject,
                 format!(
                     "the pin is {} and the net that names it is {}",
-                    pin.purpose.map_or("of no declared use", Use::display),
-                    purpose.map_or("of no declared use", Use::display)
+                    pin.purpose.map_or("of no declared use", Use::keyword),
+                    purpose.map_or("of no declared use", Use::keyword)
                 ),
             )),
         }
@@ -1341,32 +1341,5 @@ fn scalar(value: &Value) -> String {
         Value::Float(value) => value.to_string(),
         Value::String(value) => value.clone(),
         _ => String::new(),
-    }
-}
-
-impl Use {
-    fn display(self) -> &'static str {
-        match self {
-            Use::Signal => "SIGNAL",
-            Use::Analog => "ANALOG",
-            Use::Power => "POWER",
-            Use::Ground => "GROUND",
-            Use::Clock => "CLOCK",
-            Use::Tieoff => "TIEOFF",
-            Use::Reset => "RESET",
-            Use::Scan => "SCAN",
-        }
-    }
-}
-
-impl PinUse {
-    fn display(self) -> &'static str {
-        match self {
-            PinUse::Signal => "SIGNAL",
-            PinUse::Analog => "ANALOG",
-            PinUse::Power => "POWER",
-            PinUse::Ground => "GROUND",
-            PinUse::Clock => "CLOCK",
-        }
     }
 }
