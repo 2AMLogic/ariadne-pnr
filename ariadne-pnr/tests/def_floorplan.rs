@@ -298,7 +298,7 @@ fn diagnostics_locate_the_offending_token_or_eof() {
             "UNITS DISTANCE MICRONS 1000 ; PINS ",
         ),
         (
-            format!("{HEADER}BLOCKAGES 0 ; END BLOCKAGES END DESIGN"),
+            format!("{HEADER}PROPERTYDEFINITIONS END PROPERTYDEFINITIONS END DESIGN"),
             "UNITS DISTANCE MICRONS 1000 ; ",
         ),
         (HEADER.into(), HEADER),
@@ -458,7 +458,7 @@ fn diagnostics_locate_the_offending_token_or_eof() {
             "COMPONENTS 1 ; - a M + PLACED ( 1 2 ) N ;",
         ),
         (
-            format!("{HEADER}COMPONENTS 1 ; - a M + SOURCE NETLIST ;"),
+            format!("{HEADER}COMPONENTS 1 ; - a M + PROPERTY NETLIST ;"),
             "COMPONENTS 1 ; - a M + ",
         ),
         (

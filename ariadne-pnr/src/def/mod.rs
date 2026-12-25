@@ -3,11 +3,27 @@
 //! Grammar follows the *LEF/DEF 5.8 Language Reference*, “DEF Syntax”: the
 //! header statements “Version”, “Divider Character”, “Bus Bit Characters”,
 //! “Design” and “Units”, then “Die Area”, “Rows”, “Tracks”, “Gcell Grid”, the
-//! “Components”, “Pins”, “Vias”, “Nets” and “Special Nets” sections. Coordinates are
+//! “Regions”, “Components”, “Pins”, “Blockages”, “Vias”, “Nets”, “Special
+//! Nets” and “Groups” sections. Coordinates are
 //! signed DBUs at the file's scale. Keywords are case-insensitive per
 //! “Typographic and Syntax Conventions”. Identifiers retain their spelling.
 //! The writer emits uppercase keywords and uses the bare component entry for
 //! unplaced instances.
+//!
+//! A component keeps its placement and, in [`ComponentOptions`], `EEQMASTER`,
+//! `SOURCE`, `HALO`, `ROUTEHALO`, `WEIGHT` and `REGION` (“Components”). The
+//! options are read in any order, each at most once, and written in the order
+//! of the reference: `EEQMASTER`, `SOURCE`, the placement, `HALO`,
+//! `ROUTEHALO`, `WEIGHT`, `REGION`.
+//!
+//! “Blockages”: a layer blockage keeps `SLOTS` or `FILLS`, `PUSHDOWN`,
+//! `EXCEPTPGNET`, `COMPONENT`, `SPACING` or `DESIGNRULEWIDTH`, `MASK` and its
+//! rectangles and polygons; a placement blockage keeps `SOFT` or `PARTIAL`,
+//! `PUSHDOWN`, `COMPONENT` and its rectangles. “Regions”: the rectangles and
+//! `TYPE`. “Groups”: the member names or patterns and `REGION`. The writer
+//! emits `REGIONS` before the components, `BLOCKAGES` after the pins and
+//! `GROUPS` last. The placer's metrics, the density surfaces and the legalizer
+//! of this crate do not use blockages, regions, groups or halos.
 //!
 //! A g-cell grid keeps its axis, start, `DO` count and `STEP`. The writer
 //! emits the statements after the tracks, in declaration order.
@@ -28,17 +44,24 @@
 //! group.
 //! The “Vias” production describes fixed shapes and generated-via parameters.
 //! Unsupported features include wire-end extensions (the third coordinate of
-//! a regular routing point), mask coloring, patch rectangles and `+ SHAPE`.
-//! Each produces a diagnostic. `validate` reads a design
-//! and checks it against its LEF library.
+//! a regular routing point), mask coloring of wires and components
+//! (`MASKSHIFT`), patch rectangles, `+ SHAPE` and `+ PROPERTY`. Each produces
+//! a diagnostic that names it, as does a statement that is not read.
+//! `validate` reads a design and checks it against its LEF library.
 
 use crate::geometry::{Dbu, DbuScale};
 use std::collections::HashSet;
 
+mod constraints;
 mod parser;
 mod validate;
 mod writer;
 pub use crate::geometry::Orientation;
+pub(crate) use constraints::{density, is_pattern};
+pub use constraints::{
+    Blockage, BlockagePurpose, BlockageShape, ComponentOptions, ComponentSource, Group, Halo,
+    LayerBlockage, PlacementBlockage, PlacementLimit, Region, RegionKind, RouteHalo,
+};
 pub use parser::parse;
 pub use validate::validate;
 pub use writer::{write, WriteError};
@@ -58,8 +81,14 @@ pub struct Design {
     pub tracks: Vec<Tracks>,
     /// The `GCELLGRID` statements, in declaration order. Empty when absent.
     pub gcell_grids: Vec<GcellGrid>,
+    /// The `REGIONS` section, in declaration order. Empty when absent.
+    pub regions: Vec<Region>,
     pub components: Vec<Component>,
     pub pins: Vec<Pin>,
+    /// The `BLOCKAGES` section, in declaration order. Empty when absent.
+    pub blockages: Vec<Blockage>,
+    /// The `GROUPS` section, in declaration order. Empty when absent.
+    pub groups: Vec<Group>,
     /// The `VIAS` section, in declaration order. Empty when absent.
     pub vias: Vec<Via>,
     pub nets: Vec<Net>,
@@ -82,10 +111,9 @@ impl Design {
             || !self.rows.is_empty()
             || !self.tracks.is_empty()
             || !self.gcell_grids.is_empty()
-            || self
-                .components
-                .iter()
-                .any(|c| !matches!(c.placement, Placement::Unplaced))
+            || !self.regions.is_empty()
+            || !self.blockages.is_empty()
+            || self.components.iter().any(Component::has_coordinates)
             || self.pins.iter().any(Pin::has_coordinates)
             || !self.vias.is_empty()
             || self
@@ -182,6 +210,17 @@ pub struct Component {
     pub name: String,
     pub model: String,
     pub placement: Placement,
+    pub options: ComponentOptions,
+}
+
+impl Component {
+    /// Whether the component carries a coordinate or distance, which needs
+    /// UNITS.
+    fn has_coordinates(&self) -> bool {
+        self.placement != Placement::Unplaced
+            || self.options.halo.is_some()
+            || self.options.route_halo.is_some()
+    }
 }
 
 /// A `PINS` entry: a top-level pin, the net it belongs to and its shapes.

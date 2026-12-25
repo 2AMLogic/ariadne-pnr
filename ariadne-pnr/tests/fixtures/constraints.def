@@ -1,0 +1,43 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN AriadneConstraints ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 6720 11200 ) ;
+ROW ROW_0 LokRow 0 0 N DO 16 BY 1 STEP 420 0 ;
+ROW ROW_1 LokRow 0 2800 FS DO 16 BY 1 STEP 420 0 ;
+
+REGIONS 3 ;
+    - core_fence ( 0 0 ) ( 3360 5600 ) + TYPE FENCE ;
+    - two_part ( 3360 0 ) ( 6720 2800 ) ( 3360 2800 ) ( 5040 5600 ) + TYPE GUIDE ;
+    - plain ( 0 5600 ) ( 6720 11200 ) ;
+END REGIONS
+
+# Options in the order of the reference and out of it.
+COMPONENTS 4 ;
+    - u0 InvA + EEQMASTER InvA + SOURCE NETLIST + PLACED ( 0 0 ) N
+      + HALO 10 20 30 40 + ROUTEHALO 100 Lok S2 + WEIGHT 3 + REGION core_fence ;
+    - u1 InvA + REGION two_part + WEIGHT 0 + HALO SOFT 1 2 3 4 + FIXED ( 3360 0 ) FS
+      + SOURCE TIMING ;
+    - u2 InvA + SOURCE DIST + UNPLACED ;
+    - u3 InvA + SOURCE USER ;
+END COMPONENTS
+
+BLOCKAGES 9 ;
+    - PLACEMENT RECT ( 0 0 ) ( 420 2800 ) RECT ( 840 0 ) ( 1260 2800 ) ;
+    - PLACEMENT + SOFT RECT ( 0 5600 ) ( 420 8400 ) ;
+    - PLACEMENT + PARTIAL 62.5 + PUSHDOWN RECT ( 420 5600 ) ( 840 8400 ) ;
+    - PLACEMENT + COMPONENT u1 RECT ( 3360 0 ) ( 3780 2800 ) ;
+    - LAYER S1 RECT ( 0 0 ) ( 500 500 ) POLYGON ( 1000 1000 ) ( 2000 * ) ( * 2000 ) ;
+    - LAYER S2 + SLOTS + PUSHDOWN RECT ( 0 0 ) ( 100 100 ) ;
+    - LAYER S2 + FILLS + COMPONENT u0 RECT ( 0 0 ) ( 100 100 ) ;
+    - LAYER S3 + EXCEPTPGNET + SPACING 140 RECT ( 0 0 ) ( 100 100 ) ;
+    - LAYER Lok + DESIGNRULEWIDTH 200 + MASK 1 RECT ( 0 0 ) ( 100 100 ) ;
+END BLOCKAGES
+
+GROUPS 3 ;
+    - fenced u0 u1 + REGION core_fence ;
+    - globbed u* ;
+    - loose u2 u3 ;
+END GROUPS
+END DESIGN

@@ -1,8 +1,9 @@
 //! Cross-checks of a DEF design against the LEF library it belongs to.
-use super::parser::{self, NetSpans, SourceIndex, ViaSpans};
+use super::parser::{self, NetSpans, Reference, ReferenceKind, SourceIndex, ViaSpans};
 use super::{Design, Net, Via, ViaDefinition};
 use crate::diagnostic::Diagnostic;
 use crate::lef::{Layer, LayerKind, Technology};
+use std::collections::HashSet;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
@@ -10,7 +11,11 @@ type Result<T> = std::result::Result<T, Diagnostic>;
 /// the same database units per micron, and every component model, via layer
 /// and via rule must be declared. A wire runs only on a routing or
 /// masterslice layer, and a via named in a route is either a DEF `VIAS`
-/// entry or a library via. Names compare case-sensitively, as in the LEF
+/// entry or a library via. The layers of a blockage or `ROUTEHALO` must be
+/// declared, an `EEQMASTER` must be a library macro, a component that a
+/// blockage or group names must be in `COMPONENTS`, and a `REGION` in
+/// `REGIONS`; a group member holding `*` or `%` is a pattern and is not looked
+/// up. Names compare case-sensitively, as in the LEF
 /// reader. The first mismatch is reported at its DEF token.
 pub fn validate(source: &str, library: &Technology) -> Result<Design> {
     let (design, index) = parser::read(source)?;
@@ -45,6 +50,28 @@ fn check(design: &Design, index: &SourceIndex, library: &Technology) -> Result<(
     ] {
         for (net, spans) in nets.iter().zip(spans) {
             check_net(net, spans, design.vias.as_slice(), library, kind)?;
+        }
+    }
+    check_references(design, &index.references, library)?;
+    Ok(())
+}
+
+fn check_references(design: &Design, references: &[Reference], library: &Technology) -> Result<()> {
+    let components: HashSet<&str> = design.components.iter().map(|c| c.name.as_str()).collect();
+    let regions: HashSet<&str> = design.regions.iter().map(|r| r.name.as_str()).collect();
+    for reference in references {
+        let name = reference.name.as_str();
+        let (noun, known) = match reference.kind {
+            ReferenceKind::Macro => ("macro", library.macro_by_name(name).is_some()),
+            ReferenceKind::Layer => ("layer", library_layer(library, name).is_some()),
+            ReferenceKind::Component => ("component", components.contains(name)),
+            ReferenceKind::Region => ("region", regions.contains(name)),
+        };
+        if !known {
+            return Err(reference.span.error(format_args!(
+                "{} uses unknown {noun} {name}",
+                reference.owner
+            )));
         }
     }
     Ok(())

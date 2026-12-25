@@ -163,6 +163,7 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | | `ports` | Every port of the input netlist is in the submitted netlist with the same direction and width and in the DEF with the same direction; a pin the reference DEF places is at the same place and orientation. A pin the reference does not place is `unverified`, since a move cannot be judged |
 | | `fixed_instances` | Every component the reference DEF holds `FIXED` or `COVER`, which is how a floorplan holds its macros and pads, is in the submission with the same cell, place and orientation |
 | | `sequential_cells` | Every instance of a cell with an `ff`, `latch`, `memory`, `statetable`, `ff_bank` or `latch_bank` group is in the submitted netlist with a cell of the same state: the same kind, the same attributes and the same signal pins, and for a bank the same width, its third argument. Another drive strength of the same function passes and is counted as `resized`; a removed instance or another function fails |
+| | `blockages` | Every shape of every `BLOCKAGES` entry of the reference DEF is in the submission with the same restriction: the same layer or `PLACEMENT`, the same `SLOTS`, `FILLS`, `SOFT`, `PARTIAL` density, `COMPONENT`, `SPACING`, `DESIGNRULEWIDTH` and `MASK`, at the same place in a common scale. A blockage without `EXCEPTPGNET` covers a reference one that has it, being stricter. `PUSHDOWN`, the order of entries and how shapes are grouped into entries do not count, and a submission may add blockages. One missing fails as `blockage_missing`. Shapes are compared one for one: a submission that cuts the same area into other rectangles fails |
 | `def_netlist_agree` | `instances` | Every netlist instance is a DEF component with the same name and cell. A DEF component the netlist does not instantiate fails unless its Liberty cell has no signal pin, that is no `pin`, `bus` or `bundle` group (`physical_only`); a cell the Liberty files do not describe is `unverified` |
 | | `connectivity` | Every regular DEF net joins the same endpoints as a netlist net and the other way round. A net declared `USE POWER` or `USE GROUND` that joins no signal pin is instead set aside and counted as `supply_nets_set_aside`. Net names are not compared. A `( * pinName )` connection stands for that pin of every component whose Liberty cell declares it, except a pin a net names outright, in `NETS` or in `SPECIALNETS`; one whose pin no component's cell declares is `unverified` as `wildcard_matches_nothing`, and a component it may stand for whose Liberty cell is not described is `unverified` as `wildcard_cell_unknown`, with no net failed on it |
 | `equivalence` | `yosys-sequential` | `klt equiv` proves the submitted netlist equivalent to the input. `equivalent` passes; a `counterexample` that the engine's simulation reproduced fails; a counterexample nobody reproduced, `inconclusive`, a scope error, a timeout or a missing `klt` is `unverified` |
@@ -309,11 +310,24 @@ installation, is quoted as it is.
 
 ## What the verdict does not cover
 
-- **DEF outside the reader's subset.** OpenROAD writes statements this reader
-  refuses, such as `BLOCKAGES`, `GROUPS` and component options other than
-  placement. Such a submission is `unverified` at `inputs_unchanged` and
-  `def_netlist_agree` until the reader models them or another program reads
-  the DEF.
+- **DEF outside the reader's subset.** The reader takes `BLOCKAGES`,
+  `REGIONS`, `GROUPS` and the component options `EEQMASTER`, `SOURCE`,
+  `HALO`, `ROUTEHALO`, `WEIGHT` and `REGION`. A statement or option it does
+  not model, such as `PROPERTYDEFINITIONS`, `+ PROPERTY`, `+ MASKSHIFT` or a
+  special net's `+ SHAPE`, leaves a submission `unverified` at
+  `inputs_unchanged` and `def_netlist_agree`.
+- **Regions, groups and component options against the floorplan.** They are
+  read and their references checked in the submission, and no gate compares
+  them with the reference DEF: a dropped region, group or halo is not
+  reported.
+- **What keep-outs do to placement.** `placement_legal` is OpenROAD's
+  judgement. OpenROAD `26Q3-1510-g6cb3f2b704` reports a cell on a hard
+  placement blockage as `outside_rows`; its handling of `SOFT` and `PARTIAL`
+  blockages, regions and halos has not been tested here. The same version
+  rejects a DEF that has `EEQMASTER`, `ROUTEHALO` or a blockage `MASK`, and
+  omits `EXCEPTPGNET` and a layer blockage's polygons from the DEF it writes,
+  so a submission it rewrote fails `blockages` for a reference polygon. The
+  metrics of this crate ignore blockages, regions, groups and halos.
 - **Sequential equivalence beyond register correspondence.** The engine
   matches registers by name. A latch, a memory, a `statetable` or a bank cell,
   one with an `ff_bank` or `latch_bank` group, is `unverified` before `klt`
@@ -422,6 +436,8 @@ has 64 tests, which passed in 320 s with the same command, none skipped, on a
 | clean submission | `inputs_unchanged`, `def_netlist_agree`, `equivalence` all `pass` |
 | two runs of the same request | byte-identical reports |
 | `u_dff1` removed from the netlist and the DEF | `inputs_unchanged` `fail`, `sequential_instance_removed` |
+| a placement blockage in both DEFs and `+ SOURCE` in the submitted one | `inputs_unchanged`, `def_netlist_agree` `pass` |
+| that blockage shrunk, or made `SOFT`, in the submitted DEF | `inputs_unchanged` `fail`, `blockage_missing` |
 | `q[1]` moved in the DEF | `inputs_unchanged` `fail`, `port_moved` |
 | `u_dff1` retyped to a flop with a clear | `inputs_unchanged` `fail`, `sequential_instance_retyped` |
 | `u_inv0` made a buffer | `equivalence` `fail`, `not_equivalent`, counterexample confirmed by simulation |
