@@ -314,7 +314,7 @@ metric is never a fault of its own; an `unverified` one holds the verdict at
   `klt` or OpenROAD of another version than its pin, a submitted DEF or SPEF
   that does not read, a run that fails, a report that names no deck, or
   `spef_annotation.annotation_complete` being absent, or `false` for anything
-  but unused ports (below).
+  but unused ports and supply nets (below).
 - **An unused port** is a `PINS` entry whose net has no other port and no
   component pin, and that no other net names; a special pin, or a net in
   `SPECIALNETS`, is not one. It has nothing to extract and no path ends on
@@ -323,18 +323,25 @@ metric is never a fault of its own; an `unverified` one holds the verdict at
   checker reads the report against the DEF, never editing the SPEF:
   - `annotation_complete: false` is let pass when `reader_warning_count` is 0,
     `delay_changed` is `true`, `design_nets_missing_sample` lists all
-    `design_nets_total - design_nets_annotated` nets, each that of an unused
-    port, and `unannotated_driver_sample` lists all `unannotated_driver_count
+    `design_nets_total - design_nets_annotated` nets, each a supply net or
+    that of an unused port, and `unannotated_driver_sample` lists all `unannotated_driver_count
     - floating_driver_count` drivers, each an unused input or inout port on
-    one of those nets. The basis of each metric then adds `unused_port_nets`,
-    the number of nets set aside.
+    one of those nets. The basis of each metric then adds `unused_port_nets`
+    and `supply_nets`, the number of nets of each kind set aside, leaving out
+    a count of zero.
+  - A supply net is a `SPECIALNETS` entry of `USE POWER` or `USE GROUND`
+    that `NETS` does not also name. A signal SPEF has no parasitics for it.
+    A signal net passed off as one is still refused, since its driver is
+    then listed without parasitics and is no unused port.
   - `constraint_completeness.status: incomplete` is let pass for the four
     slack metrics when no register is unclocked and the untruncated
     `unconstrained_endpoints.sample` holds only unused output or inout ports.
 
   A field that is absent, or a list shorter than its count, leaves the report
-  as it reads. `klt sta` samples at most 20 names, so a design with more than
-  20 unused ports of one kind can stay `unverified`.
+  as it reads. `klt sta` lists at most 20 names of each kind
+  ([klayout-tools#11187](https://github.com/2AMLogic/klayout-tools/issues/11187)),
+  so a design with more than 20 unnamed nets or unannotated drivers stays
+  `unverified`.
 - **Timing** is further read only when `timing_status` is `constrained`,
   `constraint_completeness.status` is `complete`, but for unused ports, and the Liberty reader
   discarded no model. An unconstrained design reports OpenSTA's positive
@@ -563,7 +570,9 @@ to, and the stand-in is no evidence about `klt` itself.
 | `timing_status: unconstrained` with the `1e+39` sentinel; constraints `incomplete`; a discarded Liberty model | the four slack metrics `unverified`; power and the electrical checks measured |
 | `annotation_complete: false` | the seven `sta` metrics `unverified`, quoting the report's own warning |
 | an unused input and output port, the report's account of them | all seven `sta` metrics `measured`, `unused_port_nets` 2 in the basis; two runs byte-identical |
-| the same with a wired net also unnamed, the port wired in the DEF, a short list, a reader warning, unchanged delays or an absent field | the seven `sta` metrics `unverified`, `spef_annotation_incomplete` |
+| the same with the two supply nets also unnamed | all seven `sta` metrics `measured`, `supply_nets` 2 in the basis |
+| those with a wired net also unnamed; the supply net `USE SIGNAL`, without `USE` or also in `NETS`; a cell driver without parasitics | the seven `sta` metrics `unverified`, `spef_annotation_incomplete` |
+| the unused ports with a wired net also unnamed, the port wired in the DEF, a short list, a reader warning, unchanged delays or an absent field | the seven `sta` metrics `unverified`, `spef_annotation_incomplete` |
 | the same with another unconstrained endpoint, a truncated list or an unclocked register | the four slack metrics `unverified`, `constraints_incomplete` |
 | `max_transition` `coverage: not_run`; `parasitics_source: none`; a `null` count | that metric `unverified` alone, the other check and the rest measured |
 | a run that fails; no `klt`; a `klt` or OpenROAD of another version than its pin | `unverified`, `tool_failed`, `tool_missing`, `tool_version_mismatch`; no host path in the report |
