@@ -1855,6 +1855,7 @@ fn a_lef_at_another_scale_gives_the_same_def_units() {
             location: (10000, 2000),
             orientation: Orientation::E,
         }),
+        options: Default::default(),
     }];
     let error = evaluate(&at_2000, &unitless, &grid(2, 1), None).unwrap_err();
     assert_eq!(code_of(&error), vec![Code::MissingDefScale]);

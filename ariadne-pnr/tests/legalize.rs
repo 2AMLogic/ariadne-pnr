@@ -74,6 +74,9 @@ fn design(die: (i64, i64), rows: Vec<Row>, components: Vec<Component>) -> Design
         rows,
         tracks: vec![],
         gcell_grids: vec![],
+        regions: Vec::new(),
+        blockages: Vec::new(),
+        groups: Vec::new(),
         components,
         pins: vec![],
         vias: vec![],
@@ -116,6 +119,7 @@ fn component(name: &str, model: &str, placement: Placement) -> Component {
         name: name.into(),
         model: model.into(),
         placement,
+        options: Default::default(),
     }
 }
 

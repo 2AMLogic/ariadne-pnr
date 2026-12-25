@@ -36,6 +36,10 @@ DEF 5.8 and LEF 5.8 allow `POLYGON` shapes, which this crate reads and writes. O
 
 The import check reads the fixture as committed and rewrites nothing. The GF180-like and ASAP7-like sets carry DEF pin polygons, so OpenROAD stops in their `PINS` section; they are not import references yet.
 
+### Blockages and component options
+
+`cargo test -p ariadne-pnr --test def_constraints` has OpenROAD read a written DEF with blockages, regions, groups and component options, and fails on any `WARNING` or `ERROR` line. OpenROAD `26Q3-1510-g6cb3f2b704` refuses `+ EEQMASTER` and `+ ROUTEHALO` on a component and `+ MASK` on a blockage as unsupported, so the test takes those three out first; `component_options_read_in_any_order_and_round_trip` and `blockages_regions_and_groups_round_trip` cover them. The same version omits `EXCEPTPGNET` and layer blockage polygons from a DEF it writes.
+
 ## Checker
 
 `ariadne-check REQUEST` judges a finished place-and-route submission against
