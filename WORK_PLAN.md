@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T06:16:21Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T08:45:45Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -19,22 +19,20 @@ _None._
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-_None._
+- **#3**: Add the Nesterov analytical global placer loop, legalization handoff and placement benchmarks
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-- **#3**: Implement smooth wirelength + electrostatic density analytical global placer with Nesterov optimization
 - **#83**: Checker: pinned designs, OpenROAD baselines, seeded faults and coverage limits
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#83**: Checker: pinned designs, OpenROAD baselines, seeded faults and coverage limits
+- **#3**: Add the Nesterov analytical global placer loop, legalization handoff and placement benchmarks
 - **#151**: Checker: verify from the DEF geometry that each net's wiring joins its pins, supplies included
-- **#154**: Keep one USE keyword table per type: remove the checker's copies of the DEF and LEF writer tables
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -46,14 +44,16 @@ _None._
 
 Issues currently being built (`loom:building`).
 
+- **#74**: Nest DEF Row step inside its DO repetition: the type allows partial STEP records that every reader must refuse
 - **#76**: Remove the Omissions kind cap and unlisted(): the statement table already bounds the record, so the overflow cannot happen
+- **#83**: Checker: pinned designs, OpenROAD baselines, seeded faults and coverage limits
 - **#152**: Read DEF BLOCKAGES, REGIONS, GROUPS and component options instead of refusing the file
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#159**: refactor(def): nest ROW STEP inside its DO repetition
 
 ## Approved (Awaiting Merge)
 
@@ -65,6 +65,7 @@ _None._
 
 Issues carrying `loom:curated`.
 
+- **#3**: Add the Nesterov analytical global placer loop, legalization handoff and placement benchmarks *(curated)*
 - **#79**: Trial: one agent builds an end-to-end place-and-route flow against the independent checker *(curated)* *(held)*
 - **#83**: Checker: pinned designs, OpenROAD baselines, seeded faults and coverage limits *(curated)*
 - **#97**: LEF reader refuses VERSION 5.6, so ariadne-check cannot read the Nangate45 cell LEF *(curated)* *(held)*
@@ -76,8 +77,7 @@ Issues carrying `loom:curated`.
 
 ## Proposed (Architect / Hermit)
 
-- **#74**: Nest DEF Row step inside its DO repetition: the type allows partial STEP records that every reader must refuse *(hermit)*
-- **#155**: Remove ariadne-wasm's copy of the top-level pin bounding box: share the engine's *(hermit)*
+_None._
 
 ## Epics
 
@@ -88,14 +88,14 @@ _None._
 | Bucket | Count |
 |------|-------|
 | Operator merge-risk holds | 0 |
-| Very important | 0 |
-| Important | 2 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 3 |
-| In Progress (`loom:building`) | 2 |
+| Very important | 1 |
+| Important | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
+| In Progress (`loom:building`) | 4 |
 | Held, no other bucket | 3 |
-| PRs awaiting review | 0 |
+| PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 8 |
-| Architect / Hermit proposals | 2 |
+| Curated | 9 |
+| Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
