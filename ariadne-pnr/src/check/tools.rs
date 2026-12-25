@@ -231,7 +231,7 @@ pub(crate) fn yosys_netlist(
         script.push_str(&format!("read_liberty -lib {};\n", word(file)?));
     }
     script.push_str(&format!(
-        "read_verilog {};\nhierarchy -check -top {};\nopt_clean;\nwrite_json {};\n",
+        "read_verilog {};\nhierarchy -check -top {};\nwrite_json {};\n",
         word(source)?,
         word(top)?,
         word(output)?

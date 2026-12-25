@@ -1,0 +1,26 @@
+{
+  "schema": "klt.place-and-route.request/1",
+  "engine": "openroad",
+  "netlist": "netlist.v",
+  "hdl_toplevel": "serv_top",
+  "pdk": {
+    "cell_library": "sky130_fd_sc_hd",
+    "corner": "tt_025C_1v80",
+    "interconnect_corner": "nom"
+  },
+  "floorplan": {
+    "method": "utilization",
+    "utilization_pct": 40,
+    "aspect_ratio": 1.0,
+    "core_margin_um": 5.0,
+    "site": "unithd"
+  },
+  "constraints": {
+    "clock_port": "clk",
+    "clock_period_ns": 20.0,
+    "input_delay_ns": 0.0,
+    "output_delay_ns": 0.0
+  },
+  "seed": 1,
+  "target_stage": "floorplan"
+}

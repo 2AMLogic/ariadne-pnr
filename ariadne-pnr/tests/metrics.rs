@@ -469,6 +469,7 @@ fn empty_singleton_and_invalid_endpoints() {
         name: "n_empty".into(),
         connections: vec![],
         purpose: None,
+        non_default_rule: None,
         routes: vec![],
     });
     let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
@@ -521,6 +522,7 @@ fn empty_singleton_and_invalid_endpoints() {
         name: "n_dangling".into(),
         connections: vec![def::Connection::Pin("dangling".into())],
         purpose: None,
+        non_default_rule: None,
         routes: vec![],
     });
     let error = evaluate(&library, &design, &grid(1, 1), None).unwrap_err();

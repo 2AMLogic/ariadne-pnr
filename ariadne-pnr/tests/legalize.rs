@@ -80,6 +80,7 @@ fn design(die: (i64, i64), rows: Vec<Row>, components: Vec<Component>) -> Design
         components,
         pins: vec![],
         vias: vec![],
+        non_default_rules: vec![],
         nets: vec![],
         special_nets: vec![],
         net_order: vec![],

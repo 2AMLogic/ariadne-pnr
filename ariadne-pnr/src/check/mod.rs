@@ -43,7 +43,8 @@
 //! gates that need the tool `unverified`. `tools.openroad` names the binary
 //! that judges placement, and its pin also binds the engine that `klt sta`
 //! reports; `klt` finds that one on `PATH` itself, so `binary` does not
-//! reach it. `max_findings` bounds each diagnostic list, 1 to 1000.
+//! reach it. `max_findings` bounds each diagnostic list, 1 to 1000; in a full
+//! list a `fail` finding takes the place of an `unverified` one.
 //!
 //! # Gates
 //!
@@ -217,6 +218,18 @@ impl Part {
             self.findings.push(finding);
         } else {
             self.omitted += 1;
+            // What fails the check must not be crowded out by what only
+            // leaves it unverified: the last of those makes room.
+            if finding.status == Status::Fail {
+                if let Some(at) = self
+                    .findings
+                    .iter()
+                    .rposition(|listed| listed.status != Status::Fail)
+                {
+                    self.findings.remove(at);
+                    self.findings.push(finding);
+                }
+            }
         }
     }
 
@@ -1641,6 +1654,22 @@ fn scratch_directory() -> Result<PathBuf, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_list_keeps_what_fails_over_what_is_unverified() {
+        let finding = |status, subject| Finding::new(status, "code", subject, "message");
+        let mut part = Part::new("part", 2);
+        part.add(finding(Status::Unverified, "a"));
+        part.add(finding(Status::Unverified, "b"));
+        part.add(finding(Status::Fail, "c"));
+        part.add(finding(Status::Unverified, "d"));
+        part.add(finding(Status::Fail, "e"));
+        part.add(finding(Status::Fail, "f"));
+        let listed: Vec<_> = part.findings.iter().map(|f| f.subject.as_str()).collect();
+        assert_eq!(listed, ["c", "e"]);
+        assert_eq!(part.omitted, 4);
+        assert_eq!(part.status(), Status::Fail);
+    }
 
     #[test]
     fn an_omitted_finding_still_sets_the_status() {

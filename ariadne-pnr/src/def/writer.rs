@@ -232,6 +232,7 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
     }
     write_blockages(&mut lines, &design.blockages)?;
     write_vias(&mut lines, &design.vias)?;
+    write_non_default_rules(&mut lines, &design.non_default_rules)?;
     if design.net_order.is_empty() {
         write_nets(&mut lines, "SPECIALNETS", &design.special_nets)?;
         write_nets(&mut lines, "NETS", &design.nets)?;
@@ -445,6 +446,9 @@ fn write_nets(lines: &mut Vec<String>, section: &str, nets: &[Net]) -> Result<()
         if let Some(purpose) = net.purpose {
             block[0].push_str(&format!(" + USE {}", purpose.keyword()));
         }
+        if let Some(rule) = &net.non_default_rule {
+            block[0].push_str(&format!(" + NONDEFAULTRULE {}", checked_identifier(rule)?));
+        }
         for route in &net.routes {
             write_route(&mut block, section, route)?;
         }
@@ -454,6 +458,57 @@ fn write_nets(lines: &mut Vec<String>, section: &str, nets: &[Net]) -> Result<()
         lines.extend(block);
     }
     lines.push(format!("END {section}"));
+    Ok(())
+}
+
+fn write_non_default_rules(
+    lines: &mut Vec<String>,
+    rules: &[NonDefaultRule],
+) -> Result<(), WriteError> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    lines.push(format!("NONDEFAULTRULES {} ;", rules.len()));
+    for rule in rules {
+        let mut line = format!("    - {}", checked_identifier(&rule.name)?);
+        if rule.hard_spacing {
+            line.push_str("\n      + HARDSPACING");
+        }
+        for layer in &rule.layers {
+            line.push_str(&format!(
+                "\n      + LAYER {} WIDTH {}",
+                checked_identifier(&layer.layer)?,
+                layer.width
+            ));
+            for (keyword, value) in [
+                ("DIAGWIDTH", layer.diag_width),
+                ("SPACING", layer.spacing),
+                ("WIREEXT", layer.wire_extension),
+            ] {
+                if let Some(value) = value {
+                    line.push_str(&format!(" {keyword} {value}"));
+                }
+            }
+        }
+        for via in &rule.vias {
+            line.push_str(&format!("\n      + VIA {}", checked_identifier(via)?));
+        }
+        for via_rule in &rule.via_rules {
+            line.push_str(&format!(
+                "\n      + VIARULE {}",
+                checked_identifier(via_rule)?
+            ));
+        }
+        for (layer, cuts) in &rule.min_cuts {
+            line.push_str(&format!(
+                "\n      + MINCUTS {} {cuts}",
+                checked_identifier(layer)?
+            ));
+        }
+        line.push_str(" ;");
+        lines.push(line);
+    }
+    lines.push("END NONDEFAULTRULES".to_owned());
     Ok(())
 }
 
@@ -572,9 +627,22 @@ fn segment_text(section: &str, segment: &RouteSegment) -> Result<String, WriteEr
     if let Some(width) = segment.width {
         text.push_str(&format!(" {width}"));
     }
+    match &segment.taper {
+        None => {}
+        Some(Taper::Default) => text.push_str(" TAPER"),
+        Some(Taper::Rule(rule)) => {
+            text.push_str(&format!(" TAPERRULE {}", checked_identifier(rule)?));
+        }
+    }
+    if let Some(shape) = &segment.shape {
+        text.push_str(&format!(" + SHAPE {}", checked_identifier(shape)?));
+    }
     for point in &segment.points {
         let (x, y) = point.location;
-        text.push_str(&format!(" ( {x} {y} )"));
+        match point.extension {
+            None => text.push_str(&format!(" ( {x} {y} )")),
+            Some(extension) => text.push_str(&format!(" ( {x} {y} {extension} )")),
+        }
         for via in &point.vias {
             text.push(' ');
             text.push_str(checked_identifier(&via.name)?);
@@ -582,6 +650,9 @@ fn segment_text(section: &str, segment: &RouteSegment) -> Result<String, WriteEr
                 text.push(' ');
                 text.push_str(via_orientation.keyword());
             }
+        }
+        for [dx1, dy1, dx2, dy2] in &point.patches {
+            text.push_str(&format!(" RECT ( {dx1} {dy1} {dx2} {dy2} )"));
         }
     }
     Ok(text)

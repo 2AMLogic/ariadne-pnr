@@ -1,0 +1,23 @@
+{
+  "schema": "klt.synthesize.request/1",
+  "engine": "yosys",
+  "sources": [
+    "serv_aligner.v",
+    "serv_alu.v",
+    "serv_bufreg.v",
+    "serv_bufreg2.v",
+    "serv_compdec.v",
+    "serv_csr.v",
+    "serv_ctrl.v",
+    "serv_debug.v",
+    "serv_decode.v",
+    "serv_immdec.v",
+    "serv_mem_if.v",
+    "serv_rf_if.v",
+    "serv_state.v",
+    "serv_top.v"
+  ],
+  "hdl_toplevel": "serv_top",
+  "pdk": { "cell_library": "sky130_fd_sc_hd", "corner": "tt_025C_1v80" },
+  "constraints": { "clock_period_ns": 20.0 }
+}

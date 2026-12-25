@@ -1,5 +1,6 @@
 //! The structural netlist of one module, read from the design that Yosys
-//! exports with `write_json` after `hierarchy -check -top` and `opt_clean`:
+//! exports with `write_json` after `hierarchy -check -top`, with nothing
+//! optimised away, so that a cell that drives nothing is still read:
 //! `ports` and `cells` map each pin to its bits, least significant bit first,
 //! and one integer is one electrical net. A bit given as a string is the
 //! constant it is tied to. A port, or a pin of a cell's module, declared as a

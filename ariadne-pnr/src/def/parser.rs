@@ -30,6 +30,7 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
     let mut components = None;
     let mut pins = None;
     let mut vias = None;
+    let mut non_default_rules = None;
     let (mut regions, mut blockages, mut groups) = (None, None, None);
     let mut nets = Vec::new();
     let mut special_nets = Vec::new();
@@ -139,6 +140,12 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
                 }
                 set_once(&mut vias, key, parsed)?;
             }
+            "NONDEFAULTRULES" => {
+                require_header(key, &name, &scale)?;
+                let parsed =
+                    parser.entries("NONDEFAULTRULES", "rules", Parser::non_default_rule)?;
+                set_once(&mut non_default_rules, key, parsed)?;
+            }
             section @ ("REGIONS" | "BLOCKAGES" | "GROUPS") => {
                 if name.is_none() {
                     return Err(key
@@ -198,6 +205,7 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
                         blockages: blockages.unwrap_or_default(),
                         groups: groups.unwrap_or_default(),
                         vias: vias.unwrap_or_default(),
+                        non_default_rules: non_default_rules.unwrap_or_default(),
                         nets,
                         special_nets,
                         net_order,
@@ -827,6 +835,59 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn non_default_rule(&mut self) -> Result<NonDefaultRule> {
+        let mut rule = NonDefaultRule {
+            name: self.identifier("a rule name")?.text.into(),
+            ..NonDefaultRule::default()
+        };
+        while self.tokens.eat("+") {
+            let key = self.tokens.next();
+            match key.text.to_ascii_uppercase().as_str() {
+                "HARDSPACING" => rule.hard_spacing = true,
+                "LAYER" => {
+                    let layer = self.identifier("a layer name")?.text;
+                    self.tokens.expect("WIDTH")?;
+                    let width = self.integer()?;
+                    let (mut diag_width, mut spacing, mut wire_extension) = (None, None, None);
+                    loop {
+                        let word = self.tokens.peek();
+                        let field = match word.text.to_ascii_uppercase().as_str() {
+                            "DIAGWIDTH" => &mut diag_width,
+                            "SPACING" => &mut spacing,
+                            "WIREEXT" => &mut wire_extension,
+                            _ => break,
+                        };
+                        self.tokens.next();
+                        set_once(field, word, self.integer()?)?;
+                    }
+                    rule.layers.push(RuleLayer {
+                        layer: layer.into(),
+                        width,
+                        diag_width,
+                        spacing,
+                        wire_extension,
+                    });
+                }
+                "VIA" => rule.vias.push(self.identifier("a via name")?.text.into()),
+                "VIARULE" => rule
+                    .via_rules
+                    .push(self.identifier("a via rule name")?.text.into()),
+                "MINCUTS" => {
+                    let layer = self.identifier("a cut layer name")?.text.into();
+                    rule.min_cuts.push((layer, self.integer()?));
+                }
+                _ => {
+                    return Err(key.span.error(format_args!(
+                        "unsupported NONDEFAULTRULES option {:?}",
+                        key.text
+                    )))
+                }
+            }
+        }
+        self.tokens.expect(";")?;
+        Ok(rule)
+    }
+
     /// A `PLACED`, `FIXED`, `COVER` or `UNPLACED` keyword and its position.
     fn status(&mut self, key: Token<'_>) -> Result<Placement> {
         match key.text.to_ascii_uppercase().as_str() {
@@ -1013,6 +1074,7 @@ impl<'a> Parser<'a> {
         let name = self.identifier("a net name")?.text;
         let mut connections = Vec::new();
         let mut purpose = None;
+        let mut non_default_rule = None;
         let mut routes = Vec::new();
         let mut spans = NetSpans::default();
         loop {
@@ -1022,6 +1084,11 @@ impl<'a> Parser<'a> {
                 let key = self.tokens.next();
                 match key.text.to_ascii_uppercase().as_str() {
                     "USE" => set_once(&mut purpose, key, self.use_value()?)?,
+                    "NONDEFAULTRULE" if section == "NETS" => set_once(
+                        &mut non_default_rule,
+                        key,
+                        self.identifier("a rule name")?.text.into(),
+                    )?,
                     keyword @ ("ROUTED" | "FIXED" | "COVER") => {
                         routes.push(self.route(section, keyword, &mut spans)?)
                     }
@@ -1041,6 +1108,7 @@ impl<'a> Parser<'a> {
             name: name.into(),
             connections,
             purpose,
+            non_default_rule,
             routes,
         })
     }
@@ -1067,36 +1135,74 @@ impl<'a> Parser<'a> {
                 }
                 Some(width)
             } else {
-                match key.text.to_ascii_uppercase().as_str() {
-                    "(" => None,
-                    "TAPER" | "TAPERULE" | "STYLE" | "MASK" | "RECT" => {
-                        return Err(unsupported_wiring(section, key));
-                    }
-                    _ => return Err(key.span.error("expected a routing point or a wire width")),
-                }
+                None
             };
+            let (mut taper, mut shape) = (None, None);
+            let key = self.tokens.peek();
+            match key.text.to_ascii_uppercase().as_str() {
+                "(" => {}
+                "+" if section == "SPECIALNETS" => {
+                    self.tokens.next();
+                    self.tokens.expect("SHAPE")?;
+                    shape = Some(self.identifier("a wire shape")?.text.into());
+                }
+                "TAPER" if section == "NETS" => {
+                    self.tokens.next();
+                    taper = Some(Taper::Default);
+                }
+                "TAPERRULE" if section == "NETS" => {
+                    self.tokens.next();
+                    let rule = self.identifier("a rule name")?.text;
+                    taper = Some(Taper::Rule(rule.into()));
+                }
+                "TAPER" | "TAPERRULE" | "TAPERULE" | "STYLE" | "MASK" | "RECT" => {
+                    return Err(unsupported_wiring(section, key));
+                }
+                _ => return Err(key.span.error("expected a routing point or a wire width")),
+            }
             let mut points = Vec::new();
             loop {
-                let location = self.route_point(previous, section)?;
+                let (location, extension) = self.route_point(previous)?;
                 previous = Some(location);
                 let mut vias = Vec::new();
+                let mut patches = Vec::new();
                 while !matches!(self.tokens.peek().text, "(" | ";" | "+")
                     && !self.tokens.peek().text.eq_ignore_ascii_case("NEW")
                 {
                     let via = self.identifier("a via name")?;
-                    if matches!(
-                        via.text.to_ascii_uppercase().as_str(),
-                        "MASK" | "RECT" | "TAPER" | "TAPERULE" | "STYLE" | "VIA"
-                    ) {
-                        return Err(unsupported_wiring(section, via));
+                    match via.text.to_ascii_uppercase().as_str() {
+                        "RECT" if section == "NETS" => {
+                            self.tokens.expect("(")?;
+                            patches.push([
+                                self.integer()?,
+                                self.integer()?,
+                                self.integer()?,
+                                self.integer()?,
+                            ]);
+                            self.tokens.expect(")")?;
+                        }
+                        "MASK" | "RECT" | "TAPER" | "TAPERRULE" | "TAPERULE" | "STYLE" | "VIA"
+                        | "VIRTUAL" => {
+                            return Err(unsupported_wiring(section, via));
+                        }
+                        _ if !patches.is_empty() => {
+                            return Err(via.span.error("a via after a RECT patch is unsupported"));
+                        }
+                        _ => {
+                            spans.vias.push(via.span);
+                            vias.push(ViaReference {
+                                name: via.text.into(),
+                                orientation: self.optional_orientation()?,
+                            });
+                        }
                     }
-                    spans.vias.push(via.span);
-                    vias.push(ViaReference {
-                        name: via.text.into(),
-                        orientation: self.optional_orientation()?,
-                    });
                 }
-                points.push(RoutePoint { location, vias });
+                points.push(RoutePoint {
+                    location,
+                    extension,
+                    vias,
+                    patches,
+                });
                 if self.tokens.peek().text != "(" {
                     break;
                 }
@@ -1104,6 +1210,8 @@ impl<'a> Parser<'a> {
             segments.push(RouteSegment {
                 layer: layer.text.into(),
                 width,
+                taper,
+                shape,
                 points,
             });
             if !self.tokens.eat("NEW") {
@@ -1120,17 +1228,18 @@ impl<'a> Parser<'a> {
         Ok(Route { status, segments })
     }
 
-    /// `( x y )`, `( * y )` or `( x * )`: a `*` repeats the previous coordinate.
-    fn route_point(&mut self, previous: Option<(Dbu, Dbu)>, section: &str) -> Result<(Dbu, Dbu)> {
+    /// `( x y [ext] )`, where a `*` repeats the previous coordinate.
+    fn route_point(&mut self, previous: Option<(Dbu, Dbu)>) -> Result<((Dbu, Dbu), Option<Dbu>)> {
         self.tokens.expect("(")?;
         let x = point_coordinate(self.tokens.next(), previous.map(|point| point.0))?;
         let y = point_coordinate(self.tokens.next(), previous.map(|point| point.1))?;
-        let next = self.tokens.peek();
-        if section == "NETS" && is_integer(next.text) {
-            return Err(next.span.error("wire-end extensions are unsupported"));
-        }
+        let extension = if is_integer(self.tokens.peek().text) {
+            Some(self.integer()?)
+        } else {
+            None
+        };
         self.tokens.expect(")")?;
-        Ok((x, y))
+        Ok(((x, y), extension))
     }
 
     fn optional_orientation(&mut self) -> Result<Option<Orientation>> {
