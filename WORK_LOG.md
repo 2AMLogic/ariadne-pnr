@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #158**: refactor(wasm): share the engine's top-level pin bounding box
+- **PR #157**: Keep one USE keyword table per type
+- **Issue #155** (closed): Remove ariadne-wasm's copy of the top-level pin bounding box: share the engine's
+- **Issue #154** (closed): Keep one USE keyword table per type: remove the checker's copies of the DEF and LEF writer tables
 - **PR #67**: feat: add Abacus row legalization and an independent placement verifier
 - **Issue #2** (closed): Implement row/site Abacus standard-cell legalizer and deterministic JSON physical metrics (HPWL, density, RUDY congestion)
 - **Issue #38** (closed): Implement Abacus row/site standard-cell legalization and independent placement verifier
