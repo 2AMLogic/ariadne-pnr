@@ -1,12 +1,14 @@
-//! Top-level ports connected to nothing, and the gaps of a `klt sta` report
-//! that are theirs alone. Such a port has a net with no wire between two
+//! Top-level ports connected to nothing and supply nets, and the gaps of a
+//! `klt sta` report that are theirs alone. A supply net is no signal net: a
+//! signal SPEF has no parasitics to give it, yet `klt sta` counts it as a net
+//! the SPEF does not name. An unused port has a net with no wire between two
 //! things, so a SPEF has no parasitics to give it and no path ends on it,
 //! yet `klt sta` counts it: its net as one the SPEF does not name, an input
 //! as a driver without parasitics and an output as an unconstrained
 //! endpoint. A gap is set aside only when the report lists every item of it
 //! and the submitted DEF shows each one to be such a port.
 use super::json::Value;
-use crate::def::{Connection, Design, PinDirection};
+use crate::def::{Connection, Design, PinDirection, Use};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The unused ports of a design, by the unescaped names `klt sta` reports.
@@ -18,6 +20,16 @@ pub(crate) struct UnusedPorts {
     drivers: BTreeMap<String, String>,
     /// The output and inout ports on those nets, which paths would end on.
     loads: BTreeSet<String>,
+    /// The `SPECIALNETS` of `USE POWER` or `USE GROUND` that `NETS` does not
+    /// also name.
+    supplies: BTreeSet<String>,
+}
+
+/// The nets a SPEF was let off naming, by why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SetAside {
+    pub(crate) unused_port_nets: usize,
+    pub(crate) supply_nets: usize,
 }
 
 /// A DEF name as OpenSTA prints it in most places: without the escapes.
@@ -99,16 +111,26 @@ impl UnusedPorts {
                 Some(PinDirection::Feedthru) | None => {}
             }
         }
+        let regular: BTreeSet<String> =
+            design.nets.iter().map(|net| unescaped(&net.name)).collect();
+        unused.supplies = design
+            .special_nets
+            .iter()
+            .filter(|net| matches!(net.purpose, Some(Use::Power | Use::Ground)))
+            .map(|net| unescaped(&net.name))
+            .filter(|name| spellings[name].len() == 1 && !regular.contains(name))
+            .collect();
         unused
     }
 
-    /// The number of nets the SPEF does not annotate, when that is all an
-    /// incomplete `spef_annotation` block holds against it: no reader
-    /// warning, delays the SPEF changed, every missing net the net of an
+    /// The nets the SPEF does not annotate, when that is all an incomplete
+    /// `spef_annotation` block holds against it: no reader warning, delays
+    /// the SPEF changed, every missing net a supply net or the net of an
     /// unused port and every driver without parasitics, floating instance
-    /// outputs aside, such a port. `None` for any other account, including
+    /// outputs aside, such a port. So a signal net passed off as a supply
+    /// is still refused for its driver. `None` for any other account, including
     /// one with a field absent or a sample shorter than its count.
-    pub(crate) fn explain_annotation(&self, annotation: &Value) -> Option<usize> {
+    pub(crate) fn explain_annotation(&self, annotation: &Value) -> Option<SetAside> {
         let count = |key: &str| annotation.get(key).and_then(Value::as_int);
         if count("reader_warning_count") != Some(0)
             || annotation.get("delay_changed").and_then(Value::as_bool) != Some(true)
@@ -119,7 +141,9 @@ impl UnusedPorts {
         let gap = count("design_nets_total")?.checked_sub(count("design_nets_annotated")?)?;
         if missing.is_empty()
             || i64::try_from(missing.len()) != Ok(gap)
-            || !missing.iter().all(|net| self.nets.contains(net))
+            || !missing
+                .iter()
+                .all(|net| self.nets.contains(net) || self.supplies.contains(net))
         {
             return None;
         }
@@ -135,7 +159,11 @@ impl UnusedPorts {
         {
             return None;
         }
-        Some(missing.len())
+        let supply_nets = missing.intersection(&self.supplies).count();
+        Some(SetAside {
+            unused_port_nets: missing.len() - supply_nets,
+            supply_nets,
+        })
     }
 
     /// Whether incomplete `constraint_completeness` holds nothing but unused

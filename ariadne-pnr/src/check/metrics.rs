@@ -353,8 +353,8 @@ fn from_result(
 /// Reads the `klt sta` report into the seven metrics. Whatever keeps the
 /// run from being read leaves all of them `unverified`: a run that did not
 /// analyse the design, a report that names no deck, or a SPEF that did not
-/// annotate completely, unless all it lacks is the `unused` ports of the
-/// submitted DEF. Each metric then stands on its own. Text the report
+/// annotate completely, unless all it lacks is the `unused` ports and supply
+/// nets of the submitted DEF. Each metric then stands on its own. Text the report
 /// gives to a finding goes through [`tools::bounded`] with the host paths of
 /// `hidden`, like every other tool text.
 pub(crate) fn sta_metrics(
@@ -396,7 +396,7 @@ pub(crate) fn sta_metrics(
         ));
     };
     let annotation = report.get("spef_annotation");
-    // The nets of unused ports the SPEF was let off naming.
+    // The unused-port and supply nets the SPEF was let off naming.
     let set_aside = match annotation
         .and_then(|annotation| annotation.get("annotation_complete"))
         .and_then(Value::as_bool)
@@ -438,7 +438,14 @@ pub(crate) fn sta_metrics(
             ("parasitics", "spef".to_owned()),
         ];
         if let Some(nets) = set_aside {
-            basis.push(("unused_port_nets", nets.to_string()));
+            for (name, count) in [
+                ("unused_port_nets", nets.unused_port_nets),
+                ("supply_nets", nets.supply_nets),
+            ] {
+                if count > 0 {
+                    basis.push((name, count.to_string()));
+                }
+            }
         }
         basis
     };

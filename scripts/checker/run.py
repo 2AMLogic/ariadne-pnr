@@ -29,6 +29,8 @@ THREADS = 2
 # GDSII layer and datatype of each LEF routing and cut layer of sky130.
 CONDUCTORS = [("li1", 67), ("met1", 68), ("met2", 69), ("met3", 70), ("met4", 71), ("met5", 72)]
 CUTS = ["mcon", "via", "via2", "via3", "via4"]
+# The LEF masterslice layers the cells draw their VPB and VNB pins on.
+WELLS = ["nwell", "pwell"]
 
 
 def sha256(path):
@@ -165,7 +167,7 @@ def request(top):
         },
         "equiv": {"timeout_s": 1800},
         "drc": {"deck": "sky130", "top": top, "timeout_s": 1800},
-        "stack": {"conductors": conductors, "vias": vias, "top": top, "timeout_s": 1800},
+        "stack": {"conductors": conductors, "vias": vias, "wells": WELLS, "top": top, "timeout_s": 1800},
         "metrics": {
             "extractor": f"OpenRCX of OpenROAD {TOOLS['openroad']}, sky130hd rcx_patterns.rules",
             "sta": {

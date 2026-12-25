@@ -1173,3 +1173,75 @@ fn an_unconstrained_endpoint_that_is_not_an_unused_port_is_unverified() {
         assert_measured(&report, &["power_w", "max_capacitance_violations"]);
     }
 }
+
+/// The unused ports with the two supply nets in `SPECIALNETS`, which a signal
+/// SPEF does not name either, as `klt sta` reports them on a routed design.
+fn supply_nets(name: &str) -> PathBuf {
+    let dir = unused_ports(name);
+    edit(
+        &dir,
+        "output.def",
+        "END NETS\n",
+        "END NETS\nSPECIALNETS 2 ;\n    - VPWR ( * VPWR ) + USE POWER ;\n    - VGND ( * VGND ) + USE GROUND ;\nEND SPECIALNETS\n",
+    );
+    for (from, to) in [
+        (r#""design_nets_total": 10"#, r#""design_nets_total": 12"#),
+        (r#"["u[0]", "z"]"#, r#"["VGND", "VPWR", "u[0]", "z"]"#),
+    ] {
+        edit(&dir, "sta-report.json", from, to);
+    }
+    dir
+}
+
+#[test]
+fn unnamed_supply_nets_leave_every_sta_metric_measured() {
+    let dir = supply_nets("supply");
+    let report = check::run(&request(&dir, true, STA));
+    assert_measured(&report, &STA_METRICS);
+    for name in STA_METRICS {
+        assert_eq!(basis(metric(&report, name), "supply_nets"), "2", "{name}");
+        assert_eq!(
+            basis(metric(&report, name), "unused_port_nets"),
+            "2",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn missing_parasitics_on_a_connected_net_are_unverified_beside_supply_nets() {
+    let cases: [(&str, &str, Change); 5] = [
+        (
+            "supply-and-wired-net",
+            "sta-report.json",
+            (
+                r#""design_nets_total": 12,
+    "design_nets_missing_sample": ["VGND", "#,
+                r#""design_nets_total": 13,
+    "design_nets_missing_sample": ["n_1", "VGND", "#,
+            ),
+        ),
+        (
+            "special-signal-net",
+            "output.def",
+            ("+ USE POWER", "+ USE SIGNAL"),
+        ),
+        ("special-net-without-use", "output.def", ("+ USE POWER", "")),
+        (
+            "supply-also-a-regular-net",
+            "output.def",
+            ("NETS 8 ;\n", "NETS 9 ;\n    - VPWR ( u_inv0 A ) ;\n"),
+        ),
+        // A signal net passed off as a supply still has its driver.
+        (
+            "supply-with-a-cell-driver",
+            "sta-report.json",
+            (r#"["u\\[0\\]"]"#, r#"["u_inv0/Y"]"#),
+        ),
+    ];
+    for (name, file, (from, to)) in cases {
+        let dir = supply_nets(name);
+        edit(&dir, file, from, to);
+        assert_eq!(incomplete_run(&dir).1, "2 nets unnamed", "{name}");
+    }
+}
