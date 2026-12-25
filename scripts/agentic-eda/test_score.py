@@ -288,5 +288,52 @@ class AriadneCheckTest(unittest.TestCase):
             self.assertLess(script.index(copy), script.index(CHECKER))
 
 
+class SummariseDrc(unittest.TestCase):
+    """The one drc_summary.py command that all three deck paths run."""
+
+    MOUNTS = [("ro", "/host/scripts", "/data/scripts")]
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = directory.name
+
+    def summarise(self, status, written):
+        def stub(command, log_path):
+            if written is not None:
+                with open(os.path.join(self.root, "s.json"), "w") as handle:
+                    json.dump(written, handle)
+            return status
+
+        with mock.patch.object(score, "run", side_effect=stub) as run:
+            result = score.summarise_drc(
+                self.MOUNTS, "/logs", self.root, "/guest", "r.lyrdb", "s.json", "s.log"
+            )
+        run.assert_called_once_with(
+            score.container(
+                self.MOUNTS,
+                [
+                    "python3",
+                    "/data/scripts/drc_summary.py",
+                    "--lyrdb",
+                    "/guest/reports/r.lyrdb",
+                    "--out",
+                    "/guest/s.json",
+                ],
+            ),
+            os.path.join("/logs", "s.log"),
+        )
+        return result
+
+    def test_the_written_summary_is_returned(self):
+        self.assertEqual(self.summarise(0, {"total": 3}), (0, {"total": 3}))
+
+    def test_a_failed_run_returns_no_summary(self):
+        self.assertEqual(self.summarise(1, {"total": 3}), (1, None))
+
+    def test_a_run_that_writes_nothing_returns_no_summary(self):
+        self.assertEqual(self.summarise(0, None), (0, None))
+
+
 if __name__ == "__main__":
     unittest.main()
