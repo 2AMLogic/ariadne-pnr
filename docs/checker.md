@@ -290,9 +290,30 @@ metric is never a fault of its own; an `unverified` one holds the verdict at
   it, and these leave every one of the seven `unverified`: no `klt sta`, a
   `klt` or OpenROAD of another version than its pin, a submitted DEF or SPEF
   that does not read, a run that fails, a report that names no deck, or
-  `spef_annotation.annotation_complete` being `false` or absent.
+  `spef_annotation.annotation_complete` being absent, or `false` for anything
+  but unused ports (below).
+- **An unused port** is a `PINS` entry whose net has no other port and no
+  component pin, and that no other net names; a special pin, or a net in
+  `SPECIALNETS`, is not one. It has nothing to extract and no path ends on
+  it, but `klt sta` counts its net as unnamed by the SPEF, an input as a
+  driver without parasitics and an output as an unconstrained endpoint. The
+  checker reads the report against the DEF, never editing the SPEF:
+  - `annotation_complete: false` is let pass when `reader_warning_count` is 0,
+    `delay_changed` is `true`, `design_nets_missing_sample` lists all
+    `design_nets_total - design_nets_annotated` nets, each that of an unused
+    port, and `unannotated_driver_sample` lists all `unannotated_driver_count
+    - floating_driver_count` drivers, each an unused input or inout port on
+    one of those nets. The basis of each metric then adds `unused_port_nets`,
+    the number of nets set aside.
+  - `constraint_completeness.status: incomplete` is let pass for the four
+    slack metrics when no register is unclocked and the untruncated
+    `unconstrained_endpoints.sample` holds only unused output or inout ports.
+
+  A field that is absent, or a list shorter than its count, leaves the report
+  as it reads. `klt sta` samples at most 20 names, so a design with more than
+  20 unused ports of one kind can stay `unverified`.
 - **Timing** is further read only when `timing_status` is `constrained`,
-  `constraint_completeness.status` is `complete` and the Liberty reader
+  `constraint_completeness.status` is `complete`, but for unused ports, and the Liberty reader
   discarded no model. An unconstrained design reports OpenSTA's positive
   sentinel as its worst slack, so the status is what is checked, never the
   sign of the number. **Power** needs `power_basis.activity_source`, and an
@@ -506,6 +527,9 @@ to, and the stand-in is no evidence about `klt` itself.
 | no SPEF; no `metrics.sta`; a SPEF that does not read | the seven `sta` metrics `unverified`, `spef_missing`, `sta_not_requested`, `input_unreadable`; area and wirelength measured |
 | `timing_status: unconstrained` with the `1e+39` sentinel; constraints `incomplete`; a discarded Liberty model | the four slack metrics `unverified`; power and the electrical checks measured |
 | `annotation_complete: false` | the seven `sta` metrics `unverified`, quoting the report's own warning |
+| an unused input and output port, the report's account of them | all seven `sta` metrics `measured`, `unused_port_nets` 2 in the basis; two runs byte-identical |
+| the same with a wired net also unnamed, the port wired in the DEF, a short list, a reader warning, unchanged delays or an absent field | the seven `sta` metrics `unverified`, `spef_annotation_incomplete` |
+| the same with another unconstrained endpoint, a truncated list or an unclocked register | the four slack metrics `unverified`, `constraints_incomplete` |
 | `max_transition` `coverage: not_run`; `parasitics_source: none`; a `null` count | that metric `unverified` alone, the other check and the rest measured |
 | a run that fails; no `klt`; a `klt` or OpenROAD of another version than its pin | `unverified`, `tool_failed`, `tool_missing`, `tool_version_mismatch`; no host path in the report |
 | a diagonal wire; a special net; a macro without `SIZE` | `wire_not_axis_aligned`; the special net counted and left out; `macro_without_size` |
@@ -522,3 +546,16 @@ left the four slack metrics `unverified`, `timing_unconstrained`. Reproduce
 it with a request like the `metrics` block above on any small placed design
 of an installed PDK. Not verified live: a submission written by a
 place-and-route tool, and a routed DEF at a real PDK, which #83 supplies.
+
+Unused ports were run live on 2026-12-25 with `klt
+0.10.12.dev16+g9ff9a5764e1a`, OpenROAD `26Q3-1510-g6cb3f2b704` and Yosys
+`0.67+post`, on an `inv_1` into a `dfxtp_1` of `sky130_fd_sc_hd` at
+`tt_025C_1v80`, unrouted, with a hand-written SPEF of its four wired nets.
+`ariadne-check` measured all seven `sta` metrics with the design alone and
+with an unused input, output or inout port, with or without a `NETS` entry,
+and with bus-bit names; each of two runs was byte-identical. It left them
+`unverified`, `spef_annotation_incomplete`, when the SPEF also omitted the
+inverter's output net, with or without an unused port; when a net joining an
+input port to an output port was omitted; and with 25 unused inputs, more
+than the report lists. An unused output port also made `klt sta` report the
+constraints `incomplete`.

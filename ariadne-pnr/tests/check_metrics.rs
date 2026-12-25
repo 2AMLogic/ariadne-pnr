@@ -957,3 +957,219 @@ fn the_metrics_block_is_validated() {
     check::parse_request(&text("", "", r#", "metrics": { "sta": { "cell_library": "Lc", "corner": "tt", "clock_port": "clk", "clock_period_ns": 10 } } "#), &dir)
         .expect("a corner without a SPEF reads");
 }
+
+/// What a case changes in a file of the fixture, as `(from, to)`.
+type Change = (&'static str, &'static str);
+
+/// The fixture copy with two ports connected to nothing, the input `u[0]`
+/// and the output `z`, and its report saying of them what `klt sta
+/// 0.10.12.dev16+g9ff9a5764e1a` says of such ports: their nets unnamed by
+/// the SPEF, the input a driver without parasitics, in its escaped
+/// spelling, and the output an unconstrained endpoint.
+fn unused_ports(name: &str) -> PathBuf {
+    let dir = fixture(name);
+    edit(
+        &dir,
+        "output.def",
+        "PINS 5 ;\n",
+        "PINS 7 ;\n    - u[0] + NET u[0] + DIRECTION INPUT + USE SIGNAL ;\n    - z + NET z + DIRECTION OUTPUT + USE SIGNAL ;\n",
+    );
+    incomplete_annotation(&dir, "2 nets unnamed");
+    for (from, to) in [
+        (r#""design_nets_total": 8"#, r#""design_nets_total": 10"#),
+        (
+            r#""design_nets_missing_sample": []"#,
+            r#""design_nets_missing_sample": ["u[0]", "z"]"#,
+        ),
+        (
+            r#""unannotated_driver_count": 0"#,
+            r#""unannotated_driver_count": 1"#,
+        ),
+        (
+            r#""unannotated_driver_sample": []"#,
+            r#""unannotated_driver_sample": ["u\\[0\\]"]"#,
+        ),
+        (
+            r#""status": "complete",
+    "unconstrained_endpoints": {
+      "status": "ok",
+      "count": 0,
+      "sample": [],"#,
+            r#""status": "incomplete",
+    "unconstrained_endpoints": {
+      "status": "ok",
+      "count": 1,
+      "sample": ["z"],"#,
+        ),
+    ] {
+        edit(&dir, "sta-report.json", from, to);
+    }
+    dir
+}
+
+#[test]
+fn unused_ports_alone_leave_every_sta_metric_measured() {
+    let dir = unused_ports("unused");
+    let report = check::run(&request(&dir, true, STA));
+    assert_measured(&report, &STA_METRICS);
+    for name in STA_METRICS {
+        assert_eq!(
+            basis(metric(&report, name), "unused_port_nets"),
+            "2",
+            "{name}"
+        );
+    }
+    assert_eq!(
+        check::run(&request(&dir, true, STA)).to_json(),
+        report.to_json()
+    );
+}
+
+#[test]
+fn an_unnamed_net_that_is_not_an_unused_port_is_unverified() {
+    // Each case is the unused ports with one thing more, in the DEF or in
+    // the report.
+    let cases: [(&str, &str, Change); 15] = [
+        // A wired net the SPEF omits, besides the ports.
+        (
+            "wired-net",
+            "sta-report.json",
+            (
+                r#""design_nets_total": 10,
+    "design_nets_missing_sample": ["u[0]", "z"]"#,
+                r#""design_nets_total": 11,
+    "design_nets_missing_sample": ["n_1", "u[0]", "z"]"#,
+            ),
+        ),
+        // The DEF wires the "unused" port to a cell, or to another port.
+        (
+            "port-on-a-cell",
+            "output.def",
+            ("NETS 8 ;\n", "NETS 9 ;\n    - z ( PIN z ) ( u_inv0 A ) ;\n"),
+        ),
+        (
+            "port-to-port",
+            "output.def",
+            (
+                "PINS 7 ;\n",
+                "PINS 8 ;\n    - y + NET z + DIRECTION INPUT ;\n",
+            ),
+        ),
+        (
+            "port-on-another-net",
+            "output.def",
+            ("( PIN clk )", "( PIN clk ) ( PIN z )"),
+        ),
+        // A list shorter than its count.
+        (
+            "truncated-nets",
+            "sta-report.json",
+            (r#""design_nets_total": 10"#, r#""design_nets_total": 30"#),
+        ),
+        (
+            "truncated-drivers",
+            "sta-report.json",
+            (
+                r#""unannotated_driver_count": 1"#,
+                r#""unannotated_driver_count": 30"#,
+            ),
+        ),
+        (
+            "cell-driver",
+            "sta-report.json",
+            (r#"["u\\[0\\]"]"#, r#"["u_inv0/Y"]"#),
+        ),
+        (
+            "reader-warning",
+            "sta-report.json",
+            (
+                r#""reader_warning_count": 0"#,
+                r#""reader_warning_count": 1"#,
+            ),
+        ),
+        (
+            "delays-unchanged",
+            "sta-report.json",
+            (r#""delay_changed": true"#, r#""delay_changed": false"#),
+        ),
+        // Evidence the report does not give.
+        (
+            "no-reader-warnings",
+            "sta-report.json",
+            (r#""reader_warning_count""#, r#""other_1""#),
+        ),
+        (
+            "no-delay-check",
+            "sta-report.json",
+            (r#""delay_changed""#, r#""other_2""#),
+        ),
+        (
+            "no-net-sample",
+            "sta-report.json",
+            (r#""design_nets_missing_sample""#, r#""other_3""#),
+        ),
+        (
+            "no-driver-sample",
+            "sta-report.json",
+            (r#""unannotated_driver_sample""#, r#""other_4""#),
+        ),
+        (
+            "no-driver-count",
+            "sta-report.json",
+            (r#""unannotated_driver_count""#, r#""other_5""#),
+        ),
+        (
+            "no-floating-count",
+            "sta-report.json",
+            (r#""floating_driver_count""#, r#""other_6""#),
+        ),
+    ];
+    for (name, file, (from, to)) in cases {
+        let dir = unused_ports(name);
+        edit(&dir, file, from, to);
+        assert_eq!(incomplete_run(&dir).1, "2 nets unnamed", "{name}");
+    }
+}
+
+#[test]
+fn an_unconstrained_endpoint_that_is_not_an_unused_port_is_unverified() {
+    let cases: [(&str, Change); 4] = [
+        ("wired-endpoint", (r#"["z"]"#, r#"["q[0]"]"#)),
+        (
+            "more-endpoints",
+            (
+                r#""count": 1,
+      "sample": ["z"]"#,
+                r#""count": 2,
+      "sample": ["z"]"#,
+            ),
+        ),
+        (
+            "truncated-endpoints",
+            (
+                r#""sample": ["z"],
+      "truncated": false"#,
+                r#""sample": ["z"],
+      "truncated": true"#,
+            ),
+        ),
+        (
+            "unclocked-register",
+            (
+                r#""unclocked_registers": {
+      "status": "ok",
+      "count": 0"#,
+                r#""unclocked_registers": {
+      "status": "ok",
+      "count": 1"#,
+            ),
+        ),
+    ];
+    for (name, (from, to)) in cases {
+        let dir = unused_ports(name);
+        edit(&dir, "sta-report.json", from, to);
+        let report = check::run(&request(&dir, true, STA));
+        assert_unverified(&report, &TIMING, "constraints_incomplete");
+        assert_measured(&report, &["power_w", "max_capacitance_violations"]);
+    }
+}
