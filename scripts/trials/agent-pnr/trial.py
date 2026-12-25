@@ -340,7 +340,6 @@ def main():
     if args.command == "check-inputs":
         print(", ".join(check_inputs(args.inputs)))
         return
-    checker_bin = None
     if args.command == "judge":
         if args.cap and not (args.store and args.container):
             parser.error("--cap needs --store and --container")
