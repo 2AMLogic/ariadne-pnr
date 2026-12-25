@@ -180,11 +180,15 @@ is not numbered from 0 is neither a fault nor left unverified. Yosys records
 ascends, and bit `i` of an `n`-bit bus, counting from the least significant,
 is then `offset + i`, or `offset + n - 1 - i` when it ascends. So `d[2:1]`
 names its two bits `d[1]` and `d[2]`, `d[1:2]` names them `d[2]` and `d[1]`,
-and a one-bit port declared `[3:3]` is `d[3]`. The same record on the port of
-a cell's module numbers the pins of its instances: a cell with the bus
-`A[4:3]` has the pins `A[3]` and `A[4]` on an instance, whether the cell is a
-Liberty cell or a Verilog black box. A scalar port is named bare, as before.
-The DEF must use these names; one that numbers the same bits from 0 fails
+and a one-bit port declared `[3:3]` is `d[3]`. The same record on the port
+of a cell's module numbers the pins of its instances: a cell with the bus
+`A[4:3]` has the pins `A[3]` and `A[4]` on an instance, whether the cell is
+a Liberty cell or a Verilog black box. A one-bit port declared `[0:0]` is
+`d[0]`, and a `[0:0]` pin of an instance `A[0]`. Yosys writes neither key
+for that range and marks it with the `single_bit_vector` attribute on the
+net of the port's name, as observed with Yosys 0.67; a Yosys that omits the
+attribute would have it read as a scalar. A scalar port is named bare. The
+DEF must use these names; one that numbers the same bits from 0 fails
 `connectivity`.
 
 A DEF pin name, and the pin of a component in a net, is read with the bus
@@ -334,10 +338,6 @@ installation, is quoted as it is.
   runs; so is a renamed, retimed or cloned register and an opaque macro
   instance.
 - **Hierarchical netlists** are `unverified`: the checker reads one module.
-- **A port declared `[0:0]`.** Yosys writes it exactly as a scalar, so the
-  checker names it `name` where the DEF names it `name[0]`, and
-  `connectivity` fails a correct submission. Declare a one-bit port as a
-  scalar, or with another index such as `[3:3]`.
 - **A cell with a bus pin** leaves `equivalence` `unverified`: `klt equiv`
   proves nothing for it. `def_netlist_agree` still holds.
 - **Supply nets.** The wiring of a supply is not judged here, and a DEF

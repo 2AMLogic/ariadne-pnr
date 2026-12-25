@@ -84,12 +84,10 @@
 //! the wiring of `submission.gds` reaches, and a net wired up to an open, a
 //! short and a supply pin that nothing reaches fail there. Nothing compares
 //! the layout's wires with the DEF's routing, and the DEF's wiring itself
-//! is never judged as geometry. A port declared `[0:0]` reads as a scalar,
-//! so `def_netlist_agree` fails a correct submission whose DEF names it
-//! `name[0]`. Signal integrity is not judged yet. `klt sta` reads the LEF and
-//! Liberty of a PDK it resolves by `cell_library` and `corner`, not the files
-//! of the request; the deck it timed against is recorded in each metric's
-//! basis.
+//! is never judged as geometry. Signal integrity is not judged yet. `klt sta`
+//! reads the LEF and Liberty of a PDK it resolves by `cell_library` and
+//! `corner`, not the files of the request; the deck it timed against is
+//! recorded in each metric's basis.
 use crate::def;
 use crate::lef;
 use crate::metrics::json::Writer;
