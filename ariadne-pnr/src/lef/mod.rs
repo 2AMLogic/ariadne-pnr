@@ -58,14 +58,11 @@
 //! holds it ends at the semicolon after the closing quote.
 //!
 //! [`Omissions`] is the record: one entry per keyword, block and input, with
-//! its count and the span of its first use, in order of first use. The list
-//! holds at most [`Omissions::MAX_KINDS`] entries. Statements of a further
-//! kind are counted in [`Omissions::unlisted`], so a nonzero value there
-//! tells the caller that the detail is incomplete, and the total in
-//! [`Omissions::statements`] stays exact. [`write`](fn@write) reproduces the
-//! model alone, so for a library whose record is not empty it returns
-//! [`WriteError::OmittedStatements`]. A library whose record is empty
-//! round-trips without loss.
+//! its count and the span of its first use, in order of first use. The table
+//! of omitted statements bounds the length of the list, so no detail is ever
+//! dropped. [`write`](fn@write) reproduces the model alone, so for a library
+//! whose record is not empty it returns [`WriteError::OmittedStatements`]. A
+//! library whose record is empty round-trips without loss.
 //!
 //! # Which input a span belongs to
 //!

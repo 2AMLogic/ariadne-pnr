@@ -1,6 +1,6 @@
 use ariadne_pnr::def::{
-    self, GeneratedVia, Orientation, Route, RoutePoint, RouteSegment, RouteStatus, Source, Taper,
-    ViaDefinition, ViaGeometry, ViaReference, ViaShape, WriteError,
+    self, ComponentSource, GeneratedVia, Orientation, Route, RoutePoint, RouteSegment, RouteStatus,
+    Taper, ViaDefinition, ViaGeometry, ViaReference, ViaShape, WriteError,
 };
 use ariadne_pnr::geometry::Dbu;
 
@@ -753,10 +753,13 @@ fn routed_design_constructs_round_trip() {
         "{HEADER}NONDEFAULTRULES 1 ; - r + HARDSPACING + LAYER m WIDTH 140 SPACING 400 WIREEXT 70 + VIA v + VIARULE g + MINCUTS c 2 ; END NONDEFAULTRULES \
          COMPONENTS 1 ; - u M + SOURCE DIST + FIXED ( 0 0 ) N ; END COMPONENTS \
          SPECIALNETS 1 ; - p + ROUTED m 20 + SHAPE STRIPE ( 0 0 ) ( 5 0 ) NEW m 0 + SHAPE FOLLOWPIN ( 5 0 ) v ; END SPECIALNETS \
-         NETS 1 ; - n + SOURCE TIMING + NONDEFAULTRULE r + ROUTED m TAPERRULE r ( 0 0 7 ) ( 5 * ) v RECT ( -1 -2 3 4 ) NEW m TAPER ( 0 0 ) ( * 5 0 ) ; END NETS END DESIGN"
+         NETS 1 ; - n + NONDEFAULTRULE r + ROUTED m TAPERRULE r ( 0 0 7 ) ( 5 * ) v RECT ( -1 -2 3 4 ) NEW m TAPER ( 0 0 ) ( * 5 0 ) ; END NETS END DESIGN"
     );
     let design = def::parse(&source).unwrap();
-    assert_eq!(design.components[0].source, Some(Source::Dist));
+    assert_eq!(
+        design.components[0].options.source,
+        Some(ComponentSource::Dist)
+    );
     assert_eq!(design.non_default_rules[0].layers[0].spacing, Some(400));
     assert_eq!(design.nets[0].non_default_rule.as_deref(), Some("r"));
     let segments = &design.nets[0].routes[0].segments;

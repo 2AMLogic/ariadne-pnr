@@ -1,5 +1,11 @@
-use ariadne_pnr::def::{self, Axis, GcellGrid, Orientation, Placement, Position, WriteError};
+use ariadne_pnr::def::{
+    self, Axis, GcellGrid, Orientation, Placement, Position, RowRepeat, WriteError,
+};
 use ariadne_pnr::geometry::Dbu;
+
+fn repeat(count: (i64, i64), step: Option<(Dbu, Dbu)>) -> Option<RowRepeat> {
+    Some(RowRepeat { count, step })
+}
 
 const FIXTURE: &str = include_str!("fixtures/floorplan.def");
 const HEADER: &str = "DESIGN d ; UNITS DISTANCE MICRONS 1000 ; ";
@@ -45,18 +51,16 @@ fn floorplan_round_trip() {
     );
     assert_eq!(row.origin, (-5900, -2480));
     assert_eq!(row.orientation, Orientation::N);
-    assert_eq!(row.count, Some((40, 1)));
-    assert_eq!(row.step, Some((295, Some(0))));
-    assert_eq!(design.rows[1].step, Some((295, Some(0))));
+    assert_eq!(row.repeat, repeat((40, 1), Some((295, 0))));
+    assert_eq!(design.rows[1].repeat, repeat((40, 1), Some((295, 0))));
     assert_eq!(design.rows[1].orientation, Orientation::FS);
     let row = &design.rows[2];
     assert_eq!(row.origin, (-5900, -4960));
     assert_eq!(row.orientation, Orientation::W);
-    assert_eq!(row.step, Some((0, Some(2480))));
+    assert_eq!(row.repeat.and_then(|r| r.step), Some((0, 2480)));
     let row = &design.rows[3];
     assert_eq!(row.orientation, Orientation::FW);
-    assert_eq!(row.count, Some((1, 2)));
-    assert_eq!(row.step, None);
+    assert_eq!(row.repeat, repeat((1, 2), None));
 
     assert_eq!(design.tracks.len(), 2);
     let tracks = &design.tracks[0];
@@ -230,8 +234,7 @@ fn signed_dbu_extrema_round_trip_exactly() {
         [(min, min), (max, max)]
     );
     assert_eq!(design.rows[0].origin, (min, max));
-    assert_eq!(design.rows[0].count, Some((max, 1)));
-    assert_eq!(design.rows[0].step, Some((min, Some(max))));
+    assert_eq!(design.rows[0].repeat, repeat((max, 1), Some((min, max))));
     assert_eq!(
         (
             design.tracks[0].start,
@@ -295,7 +298,7 @@ fn diagnostics_locate_the_offending_token_or_eof() {
             "UNITS DISTANCE MICRONS 1000 ; PINS ",
         ),
         (
-            format!("{HEADER}BLOCKAGES 0 ; END BLOCKAGES END DESIGN"),
+            format!("{HEADER}PROPERTYDEFINITIONS END PROPERTYDEFINITIONS END DESIGN"),
             "UNITS DISTANCE MICRONS 1000 ; ",
         ),
         (HEADER.into(), HEADER),
@@ -455,7 +458,7 @@ fn diagnostics_locate_the_offending_token_or_eof() {
             "COMPONENTS 1 ; - a M + PLACED ( 1 2 ) N ;",
         ),
         (
-            format!("{HEADER}COMPONENTS 1 ; - a M + WEIGHT 1 ;"),
+            format!("{HEADER}COMPONENTS 1 ; - a M + PROPERTY NETLIST ;"),
             "COMPONENTS 1 ; - a M + ",
         ),
         (
@@ -685,15 +688,9 @@ fn writer_checks_public_floorplan_records() {
         assert_eq!(def::write(&design), Err(WriteError::InvalidGcellGridCount));
     }
     design.gcell_grids[0].count = 20;
-    for (count, step, error) in [
-        (None, Some((5, Some(0))), WriteError::InvalidRowStep),
-        (Some((4, 1)), Some((5, None)), WriteError::InvalidRowStep),
-        (Some((2, 2)), None, WriteError::InvalidRowCounts),
-        (Some((0, 1)), None, WriteError::InvalidRowCounts),
-    ] {
-        design.rows[0].count = count;
-        design.rows[0].step = step;
-        assert_eq!(def::write(&design), Err(error));
+    for count in [(2, 2), (0, 1)] {
+        design.rows[0].repeat = repeat(count, None);
+        assert_eq!(def::write(&design), Err(WriteError::InvalidRowCounts));
     }
     design.rows.clear();
     for points in [

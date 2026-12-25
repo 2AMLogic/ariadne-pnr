@@ -550,12 +550,11 @@ fn extract_layout(design: &Design, library: &Technology, wa_gamma: f64) -> Extra
         } else {
             raw_site
         };
-        let (count_x, count_y) = row.count.unwrap_or((1, 1));
-        let (step_x, step_y) = match row.step {
-            Some((sx, Some(sy))) => (sx, sy),
-            Some((sx, None)) => (sx, site_h),
-            None => (site_w, site_h),
-        };
+        let (count_x, count_y) = row.repeat.map_or((1, 1), |repeat| repeat.count);
+        let (step_x, step_y) = row
+            .repeat
+            .and_then(|repeat| repeat.step)
+            .unwrap_or((site_w, site_h));
         let span_w = (count_x.saturating_sub(1)) * step_x + site_w;
         let span_h = (count_y.saturating_sub(1)) * step_y + site_h;
         rows.push(RowView {

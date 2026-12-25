@@ -3,11 +3,27 @@
 //! Grammar follows the *LEF/DEF 5.8 Language Reference*, “DEF Syntax”: the
 //! header statements “Version”, “Divider Character”, “Bus Bit Characters”,
 //! “Design” and “Units”, then “Die Area”, “Rows”, “Tracks”, “Gcell Grid”, the
-//! “Components”, “Pins”, “Vias”, “Nets” and “Special Nets” sections. Coordinates are
+//! “Regions”, “Components”, “Pins”, “Blockages”, “Vias”, “Nets”, “Special
+//! Nets” and “Groups” sections. Coordinates are
 //! signed DBUs at the file's scale. Keywords are case-insensitive per
 //! “Typographic and Syntax Conventions”. Identifiers retain their spelling.
 //! The writer emits uppercase keywords and uses the bare component entry for
 //! unplaced instances.
+//!
+//! A component keeps its placement and, in [`ComponentOptions`], `EEQMASTER`,
+//! `SOURCE`, `HALO`, `ROUTEHALO`, `WEIGHT` and `REGION` (“Components”). The
+//! options are read in any order, each at most once, and written in the order
+//! of the reference: `EEQMASTER`, `SOURCE`, the placement, `HALO`,
+//! `ROUTEHALO`, `WEIGHT`, `REGION`.
+//!
+//! “Blockages”: a layer blockage keeps `SLOTS` or `FILLS`, `PUSHDOWN`,
+//! `EXCEPTPGNET`, `COMPONENT`, `SPACING` or `DESIGNRULEWIDTH`, `MASK` and its
+//! rectangles and polygons; a placement blockage keeps `SOFT` or `PARTIAL`,
+//! `PUSHDOWN`, `COMPONENT` and its rectangles. “Regions”: the rectangles and
+//! `TYPE`. “Groups”: the member names or patterns and `REGION`. The writer
+//! emits `REGIONS` before the components, `BLOCKAGES` after the pins and
+//! `GROUPS` last. The placer's metrics, the density surfaces and the legalizer
+//! of this crate do not use blockages, regions, groups or halos.
 //!
 //! A g-cell grid keeps its axis, start, `DO` count and `STEP`. The writer
 //! emits the statements after the tracks, in declaration order.
@@ -30,20 +46,27 @@
 //!
 //! The constructs a routed design from a place-and-route tool carries are
 //! kept too: the `NONDEFAULTRULES` section and a net's `+ NONDEFAULTRULE`,
-//! `+ SOURCE` on a component or a net, `+ SHAPE` and `TAPER` or `TAPERRULE`
-//! on a wire, and a routing point's extension value and `RECT` patches. A via
-//! after a patch is refused, since the writer puts a point's vias first.
-//! Unsupported features include mask coloring, `STYLE` and `VIRTUAL` points.
-//! Each produces a diagnostic. `validate` reads a design
-//! and checks it against its LEF library.
+//! `+ SHAPE` and `TAPER` or `TAPERRULE` on a wire, and a routing point's
+//! extension value and `RECT` patches. A via after a patch is refused, since
+//! the writer puts a point's vias first. Unsupported features include mask
+//! coloring of wires and components (`MASKSHIFT`), `STYLE`, `VIRTUAL` points
+//! and `+ PROPERTY`. Each produces a diagnostic that names it, as does a
+//! statement that is not read. `validate` reads a design and checks it
+//! against its LEF library.
 
 use crate::geometry::{Dbu, DbuScale};
 use std::collections::HashSet;
 
+mod constraints;
 mod parser;
 mod validate;
 mod writer;
 pub use crate::geometry::Orientation;
+pub(crate) use constraints::{density, is_pattern};
+pub use constraints::{
+    Blockage, BlockagePurpose, BlockageShape, ComponentOptions, ComponentSource, Group, Halo,
+    LayerBlockage, PlacementBlockage, PlacementLimit, Region, RegionKind, RouteHalo,
+};
 pub use parser::parse;
 pub use validate::validate;
 pub use writer::{write, WriteError};
@@ -63,8 +86,14 @@ pub struct Design {
     pub tracks: Vec<Tracks>,
     /// The `GCELLGRID` statements, in declaration order. Empty when absent.
     pub gcell_grids: Vec<GcellGrid>,
+    /// The `REGIONS` section, in declaration order. Empty when absent.
+    pub regions: Vec<Region>,
     pub components: Vec<Component>,
     pub pins: Vec<Pin>,
+    /// The `BLOCKAGES` section, in declaration order. Empty when absent.
+    pub blockages: Vec<Blockage>,
+    /// The `GROUPS` section, in declaration order. Empty when absent.
+    pub groups: Vec<Group>,
     /// The `VIAS` section, in declaration order. Empty when absent.
     pub vias: Vec<Via>,
     /// The `NONDEFAULTRULES` section, in declaration order. Empty when absent.
@@ -89,10 +118,9 @@ impl Design {
             || !self.rows.is_empty()
             || !self.tracks.is_empty()
             || !self.gcell_grids.is_empty()
-            || self
-                .components
-                .iter()
-                .any(|c| !matches!(c.placement, Placement::Unplaced))
+            || !self.regions.is_empty()
+            || !self.blockages.is_empty()
+            || self.components.iter().any(Component::has_coordinates)
             || self.pins.iter().any(Pin::has_coordinates)
             || !self.vias.is_empty()
             || !self.non_default_rules.is_empty()
@@ -135,10 +163,17 @@ pub struct Row {
     pub site: String,
     pub origin: (Dbu, Dbu),
     pub orientation: Orientation,
+    /// The `DO` clause. A row without one is a single site.
+    pub repeat: Option<RowRepeat>,
+}
+
+/// The `DO countX BY countY [STEP stepX stepY]` clause of a `ROW` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowRepeat {
     /// Positive site counts along x and y. At least one must be 1.
-    pub count: Option<(i64, i64)>,
-    /// An explicit STEP requires a DO count and both x and y spacings.
-    pub step: Option<(Dbu, Option<Dbu>)>,
+    pub count: (i64, i64),
+    /// The x and y spacings of an explicit `STEP`.
+    pub step: Option<(Dbu, Dbu)>,
 }
 
 fn check_row_counts(x: i64, y: i64) -> Result<(), WriteError> {
@@ -182,39 +217,17 @@ pub enum Axis {
 pub struct Component {
     pub name: String,
     pub model: String,
-    /// `+ SOURCE`, where the instance came from.
-    pub source: Option<Source>,
     pub placement: Placement,
+    pub options: ComponentOptions,
 }
 
-/// `SOURCE`: what added a component or a net to the design.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Source {
-    Netlist,
-    Dist,
-    User,
-    Timing,
-    Test,
-}
-
-impl Source {
-    const ALL: [Self; 5] = [
-        Self::Netlist,
-        Self::Dist,
-        Self::User,
-        Self::Timing,
-        Self::Test,
-    ];
-
-    /// The uppercase keyword of `SOURCE`.
-    fn keyword(self) -> &'static str {
-        match self {
-            Self::Netlist => "NETLIST",
-            Self::Dist => "DIST",
-            Self::User => "USER",
-            Self::Timing => "TIMING",
-            Self::Test => "TEST",
-        }
+impl Component {
+    /// Whether the component carries a coordinate or distance, which needs
+    /// UNITS.
+    fn has_coordinates(&self) -> bool {
+        self.placement != Placement::Unplaced
+            || self.options.halo.is_some()
+            || self.options.route_halo.is_some()
     }
 }
 
@@ -371,7 +384,6 @@ pub struct Net {
     pub name: String,
     pub connections: Vec<Connection>,
     pub purpose: Option<Use>,
-    pub source: Option<Source>,
     /// `+ NONDEFAULTRULE`, the rule the net is routed under.
     pub non_default_rule: Option<String>,
     /// The `+ ROUTED`, `+ FIXED` and `+ COVER` wiring groups, in file order.

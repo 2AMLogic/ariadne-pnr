@@ -13,7 +13,6 @@ pub enum WriteError {
         point: usize,
     },
     InvalidRowCounts,
-    InvalidRowStep,
     InvalidTrackCount,
     /// A `GCELLGRID` has a nonpositive count.
     InvalidGcellGridCount,
@@ -35,6 +34,12 @@ pub enum WriteError {
     EmptyRoute,
     /// A regular net wire carries a width.
     RegularNetWidth,
+    /// A blockage has no shape.
+    EmptyBlockage,
+    /// A `REGIONS` entry has no rectangle.
+    EmptyRegion,
+    /// A `PARTIAL` density is not a percentage.
+    InvalidDensity,
     /// A fixed via has no shapes.
     EmptyVia,
     /// A generated via has a nonpositive ROWCOL count.
@@ -53,21 +58,23 @@ impl fmt::Display for WriteError {
             Self::InvalidRowCounts => {
                 f.write_str("ROW counts must be positive and at least one must be 1")
             }
-            Self::InvalidRowStep => f.write_str("ROW STEP requires DO and two spacings"),
             Self::InvalidTrackCount => f.write_str("TRACKS count must be positive"),
             Self::InvalidGcellGridCount => f.write_str("GCELLGRID count must be positive"),
             Self::InvalidScale(n) => {
                 write!(f, "{n} is not a DEF database units per micron factor")
             }
             Self::MissingUnits => f.write_str("coordinates require a UNITS statement"),
-            Self::TooFewPolygonPoints => f.write_str("a pin POLYGON needs at least three points"),
+            Self::TooFewPolygonPoints => f.write_str("a POLYGON needs at least three points"),
             Self::InvalidPolygonEdge { point } => {
-                write!(f, "pin POLYGON edge following point {point} must be horizontal, vertical or 45 degrees")
+                write!(f, "POLYGON edge following point {point} must be horizontal, vertical or 45 degrees")
             }
             Self::InvalidNetOrder => f.write_str("net order does not match the net records"),
             Self::EmptyPinPort => f.write_str("a pin PORT needs at least one shape"),
             Self::EmptyRoute => f.write_str("a route needs a wire and a wire needs a point"),
             Self::RegularNetWidth => f.write_str("a regular net wire has no width"),
+            Self::EmptyBlockage => f.write_str("a blockage needs at least one shape"),
+            Self::EmptyRegion => f.write_str("a region needs at least one rectangle"),
+            Self::InvalidDensity => f.write_str("a PARTIAL density must be from 0 to 100"),
             Self::EmptyVia => f.write_str("a fixed via needs at least one shape"),
             Self::InvalidViaArray => f.write_str("ROWCOL counts must be positive"),
             Self::TooFewViaPolygonPoints => {
@@ -86,9 +93,10 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-/// Emit canonical DEF 5.8. Rows, tracks, g-cell grids, components, pins,
-/// vias, nets and special nets keep model order within their sections, and
-/// the g-cell grids follow the tracks. Special nets precede regular nets
+/// Emit canonical DEF 5.8. Rows, tracks, g-cell grids, regions, components,
+/// pins, blockages, vias, nets, special nets and groups keep model order
+/// within their sections, and the g-cell grids follow the tracks. Component
+/// options are written in the order of the reference. Special nets precede regular nets
 /// unless explicit net order is needed to preserve USE precedence.
 /// An unplaced component or port is written without a status, and a pin's
 /// ports each get a `+ PORT` when it has more than one. A net's wiring groups
@@ -134,15 +142,16 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
             checked_name(&row.site)?,
             row.orientation.keyword()
         );
-        if let Some((sites_x, sites_y)) = row.count {
+        if let Some(RowRepeat {
+            count: (sites_x, sites_y),
+            step,
+        }) = row.repeat
+        {
             check_row_counts(sites_x, sites_y)?;
             line.push_str(&format!(" DO {sites_x} BY {sites_y}"));
-            if let Some((step_x, step_y)) = row.step {
-                let step_y = step_y.ok_or(WriteError::InvalidRowStep)?;
+            if let Some((step_x, step_y)) = step {
                 line.push_str(&format!(" STEP {step_x} {step_y}"));
             }
-        } else if row.step.is_some() {
-            return Err(WriteError::InvalidRowStep);
         }
         line.push_str(" ;");
         lines.push(line);
@@ -180,16 +189,11 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
             grid.step
         ));
     }
+    write_regions(&mut lines, &design.regions)?;
     if !design.components.is_empty() {
         lines.push(format!("COMPONENTS {} ;", design.components.len()));
         for component in &design.components {
-            lines.push(format!(
-                "    - {} {}{}{} ;",
-                checked_name(&component.name)?,
-                checked_name(&component.model)?,
-                source(component.source),
-                placement(component.placement)
-            ));
+            lines.push(component_line(component)?);
         }
         lines.push("END COMPONENTS".to_owned());
     }
@@ -226,6 +230,7 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
         }
         lines.push("END PINS".to_owned());
     }
+    write_blockages(&mut lines, &design.blockages)?;
     write_vias(&mut lines, &design.vias)?;
     write_non_default_rules(&mut lines, &design.non_default_rules)?;
     if design.net_order.is_empty() {
@@ -249,8 +254,182 @@ pub fn write(design: &Design) -> Result<String, WriteError> {
             return Err(WriteError::InvalidNetOrder);
         }
     }
+    write_groups(&mut lines, &design.groups)?;
     lines.push("END DESIGN\n".to_owned());
     Ok(lines.join("\n"))
+}
+
+fn component_line(component: &Component) -> Result<String, WriteError> {
+    let mut line = format!(
+        "    - {} {}",
+        checked_name(&component.name)?,
+        checked_name(&component.model)?
+    );
+    let options = &component.options;
+    if let Some(master) = &options.eeq_master {
+        line.push_str(&format!(" + EEQMASTER {}", checked_identifier(master)?));
+    }
+    if let Some(source) = options.source {
+        line.push_str(&format!(" + SOURCE {}", source.keyword()));
+    }
+    line.push_str(&placement(component.placement));
+    if let Some(halo) = options.halo {
+        let soft = if halo.soft { " SOFT" } else { "" };
+        line.push_str(&format!(
+            " + HALO{soft} {} {} {} {}",
+            halo.left, halo.bottom, halo.right, halo.top
+        ));
+    }
+    if let Some(halo) = &options.route_halo {
+        line.push_str(&format!(
+            " + ROUTEHALO {} {} {}",
+            halo.distance,
+            checked_identifier(&halo.min_layer)?,
+            checked_identifier(&halo.max_layer)?
+        ));
+    }
+    if let Some(weight) = options.weight {
+        line.push_str(&format!(" + WEIGHT {weight}"));
+    }
+    if let Some(region) = &options.region {
+        line.push_str(&format!(" + REGION {}", checked_identifier(region)?));
+    }
+    line.push_str(" ;");
+    Ok(line)
+}
+
+fn rect_text([first, second]: &[(Dbu, Dbu); 2]) -> String {
+    format!("( {} {} ) ( {} {} )", first.0, first.1, second.0, second.1)
+}
+
+fn write_regions(lines: &mut Vec<String>, regions: &[Region]) -> Result<(), WriteError> {
+    if regions.is_empty() {
+        return Ok(());
+    }
+    lines.push(format!("REGIONS {} ;", regions.len()));
+    for region in regions {
+        if region.rects.is_empty() {
+            return Err(WriteError::EmptyRegion);
+        }
+        let mut line = format!("    - {}", checked_identifier(&region.name)?);
+        for rect in &region.rects {
+            line.push(' ');
+            line.push_str(&rect_text(rect));
+        }
+        match region.kind {
+            Some(RegionKind::Fence) => line.push_str(" + TYPE FENCE"),
+            Some(RegionKind::Guide) => line.push_str(" + TYPE GUIDE"),
+            None => {}
+        }
+        line.push_str(" ;");
+        lines.push(line);
+    }
+    lines.push("END REGIONS".to_owned());
+    Ok(())
+}
+
+fn write_blockages(lines: &mut Vec<String>, blockages: &[Blockage]) -> Result<(), WriteError> {
+    if blockages.is_empty() {
+        return Ok(());
+    }
+    lines.push(format!("BLOCKAGES {} ;", blockages.len()));
+    for blockage in blockages {
+        blockage.validate()?;
+        let line = match blockage {
+            Blockage::Layer(blockage) => layer_blockage(blockage)?,
+            Blockage::Placement(blockage) => placement_blockage(blockage)?,
+        };
+        lines.push(line);
+    }
+    lines.push("END BLOCKAGES".to_owned());
+    Ok(())
+}
+
+fn layer_blockage(blockage: &LayerBlockage) -> Result<String, WriteError> {
+    let mut line = format!("    - LAYER {}", checked_identifier(&blockage.layer)?);
+    match blockage.purpose {
+        Some(BlockagePurpose::Slots) => line.push_str(" + SLOTS"),
+        Some(BlockagePurpose::Fills) => line.push_str(" + FILLS"),
+        None => {}
+    }
+    if blockage.pushdown {
+        line.push_str(" + PUSHDOWN");
+    }
+    if blockage.except_pg_net {
+        line.push_str(" + EXCEPTPGNET");
+    }
+    if let Some(component) = &blockage.component {
+        line.push_str(&format!(" + COMPONENT {}", checked_identifier(component)?));
+    }
+    match blockage.rule {
+        Some(PinRule::Spacing(spacing)) => line.push_str(&format!(" + SPACING {spacing}")),
+        Some(PinRule::DesignRuleWidth(width)) => {
+            line.push_str(&format!(" + DESIGNRULEWIDTH {width}"))
+        }
+        None => {}
+    }
+    if let Some(mask) = blockage.mask {
+        line.push_str(&format!(" + MASK {mask}"));
+    }
+    for shape in &blockage.shapes {
+        match shape {
+            ViaGeometry::Rect(rect) => line.push_str(&format!(" RECT {}", rect_text(rect))),
+            ViaGeometry::Polygon(points) => {
+                line.push_str(" POLYGON");
+                for (x, y) in points {
+                    line.push_str(&format!(" ( {x} {y} )"));
+                }
+            }
+        }
+    }
+    line.push_str(" ;");
+    Ok(line)
+}
+
+fn placement_blockage(blockage: &PlacementBlockage) -> Result<String, WriteError> {
+    let mut line = "    - PLACEMENT".to_owned();
+    match &blockage.limit {
+        Some(PlacementLimit::Soft) => line.push_str(" + SOFT"),
+        Some(PlacementLimit::Partial(density)) => {
+            line.push_str(&format!(" + PARTIAL {}", checked_name(density)?))
+        }
+        None => {}
+    }
+    if blockage.pushdown {
+        line.push_str(" + PUSHDOWN");
+    }
+    if let Some(component) = &blockage.component {
+        line.push_str(&format!(" + COMPONENT {}", checked_identifier(component)?));
+    }
+    for rect in &blockage.rects {
+        line.push_str(&format!(" RECT {}", rect_text(rect)));
+    }
+    line.push_str(" ;");
+    Ok(line)
+}
+
+fn write_groups(lines: &mut Vec<String>, groups: &[Group]) -> Result<(), WriteError> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    lines.push(format!("GROUPS {} ;", groups.len()));
+    for group in groups {
+        let mut line = format!("    - {}", checked_identifier(&group.name)?);
+        for member in &group.members {
+            if member == "+" {
+                return Err(WriteError::InvalidName(member.clone()));
+            }
+            line.push(' ');
+            line.push_str(checked_identifier(member)?);
+        }
+        if let Some(region) = &group.region {
+            line.push_str(&format!(" + REGION {}", checked_identifier(region)?));
+        }
+        line.push_str(" ;");
+        lines.push(line);
+    }
+    lines.push("END GROUPS".to_owned());
+    Ok(())
 }
 
 fn write_nets(lines: &mut Vec<String>, section: &str, nets: &[Net]) -> Result<(), WriteError> {
@@ -267,7 +446,6 @@ fn write_nets(lines: &mut Vec<String>, section: &str, nets: &[Net]) -> Result<()
         if let Some(purpose) = net.purpose {
             block[0].push_str(&format!(" + USE {}", purpose.keyword()));
         }
-        block[0].push_str(&source(net.source));
         if let Some(rule) = &net.non_default_rule {
             block[0].push_str(&format!(" + NONDEFAULTRULE {}", checked_identifier(rule)?));
         }
@@ -281,12 +459,6 @@ fn write_nets(lines: &mut Vec<String>, section: &str, nets: &[Net]) -> Result<()
     }
     lines.push(format!("END {section}"));
     Ok(())
-}
-
-fn source(source: Option<Source>) -> String {
-    source.map_or_else(String::new, |source| {
-        format!(" + SOURCE {}", source.keyword())
-    })
 }
 
 fn write_non_default_rules(

@@ -469,7 +469,6 @@ fn empty_singleton_and_invalid_endpoints() {
         name: "n_empty".into(),
         connections: vec![],
         purpose: None,
-        source: None,
         non_default_rule: None,
         routes: vec![],
     });
@@ -523,7 +522,6 @@ fn empty_singleton_and_invalid_endpoints() {
         name: "n_dangling".into(),
         connections: vec![def::Connection::Pin("dangling".into())],
         purpose: None,
-        source: None,
         non_default_rule: None,
         routes: vec![],
     });
@@ -1855,11 +1853,11 @@ fn a_lef_at_another_scale_gives_the_same_def_units() {
     unitless.components = vec![def::Component {
         name: "c".into(),
         model: "asym".into(),
-        source: None,
         placement: Placement::Placed(def::Position {
             location: (10000, 2000),
             orientation: Orientation::E,
         }),
+        options: Default::default(),
     }];
     let error = evaluate(&at_2000, &unitless, &grid(2, 1), None).unwrap_err();
     assert_eq!(code_of(&error), vec![Code::MissingDefScale]);
