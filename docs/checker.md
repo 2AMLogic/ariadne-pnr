@@ -49,14 +49,14 @@ is acceptable for these gates, for three reasons.
    its gate `unverified`. A submission in a DEF the reader does not fully
    read is `unverified`, never `pass`.
 3. **The netlist is read by Yosys, not here.** Both netlists are elaborated
-   by Yosys (`read_liberty -lib`, `hierarchy -check -top`, `opt_clean`,
+   by Yosys (`read_liberty -lib`, `hierarchy -check -top`, no optimisation,
    `write_json`), so the DEF and the netlist are always read by two
    independent programs. The crate reads no Verilog at all.
 
 What is not covered: a bug in this DEF reader that affects the reference and
-the submission alike, such as a misread coordinate, would pass both. #83
-compares an OpenROAD baseline through the same reader, which is the first
-check against that risk.
+the submission alike, such as a misread coordinate, would pass both. The
+[OpenROAD baselines](checker-baselines.md) pass through the same reader, which
+is the first check against that risk.
 
 The layout gates are held to this in different degrees.
 
@@ -309,8 +309,11 @@ installation, is quoted as it is.
 
 ## What the verdict does not cover
 
-- **DEF outside the reader's subset.** OpenROAD writes statements this reader
-  refuses, such as `BLOCKAGES`, `GROUPS` and component options other than
+[`checker-baselines.md`](checker-baselines.md) shows what these limits, and
+others it found, mean on two real designs.
+
+- **DEF outside the reader's subset.** The reader refuses statements such as
+  `BLOCKAGES`, `GROUPS` and component options other than `SOURCE` and
   placement. Such a submission is `unverified` at `inputs_unchanged` and
   `def_netlist_agree` until the reader models them or another program reads
   the DEF.
@@ -504,5 +507,5 @@ eight, which `klt sta` still reports finite slack for, left the seven `sta`
 metrics `unverified`, `spef_annotation_incomplete`; without I/O delays it
 left the four slack metrics `unverified`, `timing_unconstrained`. Reproduce
 it with a request like the `metrics` block above on any small placed design
-of an installed PDK. Not verified live: a submission written by a
-place-and-route tool, and a routed DEF at a real PDK, which #83 supplies.
+of an installed PDK. Submissions written by OpenROAD at a real PDK are in
+[`checker-baselines.md`](checker-baselines.md).

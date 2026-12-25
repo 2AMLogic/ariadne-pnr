@@ -1,6 +1,6 @@
 use ariadne_pnr::def::{
-    self, GeneratedVia, Orientation, Route, RoutePoint, RouteSegment, RouteStatus, ViaDefinition,
-    ViaGeometry, ViaReference, ViaShape, WriteError,
+    self, GeneratedVia, Orientation, Route, RoutePoint, RouteSegment, RouteStatus, Source, Taper,
+    ViaDefinition, ViaGeometry, ViaReference, ViaShape, WriteError,
 };
 use ariadne_pnr::geometry::Dbu;
 
@@ -43,7 +43,9 @@ fn wire(
         .into_iter()
         .map(|location| RoutePoint {
             location,
+            extension: None,
             vias: vec![],
+            patches: vec![],
         })
         .collect();
     points.last_mut().unwrap().vias = vias
@@ -56,6 +58,8 @@ fn wire(
     RouteSegment {
         layer: layer.into(),
         width,
+        taper: None,
+        shape: None,
         points,
     }
 }
@@ -448,14 +452,14 @@ fn malformed_wiring_locates_its_token() {
             "unsupported NETS wiring option \"MASK\"",
         ),
         (
-            format!("{HEADER}NETS 1 ; - n + ROUTED m ( 0 0 0 ) ; END NETS END DESIGN"),
-            "NETS 1 ; - n + ROUTED m ( 0 0 ",
-            "wire-end extensions are unsupported",
+            format!("{HEADER}SPECIALNETS 1 ; - n + ROUTED m 20 TAPER ( 0 0 ) ; END SPECIALNETS END DESIGN"),
+            "SPECIALNETS 1 ; - n + ROUTED m 20 ",
+            "unsupported SPECIALNETS wiring option \"TAPER\"",
         ),
         (
-            format!("{HEADER}NETS 1 ; - n + ROUTED m TAPER t ( 0 0 ) ; END NETS END DESIGN"),
-            "NETS 1 ; - n + ROUTED m ",
-            "unsupported NETS wiring option \"TAPER\"",
+            format!("{HEADER}NETS 1 ; - n + ROUTED m ( 0 0 ) RECT ( 0 0 1 1 ) v ; END NETS END DESIGN"),
+            "NETS 1 ; - n + ROUTED m ( 0 0 ) RECT ( 0 0 1 1 ) ",
+            "a via after a RECT patch is unsupported",
         ),
         (
             format!("{HEADER}NETS 1 ; - n + ROUTED m TAPERULE t ( 0 0 ) ; END NETS END DESIGN"),
@@ -478,11 +482,9 @@ fn malformed_wiring_locates_its_token() {
             "unsupported NETS wiring option \"VIA\"",
         ),
         (
-            format!(
-                "{HEADER}SPECIALNETS 1 ; - n + ROUTED m 20 + SHAPE STRIPE ( 0 0 ) ; END SPECIALNETS END DESIGN"
-            ),
-            "SPECIALNETS 1 ; - n + ROUTED m 20 ",
-            "expected (",
+            format!("{HEADER}NETS 1 ; - n + ROUTED m + SHAPE STRIPE ( 0 0 ) ; END NETS END DESIGN"),
+            "NETS 1 ; - n + ROUTED m ",
+            "expected a routing point or a wire width",
         ),
         (
             format!(
@@ -741,4 +743,34 @@ fn signed_dbu_extrema_round_trip_in_wiring_exactly() {
         Some(max)
     );
     assert_eq!(def::parse(&def::write(&design).unwrap()).unwrap(), design);
+}
+
+/// The constructs of a routed design, as place-and-route tools write them,
+/// are read and written back unchanged.
+#[test]
+fn routed_design_constructs_round_trip() {
+    let source = format!(
+        "{HEADER}NONDEFAULTRULES 1 ; - r + HARDSPACING + LAYER m WIDTH 140 SPACING 400 WIREEXT 70 + VIA v + VIARULE g + MINCUTS c 2 ; END NONDEFAULTRULES \
+         COMPONENTS 1 ; - u M + SOURCE DIST + FIXED ( 0 0 ) N ; END COMPONENTS \
+         SPECIALNETS 1 ; - p + ROUTED m 20 + SHAPE STRIPE ( 0 0 ) ( 5 0 ) NEW m 0 + SHAPE FOLLOWPIN ( 5 0 ) v ; END SPECIALNETS \
+         NETS 1 ; - n + SOURCE TIMING + NONDEFAULTRULE r + ROUTED m TAPERRULE r ( 0 0 7 ) ( 5 * ) v RECT ( -1 -2 3 4 ) NEW m TAPER ( 0 0 ) ( * 5 0 ) ; END NETS END DESIGN"
+    );
+    let design = def::parse(&source).unwrap();
+    assert_eq!(design.components[0].source, Some(Source::Dist));
+    assert_eq!(design.non_default_rules[0].layers[0].spacing, Some(400));
+    assert_eq!(design.nets[0].non_default_rule.as_deref(), Some("r"));
+    let segments = &design.nets[0].routes[0].segments;
+    assert_eq!(segments[0].taper, Some(Taper::Rule("r".into())));
+    assert_eq!(segments[0].points[0].extension, Some(7));
+    assert_eq!(segments[0].points[1].location, (5, 0));
+    assert_eq!(segments[0].points[1].patches, [[-1, -2, 3, 4]]);
+    assert_eq!(segments[1].taper, Some(Taper::Default));
+    assert_eq!(
+        design.special_nets[0].routes[0].segments[1]
+            .shape
+            .as_deref(),
+        Some("FOLLOWPIN")
+    );
+    let written = def::write(&design).unwrap();
+    assert_eq!(def::parse(&written).unwrap(), design);
 }

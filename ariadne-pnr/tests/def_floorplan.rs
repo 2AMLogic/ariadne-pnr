@@ -455,7 +455,7 @@ fn diagnostics_locate_the_offending_token_or_eof() {
             "COMPONENTS 1 ; - a M + PLACED ( 1 2 ) N ;",
         ),
         (
-            format!("{HEADER}COMPONENTS 1 ; - a M + SOURCE NETLIST ;"),
+            format!("{HEADER}COMPONENTS 1 ; - a M + WEIGHT 1 ;"),
             "COMPONENTS 1 ; - a M + ",
         ),
         (

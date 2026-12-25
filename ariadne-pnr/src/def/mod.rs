@@ -27,8 +27,13 @@
 //! takes the previous point's value, including across `NEW` within a route
 //! group.
 //! The “Vias” production describes fixed shapes and generated-via parameters.
-//! Unsupported features include wire-end extensions (the third coordinate of
-//! a regular routing point), mask coloring, patch rectangles and `+ SHAPE`.
+//!
+//! The constructs a routed design from a place-and-route tool carries are
+//! kept too: the `NONDEFAULTRULES` section and a net's `+ NONDEFAULTRULE`,
+//! `+ SOURCE` on a component or a net, `+ SHAPE` and `TAPER` or `TAPERRULE`
+//! on a wire, and a routing point's extension value and `RECT` patches. A via
+//! after a patch is refused, since the writer puts a point's vias first.
+//! Unsupported features include mask coloring, `STYLE` and `VIRTUAL` points.
 //! Each produces a diagnostic. `validate` reads a design
 //! and checks it against its LEF library.
 
@@ -62,6 +67,8 @@ pub struct Design {
     pub pins: Vec<Pin>,
     /// The `VIAS` section, in declaration order. Empty when absent.
     pub vias: Vec<Via>,
+    /// The `NONDEFAULTRULES` section, in declaration order. Empty when absent.
+    pub non_default_rules: Vec<NonDefaultRule>,
     pub nets: Vec<Net>,
     pub special_nets: Vec<Net>,
     /// Record order when special-first output would change the last declared
@@ -88,6 +95,7 @@ impl Design {
                 .any(|c| !matches!(c.placement, Placement::Unplaced))
             || self.pins.iter().any(Pin::has_coordinates)
             || !self.vias.is_empty()
+            || !self.non_default_rules.is_empty()
             || self
                 .nets
                 .iter()
@@ -174,7 +182,40 @@ pub enum Axis {
 pub struct Component {
     pub name: String,
     pub model: String,
+    /// `+ SOURCE`, where the instance came from.
+    pub source: Option<Source>,
     pub placement: Placement,
+}
+
+/// `SOURCE`: what added a component or a net to the design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Netlist,
+    Dist,
+    User,
+    Timing,
+    Test,
+}
+
+impl Source {
+    const ALL: [Self; 5] = [
+        Self::Netlist,
+        Self::Dist,
+        Self::User,
+        Self::Timing,
+        Self::Test,
+    ];
+
+    /// The uppercase keyword of `SOURCE`.
+    fn keyword(self) -> &'static str {
+        match self {
+            Self::Netlist => "NETLIST",
+            Self::Dist => "DIST",
+            Self::User => "USER",
+            Self::Timing => "TIMING",
+            Self::Test => "TEST",
+        }
+    }
 }
 
 /// A `PINS` entry: a top-level pin, the net it belongs to and its shapes.
@@ -330,6 +371,9 @@ pub struct Net {
     pub name: String,
     pub connections: Vec<Connection>,
     pub purpose: Option<Use>,
+    pub source: Option<Source>,
+    /// `+ NONDEFAULTRULE`, the rule the net is routed under.
+    pub non_default_rule: Option<String>,
     /// The `+ ROUTED`, `+ FIXED` and `+ COVER` wiring groups, in file order.
     pub routes: Vec<Route>,
 }
@@ -408,6 +452,10 @@ pub struct RouteSegment {
     pub layer: String,
     /// The explicit width of a special-net wire. `None` on a regular net.
     pub width: Option<Dbu>,
+    /// `TAPER` or `TAPERRULE`, on a regular net only.
+    pub taper: Option<Taper>,
+    /// `+ SHAPE`, on a special net only, as written.
+    pub shape: Option<String>,
     /// At least one point, in path order.
     pub points: Vec<RoutePoint>,
 }
@@ -415,8 +463,44 @@ pub struct RouteSegment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutePoint {
     pub location: (Dbu, Dbu),
+    /// How far the wire reaches past this point, when the file says.
+    pub extension: Option<Dbu>,
     /// Vias traversed here before the next point, in declaration order.
     pub vias: Vec<ViaReference>,
+    /// `RECT` patches as `( dx1 dy1 dx2 dy2 )` offsets from the point, on the
+    /// layer the wire is on after the vias. Regular nets only.
+    pub patches: Vec<[Dbu; 4]>,
+}
+
+/// The width rule a regular wire names after its layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Taper {
+    /// `TAPER`: the layer's default rule.
+    Default,
+    /// `TAPERRULE name`.
+    Rule(String),
+}
+
+/// A `NONDEFAULTRULES` entry. `PROPERTY` is refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NonDefaultRule {
+    pub name: String,
+    pub hard_spacing: bool,
+    pub layers: Vec<RuleLayer>,
+    pub vias: Vec<String>,
+    pub via_rules: Vec<String>,
+    /// `+ MINCUTS cutLayerName numCuts`.
+    pub min_cuts: Vec<(String, i64)>,
+}
+
+/// One `+ LAYER` of a nondefault rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleLayer {
+    pub layer: String,
+    pub width: Dbu,
+    pub diag_width: Option<Dbu>,
+    pub spacing: Option<Dbu>,
+    pub wire_extension: Option<Dbu>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

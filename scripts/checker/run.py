@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Build the pinned OpenROAD baselines, check them and seed faults into them.
+
+    run.py baseline DESIGN --work DIR
+    run.py check    DESIGN --work DIR --checker PATH
+    run.py faults   DESIGN --work DIR --checker PATH
+
+`manifest.json` pins the upstream RTL by commit and SHA-256, the PDK files by
+SHA-256 and the tools by version. `docs/checker-baselines.md` records the
+results. Standard library only; the tools are run as programs.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+MANIFEST = json.loads((HERE / "manifest.json").read_text())
+TOOLS = MANIFEST["tools"]
+THREADS = 2
+
+# GDSII layer and datatype of each LEF routing and cut layer of sky130.
+CONDUCTORS = [("li1", 67), ("met1", 68), ("met2", 69), ("met3", 70), ("met4", 71), ("met5", 72)]
+CUTS = ["mcon", "via", "via2", "via3", "via4"]
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def pinned(path, digest):
+    found = sha256(path)
+    if found != digest:
+        sys.exit(f"{path}: SHA-256 {found}, the manifest pins {digest}")
+
+
+def pdk_root():
+    return Path(os.environ.get("PDK_ROOT", Path.home() / ".ciel"))
+
+
+def openroad_shim(work):
+    """An `openroad` that runs the pinned image and, when OPENROAD_CHECKER_PEAK
+    names a file, appends the container's cgroup peak memory to it. Timing a
+    wrapper from outside would measure only the Docker client."""
+    mounts = [Path("/tmp"), pdk_root().resolve()]
+    if not work.is_relative_to("/tmp"):
+        mounts.append(work)
+    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "klt"
+    cache.mkdir(parents=True, exist_ok=True)
+    mounts.append(cache)
+    volumes = " ".join(f"-v '{m}:{m}'" for m in mounts)
+    shim = work / "bin" / "openroad"
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    # Replaced by rename, so that a run of the other design never sees half of it.
+    partial = shim.with_name(f"openroad.{os.getpid()}")
+    partial.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+forward=()
+while IFS= read -r name; do forward+=(-e "$name"); done < <(compgen -e OPENROAD_ || true)
+exec docker run --rm -i --user "$(id -u):$(id -g)" -e HOME=/tmp ${{forward[@]+"${{forward[@]}}"}} \\
+    {volumes} -w "$PWD" {TOOLS["openroad_image"]} \\
+    sh -c '"$0" "$@"; status=$?
+           if [ -n "${{OPENROAD_CHECKER_PEAK:-}}" ]; then cat /sys/fs/cgroup/memory.peak >>"$OPENROAD_CHECKER_PEAK"; fi
+           exit $status' {TOOLS["openroad_binary"]} "$@"
+"""
+    )
+    partial.chmod(0o755)
+    partial.replace(shim)
+
+
+def environment(work, peak=None):
+    env = dict(os.environ)
+    env["PDK"] = MANIFEST["pdk"]["name"]
+    env["PDK_ROOT"] = str(pdk_root())
+    env["PATH"] = f"{work / 'bin'}{os.pathsep}{env['PATH']}"
+    env["TMPDIR"] = "/tmp"
+    if peak:
+        env["OPENROAD_CHECKER_PEAK"] = str(peak)
+    return env
+
+
+def measured(name, command, cwd, work, allowed=(0,)):
+    """Run one step, returning its wall time, the peak resident set of its
+    largest host process and the peak memory of its OpenROAD containers."""
+    logs = cwd / "logs"
+    logs.mkdir(exist_ok=True)
+    peak = logs / f"{name}.openroad-peak"
+    peak.unlink(missing_ok=True)
+    times = logs / f"{name}.time"
+    with open(logs / f"{name}.out", "wb") as out, open(logs / f"{name}.err", "wb") as err:
+        status = subprocess.run(
+            ["/usr/bin/time", "-f", "%e %M", "-o", str(times), *command],
+            cwd=cwd,
+            env=environment(work, peak),
+            stdout=out,
+            stderr=err,
+        ).returncode
+    if status not in allowed:
+        sys.exit(f"{name} exited {status}; see {logs}/{name}.out and .err")
+    seconds, kib = times.read_text().split()[-2:]
+    step = {"seconds": float(seconds), "host_peak_mib": round(int(kib) / 1024)}
+    if peak.exists():
+        step["openroad_container_peak_mib"] = round(
+            max(int(v) for v in peak.read_text().split()) / 2**20
+        )
+    print(name, step, flush=True)
+    return step, (logs / f"{name}.out").read_text()
+
+
+def fetch(design, directory):
+    spec = MANIFEST["designs"][design]
+    repository = spec["repository"].replace("github.com", "raw.githubusercontent.com")
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, digest in spec["files"].items():
+        target = directory / Path(name).name
+        if not target.exists():
+            urllib.request.urlretrieve(f"{repository}/{spec['commit']}/{name}", target)
+        pinned(target, digest)
+
+
+def physical_liberty(lef, liberty):
+    """A Liberty library of the LEF macros that have supply pins alone and that
+    the PDK's Liberty leaves out (fillers and well taps), so that the checker
+    can tell they hold no logic."""
+    described = set(re.findall(r'cell \("([^"]+)"\)', liberty))
+    cells = []
+    for name, body in re.findall(r"^MACRO (\S+)\n(.*?)^END \1\s*$", lef, re.M | re.S):
+        uses = [
+            re.search(r"USE (\w+)", pin)
+            for _, pin in re.findall(r"^\s*PIN (\S+)\n(.*?)^\s*END \1\s*$", body, re.M | re.S)
+        ]
+        if name not in described and all(u and u[1] in ("POWER", "GROUND") for u in uses):
+            cells.append(f'  cell ("{name}") {{ }}\n')
+    return "library (physical_only) {\n" + "".join(cells) + "}\n"
+
+
+def request(top):
+    conductors = [{"name": name, "layer": [layer, 20]} for name, layer in CONDUCTORS]
+    vias = [
+        {"name": cut, "layer": [CONDUCTORS[i][1], 44], "between": [CONDUCTORS[i][0], CONDUCTORS[i + 1][0]]}
+        for i, cut in enumerate(CUTS)
+    ]
+    return {
+        "schema": "ariadne-pnr/check-request/1",
+        "top": top,
+        "inputs": {
+            "netlist": "input.v",
+            "def": "floorplan.def",
+            "lef": ["tech.lef", "cells.lef"],
+            "liberty": ["cells.lib", "physical.lib"],
+        },
+        "submission": {"def": "routed.def", "netlist": "output.v", "gds": "output.gds", "spef": "output.spef"},
+        "tools": {
+            "yosys": {"version": TOOLS["yosys"], "timeout_s": 1800},
+            "klt": {"version": TOOLS["klt"]},
+            "openroad": {"version": TOOLS["openroad"], "timeout_s": 1800},
+        },
+        "equiv": {"timeout_s": 1800},
+        "drc": {"deck": "sky130", "top": top, "timeout_s": 1800},
+        "stack": {"conductors": conductors, "vias": vias, "top": top, "timeout_s": 1800},
+        "metrics": {
+            "extractor": f"OpenRCX of OpenROAD {TOOLS['openroad']}, sky130hd rcx_patterns.rules",
+            "sta": {
+                "cell_library": "sky130_fd_sc_hd",
+                "corner": "tt_025C_1v80",
+                "clock_port": "clk",
+                "clock_period_ns": 20.0,
+                "input_delay_ns": 0.0,
+                "output_delay_ns": 0.0,
+                "propagated_clock": True,
+                "activity": 0.1,
+                "duty": 0.5,
+            },
+        },
+    }
+
+
+def only(pattern, directory):
+    found = sorted(directory.glob(pattern), key=lambda p: p.stat().st_mtime)
+    if not found:
+        sys.exit(f"no {pattern} under {directory}")
+    return found[-1]
+
+
+def baseline(design, work):
+    spec = MANIFEST["designs"][design]
+    top = spec["top"]
+    run = work / design / "build"
+    fetch(design, run)
+    submission = work / design / "submission"
+    submission.mkdir(parents=True, exist_ok=True)
+    openroad_shim(work)
+
+    pdk = pdk_root() / MANIFEST["pdk"]["name"]
+    for name, entry in MANIFEST["pdk"]["files"].items():
+        shutil.copyfile(pdk / entry["path"], submission / name)
+        pinned(submission / name, entry["sha256"])
+    (submission / "physical.lib").write_text(
+        physical_liberty((submission / "cells.lef").read_text(), (submission / "cells.lib").read_text())
+    )
+    for name in ("synth.json", "floorplan.json", "place-and-route.json"):
+        shutil.copyfile(HERE / "designs" / design / name, run / name)
+    for name in ("place-pins.tcl", "extract-spef.tcl"):
+        shutil.copyfile(HERE / name, run / name)
+
+    steps = {}
+    shutil.rmtree(run / ".klt", ignore_errors=True)
+    steps["synthesize"], out = measured(
+        "synthesize", ["klt", "synthesize", "synth.json", "--format", "json"], run, work
+    )
+    synthesized = json.loads(out)
+    shutil.copyfile(only(f".klt/synthesize/*/{top}_synth.v", run), run / "synth.v")
+    # klt synthesize keeps the module hierarchy; the checker reads one module.
+    (run / "flatten.ys").write_text(
+        f"read_liberty -lib {submission / 'cells.lib'}\nread_verilog synth.v\n"
+        f"hierarchy -check -top {top}\nflatten\nopt_clean -purge\n"
+        "write_verilog -noattr -noexpr -nohex -nodec netlist.v\n"
+    )
+    steps["flatten"], _ = measured("flatten", ["yosys", "-q", "-s", "flatten.ys"], run, work)
+
+    par = ["klt", "place-and-route", "--backend", "local", "--threads", str(THREADS), "--format", "json"]
+    steps["floorplan"], _ = measured("floorplan", [*par, "floorplan.json"], run, work)
+    os.environ["OPENROAD_CHECKER_DB"] = str(run / f".klt/place-and-route/{top}_floorplan.odb")
+    os.environ["OPENROAD_CHECKER_OUT"] = str(run / "floorplan.def")
+    steps["place_pins"], _ = measured(
+        "place_pins", ["openroad", "-no_init", "-exit", "place-pins.tcl"], run, work
+    )
+    shutil.rmtree(run / ".klt/place-and-route")
+    steps["place_and_route"], out = measured(
+        "place_and_route", [*par, "place-and-route.json"], run, work
+    )
+    routed = json.loads(out)
+    os.environ["OPENROAD_CHECKER_DB"] = str(run / f".klt/place-and-route/{top}_route.odb")
+    os.environ["OPENROAD_CHECKER_OUT"] = str(run / "rcx.spef")
+    os.environ["OPENROAD_CHECKER_RULES"] = TOOLS["rcx_rules"]
+    steps["extract_spef"], _ = measured(
+        "extract_spef", ["openroad", "-no_init", "-exit", "extract-spef.tcl"], run, work
+    )
+
+    for name, source in (
+        ("input.v", run / "netlist.v"),
+        ("floorplan.def", run / "floorplan.def"),
+        ("routed.def", Path(routed["def_path"])),
+        ("output.v", Path(routed["verilog_path"])),
+        ("output.gds", Path(routed["gds_path"])),
+        ("output.spef", run / "rcx.spef"),
+    ):
+        shutil.copyfile(source, submission / name)
+    (submission / "request.json").write_text(json.dumps(request(top), indent=2) + "\n")
+    summary = {
+        "synthesized_cells": synthesized["instance_count"],
+        "synthesized_flip_flops": sum(
+            n for cell, n in synthesized["instance_counts_by_type"].items() if re.search(r"__\w*df", cell)
+        ),
+        "route_drc_violations": routed.get("route_drc_violation_count"),
+        "steps": steps,
+        "sha256": {p.name: sha256(p) for p in sorted(submission.iterdir())},
+    }
+    (work / design / "baseline.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+
+
+def verdict(name, directory, checker, work):
+    """Run the checker on `directory`, returning its measurement and report."""
+    step, out = measured(name, [str(checker), "request.json"], directory, work, allowed=(0, 1, 3))
+    return step, out
+
+
+def statuses(report):
+    return {
+        gate["name"]: (
+            gate["status"],
+            sorted({f["code"] for c in gate["checks"] for f in c["findings"]}),
+        )
+        for gate in report["gates"]
+    }
+
+
+def check(design, work, checker):
+    submission = work / design / "submission"
+    openroad_shim(work)
+    first, one = verdict("check-1", submission, checker, work)
+    second, two = verdict("check-2", submission, checker, work)
+    report = json.loads(one)
+    summary = {
+        "verdict": report["verdict"],
+        "identical": one == two,
+        "runs": [first, second],
+        "gates": statuses(report),
+        "metrics": [
+            {k: m.get(k) for k in ("name", "status", "value", "reason")} for m in report["metrics"]
+        ],
+    }
+    (submission / "report.json").write_text(one)
+    (work / design / "check.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+    if one != two:
+        sys.exit("two runs of one request gave different reports")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("command", choices=["baseline", "check", "faults"])
+    parser.add_argument("design", choices=sorted(MANIFEST["designs"]))
+    parser.add_argument("--work", type=Path, required=True, help="directory for every output")
+    parser.add_argument("--checker", type=Path, help="the ariadne-check binary")
+    args = parser.parse_args()
+    work = args.work.resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    if args.command == "baseline":
+        return baseline(args.design, work)
+    if not args.checker:
+        parser.error(f"{args.command} needs --checker")
+    checker = args.checker.resolve()
+    if args.command == "check":
+        return check(args.design, work, checker)
+    import faults
+
+    return faults.run(args.design, work, checker)
+
+
+if __name__ == "__main__":
+    main()

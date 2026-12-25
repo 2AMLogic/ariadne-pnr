@@ -2845,3 +2845,26 @@ fn a_missing_scratch_directory_is_reported_in_prose() {
     }
     assert!(!stdout.contains("Some("), "{stdout}");
 }
+
+/// An instance that drives nothing is still an instance: a DEF that lacks it
+/// disagrees with the netlist. An antenna diode is such a cell.
+#[test]
+fn a_cell_that_drives_nothing_is_still_compared() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("dangling");
+    edit(
+        &dir,
+        "output.v",
+        "endmodule",
+        "  LC_INV_1 u_tail (.A(n2));\nendmodule",
+    );
+    let report = check::run(&request(&dir, "", ""));
+    assert!(has(
+        gate(&report, "def_netlist_agree"),
+        Status::Fail,
+        "instance_missing_from_def",
+        "u_tail"
+    ));
+}

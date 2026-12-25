@@ -469,6 +469,8 @@ fn empty_singleton_and_invalid_endpoints() {
         name: "n_empty".into(),
         connections: vec![],
         purpose: None,
+        source: None,
+        non_default_rule: None,
         routes: vec![],
     });
     let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
@@ -521,6 +523,8 @@ fn empty_singleton_and_invalid_endpoints() {
         name: "n_dangling".into(),
         connections: vec![def::Connection::Pin("dangling".into())],
         purpose: None,
+        source: None,
+        non_default_rule: None,
         routes: vec![],
     });
     let error = evaluate(&library, &design, &grid(1, 1), None).unwrap_err();
@@ -1851,6 +1855,7 @@ fn a_lef_at_another_scale_gives_the_same_def_units() {
     unitless.components = vec![def::Component {
         name: "c".into(),
         model: "asym".into(),
+        source: None,
         placement: Placement::Placed(def::Position {
             location: (10000, 2000),
             orientation: Orientation::E,
