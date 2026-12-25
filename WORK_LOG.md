@@ -12,6 +12,17 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #180**: feat(cts): zero-skew clock-tree kernel under Elmore delay
+- **PR #179**: Add a negotiated-congestion global routing kernel on a capacity grid
+- **PR #178**: Simplify: one helper for the three drc_summary.py invocations in score.py
+- **PR #171**: fix(check): probe more than 20000 pin shapes and list why none were judged
+- **PR #172**: feat(checker): pinned designs, OpenROAD baselines and seeded faults
+- **Issue #176** (closed): Add a zero-skew clock-tree kernel: topology and deferred-merge embedding under Elmore delay
+- **Issue #177** (closed): Add a negotiated-congestion global routing kernel on a capacity grid
+- **Issue #175** (closed): Simplify: one helper for the three drc_summary.py invocations in score.py
+- **Issue #169** (closed): Checker: a medium design exceeds the 20000 pin-shape probe limit, so klt_components judges nothing, and the reason is crowded out of the list
+- **Issue #78** (closed): Add an independent open-source checker for finished place-and-route results
+- **Issue #83** (closed): Checker: pinned designs, OpenROAD baselines, seeded faults and coverage limits
 - **PR #166**: feat(check): set supply well shapes aside on request (stack.wells)
 - **PR #170**: fix(check): measure sta metrics when only unused top-level ports are unaccounted for
 - **PR #168**: fix(check): compare a [0:0] port as name[0] in connectivity
