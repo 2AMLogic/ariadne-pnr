@@ -182,6 +182,9 @@ the gate that drives `o_ibus_cyc`, whose value is defined in that simulation.
   that rule is still `unverified`. `klt place-and-route`'s own `post_route_spef`
   named 351 of 776 SERV nets, which is why the baseline extracts with OpenRCX.
 
+The request option `stack.wells` (#163) was added to the checker after these
+runs. The baselines do not set it and have not been re-run with it.
+
 ## Faults in the checker found by these runs
 
 A SERV `[0:0]` port that read as a mismatch (#162) was fixed separately.

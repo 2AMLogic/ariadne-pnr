@@ -35,7 +35,10 @@
 //! `stack`, `metrics`, `submission.gds` and `submission.spef` may be
 //! omitted. `stack` names the conductor and via layers of `submission.gds`
 //! in the form `klt components` takes, and with it the checker asks that
-//! program which component each pin's point lies on. A tool's `version` is
+//! program which component each pin's point lies on. `stack.wells`, a list
+//! of LEF layer names such as `["nwell", "pwell"]`, sets aside the shapes
+//! that supply pins draw on those `MASTERSLICE` layers; well ties are then
+//! not judged. A tool's `version` is
 //! the prefix its reported version must have; another version leaves the
 //! gates that need the tool `unverified`. `tools.openroad` names the binary
 //! that judges placement, and its pin also binds the engine that `klt sta`
@@ -83,7 +86,9 @@
 //! `nets_routed` and `power_connected` judge the DEF's declaration alone
 //! unless the request names a `stack`: then `klt components` judges where
 //! the wiring of `submission.gds` reaches, and a net wired up to an open, a
-//! short and a supply pin that nothing reaches fail there. Nothing compares
+//! short and a supply pin that nothing reaches fail there. The well shapes
+//! set aside by `stack.wells` are not asked about, so neither is whether a
+//! well is tied to its supply. Nothing compares
 //! the layout's wires with the DEF's routing, and the DEF's wiring itself
 //! is never judged as geometry. Signal integrity is not judged yet. `klt sta`
 //! reads the LEF and Liberty of a PDK it resolves by `cell_library` and
@@ -1376,6 +1381,8 @@ impl Run<'_> {
             arguments: Vec::new(),
             unasked: Vec::new(),
             unasked_beyond: 0,
+            well_pins: 0,
+            well_shapes: 0,
             report: Err(Failure {
                 code: "layout_missing",
                 message: "the request names a stack but no GDS or OASIS layout to probe".to_owned(),
