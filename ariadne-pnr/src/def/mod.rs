@@ -219,6 +219,22 @@ pub enum Use {
     Scan,
 }
 
+impl Use {
+    /// The uppercase keyword of `USE`.
+    pub(crate) fn keyword(self) -> &'static str {
+        match self {
+            Self::Signal => "SIGNAL",
+            Self::Analog => "ANALOG",
+            Self::Power => "POWER",
+            Self::Ground => "GROUND",
+            Self::Clock => "CLOCK",
+            Self::Tieoff => "TIEOFF",
+            Self::Reset => "RESET",
+            Self::Scan => "SCAN",
+        }
+    }
+}
+
 /// One `PORT` of a pin: shapes that belong together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Port {
