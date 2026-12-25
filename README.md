@@ -13,7 +13,10 @@ bounded, deterministic JSON. The placement
 library also provides a weighted-average wirelength objective and analytical
 gradients for continuous cell coordinates. It also provides an Abacus row
 legalizer for standard cells and a placement verifier that checks row and die
-containment, site alignment, orientation and overlaps.
+containment, site alignment, orientation and overlaps. An analytical global
+placer (`place::global`) spreads the standard cells around fixed pins and
+macros with Nesterov's method, hands the result to the legalizer and records
+its convergence as bounded JSON; it is not timing-driven.
 
 The `ariadne-check` command judges a finished place-and-route submission
 from any tool against its design inputs: die, ports, macros and sequential

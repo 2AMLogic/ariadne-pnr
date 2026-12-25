@@ -427,6 +427,21 @@ impl MetricsOptions {
     }
 }
 
+/// The macros `design` instantiates, converted to DEF DBU, for the placer.
+pub(crate) fn macro_library<'a>(
+    design: &'a Design,
+    technology: &'a Technology,
+    def_dbu_per_micron: i64,
+) -> Result<Library<'a>, MetricsError> {
+    let scale = Scale::new(def_dbu_per_micron, technology.scale.dbu_per_micron());
+    let mut collector = Collector::default();
+    let library = Library::build(design, technology, &scale, &mut collector);
+    match collector.finish() {
+        Some(error) => Err(error),
+        None => Ok(library),
+    }
+}
+
 /// Where the envelope came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvelopeSource {
