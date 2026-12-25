@@ -138,7 +138,7 @@ judge the DEF's declaration alone.
 "stack": {
   "conductors": [{"name": "M1", "layer": [1, 0]}, {"name": "M2", "layer": [3, 0]}],
   "vias": [{"name": "V1", "layer": [2, 0], "between": ["M1", "M2"]}],
-  "top": "chip", "timeout_s": 300
+  "wells": ["nwell", "pwell"], "top": "chip", "timeout_s": 300
 }
 ```
 
@@ -150,6 +150,23 @@ are the objects `klt components` documents, and it is given them as they
 stand. A name with a comma, an `=` or whitespace in it, a conductor named
 twice, a via between conductors that are not named and a layer that is not
 two numbers are request errors.
+
+`wells`, optional, names the LEF layers of the wells, on which cells such as
+`sky130_fd_sc_hd` draw their `VPB` and `VNB` supply pins. A pin shape is set
+aside, with no probe, only when all three hold: the request names its layer
+in `wells`, the LEF declares that layer `TYPE MASTERSLICE`, and the LEF
+declares the pin `USE POWER` or `USE GROUND`. A signal pin on such a layer,
+a supply pin on any other unmapped layer, and a `ROUTING` layer named in
+`wells` stay `unverified` as `layer_unmapped`. A pin with shapes on both a
+well and a conductor has its conductor shapes probed. Both `klt_components`
+checks count `well_pins_set_aside`, the pins with no shape left to probe, and
+`well_shapes_set_aside`, every shape skipped; a count of zero is not written.
+A name that is both a conductor and a well, or a well named twice, is a
+request error. Only component pins are set aside: a top-level pin's port on
+a well stays `layer_unmapped`. **A `pass` with wells set aside says nothing
+about well ties**: an untied well, or one tied to the wrong net, passes. The
+DEF checks are the same with or without `wells`, so a `VPB` or `VNB` pin that
+no supply net names still fails as `power_pin_disconnected`.
 
 ## Gates
 
@@ -222,7 +239,8 @@ request's choice.
 nothing is merged, repaired or redrawn first. The points it is asked about
 are the centre of each rectangle and the first vertex of each polygon of
 every pin, where the LEF puts them under the component's placement and the
-DEF puts a top-level pin's port. It does not compare the layout's wires with
+DEF puts a top-level pin's port, except the well shapes `stack.wells` sets
+aside. It does not compare the layout's wires with
 the DEF's routing. A layout can reach every pin by another route than the
 DEF's wiring, and the two checks still pass; so a `pass` at `wired` says the
 DEF declares wiring, a `pass` at `klt_components` says the layout is
@@ -295,9 +313,30 @@ metric is never a fault of its own; an `unverified` one holds the verdict at
   it, and these leave every one of the seven `unverified`: no `klt sta`, a
   `klt` or OpenROAD of another version than its pin, a submitted DEF or SPEF
   that does not read, a run that fails, a report that names no deck, or
-  `spef_annotation.annotation_complete` being `false` or absent.
+  `spef_annotation.annotation_complete` being absent, or `false` for anything
+  but unused ports (below).
+- **An unused port** is a `PINS` entry whose net has no other port and no
+  component pin, and that no other net names; a special pin, or a net in
+  `SPECIALNETS`, is not one. It has nothing to extract and no path ends on
+  it, but `klt sta` counts its net as unnamed by the SPEF, an input as a
+  driver without parasitics and an output as an unconstrained endpoint. The
+  checker reads the report against the DEF, never editing the SPEF:
+  - `annotation_complete: false` is let pass when `reader_warning_count` is 0,
+    `delay_changed` is `true`, `design_nets_missing_sample` lists all
+    `design_nets_total - design_nets_annotated` nets, each that of an unused
+    port, and `unannotated_driver_sample` lists all `unannotated_driver_count
+    - floating_driver_count` drivers, each an unused input or inout port on
+    one of those nets. The basis of each metric then adds `unused_port_nets`,
+    the number of nets set aside.
+  - `constraint_completeness.status: incomplete` is let pass for the four
+    slack metrics when no register is unclocked and the untruncated
+    `unconstrained_endpoints.sample` holds only unused output or inout ports.
+
+  A field that is absent, or a list shorter than its count, leaves the report
+  as it reads. `klt sta` samples at most 20 names, so a design with more than
+  20 unused ports of one kind can stay `unverified`.
 - **Timing** is further read only when `timing_status` is `constrained`,
-  `constraint_completeness.status` is `complete` and the Liberty reader
+  `constraint_completeness.status` is `complete`, but for unused ports, and the Liberty reader
   discarded no model. An unconstrained design reports OpenSTA's positive
   sentinel as its worst slack, so the status is what is checked, never the
   sign of the number. **Power** needs `power_basis.activity_source`, and an
@@ -351,6 +390,9 @@ installation, is quoted as it is.
   connects power pins is held to the DEF for them: one whose DEF nets them
   as `SPECIALNETS` fails `connectivity` with `net_missing_from_def` for
   each.
+- **Well ties.** With `stack.wells`, whether the layout ties each well to
+  its supply is not judged, by this check or by any other here but what
+  `klt drc`'s deck happens to check.
 - **Where the DEF's wiring reaches.** `nets_routed` sees that a net has
   wiring, not that the wiring joins its pins, and `power_connected` sees
   that a supply net names each supply pin, not that the net's wiring reaches
@@ -474,6 +516,10 @@ has 64 tests, which passed in 320 s with the same command, none skipped, on a
 | `stack` and no layout; no `klt`; a `klt` pin of `0.0`; a stack of `M2` alone; `u_inv0` unplaced | `unverified` at both gates: `layout_missing`, `tool_missing`, `tool_version_mismatch`, `layer_unmapped` on `u_inv0/A`, `pin_unplaced` on `u_inv0/A`; never `pass` |
 | `LC_DFF_1`'s `CLK` drawn as 20 001 rectangles in one place, so that 20 033 pin shapes are probed, with each of the four `routed` layouts (`klt 0.10.12.dev16+g9ff9a5764e1a`, 2026-12-25) | `routed.gds`: both gates `pass`, 20 033 probes all found, byte-identical reports; the other three fail as above, on probes past the 20 000th |
 | a stack of `M2` alone, no `klt`, `max_findings` 1 and 2; needs no tool | `tool_missing` listed first at both gates, `pins_unprobed` counts every pin with no probe and `omitted` every finding left out |
+| `VPB` on `nwell` and `VNB` on `pwell` added to every cell and netted to the supplies, `wells: ["nwell", "pwell"]`, `layout/routed.gds`; run twice | `nets_routed` and `power_connected` `pass`, `well_pins_set_aside: 14`, all 33 probes found; byte-identical reports |
+| the same with `LC_BUF_1`'s `VPB` also drawn on `M2`; then `layout/routed_power.gds` | `pass` with 34 probes; then `power_pin_unreached` on `u_buf0/VPWR` and `u_buf0/VPB` |
+| the well pins with no `wells` or `wells: ["nwell"]`; `M2` unmapped and named in `wells`; a signal pin moved to `nwell` | `layer_unmapped` on the pin concerned; these need no tool |
+| `( * VPB )` dropped from the `VPWR` net | `power_connected` `fail`, 7 `power_pin_disconnected` |
 | a request that names no `stack`, with or without a layout | `nets_routed` and `power_connected` have their DEF check alone, as before |
 
 The four layouts under `tests/fixtures/check/layout/` that begin with
@@ -513,6 +559,9 @@ to, and the stand-in is no evidence about `klt` itself.
 | no SPEF; no `metrics.sta`; a SPEF that does not read | the seven `sta` metrics `unverified`, `spef_missing`, `sta_not_requested`, `input_unreadable`; area and wirelength measured |
 | `timing_status: unconstrained` with the `1e+39` sentinel; constraints `incomplete`; a discarded Liberty model | the four slack metrics `unverified`; power and the electrical checks measured |
 | `annotation_complete: false` | the seven `sta` metrics `unverified`, quoting the report's own warning |
+| an unused input and output port, the report's account of them | all seven `sta` metrics `measured`, `unused_port_nets` 2 in the basis; two runs byte-identical |
+| the same with a wired net also unnamed, the port wired in the DEF, a short list, a reader warning, unchanged delays or an absent field | the seven `sta` metrics `unverified`, `spef_annotation_incomplete` |
+| the same with another unconstrained endpoint, a truncated list or an unclocked register | the four slack metrics `unverified`, `constraints_incomplete` |
 | `max_transition` `coverage: not_run`; `parasitics_source: none`; a `null` count | that metric `unverified` alone, the other check and the rest measured |
 | a run that fails; no `klt`; a `klt` or OpenROAD of another version than its pin | `unverified`, `tool_failed`, `tool_missing`, `tool_version_mismatch`; no host path in the report |
 | a diagonal wire; a special net; a macro without `SIZE` | `wire_not_axis_aligned`; the special net counted and left out; `macro_without_size` |
@@ -529,3 +578,16 @@ left the four slack metrics `unverified`, `timing_unconstrained`. Reproduce
 it with a request like the `metrics` block above on any small placed design
 of an installed PDK. Not verified live: a submission written by a
 place-and-route tool, and a routed DEF at a real PDK, which #83 supplies.
+
+Unused ports were run live on 2026-12-25 with `klt
+0.10.12.dev16+g9ff9a5764e1a`, OpenROAD `26Q3-1510-g6cb3f2b704` and Yosys
+`0.67+post`, on an `inv_1` into a `dfxtp_1` of `sky130_fd_sc_hd` at
+`tt_025C_1v80`, unrouted, with a hand-written SPEF of its four wired nets.
+`ariadne-check` measured all seven `sta` metrics with the design alone and
+with an unused input, output or inout port, with or without a `NETS` entry,
+and with bus-bit names; each of two runs was byte-identical. It left them
+`unverified`, `spef_annotation_incomplete`, when the SPEF also omitted the
+inverter's output net, with or without an unused port; when a net joining an
+input port to an output port was omitted; and with 25 unused inputs, more
+than the report lists. An unused output port also made `klt sta` report the
+constraints `incomplete`.

@@ -12,6 +12,18 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #166**: feat(check): set supply well shapes aside on request (stack.wells)
+- **PR #170**: fix(check): measure sta metrics when only unused top-level ports are unaccounted for
+- **PR #168**: fix(check): compare a [0:0] port as name[0] in connectivity
+- **PR #167**: feat(def): read BLOCKAGES, REGIONS, GROUPS and component options
+- **PR #161**: refactor(lef): remove the Omissions kind cap and unlisted()
+- **PR #159**: refactor(def): nest ROW STEP inside its DO repetition
+- **Issue #163** (closed): Checker: sky130 well pins (VPB/VNB on nwell/pwell) keep the layout check of nets_routed and power_connected unverified
+- **Issue #164** (closed): Checker: an unused top-level port leaves all seven sta metrics unverified as spef_annotation_incomplete
+- **Issue #162** (closed): Checker: a port declared [0:0] fails connectivity on a correct OpenROAD submission
+- **Issue #152** (closed): Read DEF BLOCKAGES, REGIONS, GROUPS and component options instead of refusing the file
+- **Issue #76** (closed): Remove the Omissions kind cap and unlisted(): the statement table already bounds the record, so the overflow cannot happen
+- **Issue #74** (closed): Nest DEF Row step inside its DO repetition: the type allows partial STEP records that every reader must refuse
 - **PR #158**: refactor(wasm): share the engine's top-level pin bounding box
 - **PR #157**: Keep one USE keyword table per type
 - **Issue #155** (closed): Remove ariadne-wasm's copy of the top-level pin bounding box: share the engine's

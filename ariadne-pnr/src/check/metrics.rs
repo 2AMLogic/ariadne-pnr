@@ -8,6 +8,7 @@
 //! still reports a finite one.
 use super::json::Value;
 use super::tools;
+use super::unused_ports::UnusedPorts;
 use super::{Failure, Metric};
 use crate::def::{Design, Placement};
 use crate::lef::{Macro, PinUse, Technology};
@@ -352,13 +353,15 @@ fn from_result(
 /// Reads the `klt sta` report into the seven metrics. Whatever keeps the
 /// run from being read leaves all of them `unverified`: a run that did not
 /// analyse the design, a report that names no deck, or a SPEF that did not
-/// annotate completely. Each metric then stands on its own. Text the report
+/// annotate completely, unless all it lacks is the `unused` ports of the
+/// submitted DEF. Each metric then stands on its own. Text the report
 /// gives to a finding goes through [`tools::bounded`] with the host paths of
 /// `hidden`, like every other tool text.
 pub(crate) fn sta_metrics(
     report: &Value,
     sta: &Sta,
     extractor: &str,
+    unused: &UnusedPorts,
     hidden: &[(String, String)],
 ) -> StaMetrics {
     let openroad = report
@@ -393,20 +396,25 @@ pub(crate) fn sta_metrics(
         ));
     };
     let annotation = report.get("spef_annotation");
-    match annotation
+    // The nets of unused ports the SPEF was let off naming.
+    let set_aside = match annotation
         .and_then(|annotation| annotation.get("annotation_complete"))
         .and_then(Value::as_bool)
     {
-        Some(true) => {}
+        Some(true) => None,
         Some(false) => {
-            let warning = annotation
-                .and_then(|annotation| annotation.get("annotation_warning"))
-                .and_then(Value::as_str)
-                .unwrap_or("the SPEF did not annotate the whole design");
-            return all(&stop(
-                "spef_annotation_incomplete",
-                tools::bounded(warning, hidden),
-            ));
+            let explained = annotation.and_then(|block| unused.explain_annotation(block));
+            if explained.is_none() {
+                let warning = annotation
+                    .and_then(|annotation| annotation.get("annotation_warning"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("the SPEF did not annotate the whole design");
+                return all(&stop(
+                    "spef_annotation_incomplete",
+                    tools::bounded(warning, hidden),
+                ));
+            }
+            explained
         }
         None => {
             return all(&stop(
@@ -414,7 +422,7 @@ pub(crate) fn sta_metrics(
                 "klt sta gave no evidence that the SPEF annotated the design",
             ))
         }
-    }
+    };
     let clock_mode = || {
         report
             .get("clock_mode")
@@ -423,12 +431,16 @@ pub(crate) fn sta_metrics(
             .to_owned()
     };
     let common = || -> Basis {
-        vec![
+        let mut basis = vec![
             ("corner", corner.clone()),
             ("deck", deck_hash.clone()),
             ("extractor", extractor.to_owned()),
             ("parasitics", "spef".to_owned()),
-        ]
+        ];
+        if let Some(nets) = set_aside {
+            basis.push(("unused_port_nets", nets.to_string()));
+        }
+        basis
     };
     let timing_basis = || -> Basis {
         let mut basis = common();
@@ -440,25 +452,25 @@ pub(crate) fn sta_metrics(
         setup_wns: from_result(
             "setup_wns_s",
             "s",
-            slack(report, "worst_slack_ns", hidden),
+            slack(report, "worst_slack_ns", unused, hidden),
             timing_basis(),
         ),
         setup_tns: from_result(
             "setup_tns_s",
             "s",
-            slack(report, "total_negative_slack_ns", hidden),
+            slack(report, "total_negative_slack_ns", unused, hidden),
             timing_basis(),
         ),
         hold_wns: from_result(
             "hold_wns_s",
             "s",
-            slack(report, "worst_hold_slack_ns", hidden),
+            slack(report, "worst_hold_slack_ns", unused, hidden),
             timing_basis(),
         ),
         hold_tns: from_result(
             "hold_tns_s",
             "s",
-            slack(report, "total_negative_hold_slack_ns", hidden),
+            slack(report, "total_negative_hold_slack_ns", unused, hidden),
             timing_basis(),
         ),
         power: power_metric(report, &common()),
@@ -481,8 +493,13 @@ fn decimal_shift(value: f64, exponent: i32) -> f64 {
 
 /// One of the four slack numbers, in seconds, once the report shows they
 /// are measurements of the whole design.
-fn slack(report: &Value, key: &str, hidden: &[(String, String)]) -> Result<f64, Failure> {
-    timing_ready(report, hidden)?;
+fn slack(
+    report: &Value,
+    key: &str,
+    unused: &UnusedPorts,
+    hidden: &[(String, String)],
+) -> Result<f64, Failure> {
+    timing_ready(report, unused, hidden)?;
     match report.get(key).and_then(Value::as_f64) {
         Some(value) if value.abs() < UNCONSTRAINED => Ok(decimal_shift(value, -9)),
         Some(value) => Err(stop(
@@ -498,8 +515,12 @@ fn slack(report: &Value, key: &str, hidden: &[(String, String)]) -> Result<f64, 
 
 /// Whether the slack numbers cover the design: a constrained design whose
 /// every endpoint has a constraint, every register a clock and every timing
-/// model its Liberty declared.
-fn timing_ready(report: &Value, hidden: &[(String, String)]) -> Result<(), Failure> {
+/// model its Liberty declared. An unused port is no endpoint of the design.
+fn timing_ready(
+    report: &Value,
+    unused: &UnusedPorts,
+    hidden: &[(String, String)],
+) -> Result<(), Failure> {
     match report.get("timing_status").and_then(Value::as_str) {
         Some("constrained") => {}
         Some(other) => {
@@ -532,6 +553,8 @@ fn timing_ready(report: &Value, hidden: &[(String, String)]) -> Result<(), Failu
         .and_then(Value::as_str)
     {
         Some("complete") => {}
+        Some("incomplete")
+            if completeness.is_some_and(|block| unused.explain_constraints(block)) => {}
         Some(other) => {
             return Err(stop(
                 "constraints_incomplete",
