@@ -13,13 +13,13 @@ checker and of the programs it runs, found by these runs.
 | Gate | SERV (small) | PicoRV32 (medium) |
 |---|---|---|
 | `inputs_unchanged` | pass | pass |
-| `def_netlist_agree` | **fail** | pass |
+| `def_netlist_agree` | pass | pass |
 | `equivalence` | pass | pass |
 | `placement_legal` | pass | pass |
 | `nets_routed` | **unverified** | **unverified** |
 | `power_connected` | **unverified** | **unverified** |
 | `drc_clean` | pass | pass |
-| verdict | fail | unverified |
+| verdict | unverified | unverified |
 
 Seeded into the SERV baseline, each of the six faults of #83 is caught by the
 expected gate ([Seeded faults](#seeded-faults)).
@@ -83,7 +83,7 @@ from one baseline build to the next.
 | `klt` | `0.10.12.dev16+g9ff9a5764e1a` |
 | Yosys | `0.67+post` |
 | OpenROAD | `26Q3-1510-g6cb3f2b704`, image `openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b` |
-| `ariadne-check` | release build of the commit that adds this page |
+| `ariadne-check` | release builds of the branch that adds this page: SERV checked after the fixes for #152, #162 and #164 were merged, PicoRV32 and the seeded faults before |
 
 ## Run time and memory
 
@@ -103,8 +103,8 @@ measure only the Docker client.
 | `place-pins.tcl` | 0.9 s | 30 MiB / 46 MiB | 0.8 s | 31 MiB / 58 MiB |
 | `klt place-and-route` | 261 s | 167 MiB / 627 MiB | 4158 s (a) | 578 MiB / 2174 MiB (a) |
 | OpenRCX | 0.9 s | 31 MiB / 56 MiB | 3.5 s | 31 MiB / 138 MiB |
-| `ariadne-check`, run 1 | 259 s | 162 MiB / 70 MiB | 1755 s | 845 MiB / 163 MiB |
-| `ariadne-check`, run 2 | 229 s | 162 MiB / 71 MiB | 2121 s | 845 MiB / 167 MiB |
+| `ariadne-check`, run 1 | 47 s | 163 MiB / 71 MiB | 1755 s | 845 MiB / 163 MiB |
+| `ariadne-check`, run 2 | 48 s | 163 MiB / 70 MiB | 2121 s | 845 MiB / 167 MiB |
 
 (a) Up to the last write of the routed GDS. The request then also set
 `post_route_spef`, an extraction the baseline does not use; it had not
@@ -163,10 +163,6 @@ the gate that drives `o_ibus_cyc`, whose value is defined in that simulation.
 
 ## What does not pass
 
-- **SERV `def_netlist_agree`, `connectivity`: a false `fail`.** SERV declares
-  `i_rdata0`, `i_rdata1`, `o_wdata0` and `o_wdata1` as `[0:0]`. This is the
-  [`[0:0]` limit](checker.md#what-the-verdict-does-not-cover) (#162): eight findings,
-  all on those four ports, and no other net disagrees.
 - **`nets_routed` and `power_connected`, `klt_components`: `unverified`,
   `layer_unmapped`.** The `sky130_fd_sc_hd` LEF draws the well pins `VPB` and
   `VNB` on `nwell` and `pwell`. A `stack` of metal and via layers cannot say
@@ -180,17 +176,19 @@ the gate that drives `o_ibus_cyc`, whose value is defined in that simulation.
   finding is one of those omitted beyond `max_findings`.
 - **Timing, power and electrical metrics: `unverified`,
   `spef_annotation_incomplete`.** The SPEF names the routed nets, but the
-  timer finds drivers with no parasitics on the unconnected pins and ports of
-  these designs, and the checker reads no timing from a partly annotated run.
-  `klt place-and-route`'s own `post_route_spef` named 351 of 776 SERV nets,
-  which is why the baseline extracts with OpenRCX (#164).
+  timer finds drivers with no parasitics on unconnected pins and ports (35 on
+  SERV). The checker sets such a gap aside only when `klt sta` lists every item
+  of it and the DEF shows each to be an unused port (#164); the SERV run with
+  that rule is still `unverified`. `klt place-and-route`'s own `post_route_spef`
+  named 351 of 776 SERV nets, which is why the baseline extracts with OpenRCX.
 
 ## Faults in the checker found by these runs
 
+A SERV `[0:0]` port that read as a mismatch (#162) was fixed separately.
 Fixed with this page:
 
 - The DEF reader refused what OpenROAD writes for a routed design
-  (`NONDEFAULTRULES`, `+ SOURCE`, `+ SHAPE`, `TAPERRULE`, patches and
+  (`NONDEFAULTRULES`, `+ SHAPE`, `TAPERRULE`, patches and
   extensions), leaving every DEF gate `unverified`.
 - Yosys `opt_clean` removed every cell that drives nothing, so antenna diodes
   in the DEF read as `component_not_in_netlist`, and a dangling cell missing
