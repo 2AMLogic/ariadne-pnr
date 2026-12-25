@@ -14,7 +14,7 @@ use crate::def::{
     Component, Connection, Design, Net, Pin as DefPin, PinShape, Placement, Position, Use,
     EVERY_COMPONENT,
 };
-use crate::lef::{PinUse, Shape, Technology};
+use crate::lef::{LayerKind, PinUse, Shape, Technology};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The codes the placement gate reports an OpenROAD category as.
@@ -440,6 +440,9 @@ pub struct StackVia {
 pub struct Stack {
     pub conductors: Vec<Conductor>,
     pub vias: Vec<StackVia>,
+    /// The LEF layers of the wells, whose shapes on supply pins are set
+    /// aside: no probe asks about them, so well ties are not judged.
+    pub wells: Vec<String>,
     /// The layout's top cell, when it is not named like the design.
     pub top: Option<String>,
     /// The bound of one `klt components` run.
@@ -448,7 +451,11 @@ pub struct Stack {
 
 /// Reads the request's `stack` object.
 pub(crate) fn parse_stack(value: &Value) -> Result<Stack, String> {
-    super::keys(value, &["conductors", "vias", "top", "timeout_s"], "stack")?;
+    super::keys(
+        value,
+        &["conductors", "vias", "wells", "top", "timeout_s"],
+        "stack",
+    )?;
     // A name goes into a `--probe` argument, `name=<id>,layer=<conductor>,
     // ...`, so it can hold no comma, no `=` and no whitespace.
     let named = |entry: &Value, role: &str| {
@@ -488,6 +495,7 @@ pub(crate) fn parse_stack(value: &Value) -> Result<Stack, String> {
     let mut stack = Stack {
         conductors: Vec::new(),
         vias: Vec::new(),
+        wells: Vec::new(),
         top: None,
         timeout_s: super::positive(value, "timeout_s", 300)?,
     };
@@ -535,6 +543,22 @@ pub(crate) fn parse_stack(value: &Value) -> Result<Stack, String> {
                 layer: layer(entry, "stack.vias")?,
                 between,
             });
+        }
+    }
+    let wells = value.get("wells").unwrap_or(&none);
+    if !wells.is_null() {
+        for entry in wells.as_array().ok_or("stack: wells must be an array")? {
+            let name = entry
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .ok_or("stack: wells must name LEF layers")?;
+            if stack.wells.iter().any(|known| known == name) {
+                return Err(format!("stack: well {name:?} is named twice"));
+            }
+            if stack.conductors.iter().any(|known| known.name == name) {
+                return Err(format!("stack: {name:?} is both a conductor and a well"));
+            }
+            stack.wells.push(name.to_owned());
         }
     }
     if let Some(top) = value.get("top") {
@@ -641,6 +665,11 @@ pub(crate) struct Reach {
     pub unasked: Vec<Finding>,
     /// How many more pins got no probe than `unasked` lists.
     pub unasked_beyond: usize,
+    /// The supply pins drawn on wells alone, which got no probe.
+    pub well_pins: usize,
+    /// The well shapes of supply pins that no probe asks about, those of
+    /// `well_pins` included.
+    pub well_shapes: usize,
     /// The report, or why there is none.
     pub report: Result<Value, Failure>,
 }
@@ -690,13 +719,33 @@ fn on_component(
     )
 }
 
+/// The points of a component's pin, and how many of its shapes were set
+/// aside as lying on a well.
+#[derive(Default)]
+struct Points {
+    probed: Vec<Point>,
+    wells: usize,
+}
+
+/// Whether a pin's shapes on `layer` are set aside: the request names the
+/// layer as a well, the LEF declares it `MASTERSLICE`, so it is no routing
+/// metal, and the pin is a supply pin.
+fn set_aside(technology: &Technology, stack: &Stack, purpose: PinUse, layer: &str) -> bool {
+    matches!(purpose, PinUse::Power | PinUse::Ground)
+        && stack.wells.iter().any(|well| well == layer)
+        && technology
+            .layers
+            .iter()
+            .any(|known| known.name == layer && known.kind == LayerKind::Masterslice)
+}
+
 /// The points of a component's pin, on the conductors the stack maps.
 fn component_points(
     technology: &Technology,
     component: &Component,
     pin: &str,
     stack: &Stack,
-) -> Result<Vec<Point>, Failure> {
+) -> Result<Points, Failure> {
     let stop = |code: &'static str, message: String| Err(Failure { code, message });
     let Some(macro_) = technology.macro_by_name(&component.model) else {
         return stop(
@@ -727,8 +776,12 @@ fn component_points(
             format!("the LEF cell {} declares no SIZE", component.model),
         );
     };
-    let mut points = Vec::new();
+    let mut points = Points::default();
     for geometry in declared.ports.iter().flat_map(|port| &port.geometry) {
+        if set_aside(technology, stack, declared.purpose, &geometry.layer) {
+            points.wells += geometry.shapes.len();
+            continue;
+        }
         let Some(conductor) = stack.conductors.iter().find(|c| c.name == geometry.layer) else {
             return stop(
                 "layer_unmapped",
@@ -741,7 +794,7 @@ fn component_points(
         for shape in &geometry.shapes {
             if let Some((x, y)) = shape_points(shape) {
                 let (x, y) = on_component(position, size, macro_.origin, (x, y));
-                points.push(Point {
+                points.probed.push(Point {
                     layer: conductor.name.clone(),
                     x,
                     y,
@@ -754,7 +807,7 @@ fn component_points(
 
 /// The points of a top-level pin, each about its port's own placement: the
 /// convention the metrics use, which OpenROAD confirms as an oracle.
-fn top_points(pin: &DefPin, stack: &Stack) -> Result<Vec<Point>, Failure> {
+fn top_points(pin: &DefPin, stack: &Stack) -> Result<Points, Failure> {
     let mut points = Vec::new();
     for port in &pin.ports {
         let (Placement::Placed(position) | Placement::Fixed(position) | Placement::Cover(position)) =
@@ -796,7 +849,10 @@ fn top_points(pin: &DefPin, stack: &Stack) -> Result<Vec<Point>, Failure> {
             });
         }
     }
-    Ok(points)
+    Ok(Points {
+        probed: points,
+        wells: 0,
+    })
 }
 
 /// A number of microns, `numerator / denominator`, as an exact decimal. The
@@ -842,10 +898,17 @@ fn ask(
     net: &Net,
     supply: bool,
     pin: &str,
-    points: Result<Vec<Point>, Failure>,
+    points: Result<Points, Failure>,
 ) {
+    if let Ok(points) = &points {
+        reach.well_shapes += points.wells;
+        if points.probed.is_empty() && points.wells > 0 {
+            reach.well_pins += 1;
+        }
+    }
     match points {
-        Ok(points) if points.is_empty() => cannot_ask(
+        Ok(points) if points.probed.is_empty() && points.wells > 0 => {}
+        Ok(points) if points.probed.is_empty() => cannot_ask(
             reach,
             limit,
             pin,
@@ -855,7 +918,7 @@ fn ask(
             },
         ),
         Ok(points) => {
-            for point in points {
+            for point in points.probed {
                 let probe = format!("p{}", reach.endpoints.len());
                 reach.arguments.push(format!(
                     "name={probe},layer={},x={},y={}",
@@ -1145,6 +1208,15 @@ fn opened(reach: &Reach, limit: usize) -> Result<(Part, Vec<Option<String>>), Pa
                 reach.unasked_beyond
             ),
         ));
+    }
+    // Said whatever the answer: the verdict does not cover what was set aside.
+    for (name, amount) in [
+        ("well_pins_set_aside", reach.well_pins),
+        ("well_shapes_set_aside", reach.well_shapes),
+    ] {
+        if amount > 0 {
+            part.count(name, amount);
+        }
     }
     let report = match &reach.report {
         Ok(report) => report,

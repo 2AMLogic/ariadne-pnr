@@ -138,7 +138,7 @@ judge the DEF's declaration alone.
 "stack": {
   "conductors": [{"name": "M1", "layer": [1, 0]}, {"name": "M2", "layer": [3, 0]}],
   "vias": [{"name": "V1", "layer": [2, 0], "between": ["M1", "M2"]}],
-  "top": "chip", "timeout_s": 300
+  "wells": ["nwell", "pwell"], "top": "chip", "timeout_s": 300
 }
 ```
 
@@ -150,6 +150,23 @@ are the objects `klt components` documents, and it is given them as they
 stand. A name with a comma, an `=` or whitespace in it, a conductor named
 twice, a via between conductors that are not named and a layer that is not
 two numbers are request errors.
+
+`wells`, optional, names the LEF layers of the wells, on which cells such as
+`sky130_fd_sc_hd` draw their `VPB` and `VNB` supply pins. A pin shape is set
+aside, with no probe, only when all three hold: the request names its layer
+in `wells`, the LEF declares that layer `TYPE MASTERSLICE`, and the LEF
+declares the pin `USE POWER` or `USE GROUND`. A signal pin on such a layer,
+a supply pin on any other unmapped layer, and a `ROUTING` layer named in
+`wells` stay `unverified` as `layer_unmapped`. A pin with shapes on both a
+well and a conductor has its conductor shapes probed. Both `klt_components`
+checks count `well_pins_set_aside`, the pins with no shape left to probe, and
+`well_shapes_set_aside`, every shape skipped; a count of zero is not written.
+A name that is both a conductor and a well, or a well named twice, is a
+request error. Only component pins are set aside: a top-level pin's port on
+a well stays `layer_unmapped`. **A `pass` with wells set aside says nothing
+about well ties**: an untied well, or one tied to the wrong net, passes. The
+DEF checks are the same with or without `wells`, so a `VPB` or `VNB` pin that
+no supply net names still fails as `power_pin_disconnected`.
 
 ## Gates
 
@@ -217,7 +234,8 @@ request's choice.
 nothing is merged, repaired or redrawn first. The points it is asked about
 are the centre of each rectangle and the first vertex of each polygon of
 every pin, where the LEF puts them under the component's placement and the
-DEF puts a top-level pin's port. It does not compare the layout's wires with
+DEF puts a top-level pin's port, except the well shapes `stack.wells` sets
+aside. It does not compare the layout's wires with
 the DEF's routing. A layout can reach every pin by another route than the
 DEF's wiring, and the two checks still pass; so a `pass` at `wired` says the
 DEF declares wiring, a `pass` at `klt_components` says the layout is
@@ -332,6 +350,9 @@ installation, is quoted as it is.
   connects power pins is held to the DEF for them: one whose DEF nets them
   as `SPECIALNETS` fails `connectivity` with `net_missing_from_def` for
   each.
+- **Well ties.** With `stack.wells`, whether the layout ties each well to
+  its supply is not judged, by this check or by any other here but what
+  `klt drc`'s deck happens to check.
 - **Where the DEF's wiring reaches.** `nets_routed` sees that a net has
   wiring, not that the wiring joins its pins, and `power_connected` sees
   that a supply net names each supply pin, not that the net's wiring reaches
@@ -451,6 +472,10 @@ has 64 tests, which passed in 320 s with the same command, none skipped, on a
 | `layout/routed_power.gds`, the via to the `VPWR` rail of `u_buf0` missing | `power_connected` `fail`, `power_pin_unreached` on `u_buf0/VPWR`; `pins` still 16 of 16 and `nets_routed` `pass` |
 | the supply nets written `( * VPWR )` and `( * VGND )`, with `layout/routed.gds` | `power_connected` `pass`, `klt_components` 16 pins of 16, the wildcards expanded to their pins |
 | `stack` and no layout; no `klt`; a `klt` pin of `0.0`; a stack of `M2` alone; `u_inv0` unplaced | `unverified` at both gates: `layout_missing`, `tool_missing`, `tool_version_mismatch`, `layer_unmapped` on `u_inv0/A`, `pin_unplaced` on `u_inv0/A`; never `pass` |
+| `VPB` on `nwell` and `VNB` on `pwell` added to every cell and netted to the supplies, `wells: ["nwell", "pwell"]`, `layout/routed.gds`; run twice | `nets_routed` and `power_connected` `pass`, `well_pins_set_aside: 14`, all 33 probes found; byte-identical reports |
+| the same with `LC_BUF_1`'s `VPB` also drawn on `M2`; then `layout/routed_power.gds` | `pass` with 34 probes; then `power_pin_unreached` on `u_buf0/VPWR` and `u_buf0/VPB` |
+| the well pins with no `wells` or `wells: ["nwell"]`; `M2` unmapped and named in `wells`; a signal pin moved to `nwell` | `layer_unmapped` on the pin concerned; these need no tool |
+| `( * VPB )` dropped from the `VPWR` net | `power_connected` `fail`, 7 `power_pin_disconnected` |
 | a request that names no `stack`, with or without a layout | `nets_routed` and `power_connected` have their DEF check alone, as before |
 
 The four layouts under `tests/fixtures/check/layout/` that begin with
