@@ -214,6 +214,15 @@ impl Part {
         }
     }
 
+    /// Counts `amount` findings of `status` that were never written out, as
+    /// [`Self::add`] counts one that found the list full.
+    pub(crate) fn omit(&mut self, status: Status, amount: usize) {
+        if amount > 0 {
+            self.worst = self.worst.max(status);
+            self.omitted += amount;
+        }
+    }
+
     pub(crate) fn count(&mut self, name: &'static str, amount: usize) {
         match self.counts.iter_mut().find(|count| count.0 == name) {
             Some(count) => count.1 += amount,
