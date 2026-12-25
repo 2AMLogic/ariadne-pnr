@@ -80,8 +80,8 @@ One image, built on the host with a network and run without one.
 
 - **Base:** `rust:1.100.0-bookworm` at
   `sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94`,
-  whose `rustc 1.100.0` is the version CI runs. It also holds `python3`,
-  `git` and `gcc`.
+  whose `rustc 1.100.0` is the version the pilot was built and run with. It
+  also holds `python3`, `git` and `gcc`.
 - **Build dependencies:** the six crates of `Cargo.lock` (`cfg-if`,
   `dashu-base`, `dashu-int`, `dashu-ratio`, `num-modular`,
   `static_assertions`) under `vendor/`, with a `.cargo/config.toml` that
