@@ -19,6 +19,10 @@ path = "src/bin/metrics.rs"
 name = "ariadne-check"
 path = "src/bin/check.rs"
 
+[[bin]]
+name = "ariadne-floorplan"
+path = "src/bin/floorplan.rs"
+
 [dependencies]
 dashu-base = "0.6.2"
 dashu-ratio = { version = "0.6.2", default-features = false, features = ["std"] }

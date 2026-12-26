@@ -226,11 +226,13 @@ mod verify;
 use abacus::free_intervals;
 pub(crate) use abacus::legalize_with;
 pub use abacus::{empty_site_intervals, legalize, site_intervals, Legalized, SiteInterval, Stats};
+pub(crate) use regions::{
+    allowed_rows, region_compliance_with, RegionSites, RowCapacity, HORIZONTAL, ORIENTATION_MASKS,
+};
 pub use regions::{
     check_region_capacity, confinement, owned_site_intervals, region_compliance, Confinement,
     OwnedInterval, RegionCompliance, Regions, MAX_REGIONS,
 };
-pub(crate) use regions::{region_compliance_with, RegionSites};
 pub(crate) use verify::verify_with;
 pub use verify::{verify, Verification, Violation, ViolationKind, MAX_VIOLATIONS};
 
@@ -621,19 +623,19 @@ impl From<RegionError> for LegalizeError {
 }
 
 /// A LEF site in DEF database units.
-struct Site {
-    width: Dbu,
-    height: Dbu,
-    symmetric_y: bool,
+pub(crate) struct Site {
+    pub(crate) width: Dbu,
+    pub(crate) height: Dbu,
+    pub(crate) symmetric_y: bool,
 }
 
 /// A supported `ROW`: `count` abutting sites from `(x, y)` along x.
-struct RowSites {
-    site: usize,
-    x: Dbu,
-    y: Dbu,
-    count: i64,
-    orientation: Orientation,
+pub(crate) struct RowSites {
+    pub(crate) site: usize,
+    pub(crate) x: Dbu,
+    pub(crate) y: Dbu,
+    pub(crate) count: i64,
+    pub(crate) orientation: Orientation,
 }
 
 /// What placement uses of a macro, in DEF database units.
@@ -649,15 +651,43 @@ impl Cell {
     /// Whether the macro's `SYMMETRY` allows the orientation: whether the
     /// mirror images and the quarter turn it names generate it from `N`.
     fn allows(&self, orientation: Orientation) -> bool {
-        let [x, y, r90] = self.symmetry;
-        match orientation {
-            Orientation::N => true,
-            Orientation::FS => x || (r90 && y),
-            Orientation::FN => y || (r90 && x),
-            Orientation::S => (x && y) || r90,
-            Orientation::W | Orientation::E => r90,
-            Orientation::FW | Orientation::FE => r90 && (x || y),
-        }
+        orientation_allowed(self.symmetry, orientation)
+    }
+}
+
+/// Whether the `SYMMETRY` flags `[x, y, r90]` of a macro allow the
+/// orientation: whether the mirror images and the quarter turn they name
+/// generate it from `N`.
+pub(crate) fn orientation_allowed([x, y, r90]: [bool; 3], orientation: Orientation) -> bool {
+    match orientation {
+        Orientation::N => true,
+        Orientation::FS => x || (r90 && y),
+        Orientation::FN => y || (r90 && x),
+        Orientation::S => (x && y) || r90,
+        Orientation::W | Orientation::E => r90,
+        Orientation::FW | Orientation::FE => r90 && (x || y),
+    }
+}
+
+/// The orientation a cell of `SYMMETRY` flags `symmetry` takes in a row of
+/// orientation `row`: the row's own, or its mirror image about the y axis
+/// where the site is symmetric.
+pub(crate) fn orientation_in_row(
+    row: Orientation,
+    symmetry: [bool; 3],
+    site_symmetric_y: bool,
+) -> Option<Orientation> {
+    let mirrored = match row {
+        Orientation::N => Orientation::FN,
+        Orientation::FN => Orientation::N,
+        Orientation::S => Orientation::FS,
+        Orientation::FS => Orientation::S,
+        quarter_turn => quarter_turn,
+    };
+    if orientation_allowed(symmetry, row) {
+        Some(row)
+    } else {
+        (site_symmetric_y && orientation_allowed(symmetry, mirrored)).then_some(mirrored)
     }
 }
 
@@ -690,6 +720,37 @@ impl Scale {
             subject: subject.to_owned(),
         })
     }
+}
+
+/// The sites and rows of `design` as the legalizer reads them, in DEF
+/// database units, or the first row it refuses.
+pub(crate) fn placement_rows(
+    design: &Design,
+    technology: &Technology,
+) -> Result<(Vec<Site>, Vec<RowSites>), LegalizeError> {
+    let scale = Scale {
+        def: design.scale.ok_or(LegalizeError::MissingUnits)?,
+        lef: technology.scale,
+    };
+    let mut model = Model {
+        design,
+        // Rows are not checked against the die here.
+        die: Rect {
+            x0: 0,
+            y0: 0,
+            x1: 0,
+            y1: 0,
+        },
+        sites: Vec::new(),
+        site_names: Vec::new(),
+        rows: Vec::with_capacity(design.rows.len()),
+        cells: Vec::new(),
+        keep_outs: Vec::new(),
+        keep_out_order: Vec::new(),
+        tallest_keep_out: 0,
+    };
+    model.read_rows(technology, scale)?;
+    Ok((model.sites, model.rows))
 }
 
 /// The inputs as both the legalizer and the verifier read them.
@@ -735,19 +796,7 @@ impl<'a> Model<'a> {
             keep_out_order: Vec::new(),
             tallest_keep_out: 0,
         };
-        for row in &design.rows {
-            let sites = model.row(row, technology, scale)?;
-            model.rows.push(sites);
-        }
-        let rows: Vec<Rect> = (0..model.rows.len())
-            .map(|row| model.row_rect(row))
-            .collect();
-        if let Some(&(_, later)) = overlap_witnesses(&rows, &mut 0).first() {
-            return Err(LegalizeError::UnsupportedRow {
-                row: design.rows[later].name.clone(),
-                defect: RowDefect::Overlapping,
-            });
-        }
+        model.read_rows(technology, scale)?;
 
         let macros = technology.macro_index();
         let mut names = HashSet::with_capacity(design.components.len());
@@ -795,6 +844,23 @@ impl<'a> Model<'a> {
             .max()
             .unwrap_or(0);
         Ok(model)
+    }
+
+    /// Reads and checks every row; rows that share area are refused.
+    fn read_rows(&mut self, technology: &'a Technology, scale: Scale) -> Result<(), LegalizeError> {
+        let design = self.design;
+        for row in &design.rows {
+            let sites = self.row(row, technology, scale)?;
+            self.rows.push(sites);
+        }
+        let rows: Vec<Rect> = (0..self.rows.len()).map(|row| self.row_rect(row)).collect();
+        if let Some(&(_, later)) = overlap_witnesses(&rows, &mut 0).first() {
+            return Err(LegalizeError::UnsupportedRow {
+                row: design.rows[later].name.clone(),
+                defect: RowDefect::Overlapping,
+            });
+        }
+        Ok(())
     }
 
     /// The keep-outs of the design, in the order [`KeepOuts::items`]
@@ -1175,7 +1241,7 @@ pub fn keep_outs(design: &Design, technology: &Technology) -> Result<KeepOuts, L
     })
 }
 
-/// The halo `halo` around a footprint `rect` placed with `orientation`.
+/// The growth on each side of a halo placed with `orientation`.
 ///
 /// The margins are the macro's own, so each follows its side as the
 /// footprint is turned and mirrored. The table gives the growth of the box
@@ -1197,12 +1263,7 @@ pub fn keep_outs(design: &Design, technology: &Technology) -> Result<KeepOuts, L
 ///
 /// `tests/legalize.rs` checks the eight against OpenROAD as a black-box
 /// oracle.
-fn halo_rect(
-    rect: Rect,
-    orientation: Orientation,
-    halo: &Halo,
-    component: &str,
-) -> Result<Rect, LegalizeError> {
+pub(crate) fn halo_margins(orientation: Orientation, halo: &Halo) -> [Dbu; 4] {
     let Halo {
         left,
         bottom,
@@ -1210,7 +1271,7 @@ fn halo_rect(
         top,
         ..
     } = *halo;
-    let margins = match orientation {
+    match orientation {
         Orientation::N => [left, bottom, right, top],
         Orientation::S => [right, top, left, bottom],
         Orientation::W => [top, left, bottom, right],
@@ -1219,7 +1280,16 @@ fn halo_rect(
         Orientation::FS => [left, top, right, bottom],
         Orientation::FW => [bottom, left, top, right],
         Orientation::FE => [top, right, bottom, left],
-    };
+    }
+}
+
+pub(crate) fn halo_rect(
+    rect: Rect,
+    orientation: Orientation,
+    halo: &Halo,
+    component: &str,
+) -> Result<Rect, LegalizeError> {
+    let margins = halo_margins(orientation, halo);
     if margins.iter().any(|&margin| margin < 0) {
         return Err(LegalizeError::NegativeHalo {
             component: component.to_owned(),
