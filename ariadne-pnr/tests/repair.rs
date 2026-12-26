@@ -1793,3 +1793,72 @@ fn keeps_the_routing_rule_and_names_the_net_of_a_moved_sink() {
         Some(holder.name.as_str())
     );
 }
+
+#[test]
+fn does_not_buffer_an_analog_net() {
+    // The net's own USE, then that of a port alone.
+    for on_net in [true, false] {
+        let mut design = chain_design();
+        let mut sense = output("sense", (15_000, 975));
+        sense.net = "reference".into();
+        sense.purpose = Some(def::Use::Analog);
+        design.pins.push(sense);
+        let mut vin = input("vin", (0, 975));
+        vin.net = "reference".into();
+        design.pins.push(vin);
+        let mut reference = net("reference", vec![pin("vin"), pin("sense")]);
+        reference.purpose = on_net.then_some(def::Use::Analog);
+        design.nets.push(reference);
+        let repaired = run(&design, CHAIN, &options());
+        assert_eq!(connections(&repaired.design, "reference"), ["sense", "vin"]);
+        assert!(diagnostics(&repaired).contains(&("non_digital_net", "net reference")));
+    }
+}
+
+#[test]
+fn sees_a_supply_contact_made_by_a_wire_extension() {
+    let mut design = upsizing_design();
+    // The wire stops at x=800 and its extension reaches the pin at x=1000.
+    supplied(&mut design, (0, 225), (800, 225));
+    let vdd = design.special_nets.last_mut().unwrap();
+    vdd.routes[0].segments[0].points[1].extension = Some(400);
+    let technology = library_with("RBUF_2", |body| {
+        body.replace("RECT 0 0.15 1 0.30", "RECT 0 1.15 1 1.30")
+    });
+    let guidance = Guidance::parse(UPSIZING).unwrap();
+    let repaired = repair::repair(&design, &technology, &guidance, &options()).unwrap();
+    assert_ne!(model(&repaired.design, "u1"), "RBUF_2");
+}
+
+#[test]
+fn does_not_replace_a_cell_with_metal_that_shorts_a_wire() {
+    let mut design = upsizing_design();
+    supplied(&mut design, (0, 225), (40_000, 225));
+    let mut signal = net("other", vec![]);
+    signal.routes.push(supply_wire((600, 1225), (2400, 1225)));
+    design.nets.push(signal);
+    // The taller power pin keeps its own rail and reaches the other wire.
+    let technology = library_with("RBUF_2", |body| {
+        body.replace("RECT 0 0.15 1 0.30", "RECT 0 0.15 1 1.30")
+    });
+    let guidance = Guidance::parse(UPSIZING).unwrap();
+    let repaired = repair::repair(&design, &technology, &guidance, &options()).unwrap();
+    assert_ne!(model(&repaired.design, "u1"), "RBUF_2");
+}
+
+#[test]
+fn does_not_return_a_repeater_that_shorts_a_wire() {
+    let mut design = chain_design();
+    // Another net's M1 wire runs along the row, at the height of the pins.
+    let mut route = supply_wire((0, 975), (40_000, 975));
+    route.segments[0].layer = "M1".into();
+    let mut other = net("other", vec![]);
+    other.routes.push(route);
+    design.nets.push(other);
+    let guidance = Guidance::parse(CHAIN).unwrap();
+    let error = repair::repair(&design, &library(), &guidance, &options()).unwrap_err();
+    assert!(
+        matches!(error, repair::RepairError::RoutingShort { .. }),
+        "{error}"
+    );
+}

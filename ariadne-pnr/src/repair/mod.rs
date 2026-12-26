@@ -164,6 +164,16 @@
 //!   pin or a port with no declared direction when a split is needed. A
 //!   tristate output still counts as a driver for load evaluation, and
 //!   upsizing must preserve its ability to go high impedance.
+//! - **Routed metal.** A replaced or moved instance must keep the wiring its
+//!   supply pins touch, and may not bring a pin or obstruction onto wiring of
+//!   another net: such a candidate is not used and such an instance is held.
+//!   A repeater legalized onto another net's wiring is
+//!   [`RepairError::RoutingShort`]. Wire ends reach as far as the router's end
+//!   extension rule says; `WIREEXTENSION`, via pad sizes and spacing rules are
+//!   not read.
+//! - **Signal use.** A net is not edited when it, a port or a LEF pin on it
+//!   declares `USE ANALOG`, `POWER`, `GROUND` or `TIEOFF`
+//!   ([`Code::NonDigitalNet`]).
 //! - **Routing rules.** A new segment keeps the net's `NONDEFAULTRULE`.
 //! - **Incomplete nets.** A net with a connection that names no placed pin
 //!   is not edited, and its limits are `unverified`, as they are for a net
@@ -477,6 +487,9 @@ pub enum Code {
     /// A pin has an uncertain direction or can go high impedance, so a
     /// one-way repeater cannot preserve the signal.
     UndirectedPin,
+    /// A net, or a port or pin on it, declares a `USE` that is not a
+    /// digital signal, so no cell is swapped or inserted on it.
+    NonDigitalNet,
     /// A record's `driver_pin` disagrees with the LEF directions.
     DriverMismatch,
     /// No stronger compatible cell can replace the driver.
@@ -516,6 +529,7 @@ impl Code {
             Self::TwoDrivers => "two_drivers",
             Self::NoDriver => "no_driver",
             Self::UndirectedPin => "undirected_pin",
+            Self::NonDigitalNet => "non_digital_net",
             Self::DriverMismatch => "driver_mismatch",
             Self::NoCandidate => "no_candidate",
             Self::NoRepeater => "no_repeater",
@@ -597,6 +611,9 @@ pub enum RepairError {
     /// An edit would break the connectivity it must keep. No design comes
     /// back.
     Connectivity { net: String },
+    /// Legalization put an inserted repeater on routed wiring of another
+    /// net. No design comes back.
+    RoutingShort { component: String },
 }
 
 impl fmt::Display for RepairError {
@@ -614,6 +631,10 @@ impl fmt::Display for RepairError {
                 "the legalized design has {} placement violation(s), {} listed",
                 found.violation_count,
                 found.violations.len()
+            ),
+            Self::RoutingShort { component } => write!(
+                f,
+                "inserted repeater {component} would touch routed wiring of another net"
             ),
             Self::Connectivity { net } => write!(
                 f,
@@ -651,6 +672,7 @@ impl From<LegalizeError> for RepairError {
 ///
 /// [`RepairError::InvalidOption`] for an option out of range,
 /// [`RepairError::Guidance`] for a document the contract refuses,
+/// [`RepairError::RoutingShort`] for a repeater that would short routing,
 /// [`RepairError::Legalize`] for an input the legalizer cannot read or an
 /// edited design it cannot legalize, [`RepairError::Verify`] when the
 /// legalized design is not legal and [`RepairError::Connectivity`] when an

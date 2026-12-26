@@ -3,13 +3,15 @@
 //! [`super`] gives the units and the load model.
 use super::{RepairError, RepairOptions};
 use crate::def::PinDirection as PortDirection;
-use crate::def::{Connection, Design, Net, Placement, Position};
+use crate::def::Use;
+use crate::def::{Connection, Design, Placement, Position};
 use crate::geometry::DbuScale;
 use crate::lef::{LayerKind, Macro, PinDirection, PinUse, Shape, Technology};
 use crate::legalize::LegalizeError;
 use crate::metrics::geometry::Library;
 use crate::metrics::steiner::{self, SteinerError};
 use crate::metrics::{macro_library, pin_bounds};
+use crate::route::inputs::end_reach;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Which pin of the design an endpoint is.
@@ -67,6 +69,138 @@ impl Endpoint {
     }
 }
 
+/// A shape of a placed cell.
+struct Metal<'a> {
+    /// The pin it belongs to; `None` for an obstruction.
+    pin: Option<&'a str>,
+    supply: bool,
+    layer: &'a str,
+    rect: [i128; 4],
+}
+
+/// A piece of routed wiring, as rectangles in twice DEF database units.
+struct Piece<'a> {
+    net: &'a str,
+    /// `None` when the layer is not followed: at and after a via.
+    layer: Option<&'a str>,
+    /// The metal the file states: the width, and past each end the router's
+    /// end extension.
+    solid: [i128; 4],
+    /// Everything it may cover: at least half the width past each end.
+    may: [i128; 4],
+}
+
+/// Why a change of a cell would disturb routed wiring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RoutingObjection {
+    LosesSupply,
+    Short,
+}
+
+/// The wire of every net of `design`.
+fn wire_pieces<'a>(
+    design: &'a Design,
+    technology: &'a Technology,
+    lef_scale: DbuScale,
+    def_scale: DbuScale,
+) -> Vec<Piece<'a>> {
+    let mut pieces = Vec::new();
+    let records = design
+        .nets
+        .iter()
+        .map(|net| (false, net))
+        .chain(design.special_nets.iter().map(|net| (true, net)));
+    for (special, net) in records {
+        for segment in net.routes.iter().flat_map(|route| &route.segments) {
+            let default = || {
+                technology
+                    .layers
+                    .iter()
+                    .find(|layer| layer.name == segment.layer)
+                    .and_then(|layer| match &layer.kind {
+                        LayerKind::Routing(routing) => lef_scale
+                            .convert_to(def_scale, i128::from(routing.width))
+                            .and_then(|width| i64::try_from(width).ok()),
+                        _ => None,
+                    })
+            };
+            let width = segment.width.or_else(default).unwrap_or_default();
+            // Half the width in the doubled units.
+            let half = i128::from(width);
+            let twice = |x: i64, y: i64| (2 * i128::from(x), 2 * i128::from(y));
+            let square = |(x, y): (i128, i128)| [x - half, y - half, x + half, y + half];
+            let mut layer = Some(segment.layer.as_str());
+            let mut push = |layer, solid, may| {
+                pieces.push(Piece {
+                    net: net.name.as_str(),
+                    layer,
+                    solid,
+                    may,
+                });
+            };
+            for (at, point) in segment.points.iter().enumerate() {
+                let (x, y) = point.location;
+                for patch in &point.patches {
+                    let low = twice(x + patch[0], y + patch[1]);
+                    let high = twice(x + patch[2], y + patch[3]);
+                    let rect = [low.0, low.1, high.0, high.1];
+                    push(None, rect, rect);
+                }
+                let here = twice(x, y);
+                if !point.vias.is_empty() {
+                    push(None, square(here), square(here));
+                    layer = None;
+                }
+                let Some(next) = segment.points.get(at + 1) else {
+                    if segment.points.len() == 1 {
+                        push(layer, square(here), square(here));
+                    }
+                    continue;
+                };
+                let there = twice(next.location.0, next.location.1);
+                // The rectangle from `here` to `there`, reaching `ahead`
+                // past `there` and `behind` past `here`.
+                let along = |behind: i128, ahead: i128| {
+                    if here.1 == there.1 {
+                        let (low, high) = if here.0 <= there.0 {
+                            (here.0 - behind, there.0 + ahead)
+                        } else {
+                            (there.0 - ahead, here.0 + behind)
+                        };
+                        [low, here.1 - half, high, here.1 + half]
+                    } else {
+                        let (low, high) = if here.1 <= there.1 {
+                            (here.1 - behind, there.1 + ahead)
+                        } else {
+                            (there.1 - ahead, here.1 + behind)
+                        };
+                        [here.0 - half, low, here.0 + half, high]
+                    }
+                };
+                let (behind, ahead) = (
+                    end_reach(point, width, special, None),
+                    end_reach(next, width, special, None),
+                );
+                let may = along(behind.max(half), ahead.max(half));
+                // A diagonal wire is not a rectangle: nothing of it is sure.
+                if here.0 == there.0 || here.1 == there.1 {
+                    push(layer, along(behind, ahead), may);
+                } else {
+                    let ends = [square(here), square(there)];
+                    let may = [
+                        ends[0][0].min(ends[1][0]),
+                        ends[0][1].min(ends[1][1]),
+                        ends[0][2].max(ends[1][2]),
+                        ends[0][3].max(ends[1][3]),
+                    ];
+                    push(layer, square(here), may);
+                }
+            }
+        }
+    }
+    pieces
+}
+
 /// The wire of a net.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Wire {
@@ -80,7 +214,6 @@ pub(super) struct Wire {
 /// the declared capacitances.
 pub(super) struct Geometry<'a> {
     design: &'a Design,
-    technology: &'a Technology,
     library: Library<'a>,
     macros: HashMap<&'a str, Option<&'a Macro>>,
     lef_scale: DbuScale,
@@ -89,6 +222,7 @@ pub(super) struct Geometry<'a> {
     ports: HashMap<&'a str, usize>,
     pin_capacitance: HashMap<&'a str, HashMap<&'a str, f64>>,
     port_capacitance: HashMap<&'a str, f64>,
+    wires: Vec<Piece<'a>>,
 }
 
 impl<'a> Geometry<'a> {
@@ -124,7 +258,6 @@ impl<'a> Geometry<'a> {
             .collect();
         Ok(Self {
             design,
-            technology,
             library,
             macros: technology.macro_index(),
             lef_scale: technology.scale,
@@ -133,6 +266,7 @@ impl<'a> Geometry<'a> {
             ports,
             pin_capacitance,
             port_capacitance,
+            wires: wire_pieces(design, technology, technology.scale, def_scale),
         })
     }
 
@@ -172,24 +306,101 @@ impl<'a> Geometry<'a> {
         })
     }
 
-    /// The pieces of routed wiring that touch the supply pins `instance`
-    /// would have as a `cell` at `position`, on the nets that connect each
-    /// pin. A piece on another layer than the pin does not touch it; after a
-    /// via the layer is not followed, so such a piece counts on any layer.
-    pub(super) fn supply_contacts(
+    /// Why `instance` cannot go from the cell and position `before` to
+    /// `after` without changing what routed wiring its metal touches:
+    /// `before` is `None` for an instance the design does not have yet. A
+    /// supply pin must keep every wire of its nets it may have touched, and
+    /// no pin or obstruction may come to touch wiring of another net. What
+    /// cannot be told counts against the change.
+    pub(super) fn routing_objection(
         &self,
         instance: &str,
-        cell: &str,
-        position: Position,
-    ) -> BTreeSet<Contact> {
-        let mut found = BTreeSet::new();
+        before: Option<(&str, Position)>,
+        after: (&str, Position),
+    ) -> Option<RoutingObjection> {
+        if self.wires.is_empty() {
+            return None;
+        }
+        let old = before.map_or_else(Vec::new, |(cell, at)| self.metal(cell, at));
+        let new = self.metal(after.0, after.1);
+        // The shapes of one owner: a pin, or `None` for the obstructions.
+        let of = |metal: &[Metal<'a>], owner: Option<&str>| -> Vec<(&'a str, [i128; 4])> {
+            metal
+                .iter()
+                .filter(|shape| shape.pin == owner)
+                .map(|shape| (shape.layer, shape.rect))
+                .collect()
+        };
+        let owners: BTreeSet<Option<&str>> =
+            old.iter().chain(&new).map(|shape| shape.pin).collect();
+        for owner in owners {
+            let (was, now) = (of(&old, owner), of(&new, owner));
+            if was == now {
+                continue;
+            }
+            let supply = old
+                .iter()
+                .chain(&new)
+                .any(|shape| shape.pin == owner && shape.supply);
+            let nets = owner.map_or_else(HashSet::new, |pin| self.nets_of(instance, after.0, pin));
+            for wire in &self.wires {
+                let touches = |metal: &[(&str, [i128; 4])], rect: &[i128; 4]| {
+                    metal.iter().any(|(on, shape)| {
+                        wire.layer.is_none_or(|layer| layer == *on)
+                            && rect[0] <= shape[2]
+                            && shape[0] <= rect[2]
+                            && rect[1] <= shape[3]
+                            && shape[1] <= rect[3]
+                    })
+                };
+                if nets.contains(wire.net) {
+                    if supply && touches(&was, &wire.may) && !touches(&now, &wire.solid) {
+                        return Some(RoutingObjection::LosesSupply);
+                    }
+                } else if touches(&now, &wire.may) && !touches(&was, &wire.solid) {
+                    return Some(RoutingObjection::Short);
+                }
+            }
+        }
+        None
+    }
+
+    /// The nets that connect `pin` of `instance`: those that name it, and
+    /// without one those with a `( * pin )` its cell declares.
+    fn nets_of(&self, instance: &str, cell: &str, pin: &str) -> HashSet<&'a str> {
+        let design: &'a Design = self.design;
+        let records = || design.nets.iter().chain(&design.special_nets);
+        let named: HashSet<&str> = records()
+            .filter(|net| {
+                net.connections.iter().any(|connection| {
+                    matches!(connection, Connection::Component { component, pin: named }
+                        if component == instance && named == pin)
+                })
+            })
+            .map(|net| net.name.as_str())
+            .collect();
+        if !named.is_empty() || self.role(cell, pin).is_none() {
+            return named;
+        }
+        records()
+            .filter(|net| {
+                net.connections
+                    .iter()
+                    .any(|connection| connection.wildcard_pin() == Some(pin))
+            })
+            .map(|net| net.name.as_str())
+            .collect()
+    }
+
+    /// The pin and obstruction shapes of a `cell` at `position`, as
+    /// bounding rectangles in twice DEF database units.
+    fn metal(&self, cell: &str, position: Position) -> Vec<Metal<'a>> {
         let Some(macro_) = self.macros.get(cell).copied().flatten() else {
-            return found;
+            return Vec::new();
         };
-        let (Some(size), Some(model)) = (self.size(cell), self.components.get(instance)) else {
-            return found;
+        let Some(size) = self.size(cell) else {
+            return Vec::new();
         };
-        let model = &self.design.components[*model].model;
         let convert = |value: i64| self.lef_scale.convert_to(self.def_scale, i128::from(value));
         let orientation = position.orientation;
         let anchor = orientation.anchor(size);
@@ -208,123 +419,59 @@ impl<'a> Geometry<'a> {
                 2 * (i128::from(position.location.1) + anchor.1 + i128::from(sign_y) * y),
             ))
         };
-        let records = || {
-            let design = self.design;
-            (design.nets.iter().map(|net| (false, net)).enumerate()).chain(
-                design
-                    .special_nets
-                    .iter()
-                    .map(|net| (true, net))
-                    .enumerate(),
-            )
-        };
-        for pin in &macro_.pins {
-            if !matches!(pin.purpose, PinUse::Power | PinUse::Ground) {
-                continue;
-            }
-            let metal: Vec<(&str, [i128; 4])> = pin
-                .ports
+        let pins = macro_.pins.iter().flat_map(|pin| {
+            let supply = matches!(pin.purpose, PinUse::Power | PinUse::Ground);
+            pin.ports
                 .iter()
                 .flat_map(|port| &port.geometry)
-                .flat_map(|layer| {
-                    layer.shapes.iter().filter_map(|shape| {
-                        let corners: Vec<(i64, i64)> = match shape {
-                            Shape::Rect(first, second) => vec![*first, *second],
-                            Shape::Polygon(points) => points.clone(),
-                        };
-                        let points: Option<Vec<_>> = corners.into_iter().map(place).collect();
-                        Some((layer.layer.as_str(), bounds(&points?)?))
+                .map(move |layer| (Some(pin.name.as_str()), supply, layer))
+        });
+        let obstructions = macro_.obstructions.iter().map(|layer| (None, false, layer));
+        pins.chain(obstructions)
+            .flat_map(|(pin, supply, layer)| {
+                layer.shapes.iter().filter_map(move |shape| {
+                    let corners: Vec<(i64, i64)> = match shape {
+                        Shape::Rect(first, second) => vec![*first, *second],
+                        Shape::Polygon(points) => points.clone(),
+                    };
+                    let points: Option<Vec<_>> = corners.into_iter().map(place).collect();
+                    Some(Metal {
+                        pin,
+                        supply,
+                        layer: layer.layer.as_str(),
+                        rect: bounds(&points?)?,
                     })
                 })
-                .collect();
-            let names: HashSet<&str> = records()
-                .filter(|(_, (_, net))| {
-                    net.connections.iter().any(|connection| {
-                        connection.wildcard_pin() == Some(pin.name.as_str())
-                            || matches!(connection, Connection::Component { component, pin: named }
-                                if component == instance && *named == pin.name
-                                    && self.role(model, named).is_some())
-                    })
-                })
-                .map(|(_, (_, net))| net.name.as_str())
-                .collect();
-            for (index, (special, net)) in records() {
-                if !names.contains(net.name.as_str()) {
-                    continue;
-                }
-                for (piece, (layer, wire)) in self.pieces(net).into_iter().enumerate() {
-                    let touches = metal.iter().any(|(on, rect)| {
-                        layer.is_none_or(|layer| layer == *on)
-                            && wire[0] <= rect[2]
-                            && rect[0] <= wire[2]
-                            && wire[1] <= rect[3]
-                            && rect[1] <= wire[3]
-                    });
-                    if touches {
-                        found.insert((pin.name.clone(), special, index, piece));
-                    }
-                }
-            }
-        }
-        found
+            })
+            .collect()
     }
 
-    /// The wire of `net` as rectangles in twice DEF database units, each
-    /// with its layer where the file states it.
-    fn pieces<'n>(&self, net: &'n Net) -> Vec<(Option<&'n str>, [i128; 4])> {
-        let mut pieces = Vec::new();
-        for segment in net.routes.iter().flat_map(|route| &route.segments) {
-            let default = || {
-                self.technology
-                    .layers
-                    .iter()
-                    .find(|layer| layer.name == segment.layer)
-                    .and_then(|layer| match &layer.kind {
-                        LayerKind::Routing(routing) => self
-                            .lef_scale
-                            .convert_to(self.def_scale, i128::from(routing.width)),
-                        _ => None,
+    /// The `USE` a port or a LEF pin of the connection declares, when it is
+    /// not that of a digital signal.
+    pub(super) fn non_digital_use(&self, connection: &Connection) -> Option<&'static str> {
+        match connection {
+            Connection::Pin(name) => {
+                let index = *self.ports.get(name.as_str())?;
+                self.design.pins[index]
+                    .purpose
+                    .filter(|purpose| {
+                        matches!(
+                            purpose,
+                            Use::Analog | Use::Power | Use::Ground | Use::Tieoff
+                        )
                     })
-            };
-            let width = segment
-                .width
-                .map(i128::from)
-                .or_else(default)
-                .unwrap_or_default();
-            let wire = |a: (i64, i64), b: (i64, i64)| {
-                [
-                    2 * i128::from(a.0.min(b.0)) - width,
-                    2 * i128::from(a.1.min(b.1)) - width,
-                    2 * i128::from(a.0.max(b.0)) + width,
-                    2 * i128::from(a.1.max(b.1)) + width,
-                ]
-            };
-            let mut layer = Some(segment.layer.as_str());
-            for (at, point) in segment.points.iter().enumerate() {
-                let (x, y) = point.location;
-                for patch in &point.patches {
-                    pieces.push((
-                        None,
-                        [
-                            2 * i128::from(x + patch[0]),
-                            2 * i128::from(y + patch[1]),
-                            2 * i128::from(x + patch[2]),
-                            2 * i128::from(y + patch[3]),
-                        ],
-                    ));
-                }
-                if !point.vias.is_empty() {
-                    pieces.push((None, wire(point.location, point.location)));
-                    layer = None;
-                }
-                if let Some(next) = segment.points.get(at + 1) {
-                    pieces.push((layer, wire(point.location, next.location)));
-                } else if segment.points.len() == 1 {
-                    pieces.push((layer, wire(point.location, point.location)));
-                }
+                    .map(Use::keyword)
             }
+            Connection::Component { .. } => self
+                .component_pins(connection)
+                .into_iter()
+                .filter_map(|(_, cell, pin)| {
+                    let macro_ = self.macros.get(cell).copied().flatten()?;
+                    macro_.pins.iter().find(|declared| declared.name == pin)
+                })
+                .find(|declared| declared.purpose == PinUse::Analog)
+                .map(|declared| declared.purpose.keyword()),
         }
-        pieces
     }
 
     /// The component pins a connection stands for, as `(instance, cell,
@@ -569,10 +716,6 @@ pub(super) enum Role {
     Ground,
     Signal(PinDirection),
 }
-
-/// A supply pin and the piece of wiring that touches it: the pin, whether
-/// the net is a `SPECIALNETS` entry, the net and the piece.
-pub(super) type Contact = (String, bool, usize, usize);
 
 /// The bounding rectangle of `points`, `None` for none.
 fn bounds(points: &[(i128, i128)]) -> Option<[i128; 4]> {

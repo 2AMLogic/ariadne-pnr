@@ -1,13 +1,13 @@
 //! The repair pass: which nets are judged, how each is edited, and what
 //! the edited design's model says of each. The documentation of [`super`]
 //! states the rules and the policies.
-use super::electrical::{wire, Endpoint, EndpointKind, Geometry, Pin, Wire};
+use super::electrical::{wire, Endpoint, EndpointKind, Geometry, Pin, RoutingObjection, Wire};
 use super::guidance::{CellDrive, NetRecord, ViolationKind};
 use super::{
     Code, Diagnostic, Edit, Guidance, Items, NetReport, Origin, Outcome, RepairError,
     RepairOptions, Repaired, Report, Standing, ViolationReport,
 };
-use crate::def::{Component, Connection, Design, Net, NetKind, Placement, Position};
+use crate::def::{Component, Connection, Design, Net, NetKind, Placement, Position, Use};
 use crate::lef::Technology;
 use crate::legalize::{self, Stats};
 use crate::metrics::steiner::SteinerError;
@@ -385,6 +385,9 @@ pub(super) fn run(
         return Err(RepairError::Verify(verification));
     }
     let geometry = Geometry::build(&legalized.design, technology, options)?;
+    if let Some(component) = plan.shorted_repeater(&geometry, &legalized.design) {
+        return Err(RepairError::RoutingShort { component });
+    }
     plan.evaluate(&legalized.design, &geometry);
     Ok(Repaired {
         design: legalized.design,
@@ -769,6 +772,10 @@ impl<'a> Plan<'a> {
                 );
                 continue;
             };
+            if let Some(why) = self.non_digital(index, geometry) {
+                self.note(Code::NonDigitalNet, name, why);
+                continue;
+            }
             let long = state.long == Some(true);
             let (upsize, why) = if long {
                 (None, None)
@@ -808,6 +815,24 @@ impl<'a> Plan<'a> {
         }
     }
 
+    /// Why net `index` is not one a digital buffer or cell swap may touch:
+    /// its own `USE`, or that of a port or a LEF pin on it.
+    fn non_digital(&self, index: usize, geometry: &Geometry<'_>) -> Option<String> {
+        let net = &self.design.nets[index];
+        if let Some(purpose) = net.purpose.filter(|&purpose| !is_digital(purpose)) {
+            return Some(format!(
+                "the net declares USE {}; it is not edited",
+                purpose.keyword()
+            ));
+        }
+        net.connections
+            .iter()
+            .find_map(|connection| geometry.non_digital_use(connection))
+            .map(|purpose| {
+                format!("a terminal of the net declares USE {purpose}; it is not edited")
+            })
+    }
+
     /// Whether a stronger cell can replace the driver of net `index`, and
     /// otherwise why not: `None` for a driver that is a port.
     fn try_upsize(
@@ -833,6 +858,21 @@ impl<'a> Plan<'a> {
                 None,
                 Some(format!(
                     "{instance} has a pin on a wired net, which a replacement would leave stale"
+                )),
+            );
+        }
+        // A new cell drives and loads every net of the instance.
+        let analog = self.design.nets.iter().enumerate().find(|(index, net)| {
+            net.connections.iter().any(|connection| {
+                matches!(connection, Connection::Component { component, .. } if component == instance)
+            }) && self.non_digital(*index, geometry).is_some()
+        });
+        if let Some((_, net)) = analog {
+            return (
+                None,
+                Some(format!(
+                    "{instance} is also on net {}, which is not a digital signal",
+                    net.name
                 )),
             );
         }
@@ -881,9 +921,6 @@ impl<'a> Plan<'a> {
             }
         }
         let position = position_of(self.design.components[component].placement);
-        let contacts = position
-            .map(|at| geometry.supply_contacts(instance, cell, at))
-            .unwrap_or_default();
         let load = load(
             &state.endpoints,
             driver,
@@ -898,13 +935,17 @@ impl<'a> Plan<'a> {
                 continue;
             }
             let fit = compatible(driver_cell, candidate, &connected, geometry).and_then(|()| {
-                let kept = position.is_none_or(|at| {
-                    contacts.is_subset(&geometry.supply_contacts(instance, &candidate.name, at))
+                let objection = position.and_then(|at| {
+                    geometry.routing_objection(instance, Some((cell, at)), (&candidate.name, at))
                 });
-                if kept {
-                    Ok(())
-                } else {
-                    Err("its supply pins would lose routed wiring")
+                match objection {
+                    None => Ok(()),
+                    Some(RoutingObjection::LosesSupply) => {
+                        Err("its supply pins would lose routed wiring")
+                    }
+                    Some(RoutingObjection::Short) => {
+                        Err("its metal would touch routed wiring of another net")
+                    }
                 }
             });
             match fit {
@@ -1289,8 +1330,9 @@ impl<'a> Plan<'a> {
         (design, targets)
     }
 
-    /// The instances `legalized` moved off routed wiring of their supply
-    /// pins, and where each was. One already held is where it was.
+    /// The instances whose move in `legalized` would take a supply pin off
+    /// its routed wiring or bring metal onto another net's, and where each
+    /// was. One already held is where it was.
     fn stranded(&self, geometry: &Geometry<'_>, legalized: &Design) -> HashMap<&'a str, Position> {
         let design: &'a Design = self.design;
         design
@@ -1307,12 +1349,26 @@ impl<'a> Plan<'a> {
                     return None;
                 }
                 let cell = self.resized.get(&index).unwrap_or(&before.model);
-                let lost = !geometry
-                    .supply_contacts(&before.name, &before.model, was)
-                    .is_subset(&geometry.supply_contacts(&before.name, cell, now));
-                lost.then_some((before.name.as_str(), was))
+                geometry
+                    .routing_objection(&before.name, Some((&before.model, was)), (cell, now))
+                    .map(|_| (before.name.as_str(), was))
             })
             .collect()
+    }
+
+    /// The first inserted repeater whose placement in `legalized` touches
+    /// routed wiring of a net it is not on.
+    fn shorted_repeater(&self, geometry: &Geometry<'_>, legalized: &Design) -> Option<String> {
+        self.repeaters.iter().find_map(|repeater| {
+            let component = legalized
+                .components
+                .iter()
+                .find(|component| component.name == repeater.name)?;
+            let at = position_of(component.placement)?;
+            geometry
+                .routing_objection(&component.name, None, (&component.model, at))
+                .map(|_| component.name.clone())
+        })
     }
 
     /// Whether every load of each split net is still driven by its driver
@@ -1649,4 +1705,9 @@ impl<'a> Plan<'a> {
             legalization,
         }
     }
+}
+
+/// Whether a net or port of this `USE` carries a digital signal.
+fn is_digital(purpose: Use) -> bool {
+    matches!(purpose, Use::Signal | Use::Clock | Use::Reset | Use::Scan)
 }
