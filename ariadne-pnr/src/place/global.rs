@@ -627,7 +627,8 @@ fn place_globally(
     membership: &RegionMembership,
 ) -> Result<GlobalPlacement, GlobalPlaceError> {
     // Rejects multi-row movable cells and every other unreadable input.
-    legalize::verify_with(design, technology, membership)?;
+    let inputs = legalize::Model::build(design, technology)?;
+    legalize::verify_with(&inputs, membership)?;
     // Matched by name before the model keeps or drops a net.
     let weights = net_weights(design, options)?;
 
@@ -663,7 +664,7 @@ fn place_globally(
 
     // The rows carved by the regions, and the capacity of each region for
     // its members, checked before any iteration.
-    let rows = RegionSites::build(design, technology)?;
+    let rows = RegionSites::from_model(inputs)?;
     rows.check_partial_capacity(membership)?;
     // Where regions constrain the rows, a shortfall is named before the
     // model is built over them.

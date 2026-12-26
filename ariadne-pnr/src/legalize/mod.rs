@@ -925,7 +925,10 @@ impl<'a> Model<'a> {
         Ok(model)
     }
 
-    fn build(design: &'a Design, technology: &'a Technology) -> Result<Self, LegalizeError> {
+    pub(super) fn build(
+        design: &'a Design,
+        technology: &'a Technology,
+    ) -> Result<Self, LegalizeError> {
         let scale = Scale {
             def: design.scale.ok_or(LegalizeError::MissingUnits)?,
             lef: technology.scale,

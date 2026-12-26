@@ -127,16 +127,18 @@ impl Verification {
 /// a movable component that is taller than its site and a keep-out the
 /// legalizer cannot honour.
 pub fn verify(design: &Design, technology: &Technology) -> Result<Verification, LegalizeError> {
-    verify_with(design, technology, &design.region_membership()?)
+    let membership = design.region_membership()?;
+    let model = Model::build(design, technology)?;
+    verify_with(&model, &membership)
 }
 
-/// [`verify`] with the region membership already resolved.
+/// [`verify`] over the model of the design that the caller has built, with
+/// the region membership already resolved.
 pub(crate) fn verify_with(
-    design: &Design,
-    technology: &Technology,
+    model: &Model<'_>,
     membership: &crate::def::RegionMembership,
 ) -> Result<Verification, LegalizeError> {
-    let model = Model::build(design, technology)?;
+    let design = model.design;
     let confinement = Confinement::with(design, membership);
     let regions: Vec<Vec<Rect>> = design.regions.iter().map(rects).collect();
     let mut rows: Vec<(Rect, usize)> = (0..model.rows.len())
