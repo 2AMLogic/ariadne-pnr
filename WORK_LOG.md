@@ -10,8 +10,41 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-26
+
+- **PR #213**: refactor(geometry): share the exact LEF-to-DEF DBU conversion
+- **PR #212**: refactor(check): drain the tool pipes without boxing the readers
+- **PR #210**: refactor(metrics): resolve DEF groups once per metrics report
+- **PR #209**: refactor(lef): share one macro index across placement, metrics and supply
+- **PR #206**: feat(route): derive obstacle-aware GCell track supply for global routing
+- **PR #204**: feat(place): enforce DEF REGIONS (FENCE, inclusive, GUIDE) and GROUPS in placement and legalization
+- **PR #203**: feat(legalize): honour placement blockages and fixed halos as keep-outs
+- **PR #202**: Add a track-assigned A* detailed routing kernel with bounded negotiation
+- **PR #201**: docs(agentic-eda): re-score ng45-bp_fe with the checker that reads + SHAPE
+- **PR #190**: feat(place): compact placement, group cohesion and the metrics to measure them
+- **Issue #211** (closed): Share exact LEF-to-DEF DBU conversion across metrics, legalization and routing supply
+- **Issue #200** (closed): Remove boxed pipe readers from the checker subprocess runner
+- **Issue #207** (closed): Resolve DEF groups once per metrics report
+- **Issue #208** (closed): Share the LEF macro index used by placement, metrics and routing supply
+- **Issue #199** (closed): Compute obstacle-aware GCell track supply for global routing
+- **Issue #187** (closed): Enforce DEF REGIONS (FENCE and GUIDE) and GROUPS in global_place and legalize
+- **Issue #197** (closed): Enforce hard and soft DEF placement blockages and fixed-macro halos
+- **Issue #194** (closed): Route a detailed track/via graph with bounded A* negotiation
+- **Issue #113** (closed): Re-score ng45-bp_fe with ariadne-check: the DEF reader now reads + SHAPE, but the record and evaluation still report the refusal
+- **Issue #188** (closed): Add compact-subcore and group-cohesion placement for under-utilized fixed dies
+
 ### 2026-12-25
 
+- **PR #186**: Add the Nesterov analytical global placer loop, legalization handoff and placement benchmarks
+- **PR #184**: docs(lef): state the reference's SPACING block and MACRO order
+- **PR #183**: Checker: verify from the DEF geometry that each net's wiring joins its pins, supplies included
+- **PR #182**: checker: set supply nets aside, set stack.wells and re-run the baselines
+- **Issue #3** (closed): Add the Nesterov analytical global placer loop, legalization handoff and placement benchmarks
+- **Issue #120** (closed): Check the library SPACING block and the MACRO statement order against the published LEF/DEF reference
+- **Issue #151** (closed): Checker: verify from the DEF geometry that each net's wiring joins its pins, supplies included
+- **Issue #174** (closed): Checker baselines: timing and power metrics are unverified on both designs, and stack.wells is not yet used
+- **Issue #127** (closed): layout_stats.py counts a + USE SIGNAL-only net as routed and a net's closing ; as a via
+- **Issue #97** (closed): LEF reader refuses VERSION 5.6, so ariadne-check cannot read the Nangate45 cell LEF
 - **PR #180**: feat(cts): zero-skew clock-tree kernel under Elmore delay
 - **PR #179**: Add a negotiated-congestion global routing kernel on a capacity grid
 - **PR #178**: Simplify: one helper for the three drc_summary.py invocations in score.py
