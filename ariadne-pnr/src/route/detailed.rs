@@ -36,8 +36,16 @@
 //! A terminal of a net is one electrical node, reached at one or more
 //! [`Candidate`] nodes: the places a route may attach to it. The route pays
 //! a candidate's access cost when a branch first attaches there, so a
-//! builder whose access needs a jog or a via that the graph cannot express
-//! gives its cost there.
+//! builder can model arbitrary attachment costs. The placed-design builder
+//! also supplies physical [`Move::Access`] entries. Each occupies its node,
+//! takes part in negotiation, and appears in the routed tree for every
+//! attachment used at either end of a branch. A branch between coincident
+//! candidates can therefore consist entirely of access moves. When a pad ends
+//! at a corner, the search remembers which quadrant contains its metal. A
+//! branch can join an incident move only through shared area or an edge of
+//! positive length. This applies at via transitions and when starting a branch
+//! from a previously routed tree. Each node needs at most four additional
+//! search states for corner arrivals.
 //!
 //! A net routes only inside its guide: the [`Rect`]s of [`Net::guide`] or,
 //! when there are none, the bounding box of its candidates, each grown by
@@ -51,6 +59,8 @@
 //! geometry is too close. A node belongs to one net, so two different nets
 //! never use two moves that share a node, a crossing or a touching point.
 //! The moves of one net may share nodes: that is how its branches meet.
+//! The placed-design builder also supplies conflict pairs for moves that
+//! cannot coexist within one net, such as vias with insufficient cut spacing.
 //!
 //! # Trees
 //!
@@ -82,6 +92,10 @@
 //! Among equal costs the search settles the lowest node index, and a later
 //! path of equal cost never replaces an earlier one.
 //!
+//! A physical attachment adds its drawn length to the candidate cost and
+//! participates in the same cost and history updates.
+//! A zero-cost pad still incurs a unit base penalty for contention.
+//!
 //! # Schedule
 //!
 //! Every iteration rips up every net and reroutes them in input order, each
@@ -89,8 +103,10 @@
 //! [`Options::present_factor`] and is multiplied by
 //! [`Options::present_growth`] after each iteration, up to
 //! [`Options::present_max`]. After each iteration with a violation, `h` of
-//! each move in a violation grows by [`Options::history_increment`]; zero
-//! turns the history term off. Routing stops after the first iteration
+//! each move in a different-net violation grows by [`Options::history_increment`].
+//! For a same-net violation, alternate which of the two moves receives the
+//! increment. This lets one via change without also changing its equal-cost
+//! neighbor. Zero turns the history term off. Routing stops after the first iteration
 //! without a violation, or after [`Options::max_iterations`]. In the second
 //! case the last routes are returned with [`Routing::success`] false. The
 //! negotiation is a heuristic: a failed run does not prove that no legal
@@ -114,7 +130,7 @@
 //! the same graph, nets and options give the same routing.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 
 pub use super::global::Direction;
@@ -158,9 +174,27 @@ pub struct Node {
     pub y: i64,
 }
 
-/// A wire segment or a via stack, named by its geometry.
+/// A selected physical attachment, indexed into the input net, terminal and candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AccessId {
+    pub net: usize,
+    pub terminal: usize,
+    pub candidate: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Landing {
+    pub id: AccessId,
+    pub node: Node,
+    pub length: u64,
+}
+
+/// A wire segment, via stack or physical terminal attachment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Move {
+    /// The pad or wire of a selected terminal candidate. Occupies its node
+    /// and participates in geometric conflicts, even for a zero-move path.
+    Access(AccessId),
     /// Consecutive stops of one track, on `from`'s layer, in either order.
     Wire {
         /// One end.
@@ -336,6 +370,10 @@ pub enum DetailedError {
     TooManyMoves,
     /// More than [`MAX_CONFLICTS`] conflict pairs.
     TooManyConflicts,
+    /// The physical endpoints exceeded the contact comparison budget.
+    TooManyContactChecks,
+    /// Checking the resulting same-net metal exceeded a geometry budget.
+    TooManySpacingChecks,
     /// A blocked move or a move of a conflict pair is not in the graph.
     NoSuchMove(Move),
     /// A conflict pair names the same move twice.
@@ -424,6 +462,10 @@ impl fmt::Display for DetailedError {
             Self::TooManyNodes => write!(f, "more than {MAX_NODES} nodes"),
             Self::TooManyMoves => write!(f, "more than {MAX_MOVES} moves"),
             Self::TooManyConflicts => write!(f, "more than {MAX_CONFLICTS} conflict pairs"),
+            Self::TooManyContactChecks => {
+                write!(f, "physical endpoint contact comparison limit exceeded")
+            }
+            Self::TooManySpacingChecks => f.write_str("same-net spacing comparison limit exceeded"),
             Self::NoSuchMove(m) => write!(f, "the graph has no move {m:?}"),
             Self::SelfConflict(m) => write!(f, "move {m:?} conflicts with itself"),
             Self::TooManyNets => write!(f, "more than {MAX_NETS} nets"),
@@ -506,6 +548,12 @@ pub struct Graph {
     /// `(x, y)` of each node.
     coords: Vec<(i64, i64)>,
     move_count: usize,
+    landings: Vec<Landing>,
+    contacts: ContactStates,
+    /// Owner-only moves overlapping pre-existing terminal metal.
+    owners: HashMap<usize, usize>,
+    /// Moves excluded for particular nets by existing cuts.
+    excluded: HashSet<(usize, usize)>,
     /// The nodes of each move: `move_at[m]..move_at[m + 1]` of `move_nodes`.
     move_nodes: Vec<usize>,
     move_at: Vec<usize>,
@@ -519,6 +567,49 @@ pub struct Graph {
     node_moves: Adjacency,
     /// The moves each move conflicts with, ascending and without repeats.
     conflicts: Adjacency,
+    /// Conflict pairs that apply between moves of one net.
+    same_net_conflicts: Option<Adjacency>,
+}
+
+/// Each node is one resource for different nets. Within a net, endpoints
+/// at a node that need geometric contact checks receive separate search
+/// states, joined only where their shapes conduct.
+#[derive(Debug, Clone, Default)]
+struct ContactStates {
+    nodes: usize,
+    by_move: HashMap<(usize, usize), usize>,
+    extra: Vec<usize>,
+    neighbors: Vec<Vec<usize>>,
+}
+
+impl ContactStates {
+    fn len(&self) -> usize {
+        self.nodes + self.extra.len()
+    }
+
+    fn physical_node(&self, state: usize) -> usize {
+        state
+            .checked_sub(self.nodes)
+            .map_or(state, |i| self.extra[i])
+    }
+
+    fn at(&self, m: usize, node: usize) -> usize {
+        self.by_move.get(&(m, node)).copied().unwrap_or(node)
+    }
+
+    fn neighbors(&self, state: usize) -> &[usize] {
+        state
+            .checked_sub(self.nodes)
+            .map_or(&[], |i| &self.neighbors[i])
+    }
+
+    fn joined(&self, state: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(state).chain(self.neighbors(state).iter().copied())
+    }
+
+    fn join(&self, a: usize, b: usize) -> bool {
+        a == b || self.neighbors(a).binary_search(&b).is_ok()
+    }
 }
 
 fn find(sorted: &[i64], value: i64) -> Option<usize> {
@@ -574,6 +665,17 @@ impl Graph {
         vias: &[Via],
         blocked: &[Move],
         conflicts: &[[Move; 2]],
+    ) -> Result<Self, DetailedError> {
+        Self::with_access(layers, vias, blocked, conflicts, &[], &[])
+    }
+
+    pub(super) fn with_access(
+        layers: &[Layer],
+        vias: &[Via],
+        blocked: &[Move],
+        conflicts: &[[Move; 2]],
+        landings: &[Landing],
+        reserved: &[(Move, usize)],
     ) -> Result<Self, DetailedError> {
         use DetailedError::*;
         if layers.is_empty() {
@@ -642,6 +744,11 @@ impl Graph {
         if nodes > MAX_NODES {
             return Err(TooManyNodes);
         }
+        let wire_count = wire_base[layers.len()];
+        let via_limit = MAX_MOVES
+            .checked_sub(wire_count)
+            .and_then(|remaining| remaining.checked_sub(landings.len()))
+            .ok_or(TooManyMoves)?;
         let mut via_positions = Vec::new();
         let mut via_base = vec![0];
         for via in vias {
@@ -652,19 +759,16 @@ impl Graph {
                 let everywhere = (via.bottom + 1..=via.top)
                     .all(|layer| node_index(layers, &node_base, Node { layer, x, y }).is_some());
                 if everywhere {
+                    if via_positions.len() == via_limit {
+                        return Err(TooManyMoves);
+                    }
                     via_positions.push((x, y));
                 }
             }
             via_positions[start..].sort_unstable();
             via_base.push(via_positions.len());
         }
-        let wire_count = wire_base[layers.len()];
-        let move_count = wire_count
-            .checked_add(via_positions.len())
-            .ok_or(TooManyMoves)?;
-        if move_count > MAX_MOVES {
-            return Err(TooManyMoves);
-        }
+        let move_count = wire_count + via_positions.len() + landings.len();
         let mut move_nodes = Vec::with_capacity(2 * wire_count);
         let mut move_at = vec![0];
         let mut ends = Vec::with_capacity(move_count);
@@ -700,6 +804,16 @@ impl Graph {
                 cost.push(u64::from(via.cost));
             }
         }
+        for landing in landings {
+            let at = node_index(layers, &node_base, landing.node).ok_or(NoSuchNode {
+                net: landing.id.net,
+                terminal: landing.id.terminal,
+            })?;
+            ends.push([at, at]);
+            move_nodes.push(at);
+            move_at.push(move_nodes.len());
+            cost.push(landing.length);
+        }
         let pairs = (0..move_count)
             .flat_map(|m| {
                 move_nodes[move_at[m]..move_at[m + 1]]
@@ -722,6 +836,13 @@ impl Graph {
             via_positions,
             coords,
             move_count,
+            landings: landings.to_vec(),
+            contacts: ContactStates {
+                nodes,
+                ..ContactStates::default()
+            },
+            owners: Default::default(),
+            excluded: Default::default(),
             move_nodes,
             move_at,
             ends,
@@ -729,19 +850,56 @@ impl Graph {
             blocked: vec![false; move_count],
             node_moves: Adjacency::new(nodes, &pairs),
             conflicts: Adjacency::new(move_count, &[]),
+            same_net_conflicts: None,
         };
+        for &(m, net) in reserved {
+            let index = graph.move_index(m).ok_or(NoSuchMove(m))?;
+            graph.owners.insert(index, net);
+        }
         for m in blocked {
             let index = graph.move_index(*m).ok_or(NoSuchMove(*m))?;
             graph.blocked[index] = true;
         }
-        if conflicts.len() > MAX_CONFLICTS {
+        graph.conflicts = graph.conflict_adjacency(conflicts, MAX_CONFLICTS)?;
+        Ok(graph)
+    }
+
+    pub(super) fn set_same_net_conflicts(
+        &mut self,
+        conflicts: &[[Move; 2]],
+    ) -> Result<(), DetailedError> {
+        if !conflicts.is_empty() {
+            let remaining = MAX_CONFLICTS - self.conflicts.entries.len() / 2;
+            self.same_net_conflicts = Some(self.conflict_adjacency(conflicts, remaining)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn exclude_moves(
+        &mut self,
+        exclusions: &[(Move, usize)],
+    ) -> Result<(), DetailedError> {
+        for &(m, net) in exclusions {
+            let index = self.move_index(m).ok_or(DetailedError::NoSuchMove(m))?;
+            self.excluded.insert((index, net));
+        }
+        Ok(())
+    }
+
+    fn conflict_adjacency(
+        &self,
+        conflicts: &[[Move; 2]],
+        limit: usize,
+    ) -> Result<Adjacency, DetailedError> {
+        use DetailedError::*;
+        if conflicts.len() > limit {
             return Err(TooManyConflicts);
         }
         let mut pairs = Vec::with_capacity(2 * conflicts.len());
         for pair in conflicts {
             let (a, b) = (
-                graph.move_index(pair[0]).ok_or(NoSuchMove(pair[0]))?,
-                graph.move_index(pair[1]).ok_or(NoSuchMove(pair[1]))?,
+                self.move_index(pair[0]).ok_or(NoSuchMove(pair[0]))?,
+                self.move_index(pair[1]).ok_or(NoSuchMove(pair[1]))?,
             );
             if a == b {
                 return Err(SelfConflict(pair[0]));
@@ -751,8 +909,7 @@ impl Graph {
         }
         pairs.sort_unstable();
         pairs.dedup();
-        graph.conflicts = Adjacency::new(move_count, &pairs);
-        Ok(graph)
+        Ok(Adjacency::new(self.move_count, &pairs))
     }
 
     /// The layers.
@@ -785,10 +942,13 @@ impl Graph {
         node_index(&self.layers, &self.node_base, node)
     }
 
-    /// The move at `index`, in graph order: wires by layer, track and stop,
-    /// then vias by definition and position. A wire runs from its lower stop.
+    /// Move at `index` in graph order. Wires are ordered by layer, track
+    /// and stop, vias by definition and position, then accesses by [`AccessId`].
     pub fn get(&self, index: usize) -> Option<Move> {
         let wires = self.wire_base[self.layers.len()];
+        if let Some(local) = index.checked_sub(wires + self.via_positions.len()) {
+            return self.landings.get(local).map(|a| Move::Access(a.id));
+        }
         if index < wires {
             let l = (0..self.layers.len())
                 .rev()
@@ -814,6 +974,11 @@ impl Graph {
     /// The index of `m`, or `None` if the graph has no such move.
     pub fn move_index(&self, m: Move) -> Option<usize> {
         match m {
+            Move::Access(id) => self
+                .landings
+                .binary_search_by_key(&id, |a| a.id)
+                .ok()
+                .map(|index| self.move_count - self.landings.len() + index),
             Move::Wire { from, to } => {
                 if from.layer != to.layer {
                     return None;
@@ -848,19 +1013,55 @@ impl Graph {
         self.blocked[m]
     }
 
-    /// The base cost of the move: its wire or via cost.
+    /// Install the electrical contacts between specific move ends at a node.
+    /// Pairs are indices into `moves`, sorted by first and then second index.
+    pub(super) fn set_contact_node(&mut self, node: usize, moves: &[usize], pairs: &[[usize; 2]]) {
+        let start = self.contacts.len();
+        let offset = self.contacts.extra.len();
+        for &m in moves {
+            let state = self.contacts.len();
+            self.contacts.by_move.insert((m, node), state);
+            self.contacts.extra.push(node);
+            self.contacts.neighbors.push(Vec::new());
+        }
+        for &[a, b] in pairs {
+            self.contacts.neighbors[offset + a].push(start + b);
+            self.contacts.neighbors[offset + b].push(start + a);
+        }
+    }
+
+    /// Whether this net is excluded by an obstacle or a reservation.
+    pub fn is_blocked_for(&self, m: usize, net: usize) -> bool {
+        self.blocked[m]
+            || self.owners.get(&m).is_some_and(|&owner| owner != net)
+            || (!self.excluded.is_empty() && self.excluded.contains(&(m, net)))
+            || m.checked_sub(self.move_count - self.landings.len())
+                .is_some_and(|i| self.landings[i].id.net != net)
+    }
+
+    /// Charge and emit only new vias. Already drawn vias remain traversable
+    /// by their owner and continue to take part in conflict checks.
+    pub(super) fn reuse_vias(&mut self, vias: &[Move]) -> Result<(), DetailedError> {
+        for &via in vias {
+            let m = self.move_index(via).ok_or(DetailedError::NoSuchMove(via))?;
+            self.cost[m] = 0;
+        }
+        Ok(())
+    }
+
+    /// The base wire or via cost, or the drawn length for a physical access.
     pub fn cost(&self, m: usize) -> u64 {
         self.cost[m]
     }
 
     /// The nodes the move occupies, ascending: its two ends for a wire, one
-    /// per layer of its stack for a via.
+    /// per layer of its stack for a via, and one for an access.
     pub fn nodes_of(&self, m: usize) -> &[usize] {
         &self.move_nodes[self.move_at[m]..self.move_at[m + 1]]
     }
 
     /// The ends of the move, ascending: both nodes of a wire, the bottom and
-    /// top nodes of a via. A route takes the move from one end to the other.
+    /// top nodes of a via. For an access, both entries name its attachment node.
     pub fn ends_of(&self, m: usize) -> [usize; 2] {
         self.ends[m]
     }
@@ -869,7 +1070,7 @@ impl Graph {
     /// an end.
     fn across(&self, m: usize, node: usize) -> Option<usize> {
         let ends = self.ends[m];
-        (ends.contains(&node)).then(|| ends[0] ^ ends[1] ^ node)
+        (ends[0] != ends[1] && ends.contains(&node)).then(|| ends[0] ^ ends[1] ^ node)
     }
 
     /// The moves at a node, ascending.
@@ -880,6 +1081,11 @@ impl Graph {
     /// The moves a move conflicts with, ascending.
     pub fn conflicts_of(&self, m: usize) -> &[usize] {
         self.conflicts.slice(m)
+    }
+
+    /// Moves that conflict with this move when used by the same net.
+    pub fn same_net_conflicts_of(&self, m: usize) -> &[usize] {
+        self.same_net_conflicts.as_ref().map_or(&[], |c| c.slice(m))
     }
 }
 
@@ -944,7 +1150,7 @@ impl Options {
     }
 }
 
-/// Something wrong with a routing, naming the nets it concerns.
+/// A problem or an unverified rule in a routing, naming the nets it concerns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Finding {
     /// No path inside the guide joins the terminal to its net's tree, and
@@ -979,9 +1185,18 @@ pub enum Finding {
         /// The moves, in graph order.
         moves: [Move; 2],
     },
-    /// The moves conflict and different nets use them.
+    /// Selected metal leaves a potential plain spacing gap in its own net.
+    /// Emitted by the LEF/DEF inputs router after the search.
+    SameNetSpacingUnverified {
+        /// Index of the net.
+        net: usize,
+        /// Index of the routing layer.
+        layer: usize,
+    },
+    /// The moves conflict for the nets using them.
     Conflict {
-        /// The nets, ascending.
+        /// The nets, ascending. When one net uses both moves, its index
+        /// appears twice.
         nets: [usize; 2],
         /// The moves, in graph order.
         moves: [Move; 2],
@@ -993,35 +1208,45 @@ pub enum Finding {
 pub struct Routing {
     /// Whether every terminal is joined, no two nets share a node and no
     /// conflicting pair is used. If false, [`Routing::findings`] or
-    /// [`Routing::dropped_findings`] says what is wrong.
+    /// [`Routing::dropped_findings`] says what is wrong. An unverified rule
+    /// does not change the search result.
     pub success: bool,
     /// The iterations run.
     pub iterations: u32,
     /// The nodes settled by all searches, summed: the work of the run.
     pub expansions: u64,
-    /// The moves of each net, in input order. A net whose terminal failed
-    /// keeps the moves that join its other terminals.
+    /// The new moves of each net, in input order. A net whose terminal
+    /// failed keeps the moves that join its other terminals.
     pub routes: Vec<Vec<Move>>,
-    /// What is wrong, at most [`MAX_FINDINGS`]: first every terminal that
-    /// failed, in net and terminal order, then every violation, in move
-    /// order.
+    /// At most [`MAX_FINDINGS`]: first every terminal that failed, in net
+    /// and terminal order, then every conflict, in move order. Physical
+    /// checks by the LEF/DEF inputs router may append unverified rules.
     pub findings: Vec<Finding>,
     /// The findings beyond [`MAX_FINDINGS`].
     pub dropped_findings: usize,
-    /// The length of all wire moves, in coordinate units.
+    /// Sum of the wire and selected access-wire lengths, in coordinate units.
     pub wirelength: u64,
-    /// The via moves of all nets.
+    /// The new via moves of all nets.
     pub vias: u64,
 }
 
 /// A net resolved for the search: candidate nodes by index, and its guide
 /// grown by the expansion.
 struct NetData {
-    terminals: Vec<Vec<(usize, u32)>>,
+    terminals: Vec<Vec<Tip>>,
     guide: Vec<Rect>,
 }
 
-/// Moves of two different nets that share a node or that conflict.
+#[derive(Clone, Copy)]
+struct Tip {
+    node: usize,
+    state: usize,
+    cost: u64,
+    /// Index of the physical access move, when the builder supplied one.
+    attachment: Option<usize>,
+}
+
+/// Moves with a shared resource or a spacing conflict.
 struct Violation {
     moves: [usize; 2],
     /// The lowest shared node, or `None` for a conflict pair.
@@ -1040,7 +1265,7 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
     let mut history = vec![0u128; moves];
     let mut routes: Vec<Vec<usize>> = vec![Vec::new(); nets.len()];
     let mut failures: Vec<Finding> = Vec::new();
-    let mut search = Search::new(graph.node_count());
+    let mut search = Search::new(graph.contacts.len());
     let min_wire = graph
         .layers
         .iter()
@@ -1090,8 +1315,13 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
         }
         let increment = u128::from(options.history_increment);
         for violation in &violations {
-            history[violation.moves[0]] += increment;
-            history[violation.moves[1]] += increment;
+            if violation.nets[0] == violation.nets[1] {
+                let side = (iterations % 2) as usize;
+                history[violation.moves[side]] += increment;
+            } else {
+                history[violation.moves[0]] += increment;
+                history[violation.moves[1]] += increment;
+            }
         }
         present = present
             .saturating_mul(u128::from(options.present_growth))
@@ -1135,23 +1365,40 @@ fn prepare(graph: &Graph, nets: &[Net], expansion: i64) -> Result<Vec<NetData>, 
             }
             let list = candidates
                 .iter()
-                .map(|candidate| {
+                .enumerate()
+                .map(|(index, candidate)| {
                     if candidate.cost > MAX_FACTOR {
                         return Err(CandidateCostOutOfRange { net, terminal });
                     }
                     let node = graph
                         .index(candidate.node)
                         .ok_or(NoSuchNode { net, terminal })?;
-                    Ok((node, candidate.cost))
+                    let attachment = if graph.landings.is_empty() {
+                        None
+                    } else {
+                        let m = Move::Access(AccessId {
+                            net,
+                            terminal,
+                            candidate: index,
+                        });
+                        let index = graph
+                            .move_index(m)
+                            .filter(|&m| graph.nodes_of(m) == [node])
+                            .ok_or(NoSuchMove(m))?;
+                        Some(index)
+                    };
+                    Ok(Tip {
+                        node,
+                        state: attachment.map_or(node, |m| graph.contacts.at(m, node)),
+                        cost: u64::from(candidate.cost) + attachment.map_or(0, |m| graph.cost(m)),
+                        attachment,
+                    })
                 })
                 .collect::<Result<Vec<_>, DetailedError>>()?;
             terminals.push(list);
         }
         let guide = if spec.guide.is_empty() {
-            let points = terminals
-                .iter()
-                .flatten()
-                .map(|&(node, _)| graph.coords[node]);
+            let points = terminals.iter().flatten().map(|tip| graph.coords[tip.node]);
             vec![Rect::bounding(points).expect("a net has a candidate")]
         } else {
             for (rect, Rect { x0, y0, x1, y1 }) in spec.guide.iter().enumerate() {
@@ -1167,13 +1414,16 @@ fn prepare(graph: &Graph, nets: &[Net], expansion: i64) -> Result<Vec<NetData>, 
             spec.guide.clone()
         };
         for (terminal, list) in terminals.iter().enumerate() {
-            let outside = list.iter().any(|&(node, _)| {
-                let (x, y) = graph.coords[node];
+            let outside = list.iter().any(|tip| {
+                let (x, y) = graph.coords[tip.node];
                 !guide.iter().any(|rect| rect.contains(x, y))
             });
             if outside {
                 return Err(CandidateOutsideGuide { net, terminal });
             }
+        }
+        for list in &mut terminals {
+            list.retain(|tip| tip.attachment.is_none_or(|m| !graph.is_blocked_for(m, net)));
         }
         let guide = guide.iter().map(|rect| rect.grown(expansion)).collect();
         prepared.push(NetData { terminals, guide });
@@ -1199,9 +1449,9 @@ fn nets_of(a: &[usize], b: &[usize]) -> [usize; 2] {
     nets
 }
 
-/// Every pair of moves of different nets that share a node or that conflict,
-/// in move order. A pair appears once, as a shared node when it both shares
-/// and conflicts.
+/// Pairs of moves with shared resources or spacing violations. A
+/// different-net pair sharing a node takes precedence over its spacing
+/// conflict. A same-net pair is checked independently.
 fn find_violations(graph: &Graph, users: &[Vec<usize>]) -> Vec<Violation> {
     let mut out = Vec::new();
     for m in 0..graph.move_count() {
@@ -1243,6 +1493,18 @@ fn find_violations(graph: &Graph, users: &[Vec<usize>]) -> Vec<Violation> {
                 nets: nets_of(a, &users[other]),
             });
         }
+        for &other in graph.same_net_conflicts_of(m) {
+            if other > m {
+                // At the end of a pass, users are in ascending net order.
+                if let Some(&net) = a.iter().find(|net| users[other].binary_search(net).is_ok()) {
+                    out.push(Violation {
+                        moves: [m, other],
+                        node: None,
+                        nets: [net, net],
+                    });
+                }
+            }
+        }
     }
     out
 }
@@ -1262,16 +1524,18 @@ fn report(
         .map(|route| {
             route
                 .into_iter()
-                .map(|m| {
-                    let m = graph.get(m).expect("a move of the graph");
+                .filter_map(|index| {
+                    let m = graph.get(index).expect("a move of the graph");
                     match m {
                         Move::Wire { from, to } => {
                             wirelength +=
                                 (from.x - to.x).unsigned_abs() + (from.y - to.y).unsigned_abs();
                         }
+                        Move::Via { .. } if graph.cost(index) == 0 => return None,
                         Move::Via { .. } => vias += 1,
+                        Move::Access(_) => wirelength += graph.cost(index),
                     }
-                    m
+                    Some(m)
                 })
                 .collect()
         })
@@ -1334,6 +1598,17 @@ impl Ctx<'_> {
         )
     }
 
+    fn move_cost(&self, graph: &Graph, m: usize, cost: u128) -> u128 {
+        let base = cost + self.history[m];
+        base + base.max(1) * self.present * self.contention(graph, m)
+    }
+
+    fn attachment_cost(&self, graph: &Graph, tip: Tip) -> u128 {
+        let base = u128::from(tip.cost);
+        tip.attachment
+            .map_or(base, |m| self.move_cost(graph, m, base))
+    }
+
     fn in_guide(&self, graph: &Graph, node: usize) -> bool {
         let (x, y) = graph.coords[node];
         self.guide.iter().any(|rect| rect.contains(x, y))
@@ -1342,7 +1617,7 @@ impl Ctx<'_> {
 
 /// The tree of a net while its terminals are joined.
 struct Tree {
-    /// The ends of the moves of the route, where a branch may leave at no
+    /// The contact states at the ends of routed moves, where a branch may leave at no
     /// cost.
     nodes: Vec<usize>,
     /// Whether each terminal is joined.
@@ -1356,33 +1631,41 @@ enum Outcome {
     Exhausted,
 }
 
-/// Scratch space for the searches, reused between them. A per-node entry is
-/// current only if its stamp matches, so that nothing is cleared per search.
-/// Index `nodes` is the sink: reaching it means reaching a wanted node.
+/// Where a reached node came from, including the access move at either
+/// end of a path when the builder supplied physical terminal geometry.
+#[derive(Clone, Copy)]
+enum Previous {
+    Source(Option<usize>),
+    Step(usize, Option<usize>),
+}
+
+/// Scratch space per contact state, reused between searches using stamps.
+/// The final index is the sink; reaching it means reaching a wanted contact.
 struct Search {
     cost: Vec<u128>,
-    /// The previous node and the move from it; `None` at a source.
-    from: Vec<Option<(usize, Option<usize>)>>,
+    from: Vec<Previous>,
     seen: Vec<u64>,
     closed: Vec<u64>,
     /// Matches the stamp for a candidate of the wanted terminal.
     wanted: Vec<u64>,
     /// The access cost that goes with `wanted`.
-    access: Vec<u32>,
+    access: Vec<u128>,
+    attachment: Vec<Option<usize>>,
     queue: BinaryHeap<Reverse<(u128, usize)>>,
     stamp: u64,
 }
 
 impl Search {
-    fn new(nodes: usize) -> Self {
-        let size = nodes + 1;
+    fn new(states: usize) -> Self {
+        let size = states + 1;
         Self {
             cost: vec![0; size],
-            from: vec![None; size],
+            from: vec![Previous::Source(None); size],
             seen: vec![0; size],
             closed: vec![0; size],
             wanted: vec![0; size],
             access: vec![0; size],
+            attachment: vec![None; size],
             queue: BinaryHeap::new(),
             stamp: 0,
         }
@@ -1418,8 +1701,10 @@ impl Search {
                         if path.is_empty() {
                             tree.nodes.push(start);
                         }
-                        tree.nodes
-                            .extend(path.iter().flat_map(|&m| graph.ends_of(m)));
+                        tree.nodes.extend(
+                            path.iter()
+                                .flat_map(|&m| graph.ends_of(m).map(|n| graph.contacts.at(m, n))),
+                        );
                         route.extend_from_slice(&path);
                         tree.joined[terminal] = true;
                         progress = true;
@@ -1447,6 +1732,7 @@ impl Search {
             });
         }
         route.sort_unstable();
+        route.dedup();
     }
 
     /// Search to the cheapest wanted node, or until the queue empties or
@@ -1462,24 +1748,38 @@ impl Search {
     ) -> Outcome {
         self.stamp += 1;
         let stamp = self.stamp;
-        let sink = graph.node_count();
+        let sink = graph.contacts.len();
         self.queue.clear();
         let targets = &net.terminals[terminal];
-        for &(node, access) in targets {
-            if self.wanted[node] != stamp || access < self.access[node] {
-                self.wanted[node] = stamp;
-                self.access[node] = access;
-            }
+        if targets.is_empty() {
+            return Outcome::Inaccessible;
         }
-        for (list, joined) in net.terminals.iter().zip(&tree.joined) {
-            if *joined {
-                for &(node, access) in list {
-                    self.enter(graph, node, u128::from(access), None, targets, ctx);
+        for &tip in targets {
+            let access = ctx.attachment_cost(graph, tip);
+            for state in graph.contacts.joined(tip.state) {
+                if self.wanted[state] != stamp || access < self.access[state] {
+                    self.wanted[state] = stamp;
+                    self.access[state] = access;
+                    self.attachment[state] = tip.attachment;
                 }
             }
         }
         for &node in &tree.nodes {
-            self.enter(graph, node, 0, None, targets, ctx);
+            self.enter(graph, node, 0, Previous::Source(None), targets, ctx);
+        }
+        for (list, joined) in net.terminals.iter().zip(&tree.joined) {
+            if *joined {
+                for &tip in list {
+                    self.enter(
+                        graph,
+                        tip.state,
+                        ctx.attachment_cost(graph, tip),
+                        Previous::Source(tip.attachment),
+                        targets,
+                        ctx,
+                    );
+                }
+            }
         }
         let mut settled = 0u32;
         let outcome = loop {
@@ -1499,24 +1799,32 @@ impl Search {
             settled += 1;
             let from = self.cost[at];
             if self.wanted[at] == stamp {
-                let reach = from + u128::from(self.access[at]);
-                self.enter(graph, sink, reach, Some((at, None)), targets, ctx);
+                let reach = from + self.access[at];
+                self.enter(
+                    graph,
+                    sink,
+                    reach,
+                    Previous::Step(at, self.attachment[at]),
+                    targets,
+                    ctx,
+                );
             }
-            for &m in graph.moves_at(at) {
-                if graph.blocked[m] {
+            let node = graph.contacts.physical_node(at);
+            for &m in graph.moves_at(node) {
+                if graph.is_blocked_for(m, ctx.net) {
                     continue;
                 }
-                let Some(next) = graph.across(m, at) else {
+                let Some(next) = graph.across(m, node) else {
                     continue;
                 };
-                if ctx.in_guide(graph, next) {
-                    let through = (u128::from(graph.cost[m]) + ctx.history[m])
-                        * (1 + ctx.present * ctx.contention(graph, m));
+                if ctx.in_guide(graph, next) && graph.contacts.join(at, graph.contacts.at(m, node))
+                {
+                    let through = ctx.move_cost(graph, m, u128::from(graph.cost[m]));
                     self.enter(
                         graph,
-                        next,
+                        graph.contacts.at(m, next),
                         from + through,
-                        Some((at, Some(m))),
+                        Previous::Step(at, Some(m)),
                         targets,
                         ctx,
                     );
@@ -1533,8 +1841,8 @@ impl Search {
         graph: &Graph,
         node: usize,
         cost: u128,
-        from: Option<(usize, Option<usize>)>,
-        targets: &[(usize, u32)],
+        from: Previous,
+        targets: &[Tip],
         ctx: &Ctx<'_>,
     ) {
         let stamp = self.stamp;
@@ -1542,10 +1850,11 @@ impl Search {
             self.seen[node] = stamp;
             self.cost[node] = cost;
             self.from[node] = from;
-            let h = if node == graph.node_count() {
+            let h = if node == graph.contacts.len() {
                 0
             } else {
-                heuristic(graph, node, targets, ctx.min_wire)
+                let physical = graph.contacts.physical_node(node);
+                heuristic(graph, physical, targets, ctx.min_wire)
             };
             self.queue.push(Reverse((cost + h, node)));
         }
@@ -1555,26 +1864,31 @@ impl Search {
     fn walk(&mut self, sink: usize) -> Outcome {
         let mut path = Vec::new();
         let mut at = sink;
-        while let Some((previous, m)) = self.from[at] {
-            at = previous;
-            if let Some(m) = m {
-                path.push(m);
+        loop {
+            match self.from[at] {
+                Previous::Source(access) => {
+                    path.extend(access);
+                    return Outcome::Found(path, at);
+                }
+                Previous::Step(previous, m) => {
+                    path.extend(m);
+                    at = previous;
+                }
             }
         }
-        Outcome::Found(path, at)
     }
 }
 
 /// The Manhattan distance to the cheapest wanted node, in the least wire
 /// cost of the graph, plus that node's access cost. It never overestimates.
-fn heuristic(graph: &Graph, node: usize, targets: &[(usize, u32)], min_wire: u64) -> u128 {
+fn heuristic(graph: &Graph, node: usize, targets: &[Tip], min_wire: u64) -> u128 {
     let (x, y) = graph.coords[node];
     targets
         .iter()
-        .map(|&(target, access)| {
-            let (tx, ty) = graph.coords[target];
+        .map(|tip| {
+            let (tx, ty) = graph.coords[tip.node];
             let distance = x.abs_diff(tx) + y.abs_diff(ty);
-            u128::from(distance) * u128::from(min_wire) + u128::from(access)
+            u128::from(distance) * u128::from(min_wire) + u128::from(tip.cost)
         })
         .min()
         .unwrap_or(0)
