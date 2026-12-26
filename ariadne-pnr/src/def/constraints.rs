@@ -1,7 +1,9 @@
 //! Component options and the `BLOCKAGES`, `REGIONS` and `GROUPS` records of
-//! the *LEF/DEF 5.8 Language Reference*, “DEF Syntax”.
-use super::{PinRule, ViaGeometry, WriteError};
+//! the *LEF/DEF 5.8 Language Reference*, “DEF Syntax”, and the resolution
+//! of group membership.
+use super::{Component, Design, PinRule, ViaGeometry, WriteError};
 use crate::geometry::Dbu;
+use std::collections::HashSet;
 
 /// The options of a `COMPONENTS` entry besides its placement (“Components”).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -149,6 +151,90 @@ pub struct Group {
 /// Whether a group member is a pattern rather than one component's name.
 pub(crate) fn is_pattern(member: &str) -> bool {
     member.contains(['*', '%'])
+}
+
+/// Whether `name` matches the member `pattern`. Beside its literal
+/// characters, a pattern may hold `*`, which stands for any sequence of
+/// characters, including none, and `%`, which stands for any single
+/// character. A member without either matches the component of exactly that
+/// name.
+pub fn matches(pattern: &str, name: &str) -> bool {
+    // Greedy matching with the most recent `*` saved as the pattern
+    // position after it and the name position it would resume from.
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = Some((p + 1, n));
+            p += 1;
+        } else if p < pattern.len() && (pattern[p] == '%' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if let Some((resume, from)) = star {
+            star = Some((resume, from + 1));
+            p = resume;
+            n = from + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == '*')
+}
+
+/// A `GROUPS` entry without a `REGION` and the components it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Members<'a> {
+    pub group: &'a Group,
+    /// Each named component once, in the order the group names it: a literal
+    /// member names the components of that name and a pattern every
+    /// component whose name matches, both in `COMPONENTS` order. A member
+    /// that names nothing contributes nothing.
+    pub components: Vec<&'a Component>,
+}
+
+impl Design {
+    /// Every group without a `REGION`, in `GROUPS` order, with its members
+    /// as [`Members::components`] describes them. A component that a group
+    /// names more than once, outright and through a pattern, is one member.
+    pub fn unbound_groups<'a>(&'a self) -> Vec<Members<'a>> {
+        // Stable, so that components of one name keep their declaration order.
+        let mut literal: Vec<&Component> = self.components.iter().collect();
+        literal.sort_by(|a, b| a.name.cmp(&b.name));
+        self.groups
+            .iter()
+            .filter(|group| group.region.is_none())
+            .map(|group| {
+                let mut members = Members {
+                    group,
+                    components: Vec::new(),
+                };
+                let mut seen: HashSet<&'a str> = HashSet::new();
+                let mut push = |component: &'a Component| {
+                    if seen.insert(component.name.as_str()) {
+                        members.components.push(component);
+                    }
+                };
+                for member in &group.members {
+                    if is_pattern(member) {
+                        for component in &self.components {
+                            if matches(member, &component.name) {
+                                push(component);
+                            }
+                        }
+                    } else {
+                        // The first component of that name, if any.
+                        let first = literal.partition_point(|c| c.name.as_str() < member.as_str());
+                        for component in literal[first..].iter().take_while(|c| c.name == *member) {
+                            push(component);
+                        }
+                    }
+                }
+                members
+            })
+            .collect()
+    }
 }
 
 impl Blockage {

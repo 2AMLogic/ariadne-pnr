@@ -3,8 +3,8 @@
 //! on the die boundary and fixed macro obstacles.
 
 use ariadne_pnr::def::{
-    Component, Connection, Design, DieArea, Net, Orientation, Pin, PinShape, Placement, Port,
-    Position, Row, RowRepeat,
+    Component, Connection, Design, DieArea, Group, Net, Orientation, Pin, PinShape, Placement,
+    Port, Position, Row, RowRepeat,
 };
 use ariadne_pnr::geometry::DbuScale;
 use ariadne_pnr::lef::{self, Technology};
@@ -339,6 +339,55 @@ pub fn benchmark(kind: Kind, size: Size, seed: u64) -> Design {
             purpose: None,
             non_default_rule: None,
             routes: vec![],
+        });
+    }
+    design
+}
+
+/// The side of the under-utilized die, in DBU.
+const ROOMY: i64 = 56_000;
+/// The cells per group of the under-utilized die.
+const GROUP: usize = 96;
+
+/// The `Hundreds` benchmark of `kind` with room to spare: the same cells,
+/// nets, macros and I/O pins on a die of `ROOMY` by `ROOMY` DBU, its rows
+/// extended and continued in the same alternation, so that the cells fill
+/// about a quarter of the free row area. Groups of `GROUP` consecutive
+/// cells, without regions, cover the cells up to the last whole group.
+pub fn under_utilized_of(kind: Kind, seed: u64) -> Design {
+    let mut design = benchmark(kind, Size::Hundreds, seed);
+    design.die_area = Some(DieArea {
+        points: vec![(0, 0), (ROOMY, ROOMY)],
+    });
+    for row in &mut design.rows {
+        row.repeat = Some(RowRepeat {
+            count: (ROOMY / SITE, 1),
+            step: Some((SITE, 0)),
+        });
+    }
+    for i in design.rows.len()..(ROOMY / ROW) as usize {
+        design.rows.push(Row {
+            name: format!("row{i}"),
+            site: "unit".into(),
+            origin: (0, i as i64 * ROW),
+            orientation: if i % 2 == 0 {
+                Orientation::N
+            } else {
+                Orientation::FS
+            },
+            repeat: Some(RowRepeat {
+                count: (ROOMY / SITE, 1),
+                step: Some((SITE, 0)),
+            }),
+        });
+    }
+    for g in 0..design.components.len() / GROUP {
+        design.groups.push(Group {
+            name: format!("g{g}"),
+            members: (g * GROUP..(g + 1) * GROUP)
+                .map(|cell| format!("c{cell}"))
+                .collect(),
+            region: None,
         });
     }
     design

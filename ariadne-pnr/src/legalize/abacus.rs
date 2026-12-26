@@ -1,7 +1,7 @@
 //! Free site intervals and the Abacus assignment. The documentation of
 //! [`super`] states the method and its sources.
 use super::{overlap_witnesses, Cell, LegalizeError, Model, Rect, Site};
-use crate::def::{Design, Orientation, Placement, Position};
+use crate::def::{Blockage, Design, Orientation, Placement, Position};
 use crate::geometry::Dbu;
 use crate::lef::Technology;
 use dashu_base::Abs;
@@ -60,10 +60,41 @@ pub fn site_intervals(
     design: &Design,
     technology: &Technology,
 ) -> Result<Vec<SiteInterval>, LegalizeError> {
+    intervals(design, technology, false)
+}
+
+/// The empty site intervals of a placed design, in increasing `(y, x)`:
+/// the free sites of [`site_intervals`] that no `PLACED` footprint meets
+/// either. Returns [`LegalizeError::UnsupportedPlacementBlockage`] when
+/// the design includes a placement blockage.
+pub fn empty_site_intervals(
+    design: &Design,
+    technology: &Technology,
+) -> Result<Vec<SiteInterval>, LegalizeError> {
+    if design
+        .blockages
+        .iter()
+        .any(|blockage| matches!(blockage, Blockage::Placement(_)))
+    {
+        return Err(LegalizeError::UnsupportedPlacementBlockage);
+    }
+    intervals(design, technology, true)
+}
+
+fn intervals(
+    design: &Design,
+    technology: &Technology,
+    placed_too: bool,
+) -> Result<Vec<SiteInterval>, LegalizeError> {
     let model = Model::build(design, technology)?;
     let mut obstacles = Vec::new();
     for (index, component) in design.components.iter().enumerate() {
-        if let Placement::Fixed(position) | Placement::Cover(position) = component.placement {
+        let obstacle = match component.placement {
+            Placement::Fixed(position) | Placement::Cover(position) => Some(position),
+            Placement::Placed(position) if placed_too => Some(position),
+            Placement::Placed(_) | Placement::Unplaced => None,
+        };
+        if let Some(position) = obstacle {
             obstacles.push(model.footprint(index, position)?);
         }
     }

@@ -41,12 +41,49 @@
 //! overflow is at most the threshold, or at the iteration limit;
 //! [`Telemetry::stop`] says which.
 //!
+//! # Optional terms
+//!
+//! Both weights are zero by default, and a zero weight changes no byte of a
+//! placement or its telemetry.
+//!
+//! - **Compact placement**, [`GlobalPlaceOptions::periphery_bias`]. The
+//!   electrostatic fillers that spread the cells are ePlace's; the bias adds
+//!   [`density::periphery`], a potential over the fillers alone, least at
+//!   the walls of the density region, so that they crowd the periphery and
+//!   the cells draw together. Its softness is the mean bin size and its
+//!   gradient, of length at most one, enters the density gradient scaled by
+//!   the weight and by `lambda` like the electrostatic force, so that the
+//!   fillers' preference keeps its share of their step as `lambda` grows. A
+//!   filler therefore feels, in the preconditioned direction, the weight
+//!   times the gradient over its area, beside the electrostatic force: the
+//!   weight is in the units of the density gradient, and on the benchmark of
+//!   `tests/global_place.rs` the fillers pack into a ring from about 0.1.
+//!   The local density target and the filler budget are unchanged. No
+//!   filler, no force.
+//! - **Group cohesion**, [`GlobalPlaceOptions::cohesion_weight`]. Every
+//!   `GROUPS` entry without a `REGION` names its members as
+//!   [`Design::unbound_groups`] resolves them: a member without `*` or `%`
+//!   is the component of that name and a pattern member every component
+//!   whose name matches, `*` any sequence of characters and `%` one; a
+//!   component named more than once is one member, and a member naming
+//!   nothing contributes nothing. A group with two or more movable members
+//!   adds one net over the centres of those members, of the cohesion weight,
+//!   to the wirelength objective: the weighted-average span of the group,
+//!   smoothed with the nets' `gamma`. So the term moves only the movable
+//!   members of eligible groups; an empty or singleton group adds nothing,
+//!   a `FIXED` or `COVER` member is no pin, and a component in several
+//!   groups is pulled by each. The weight is in the units of a net's, and
+//!   one weighs a group like a net. The membership is the one the metrics
+//!   report, so `ariadne-metrics` fills and net classes describe the groups
+//!   the placer pulled.
+//!
 //! # Unsupported input
 //!
-//! Placement blockages, component halos and `REGION` constraints are not
-//! honoured by the legalizer, so a design that has one is refused with
-//! [`GlobalPlaceError::Unsupported`] instead of being placed as if it had
-//! none. Movable cells must satisfy the legalizer's limits (one row high).
+//! Placement blockages, component halos and `REGION` constraints, a
+//! component's or a group's, are not honoured by the legalizer, so a design
+//! that has one is refused with [`GlobalPlaceError::Unsupported`] instead of
+//! being placed as if it had none. Movable cells must satisfy the legalizer's
+//! limits (one row high).
 //!
 //! # Telemetry schema `ariadne-pnr/global-place/1`
 //!
@@ -108,6 +145,13 @@ pub struct GlobalPlaceOptions {
     pub seed: u64,
     /// Telemetry records to keep, 2 to [`MAX_RECORDS`].
     pub max_records: usize,
+    /// The weight of the periphery potential of the fillers, a finite
+    /// number of at least zero; zero turns compact placement off. See the
+    /// module documentation for the scale.
+    pub periphery_bias: f64,
+    /// The weight of the within-group cohesion term, a finite number of at
+    /// least zero; zero turns it off. One weighs each group like a net.
+    pub cohesion_weight: f64,
 }
 
 impl Default for GlobalPlaceOptions {
@@ -118,6 +162,8 @@ impl Default for GlobalPlaceOptions {
             max_iterations: 1000,
             seed: 1,
             max_records: 1000,
+            periphery_bias: 0.0,
+            cohesion_weight: 0.0,
         }
     }
 }
@@ -445,6 +491,14 @@ fn check_options(options: &GlobalPlaceOptions) -> Result<(), GlobalPlaceError> {
     if !(2..=MAX_RECORDS).contains(&options.max_records) {
         return Err(invalid("max_records"));
     }
+    for (name, weight) in [
+        ("periphery_bias", options.periphery_bias),
+        ("cohesion_weight", options.cohesion_weight),
+    ] {
+        if !(weight.is_finite() && weight >= 0.0) {
+            return Err(invalid(name));
+        }
+    }
     Ok(())
 }
 
@@ -495,6 +549,10 @@ struct Model<'a> {
     region: Rect,
     bins: usize,
     target: f64,
+    /// The softness of the periphery potential, in scaled units: the
+    /// mean bin size.
+    softness: f64,
+    periphery_bias: f64,
     /// Movable component names, in declaration order.
     names: Vec<&'a str>,
     /// Sizes of the movable cells and then of the fillers.
@@ -503,6 +561,10 @@ struct Model<'a> {
     degrees: Vec<f64>,
     fixed: Vec<Rect>,
     nets: Vec<Net>,
+    /// One cohesion net per group of at least two movable members, its
+    /// pins at the centres of the members and its weight the cohesion
+    /// weight.
+    groups: Vec<Net>,
 }
 
 /// One evaluation of both kernels.
@@ -725,17 +787,47 @@ impl<'a> Model<'a> {
         }
         sizes.extend(std::iter::repeat_n((width, height), count as usize));
 
+        // Groups without a region: a net over the centres of the movable
+        // members, deduplicated by the resolver. Fewer than two pins
+        // cannot pull anything together.
+        let mut groups = Vec::new();
+        if options.cohesion_weight > 0.0 {
+            for members in design.unbound_groups() {
+                let pins = members
+                    .components
+                    .iter()
+                    .filter_map(|component| {
+                        let cell = components.get(component.name.as_str())?.1?;
+                        let (width, height) = sizes[cell];
+                        Some(Pin::Movable {
+                            cell,
+                            offset: (width / 2.0, height / 2.0),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                if pins.len() >= 2 {
+                    groups.push(Net {
+                        weight: options.cohesion_weight,
+                        pins,
+                    });
+                }
+            }
+        }
+
         Ok(Self {
             origin: (x0 as f64, y0 as f64),
             unit,
             region,
             bins,
             target,
+            softness: (region.width + region.height) / (2.0 * bins as f64),
+            periphery_bias: options.periphery_bias,
             names,
             sizes,
             degrees,
             fixed,
             nets,
+            groups,
         })
     }
 
@@ -830,6 +922,41 @@ impl<'a> Model<'a> {
         cells
     }
 
+    /// The within-group cohesion of the movable cells, in scaled units:
+    /// the weighted-average span of each group's members, as
+    /// [`wirelength::evaluate`] smooths it. Without groups every gradient
+    /// is zero.
+    fn cohesion(
+        &self,
+        at: &[(f64, f64)],
+        gamma: f64,
+    ) -> Result<wirelength::Objective, GlobalPlaceError> {
+        if self.groups.is_empty() {
+            return Ok(wirelength::Objective {
+                value: 0.0,
+                gradient: vec![(0.0, 0.0); at.len()],
+            });
+        }
+        Ok(wirelength::evaluate(at, &self.groups, gamma)?)
+    }
+
+    /// The periphery potential of the fillers, in scaled units, and its
+    /// gradient; `None` without the bias.
+    fn periphery(&self, at: &[(f64, f64)]) -> Option<Result<density::Periphery, GlobalPlaceError>> {
+        if self.periphery_bias == 0.0 {
+            return None;
+        }
+        let centres = at[self.names.len()..]
+            .iter()
+            .zip(&self.sizes[self.names.len()..])
+            .map(|(&(x, y), &(width, height))| (x + width / 2.0, y + height / 2.0))
+            .collect::<Vec<_>>();
+        Some(
+            density::periphery(self.region, &centres, self.softness)
+                .map_err(GlobalPlaceError::from),
+        )
+    }
+
     fn evaluate(&self, at: &[(f64, f64)], gamma: f64) -> Result<Evaluation, GlobalPlaceError> {
         let movable = self.names.len();
         let rects: Vec<Rect> = at
@@ -852,9 +979,28 @@ impl<'a> Model<'a> {
             self.target,
         )?;
         let mut wire_gradient = wire.gradient;
+        for (gradient, pull) in wire_gradient
+            .iter_mut()
+            .zip(self.cohesion(&at[..movable], gamma)?.gradient)
+        {
+            gradient.0 += pull.0;
+            gradient.1 += pull.1;
+        }
         wire_gradient.resize(at.len(), (0.0, 0.0));
         let mut density_gradient = density.movable_gradient;
         density_gradient.extend(density.filler_gradient);
+        if let Some(periphery) = self.periphery(at) {
+            // The bias rides on the density weight: `direction` scales
+            // both by lambda, so the fillers' preference for the walls
+            // keeps its share of their step as lambda grows.
+            for (gradient, push) in density_gradient[movable..]
+                .iter_mut()
+                .zip(periphery?.gradient)
+            {
+                gradient.0 += self.periphery_bias * push.0;
+                gradient.1 += self.periphery_bias * push.1;
+            }
+        }
         Ok(Evaluation {
             wirelength: wire.value,
             energy: density.energy,
@@ -1118,12 +1264,63 @@ mod tests {
             },
             bins,
             target: 1.0,
+            softness: 1.0,
+            periphery_bias: 0.0,
             names: vec!["a"],
             sizes: vec![(1.0, 1.0)],
             degrees: vec![0.0],
             fixed: Vec::new(),
             nets: Vec::new(),
+            groups: Vec::new(),
         }
+    }
+
+    /// Four cells, a net over the first two, and three fillers. The group
+    /// joins cells 1 and 2, so cell 0 is in the net but not in the group
+    /// and cell 3 is in neither.
+    fn populated(periphery_bias: f64, cohesion: f64) -> Model<'static> {
+        let centre = |cell: usize| Pin::Movable {
+            cell,
+            offset: (0.5, 0.5),
+        };
+        Model {
+            softness: 3.5,
+            periphery_bias,
+            region: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 16.0,
+                height: 12.0,
+            },
+            names: vec!["a", "b", "c", "d"],
+            sizes: vec![(1.0, 1.0); 7],
+            degrees: vec![1.0, 1.0, 0.0, 0.0],
+            nets: vec![Net {
+                weight: 1.0,
+                pins: vec![centre(0), centre(1)],
+            }],
+            groups: (cohesion > 0.0)
+                .then(|| Net {
+                    weight: cohesion,
+                    pins: vec![centre(1), centre(2)],
+                })
+                .into_iter()
+                .collect(),
+            ..model(4)
+        }
+    }
+
+    /// Interior positions off the medial axes of `populated`.
+    fn positions() -> Vec<(f64, f64)> {
+        vec![
+            (1.3, 2.1),
+            (4.2, 7.7),
+            (9.1, 3.4),
+            (12.5, 9.8),
+            (2.6, 5.9),
+            (8.3, 1.2),
+            (13.4, 6.6),
+        ]
     }
 
     #[test]
@@ -1139,6 +1336,160 @@ mod tests {
                 WirelengthError::NonPositiveGamma
             ))
         ));
+        let mut biased = model(4);
+        biased.periphery_bias = 1.0;
+        biased.softness = 0.0;
+        assert!(matches!(
+            biased.evaluate(&at, 1.0),
+            Err(GlobalPlaceError::Density(DensityError::InvalidSoftness))
+        ));
+    }
+
+    #[test]
+    fn periphery_term_moves_only_fillers() {
+        let at = positions();
+        let plain = populated(0.0, 0.0).evaluate(&at, 2.0).unwrap();
+        let region = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 12.0,
+        };
+        let centres = |at: &[(f64, f64)]| -> Vec<(f64, f64)> {
+            at[4..].iter().map(|&(x, y)| (x + 0.5, y + 0.5)).collect()
+        };
+        for bias in [0.5, 40.0] {
+            let biased = populated(bias, 0.0).evaluate(&at, 2.0).unwrap();
+            assert_eq!(biased.wire_gradient, plain.wire_gradient);
+            assert_eq!(biased.energy, plain.energy);
+            assert_eq!(biased.overflow, plain.overflow);
+            let kernel = density::periphery(region, &centres(&at), 3.5).unwrap();
+            for (index, (plain, biased)) in plain
+                .density_gradient
+                .iter()
+                .zip(&biased.density_gradient)
+                .enumerate()
+            {
+                if index < 4 {
+                    assert_eq!(plain, biased, "cell {index} moved");
+                } else {
+                    let push = kernel.gradient[index - 4];
+                    assert!(((biased.0 - plain.0) - bias * push.0).abs() < 1e-9);
+                    assert!(((biased.1 - plain.1) - bias * push.1).abs() < 1e-9);
+                    assert_ne!(plain, biased, "filler {index} did not move");
+                }
+            }
+            // The term itself: a central difference of the kernel's value
+            // along each filler matches the gradient the model adds.
+            let value = |at: &[(f64, f64)]| {
+                bias * density::periphery(region, &centres(at), 3.5).unwrap().value
+            };
+            let h = 1e-5;
+            for index in 4..at.len() {
+                for axis in [0, 1] {
+                    let mut plus = at.clone();
+                    let mut minus = at.clone();
+                    if axis == 0 {
+                        plus[index].0 += h;
+                        minus[index].0 -= h;
+                    } else {
+                        plus[index].1 += h;
+                        minus[index].1 -= h;
+                    }
+                    let difference = (value(&plus) - value(&minus)) / (2.0 * h);
+                    let added = if axis == 0 {
+                        biased.density_gradient[index].0 - plain.density_gradient[index].0
+                    } else {
+                        biased.density_gradient[index].1 - plain.density_gradient[index].1
+                    };
+                    assert!(
+                        (added - difference).abs() < 1e-8 * difference.abs().max(1.0),
+                        "filler {index}, axis {axis}: {added} vs {difference}"
+                    );
+                }
+            }
+        }
+        // No fillers: the term is empty rather than absent.
+        let none = Model {
+            names: vec!["a"],
+            sizes: vec![(1.0, 1.0)],
+            ..populated(2.0, 0.0)
+        };
+        let empty = none.periphery(&[(1.0, 1.0)]).unwrap().unwrap();
+        assert_eq!((empty.value, empty.gradient.len()), (0.0, 0));
+        assert_eq!(populated(0.0, 0.0).periphery(&positions()), None);
+    }
+
+    #[test]
+    fn cohesion_term_moves_only_group_members() {
+        let at = positions();
+        let plain = populated(0.0, 0.0).evaluate(&at, 2.0).unwrap();
+        for weight in [0.25, 5.0] {
+            let model = populated(0.0, weight);
+            let bound = model.evaluate(&at, 2.0).unwrap();
+            assert_eq!(bound.density_gradient, plain.density_gradient);
+            assert_eq!(bound.wirelength, plain.wirelength);
+            for (index, (plain, bound)) in plain
+                .wire_gradient
+                .iter()
+                .zip(&bound.wire_gradient)
+                .enumerate()
+            {
+                if index == 1 || index == 2 {
+                    assert_ne!(plain, bound, "member {index} did not move");
+                } else {
+                    assert_eq!(plain, bound, "cell {index} moved");
+                }
+            }
+            // The term itself, by central differences at the members.
+            let value = |at: &[(f64, f64)]| model.cohesion(at, 2.0).unwrap().value;
+            let term = model.cohesion(&at[..4], 2.0).unwrap();
+            let h = 1e-5;
+            for index in [1, 2] {
+                for axis in [0, 1] {
+                    let mut plus = at[..4].to_vec();
+                    let mut minus = at[..4].to_vec();
+                    if axis == 0 {
+                        plus[index].0 += h;
+                        minus[index].0 -= h;
+                    } else {
+                        plus[index].1 += h;
+                        minus[index].1 -= h;
+                    }
+                    let difference = (value(&plus) - value(&minus)) / (2.0 * h);
+                    let added = if axis == 0 {
+                        bound.wire_gradient[index].0 - plain.wire_gradient[index].0
+                    } else {
+                        bound.wire_gradient[index].1 - plain.wire_gradient[index].1
+                    };
+                    assert!(
+                        (added - difference).abs() < 1e-9 * difference.abs().max(1.0),
+                        "member {index}, axis {axis}: {added} vs {difference}"
+                    );
+                    let direct = if axis == 0 {
+                        term.gradient[index].0
+                    } else {
+                        term.gradient[index].1
+                    };
+                    assert!((added - direct).abs() <= 1e-12 * direct.abs().max(1.0));
+                }
+            }
+            for index in [0, 3] {
+                assert_eq!(term.gradient[index], (0.0, 0.0));
+            }
+        }
+        // No eligible groups, or a zero weight: no force anywhere.
+        for empty in [
+            populated(0.0, 0.0),
+            Model {
+                groups: Vec::new(),
+                ..populated(0.0, 3.0)
+            },
+        ] {
+            let term = empty.cohesion(&at[..4], 2.0).unwrap();
+            assert_eq!(term.value, 0.0);
+            assert!(term.gradient.iter().all(|&g| g == (0.0, 0.0)));
+        }
     }
 
     #[test]
