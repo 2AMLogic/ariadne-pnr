@@ -159,8 +159,8 @@ use crate::def::{
     ViaGeometry,
 };
 use crate::geometry::{Dbu, DbuScale};
-use crate::lef::{self, Direction as LayerDirection, Layer, LayerKind, Macro, Shape, Technology};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::lef::{self, Direction as LayerDirection, Layer, LayerKind, Shape, Technology};
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
 /// The most track coordinates, counted over every `TRACKS` statement and
@@ -850,14 +850,7 @@ fn read_obstacles(
             component: component.name.clone(),
         });
     }
-    // The one macro of each name, or `None` for a name declared again.
-    let mut macros: HashMap<&str, Option<&Macro>> = HashMap::with_capacity(technology.macros.len());
-    for macro_ in &technology.macros {
-        macros
-            .entry(macro_.name.as_str())
-            .and_modify(|unique| *unique = None)
-            .or_insert(Some(macro_));
-    }
+    let macros = technology.macro_index();
     for component in &design.components {
         let (Placement::Fixed(position) | Placement::Cover(position)) = component.placement else {
             continue; // A placed component can move.
