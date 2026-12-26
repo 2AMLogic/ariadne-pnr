@@ -880,11 +880,15 @@ fn read_obstacles(
                 }
             })?;
         }
-        let scale = LefToDef::new(def_scale, technology.scale, &macro_.name);
-        let size = (
-            scale.convert(i128::from(size.0))?,
-            scale.convert(i128::from(size.1))?,
-        );
+        let convert = |value: i128| {
+            technology
+                .scale
+                .convert_to(def_scale, value)
+                .ok_or_else(|| SupplyError::InexactScale {
+                    model: macro_.name.clone(),
+                })
+        };
+        let size = (convert(i128::from(size.0))?, convert(i128::from(size.1))?);
         let origin = widen(macro_.origin);
         let subject = format!("component {}", component.name);
         let shape_error = |error| match error {
@@ -901,7 +905,7 @@ fn read_obstacles(
         };
         let place = |corner| {
             let (x, y) = widen(corner);
-            let point = (scale.convert(x + origin.0)?, scale.convert(y + origin.1)?);
+            let point = (convert(x + origin.0)?, convert(y + origin.1)?);
             Ok(on_component(position, size, point))
         };
         for geometry in &macro_.obstructions {
@@ -948,33 +952,6 @@ fn unmodelled(blockage: &LayerBlockage) -> Option<BlockageOption> {
 
 fn widen((x, y): (Dbu, Dbu)) -> (i128, i128) {
     (i128::from(x), i128::from(y))
-}
-
-/// Converts LEF database units into DEF database units, exactly.
-struct LefToDef {
-    lef_per_micron: i128,
-    def_per_micron: i128,
-    model: String,
-}
-
-impl LefToDef {
-    fn new(def: DbuScale, lef: DbuScale, model: &str) -> Self {
-        Self {
-            lef_per_micron: i128::from(lef.dbu_per_micron()),
-            def_per_micron: i128::from(def.dbu_per_micron()),
-            model: model.to_owned(),
-        }
-    }
-
-    fn convert(&self, value: i128) -> Result<i128, SupplyError> {
-        let scaled = value * self.def_per_micron;
-        if scaled % self.lef_per_micron != 0 {
-            return Err(SupplyError::InexactScale {
-                model: self.model.clone(),
-            });
-        }
-        Ok(scaled / self.lef_per_micron)
-    }
 }
 
 /// A LEF point of a macro in DEF database units, in the layout: turned by

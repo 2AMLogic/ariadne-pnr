@@ -212,7 +212,7 @@ use crate::def::{
     Blockage, Design, DieArea, Halo, Orientation, Placement, PlacementLimit, Position, RegionError,
     Row,
 };
-use crate::geometry::Dbu;
+use crate::geometry::{Dbu, DbuScale};
 use crate::lef::{Macro, Symmetry, Technology};
 use crate::metrics::geometry::footprint;
 use crate::metrics::{is_rectangle, Envelope};
@@ -674,19 +674,19 @@ fn flipped(orientation: Orientation) -> Option<bool> {
 /// Converts LEF database units into DEF database units, exactly.
 #[derive(Clone, Copy)]
 struct Scale {
-    def: i128,
-    lef: i128,
+    def: DbuScale,
+    lef: DbuScale,
 }
 
 impl Scale {
     fn convert(self, value: Dbu, subject: &str) -> Result<Dbu, LegalizeError> {
-        let scaled = i128::from(value) * self.def;
-        if scaled % self.lef != 0 {
-            return Err(LegalizeError::InexactScale {
+        let wide = self
+            .lef
+            .convert_to(self.def, i128::from(value))
+            .ok_or_else(|| LegalizeError::InexactScale {
                 subject: subject.to_owned(),
-            });
-        }
-        Dbu::try_from(scaled / self.lef).map_err(|_| LegalizeError::Overflow {
+            })?;
+        Dbu::try_from(wide).map_err(|_| LegalizeError::Overflow {
             subject: subject.to_owned(),
         })
     }
@@ -715,12 +715,8 @@ struct Model<'a> {
 impl<'a> Model<'a> {
     fn build(design: &'a Design, technology: &'a Technology) -> Result<Self, LegalizeError> {
         let scale = Scale {
-            def: design
-                .scale
-                .ok_or(LegalizeError::MissingUnits)?
-                .dbu_per_micron()
-                .into(),
-            lef: technology.scale.dbu_per_micron().into(),
+            def: design.scale.ok_or(LegalizeError::MissingUnits)?,
+            lef: technology.scale,
         };
         let die = die_rect(
             design
