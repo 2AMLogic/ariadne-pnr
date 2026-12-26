@@ -929,7 +929,7 @@ pub fn evaluate(
     let tightness = groups::tightness(design, &index);
     let empty_sites = groups::empty_sites(design, library);
     let keep_outs = groups::keep_outs(design, library);
-    let groups = groups::groups(design, &index);
+    let groups = groups::groups(&members, &index);
     let displacement = reference.map(|r| density::displacement(design, r, &mut collector));
     let rudy = rudy::rudy(
         &rudy::RudyInput {

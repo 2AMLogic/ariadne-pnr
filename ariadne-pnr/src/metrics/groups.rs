@@ -257,10 +257,15 @@ fn site_area(interval: &SiteInterval) -> Result<i128, MetricsError> {
         .ok_or_else(overflow)
 }
 
-/// The fill factor of every group without a `REGION`, in `GROUPS` order.
-pub(crate) fn groups(design: &Design, library: &Library<'_>) -> Result<Groups, MetricsError> {
-    let mut items = Vec::with_capacity(design.groups.len());
-    for members in design.unbound_groups() {
+/// The fill factor of every group of `members`, in their order: the groups
+/// without a `REGION` in `GROUPS` order, as [`Design::unbound_groups`]
+/// resolves them.
+pub(crate) fn groups(
+    members: &[crate::def::Members<'_>],
+    library: &Library<'_>,
+) -> Result<Groups, MetricsError> {
+    let mut items = Vec::with_capacity(members.len());
+    for members in members {
         let enclosure = Enclosure::of(members.components.iter().copied(), library)?;
         let (footprint_area, bbox, fill) = match enclosure {
             Some(enclosure) => {
