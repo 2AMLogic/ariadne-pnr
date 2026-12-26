@@ -145,7 +145,7 @@ fn via(via: usize, x: i64, y: i64) -> Move {
     Move::Via { via, x, y }
 }
 
-fn access(layer: usize, x: i64, y: i64, cost: u32, kind: AccessKind, wire: [i128; 4]) -> Access {
+fn access(layer: usize, x: i64, y: i64, cost: u64, kind: AccessKind, wire: [i128; 4]) -> Access {
     Access {
         node: node(layer, x, y),
         cost,
@@ -1260,7 +1260,21 @@ fn physical_connectivity(
     };
     assert_eq!(inputs.nets.len(), routes.len());
     for (net, moves) in inputs.nets.iter().zip(routes) {
-        let record = design.nets.iter_mut().find(|n| n.name == net.name).unwrap();
+        // RECT patches use regular wiring syntax. A special-only net keeps
+        // all its terminals in SPECIALNETS and gains a wiring-only NETS entry.
+        let record = if let Some(existing) = design.nets.iter_mut().find(|n| n.name == net.name) {
+            existing
+        } else {
+            assert!(design.special_nets.iter().any(|n| n.name == net.name));
+            design.nets.push(def::Net {
+                name: net.name.clone(),
+                connections: Vec::new(),
+                purpose: None,
+                non_default_rule: None,
+                routes: Vec::new(),
+            });
+            design.nets.last_mut().unwrap()
+        };
         for &m in moves {
             let (layer, points) = match m {
                 Move::Wire { from, to } => {
@@ -2523,4 +2537,205 @@ fn drawn_moves_and_pin_access_stay_inside_a_rectangular_die() {
     let inputs = derive_from(&wires, SPARSE).unwrap();
     assert!(blocked(&inputs, wire(0, 10, 4, 50, 4)));
     assert!(!blocked(&inputs, wire(0, 10, 5, 50, 5)));
+}
+
+#[test]
+fn one_enclosure_orientation_must_cover_the_entire_cut_on_each_pad() {
+    let tech =
+        sparse_without_via().replace("ENCLOSURE 0.005 0.005 ; END C", "ENCLOSURE 0.010 0 ; END C");
+    let technology = lef::parse(&tech).unwrap();
+    for (cut, separate) in [
+        ("RECT C ( -5 -20 ) ( 5 20 )", false),
+        (
+            "POLYGON C ( -5 -20 ) ( 5 -20 ) ( 5 0 ) ( 5 20 ) ( -5 20 ) ( -5 0 )",
+            false,
+        ),
+        // Two different cuts, separated by 10 DBU, can choose different orientations.
+        (
+            "RECT C ( -5 -20 ) ( 5 -5 ) + RECT C ( -5 5 ) ( 5 20 )",
+            true,
+        ),
+    ] {
+        for lower_top in [0, 20] {
+            let legal = separate || lower_top == 20;
+            // Horizontal overhang ends at lower_top, vertical overhang is missing below.
+            // The upper conductor independently encloses the cut in the vertical orientation.
+            let design = format!(
+                "{HEADER}{ONE_CROSSING}VIAS 1 ; - split
+                + RECT H ( -15 -20 ) ( 15 {lower_top} ) + RECT H ( -5 -20 ) ( 5 30 )
+                + {cut} + RECT V ( -5 -30 ) ( 5 30 ) ; END VIAS {HV_PINS}"
+            );
+            let inputs =
+                derive(&def::validate(&design, &technology).unwrap(), &technology).unwrap();
+            assert_eq!(
+                inputs.vias.len(),
+                usize::from(legal),
+                "{cut}, top {lower_top}"
+            );
+            assert_eq!(
+                findings(&inputs, Status::Illegal, "via_enclosure").len(),
+                usize::from(!legal)
+            );
+            if legal {
+                let routed = inputs.route(&Options::default()).unwrap();
+                assert!(routed.success && routed.routes[0].contains(&via(0, 100, 100)));
+            }
+        }
+    }
+}
+
+#[test]
+fn special_only_signal_routes_through_its_declared_terminals() {
+    let regular = format!("{HEADER}{ONE_CROSSING}{HV_PINS}");
+    let technology = lef::parse(SPARSE).unwrap();
+    let expected = derive_from(&regular, SPARSE).unwrap();
+    for purpose in ["", "+ USE SIGNAL"] {
+        let design = regular.replace("NETS 1", "SPECIALNETS 1").replace(
+            "( PIN b ) ; END NETS",
+            &format!("( PIN b ) {purpose} ; END SPECIALNETS"),
+        );
+        let inputs = derive(&def::validate(&design, &technology).unwrap(), &technology).unwrap();
+        assert_eq!(inputs, expected);
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert!(routed.success && routed.routes[0].contains(&via(0, 100, 100)));
+        let open = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &[Vec::new()]);
+        assert!(open.findings.iter().any(|f| f.code == "net_open"));
+        let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+        assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    }
+}
+
+#[test]
+fn via_pad_can_land_away_from_both_track_and_stop() {
+    for (center, reaches) in [(125, true), (135, false)] {
+        let design = format!("{HEADER}{ONE_CROSSING}{HV_PINS}")
+            .replace("( 50 100 )", &format!("( {center} {center} )"));
+        let technology = lef::parse(SPARSE).unwrap();
+        let inputs = derive(&def::validate(&design, &technology).unwrap(), &technology).unwrap();
+        if reaches {
+            let a = &terminal(&inputs, "n", "PIN a").access;
+            assert_eq!(
+                a,
+                &[access(0, 100, 100, 0, AccessKind::Via, r(70, 70, 130, 130))]
+            );
+            let routed = inputs.route(&Options::default()).unwrap();
+            assert!(routed.success && routed.routes[0].contains(&via(0, 100, 100)));
+            let drawn =
+                physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+            assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+        } else {
+            // The pin touches the pad at one corner only.
+            assert!(inputs.nets.is_empty());
+            assert!(findings(&inputs, Status::Inaccessible, "pin_inaccessible").contains(&"PIN a"));
+        }
+    }
+}
+
+#[test]
+fn two_jogs_join_on_metal_even_when_the_cut_is_blocked() {
+    let design = format!(
+        "{HEADER}{ONE_CROSSING}
+        BLOCKAGES 1 ; - LAYER C RECT ( 95 95 ) ( 105 105 ) ; END BLOCKAGES {HV_PINS}"
+    )
+    .replace("( 50 100 )", "( 100 150 )")
+    .replace("+ LAYER V", "+ LAYER H");
+    let technology = lef::parse(SPARSE).unwrap();
+    let inputs = derive(&def::validate(&design, &technology).unwrap(), &technology).unwrap();
+    assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+    assert!(blocked(&inputs, via(0, 100, 100)));
+    let routed = inputs.route(&Options::default()).unwrap();
+    assert!(routed.success);
+    assert_eq!((routed.vias, routed.wirelength), (0, 90));
+    for m in &routed.routes[0] {
+        let Move::Access(id) = m else {
+            panic!("expected only jogs")
+        };
+        assert_eq!(inputs.access(*id).unwrap().kind, AccessKind::Jog);
+    }
+    let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+    assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+}
+
+#[test]
+fn a_jog_cannot_exit_on_an_intermediate_layer_of_a_via() {
+    let tech = SPARSE.replace("VIA HV DEFAULT",
+        "LAYER H2 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 1 ; WIDTH 0.010 ; SPACING 0.010 ; END H2
+         VIA HV DEFAULT")
+        .replace("LAYER V ; RECT", "LAYER H2 ; RECT");
+    let tracks = ONE_CROSSING.replace("LAYER H ;", "LAYER H H2 ;");
+    let design = format!(
+        "{HEADER}{tracks}
+        PINS 1 ; - p + NET n + LAYER V ( -5 -5 ) ( 5 5 ) + FIXED ( 150 100 ) N ; END PINS
+        NETS 1 ; - n ( PIN p ) ; END NETS END DESIGN"
+    );
+    let technology = lef::parse(&tech).unwrap();
+    let inputs = derive(&def::validate(&design, &technology).unwrap(), &technology).unwrap();
+    assert_eq!((inputs.vias[0].bottom, inputs.vias[0].top), (0, 2));
+    assert!(!blocked(&inputs, via(0, 100, 100)));
+    assert!(inputs.nets.is_empty());
+    assert_eq!(
+        findings(&inputs, Status::Inaccessible, "pin_inaccessible"),
+        ["PIN p"]
+    );
+}
+
+#[test]
+fn long_stubs_are_ranked_and_routed_at_their_physical_length() {
+    // The nearer stop is on the right for both pins. Both choices exceed MAX_FACTOR.
+    for scale in [1_i64, 4000] {
+        let right = 100 + 4_000_000 * scale;
+        let a = 100 + 2_500_000 * scale;
+        let b = 100 + 2_600_000 * scale;
+        let design = format!(
+            "VERSION 5.8 ; DESIGN t ; UNITS DISTANCE MICRONS 1000 ;
+            DIEAREA ( 0 0 ) ( {} 200 ) ;
+            TRACKS X 100 DO 2 STEP {} LAYER V ; TRACKS Y 100 DO 1 STEP 100 LAYER H ;
+            PINS 2 ; - a + NET n + LAYER H ( -5 -5 ) ( 5 5 ) + FIXED ( {a} 100 ) N ;
+            - b + NET n + LAYER H ( -5 -5 ) ( 5 5 ) + FIXED ( {b} 100 ) N ; END PINS
+            NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN",
+            right + 100,
+            right - 100
+        );
+        let technology = lef::parse(SPARSE).unwrap();
+        let inputs = derive(&def::validate(&design, &technology).unwrap(), &technology).unwrap();
+        for (term, x) in [("PIN a", a), ("PIN b", b)] {
+            let stubs = &terminal(&inputs, "n", term).access;
+            assert_eq!(stubs.len(), 2);
+            assert_eq!(stubs[0].node, node(0, right, 100));
+            assert_eq!(stubs[0].cost, (right - x - 5) as u64);
+        }
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert!(routed.success);
+        assert_eq!(routed.wirelength, (2_900_000 * scale - 10) as u64);
+        let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+        assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    }
+}
+
+#[test]
+fn rejected_unused_via_arrays_still_consume_the_definition_budget() {
+    // Fifteen 64 x 64 arrays plus their pads leave 4,066 of the 65,536
+    // rectangles available. The generator rejects each array's 9 x 10 cuts.
+    let technology = lef::parse(&sparse_without_via()).unwrap();
+    let generated = GENERATED.replace("CUTSIZE 10 10", "CUTSIZE 9 10");
+    let arrays: String = (0..15)
+        .map(|i| format!("- a{i} {generated} + ROWCOL 64 64 ; "))
+        .collect();
+    for columns in [4064, 4065] {
+        let design = format!(
+            "{HEADER}{ONE_CROSSING}VIAS 16 ; {arrays}
+            - last {generated} + ROWCOL 1 {columns} ; END VIAS END DESIGN"
+        );
+        let result = derive(&def::validate(&design, &technology).unwrap(), &technology);
+        if columns == 4064 {
+            let inputs = result.unwrap();
+            assert!(inputs.vias.is_empty() && inputs.obstacles.is_empty());
+            assert_eq!(
+                findings(&inputs, Status::Illegal, "via_generator_mismatch").len(),
+                16
+            );
+        } else {
+            assert_eq!(result, Err(Error::WorkLimit("via definition shapes")));
+        }
+    }
 }

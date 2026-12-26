@@ -90,7 +90,8 @@
 //! Among equal costs the search settles the lowest node index, and a later
 //! path of equal cost never replaces an earlier one.
 //!
-//! A physical attachment participates in the same cost and history updates.
+//! A physical attachment adds its drawn length to the candidate cost and
+//! participates in the same cost and history updates.
 //! A zero-cost pad still incurs a unit base penalty for contention.
 //!
 //! # Schedule
@@ -1180,7 +1181,7 @@ struct NetData {
 struct Tip {
     node: usize,
     state: usize,
-    cost: u32,
+    cost: u64,
     /// Index of the physical access move, when the builder supplied one.
     attachment: Option<usize>,
 }
@@ -1324,7 +1325,7 @@ fn prepare(graph: &Graph, nets: &[Net], expansion: i64) -> Result<Vec<NetData>, 
                     Ok(Tip {
                         node,
                         state: attachment.map_or(node, |m| graph.contacts.at(m, node)),
-                        cost: candidate.cost,
+                        cost: u64::from(candidate.cost) + attachment.map_or(0, |m| graph.cost(m)),
                         attachment,
                     })
                 })
