@@ -1,7 +1,7 @@
 # Agent place-and-route trial: results
 
 The record of #79, beside its [protocol](agent-pnr-protocol.md). The full
-run has not been made: it waits for the operator's decision. This page holds
+run has not been made and is not approved. This page holds
 the pilot of 2026-12-25 and what it showed.
 
 ## Status
@@ -10,7 +10,7 @@ the pilot of 2026-12-25 and what it showed.
 |---|---|
 | Protocol committed | Yes, at `036a61d` on `feature/issue-79`, before the pilot |
 | Pilot run, token estimate posted | Yes, 2026-12-25; [below](#token-use) |
-| Operator's decision | Pending. It is recorded here when given |
+| Operator's decision | 2026-12-26, on #79: after #185 merges, a one-hour pilot in the real harness, about 4 000 credits, reporting the credit rate and progress per hour. The 24-hour run is not approved; it is asked for again with that estimate |
 | Full run, second design, comparison, recommendation | Not started |
 
 ## Calibration: the baseline through the channel
@@ -60,7 +60,8 @@ a trial result.
   `( * VPWR )`. The checker could not match the wildcards, and OpenROAD
   refused the DEF, so `placement_legal` is `tool_failed`: `L1`.
 - **18:36, `0004` to `0006`.** Every supply pin named outright: `L3`. With
-  wiring declared on `met1`: `L4`, 6 min 46 s after the start.
+  wiring declared on `met1`: `L4`. `0006` was submitted at 18:36:44Z, 6 min 46 s after the
+  start, and its verdict came at 18:37:31Z, 7 min 33 s after it.
 - **18:39 to 18:47.** Tried to shorten the wiring. Two wirelength-driven
   cell orders made it longer (`0007` to `0010`, `0012`). Chaining each net's
   pins by nearest neighbour cut it (`0011`), and a minimum spanning tree over
@@ -218,18 +219,30 @@ turns over less. A run that long needs the harness to compact its context,
 which this one never had to. A full hour, or a pilot in the real harness,
 would narrow it; the figure here is from 25 minutes.
 
+## The harness since the pilot
+
+Review of #185 changed the harness after the pilot: the judging tools moved
+into a container of their own, a supervisor took over the stops, the agent's
+workspace became an explicit list of files, and the inputs are checked against
+the baseline's receipt. The pilot's figures above are from the harness before
+those changes. On 2026-12-26 the calibration was run again through the changed
+one, on a shared 8-vCPU host, with a fresh SERV baseline: `unverified`, L6,
+all seven gates `pass`, 8524.4256 um^2 and 26279.735 um, judged in 66 s. The
+commands below, then `container.sh exec` to submit that baseline's
+`routed.def`, `output.v` and `output.gds`, reproduce it.
+
 ## Reproducing
 
 ```sh
-cargo build --release -p ariadne-pnr --bin ariadne-check
 python3 scripts/checker/run.py baseline serv --work /tmp/checker
 python3 scripts/trials/agent-pnr/trial.py stage --design serv --work /tmp/trial --baseline /tmp/checker
 scripts/trials/agent-pnr/container.sh vendor --repo "$PWD" --out /tmp/agent-pnr-image
 scripts/trials/agent-pnr/container.sh build --context /tmp/agent-pnr-image --no-papers --tag agent-pnr:be16f53-nopapers
+scripts/trials/agent-pnr/container.sh judge-image --repo "$PWD" --commit be16f531c69fe0eeeb3c05d48b67b5a4375ae27c --vendor /tmp/agent-pnr-image --tag agent-pnr-judge:be16f53
 scripts/trials/agent-pnr/container.sh workspace --work /tmp/trial --repo "$PWD" --commit be16f531c69fe0eeeb3c05d48b67b5a4375ae27c
-scripts/trials/agent-pnr/container.sh start --name agent-pnr --work /tmp/trial --image agent-pnr:be16f53-nopapers
+scripts/trials/agent-pnr/container.sh start --name agent-pnr --work /tmp/trial --image agent-pnr:be16f53-nopapers --limit 3600
 scripts/trials/agent-pnr/container.sh probe --name agent-pnr --work /tmp/trial
-python3 scripts/trials/agent-pnr/trial.py judge --work /tmp/trial --checker target/release/ariadne-check
+python3 scripts/trials/agent-pnr/trial.py judge --work /tmp/trial --image agent-pnr-judge:be16f53
 python3 scripts/trials/agent-pnr/trial.py table --work /tmp/trial
 python3 scripts/trials/agent-pnr/tokens.py --store OPENCODE_DATA --session SESSION --since RFC3339 --until RFC3339
 ```

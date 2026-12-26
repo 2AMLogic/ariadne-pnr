@@ -2,17 +2,20 @@
 
 The harness of the trial in `docs/trials/agent-pnr-protocol.md` (#79): a
 container with no network for the agent, a channel that judges each of its
-submissions on the host with `ariadne-check`, and a reading of its token use.
+submissions with `ariadne-check` in containers of their own, a supervisor that
+stops the agent, and a reading of its token use.
 The results are in `docs/trials/agent-pnr-results.md`.
 
 | Script | Runs | Needs |
 |---|---|---|
 | `trial.py stage --design DESIGN --work DIR --baseline DIR` | host | the work directory `scripts/checker/run.py baseline` wrote |
 | `container.sh vendor`, `container.sh papers`, `container.sh build` | host, network | the repository, `papers.json` |
+| `container.sh judge-image --repo REPO --commit SHA --vendor DIR --tag TAG` | host, network | `container.sh vendor` |
 | `container.sh workspace --work DIR --repo REPO --commit SHA` | host | `trial.py stage` |
-| `container.sh start --name NAME --work DIR --image IMAGE` | host | the image, the workspace |
-| `trial.py judge --work DIR --checker PATH` | host | `klt`, `yosys`, `docker` with the pinned OpenROAD image, an installed sky130A |
-| `container.sh probe`, `container.sh exec`, `container.sh stop` | host | the container |
+| `container.sh start --name NAME --work DIR --image IMAGE --limit SECONDS` | host | the image, the workspace |
+| `trial.py supervise`, left running by `container.sh start` | host | `docker` |
+| `trial.py judge --work DIR --image JUDGE_IMAGE` | host | `docker`, the judging image, an installed sky130A |
+| `container.sh probe --name NAME --work DIR`, `container.sh exec --name NAME -- CMD`, `container.sh stop NAME` | host | the container |
 | `trial.py table --work DIR` | host | the ledger |
 | `tokens.py --store DIR --session ID --since RFC3339 [--until RFC3339]` | host | OpenCode's data directory, read only |
 | `python3 -m unittest discover -s scripts/trials/agent-pnr -p 'test_*.py'` | host | nothing |
@@ -24,23 +27,24 @@ scripts/trials/agent-pnr/container.sh vendor --repo "$PWD" --out /tmp/agent-pnr-
 cp scripts/trials/agent-pnr/papers.json /tmp/agent-pnr-image/
 scripts/trials/agent-pnr/container.sh papers --list scripts/trials/agent-pnr/papers.json --out /tmp/agent-pnr-image/papers
 scripts/trials/agent-pnr/container.sh build --context /tmp/agent-pnr-image --tag agent-pnr:START
+scripts/trials/agent-pnr/container.sh judge-image --repo "$PWD" --commit START --vendor /tmp/agent-pnr-image --tag agent-pnr-judge:START
 scripts/trials/agent-pnr/container.sh workspace --work /tmp/trial --repo "$PWD" --commit START
-cargo build --release -p ariadne-pnr --bin ariadne-check
-scripts/trials/agent-pnr/container.sh start --name agent-pnr --work /tmp/trial --image agent-pnr:START
-python3 scripts/trials/agent-pnr/trial.py judge --work /tmp/trial --checker target/release/ariadne-check
+scripts/trials/agent-pnr/container.sh start --name agent-pnr --work /tmp/trial --image agent-pnr:START --limit 3600 \
+    --cap CREDITS --store OPENCODE_DATA --session SESSION
+python3 scripts/trials/agent-pnr/trial.py judge --work /tmp/trial --image agent-pnr-judge:START
 scripts/trials/agent-pnr/trial.py table --work /tmp/trial
 ```
 
 `DIR` holds the inputs the judge reads (`inputs/`, with their pins), the
-submissions as the agent wrote them (`frozen/`), the directory of each
-judging (`judge/`), what the agent sees (`reports/` and `out/`, the two
+host's snapshot of each submission (`frozen/`, and its record in
+`snapshots/`), the scratch of each judging (`judge/`), what the agent sees (`reports/` and `out/`, the two
 mounted into the container) and `ledger.jsonl`.
 
 ## Judging
 
 Each submission is judged as the baselines are: the request of
-`run.py`, the parasitics extracted by OpenRCX from the submitted DEF in the
-pinned OpenROAD image, and `ariadne-check` on the host. A submission with an
+`run.py`, the parasitics extracted by OpenRCX from the submitted DEF, and
+`ariadne-check`, with the pinned OpenROAD, Yosys and `klt`. A submission with an
 `output.gds` gets the baseline's request as it stands. One without is judged
 by the same request without `stack`, so that its two layout gates say what the
 DEF declares; it cannot reach L5. When OpenRCX fails on a DEF, the agent is
@@ -51,10 +55,34 @@ arrived, how long it took to judge, the digest of each file, the verdict,
 each gate with its finding codes and each metric with its value or its
 reason.
 
+## Untrusted submissions
+
+A submission is data from the agent. The host reads only `routed.def`,
+`output.v` and `output.gds`, through handles that follow no link, up to
+512 MiB, 128 MiB and 1 GiB, and judges its own snapshot. Its name is at most
+64 letters, digits, `.`, `_` and `-`, and does not end in `.tmp`; a directory
+named otherwise is not a submission. The tools that parse it run in the
+judging image with no network, no credential, none of the host's environment,
+the inputs and PDK read-only, one scratch each, and bounds on memory, CPUs,
+processes and file size. The host keeps the ledger and publishes the reports.
+
+A submission the tools cannot finish on gets a report that says so. One that
+was snapshotted and not recorded, because `judge` was interrupted, is judged
+from that snapshot when `judge` starts again.
+
+## Stopping
+
+`container.sh start` needs `--limit` and leaves `trial.py supervise` running,
+apart from the judge. It stops the container at the limit, at `/out/DONE`, at
+`--cap` plan credits counted from the container's start, or when they cannot
+be counted: the store is unreadable, holds no such session or no turn after
+`--grace` seconds (600), or names a model with no multipliers. It records the
+stop only once the container is seen not to run; its messages are in
+`supervise.log`. The container also ends itself at the limit.
+
 ## Tokens
 
 `tokens.py` reads the assistant turns a harness's store holds for a session
 and sums them by token class. The store is read with SQLite's read-only mode
-and nothing else in it is read. `judge --cap` uses it to stop the container
-when a run has spent a number of plan credits: `--store`, `--session` and
-`--container` name where to read and what to stop.
+and nothing else in it is read. `supervise --cap` uses it: `--store` with
+`--session` or `--directory` names where to read.

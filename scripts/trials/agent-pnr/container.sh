@@ -5,26 +5,40 @@
 #   container.sh vendor    --repo REPO --out DIR
 #   container.sh papers    --list papers.json --out DIR
 #   container.sh build     --context DIR [--no-papers] [--tag TAG]
+#   container.sh judge-image --repo REPO --commit SHA --vendor DIR --tag TAG
 #   container.sh workspace --work DIR --repo REPO --commit SHA
-#   container.sh start     --name NAME --work DIR --image IMAGE
+#   container.sh start     --name NAME --work DIR --image IMAGE --limit SECONDS
+#                          [--cap CREDITS --store DIR --session ID]
 #   container.sh probe     --name NAME --work DIR
 #   container.sh exec      --name NAME -- CMD...
-#   container.sh stop      --name NAME
+#   container.sh stop      NAME
 #
 # `vendor` writes the dependencies of the repository's Cargo.lock and the
 # cargo configuration that replaces the registry with them. `papers` downloads
 # each paper of the list and keeps it under its SHA-256. `build` makes the
 # image and refuses a paper whose URL or SHA-256 is missing, or whose file is
 # not the one pinned, unless `--no-papers` is given; the image records which.
-# `workspace` puts the repository at the starting commit, a copy of the inputs
+# Only the listed, verified files enter it. `judge-image` makes the image the
+# submissions are judged in: `ariadne-check` of the commit, built offline, with
+# the pinned OpenROAD, Yosys and klt.
+# `workspace` puts the files of the starting commit that the agent may see (an
+# explicit list, refused if it names the held-out design), a copy of the inputs
 # and the brief into the agent's directory. `start` runs the image with
 # `--network none`, a read-only root, no capabilities and three mounts, `/work`
 # and `/out` writable and `/reports` read-only, and refuses an input whose
-# digest differs from `pins.json`. `probe` records, from inside, which hosts
+# digest differs from `pins.json`, in the judge's copy or the agent's. It leaves
+# `trial.py supervise` running, which stops the container at the limit or the
+# credit cap; the container also ends itself at the limit. `probe` records, from inside, which hosts
 # answer.
 set -euo pipefail
 
 readonly BASE='rust@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94'
+readonly ORFS='openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b'
+# The klt that docs/checker-baselines.md records the baselines with.
+readonly KLT='klayout-tools @ git+https://github.com/2AMLogic/klayout-tools.git@9ff9a5764e1a'
+# What of the starting commit the agent sees. Not here: the baselines' figures
+# and the judging scripts, which name the held-out design.
+readonly VISIBLE=(Cargo.toml Cargo.lock LICENSE README.md CONTRIBUTING.md ariadne-pnr ariadne-wasm site docs/checker.md docs/specs)
 readonly HERE="$(cd "$(dirname "$0")" && pwd)"
 
 die() { echo "container.sh: $*" >&2; exit 2; }
@@ -103,19 +117,26 @@ build)
     [[ -d "$context/vendor" && -f "$context/config.toml" ]] || die "build needs --context with vendor/ and config.toml"
     if [[ "$papers" == yes ]]; then
         python3 - "$context" <<'EOF'
-import hashlib, json, sys
+import hashlib, json, shutil, sys
 from pathlib import Path
 
 context = Path(sys.argv[1])
 entries = json.loads((context / "papers.json").read_text())["papers"]
 if not entries:
     sys.exit("papers.json is empty")
+verified = context / "papers.verified"
+shutil.rmtree(verified, ignore_errors=True)
+verified.mkdir()
 for entry in entries:
     if not entry["url"] or not entry["sha256"]:
         sys.exit(f"{entry['reference']}: no URL or no SHA-256; the full run cannot start")
     path = context / "papers" / f"{entry['sha256']}.pdf"
     if not path.exists():
         sys.exit(f"{entry['reference']}: {path.name} is not in the context; run container.sh papers")
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+        sys.exit(f"{entry['reference']}: {path.name} is not the file the list pins")
+    (verified / path.name).write_bytes(data)
 EOF
     fi
     cat >"$context/Dockerfile" <<EOF
@@ -124,7 +145,45 @@ COPY vendor /opt/vendor
 COPY config.toml /opt/cargo-config.toml
 LABEL trial.papers="$papers"
 EOF
-    [[ "$papers" == yes ]] && echo 'COPY papers /papers' >>"$context/Dockerfile"
+    [[ "$papers" == yes ]] && echo 'COPY papers.verified /papers' >>"$context/Dockerfile"
+    docker build --tag "$tag" "$context"
+    ;;
+judge-image)
+    repo=''
+    commit=''
+    vendor=''
+    tag=''
+    while (($#)); do
+        case "$1" in
+            --repo) repo="$2" ;;
+            --commit) commit="$2" ;;
+            --vendor) vendor="$2" ;;
+            --tag) tag="$2" ;;
+            *) die "unexpected argument $1" ;;
+        esac
+        shift 2
+    done
+    [[ -d "$repo" && -n "$commit" && -d "$vendor/vendor" && -f "$vendor/config.toml" && -n "$tag" ]] \
+        || die "judge-image needs --repo, --commit, --vendor (what \`vendor\` wrote) and --tag"
+    context="$(mktemp -d)"
+    trap 'rm -rf "$context"' EXIT
+    mkdir "$context/source"
+    git -C "$repo" archive "$commit" | tar -x -C "$context/source"
+    cp -r "$vendor/vendor" "$vendor/config.toml" "$context/"
+    cat >"$context/Dockerfile" <<EOF
+FROM $BASE AS checker
+COPY vendor /opt/vendor
+COPY config.toml /usr/local/cargo/config.toml
+COPY source /source
+RUN cd /source && CARGO_BUILD_JOBS=2 cargo build --offline --release -p ariadne-pnr --bin ariadne-check
+
+FROM $ORFS
+ENV UV_TOOL_DIR=/opt/klt UV_TOOL_BIN_DIR=/usr/local/bin UV_PYTHON_INSTALL_DIR=/opt/python
+RUN python3 -m pip install --no-cache-dir uv \\
+ && uv tool install --no-cache --python 3.12 "$KLT" \\
+ && ln -sf /OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad /usr/local/bin/openroad
+COPY --from=checker /source/target/release/ariadne-check /usr/local/bin/ariadne-check
+EOF
     docker build --tag "$tag" "$context"
     ;;
 workspace)
@@ -144,7 +203,16 @@ workspace)
     git -C "$repo" cat-file -e "$commit^{commit}" || die "$repo has no commit $commit"
     rm -rf "$work/workspace"
     mkdir -p "$work/workspace/ariadne-pnr"
-    git -C "$repo" archive "$commit" | tar -x -C "$work/workspace/ariadne-pnr"
+    present=()
+    for path in "${VISIBLE[@]}"; do
+        git -C "$repo" cat-file -e "$commit:$path" 2>/dev/null && present+=("$path")
+    done
+    ((${#present[@]})) || die "$commit holds none of the agent-visible files"
+    git -C "$repo" archive "$commit" -- "${present[@]}" | tar -x -C "$work/workspace/ariadne-pnr"
+    if grep -rIil picorv "$work/workspace/ariadne-pnr" || find "$work/workspace/ariadne-pnr" -iname '*picorv*' | grep .; then
+        rm -rf "$work/workspace"
+        die "the files above name the held-out design"
+    fi
     git -C "$work/workspace/ariadne-pnr" init -q
     git -C "$work/workspace/ariadne-pnr" add -A
     git -C "$work/workspace/ariadne-pnr" -c user.name=trial -c user.email=trial@localhost commit -q -m "Starting commit $commit"
@@ -156,18 +224,23 @@ start)
     name=''
     work=''
     image=''
+    limit=''
+    watch=()
     while (($#)); do
         case "$1" in
             --name) name="$2" ;;
             --work) work="$2" ;;
             --image) image="$2" ;;
+            --limit) limit="$2" ;;
+            --cap|--store|--session|--directory|--grace) watch+=("$1" "$2") ;;
             *) die "unexpected argument $1" ;;
         esac
         shift 2
     done
-    [[ -n "$name" && -d "$work/workspace" && -n "$image" ]] || die "start needs --name, --work and --image"
+    [[ -n "$name" && -d "$work/workspace" && -n "$image" && "$limit" =~ ^[1-9][0-9]*$ ]] \
+        || die "start needs --name, --work, --image and --limit"
     mkdir -p "$work/out/submit" "$work/reports"
-    python3 "$HERE/trial.py" check-inputs --inputs "$work/inputs"
+    python3 "$HERE/trial.py" check-inputs --inputs "$work/inputs" --copy "$work/workspace/inputs"
     docker run --detach --name "$name" \
         --network none --cap-drop ALL --security-opt no-new-privileges --read-only \
         --tmpfs /tmp:exec,size="${TRIAL_TMPFS:-8g}" --pids-limit 512 \
@@ -175,7 +248,15 @@ start)
         --env HOME=/tmp/home --env TMPDIR=/tmp --env CARGO_HOME=/tmp/home/cargo --env CARGO_BUILD_JOBS=2 \
         --workdir /work \
         --volume "$work/workspace:/work" --volume "$work/out:/out" --volume "$work/reports:/reports:ro" \
-        "$image" bash -c 'mkdir -p "$CARGO_HOME" && cp /opt/cargo-config.toml "$CARGO_HOME/config.toml" && exec sleep infinity'
+        "$image" bash -c 'mkdir -p "$CARGO_HOME" && cp /opt/cargo-config.toml "$CARGO_HOME/config.toml" && exec sleep "$0"' "$limit"
+    setsid python3 "$HERE/trial.py" supervise --work "$work" --container "$name" --limit "$limit" \
+        ${watch[@]+"${watch[@]}"} </dev/null >>"$work/supervise.log" 2>&1 &
+    supervisor=$!
+    sleep 2
+    if ! kill -0 "$supervisor" 2>/dev/null; then
+        docker stop --time 10 "$name" >/dev/null
+        die "the supervisor did not stay up; see $work/supervise.log"
+    fi
     ;;
 probe)
     name=''
@@ -202,8 +283,9 @@ print(json.dumps(probes, indent=2))
 ' | tee "$work/probe.json"
     ;;
 exec)
-    name="$1"
-    shift
+    [[ "${1:-}" == --name && -n "${2:-}" && "${3:-}" == -- ]] || die "exec needs --name NAME -- CMD..."
+    name="$2"
+    shift 3
     docker exec --workdir /work "$name" "$@"
     ;;
 stop)

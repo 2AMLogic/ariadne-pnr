@@ -1,10 +1,13 @@
+import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import trial  # noqa: E402
@@ -183,6 +186,164 @@ class CheckInputs(unittest.TestCase):
             with self.assertRaises(SystemExit) as refused:
                 trial.check_inputs(inputs)
             self.assertIn("input.v", str(refused.exception))
+
+
+class Intake(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.work = Path(self.temp.name)
+        for name in ("out/submit", "reports", "judge", "inputs"):
+            (self.work / name).mkdir(parents=True)
+        (self.work / "inputs" / "request.json").write_text(json.dumps(trial.checker.request("top")))
+
+    def submit(self, name, **files):
+        directory = self.work / "out" / "submit" / name
+        directory.mkdir()
+        for file, data in (files or {"routed.def": b"DEF\n", "output.v": b"v\n"}).items():
+            (directory / file.replace("_", ".")).write_bytes(data)
+        return directory
+
+    def report(self, name):
+        return json.loads((self.work / "reports" / name / "report.json").read_text())
+
+    def judge_with(self, tool, name="0001"):
+        directory = self.work / "out" / "submit" / name
+        with mock.patch.object(trial, "sandbox", tool):
+            return trial.judge_one(self.work, directory, "image", 60)
+
+    def test_a_linked_directory_is_no_submission(self):
+        (self.work / "elsewhere").mkdir()
+        (self.work / "out" / "submit" / "0001").symlink_to(self.work / "elsewhere")
+        self.assertEqual(trial.pending(self.work), [])
+
+    def test_a_linked_spool_is_not_followed(self):
+        (self.work / "out" / "submit").rmdir()
+        (self.work / "out" / "submit").symlink_to(self.work / "inputs")
+        with self.assertRaises(OSError):
+            trial.pending(self.work)
+
+    def test_a_linked_completion_file_is_not_read(self):
+        (self.work / "out" / "DONE").symlink_to(self.work / "inputs" / "request.json")
+        self.assertIsNone(trial.done_marker(self.work))
+
+    def test_a_file_over_its_limit_is_refused_and_not_kept(self):
+        self.submit("0001")
+        with mock.patch.dict(trial.LIMITS, {"routed.def": 3}):
+            record = self.judge_with(None)
+        self.assertEqual(record["reason"], "routed.def is larger than 3 bytes")
+        self.assertFalse((self.work / "frozen" / "0001" / "routed.def").exists())
+
+    def test_names_cannot_collide_with_snapshot_records(self):
+        for name in ("0001", "0001.json"):
+            trial.freeze(self.submit(name), self.work / "frozen" / name)
+        self.assertEqual(sorted(p.name for p in (self.work / "frozen").iterdir()), ["0001", "0001.json"])
+
+    def test_a_checker_without_a_report_still_gets_the_agent_one(self):
+        for name, status, reason in (("0001", None, "did not finish"), ("0002", 2, "without a report")):
+            self.submit(name)
+            record = self.judge_with(lambda *a, status=status: status, name)
+            self.assertIn(reason, record["reason"])
+            self.assertIn(reason, self.report(name)["reason"])
+
+    def test_a_failure_of_the_judge_is_reported_without_its_message(self):
+        def broken(*args):
+            raise ValueError("/a/host/path")
+
+        self.submit("0001")
+        self.assertEqual(self.judge_with(broken)["reason"], "the judge failed: ValueError")
+        self.assertNotIn("/a/host/path", json.dumps(self.report("0001")))
+
+    def test_a_snapshot_without_a_ledger_row_is_judged_again(self):
+        directory = self.submit("0001")
+        trial.freeze(directory, self.work / "frozen" / "0001")
+        (directory / "routed.def").write_bytes(b"changed afterwards\n")
+        record = self.judge_with(lambda *a: 2)
+        self.assertEqual(record["files"]["routed.def"]["bytes"], 4)
+
+    def test_a_row_cut_short_does_not_hide_the_next(self):
+        (self.work / "ledger.jsonl").write_text('{"record": "submis')
+        trial.append(self.work, {"record": "done", "id": "1"})
+        self.assertEqual(trial.read_ledger(self.work), [{"record": "done", "id": "1"}])
+
+    def test_what_arrives_before_done_is_judged_before_the_run_closes(self):
+        self.submit("0001")
+        judged = []
+
+        def judge_one(work, submission, image, timeout):
+            if not judged:
+                self.submit("0002")
+                (self.work / "out" / "DONE").write_text("0002\n")
+            judged.append(submission.name)
+            return {"record": "submission", "id": submission.name}
+
+        with mock.patch.object(trial, "judge_one", judge_one):
+            trial.judge(self.work, "image", argparse.Namespace(once=False, timeout=1, poll=0))
+        self.assertEqual(judged, ["0001", "0002"])
+        self.assertEqual(trial.recorded(self.work, "done")[0]["judged"], True)
+
+
+class Supervise(unittest.TestCase):
+    def run_it(self, usage, **overrides):
+        args = argparse.Namespace(container="c", limit=10**9, cap=100, store=Path("/s"), session=["x"],
+                                  directory=[], grace=0, poll=0)
+        vars(args).update(overrides)
+        started = subprocess.CompletedProcess([], 0, "2026-01-01T00:00:00.123456789Z\n", "")
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(trial.subprocess, "run", return_value=started), \
+                mock.patch.object(trial, "running", return_value=True), \
+                mock.patch.object(trial, "stop", side_effect=[False, True]) as stop, \
+                mock.patch.object(trial.tokens, "usage", usage):
+            work = Path(temp)
+            (work / "out").mkdir()
+            trial.supervise(work, args)
+            self.assertEqual(stop.call_count, 2)  # recorded only once it is stopped
+            return trial.recorded(work, "stopped")[0]["reason"]
+
+    def test_the_cap_stops_the_run_with_nothing_submitted(self):
+        report = {"sessions": 1, "turns": 3, "credits": {"glm-5.4": 125.0}}
+        self.assertEqual(self.run_it(lambda *a: report, limit=10**12), "credit cap")
+
+    def test_unknown_accounting_stops_the_run(self):
+        for report in ({"sessions": 0, "turns": 0, "credits": {}},
+                       {"sessions": 1, "turns": 1, "credits": {"other": None}}):
+            self.assertEqual(self.run_it(lambda *a, r=report: r, limit=10**12), "accounting unavailable")
+
+    def test_the_deadline_stops_the_run(self):
+        self.assertEqual(self.run_it(None, cap=None, limit=1), "time limit")
+
+
+class Pins(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        for directory in ("inputs", "copy"):
+            (self.root / directory).mkdir()
+            (self.root / directory / "input.v").write_bytes(b"netlist")
+        self.pin = hashlib.sha256(b"netlist").hexdigest()
+        (self.root / "inputs" / "pins.json").write_text(json.dumps({"files": {"input.v": self.pin}}))
+
+    def test_the_agents_copy_is_checked_too(self):
+        inputs, copy = self.root / "inputs", self.root / "copy"
+        self.assertEqual(trial.check_inputs(inputs, copy), ["input.v"])
+        (copy / "extra").write_bytes(b"x")
+        with self.assertRaises(SystemExit):
+            trial.check_inputs(inputs, copy)
+        os.unlink(copy / "extra")
+        (copy / "input.v").write_bytes(b"other")
+        with self.assertRaises(SystemExit):
+            trial.check_inputs(inputs, copy)
+
+    def test_an_input_the_baseline_did_not_record_is_refused(self):
+        receipt = self.root / "baseline.json"
+        receipt.write_text(json.dumps({"sha256": {name: self.pin for name in trial.INPUTS}}))
+        for name in trial.INPUTS:
+            (self.root / "inputs" / name).write_bytes(b"netlist")
+        trial.against_receipt(self.root / "inputs", receipt)
+        (self.root / "inputs" / "input.v").write_bytes(b"regenerated")
+        with self.assertRaises(SystemExit):
+            trial.against_receipt(self.root / "inputs", receipt)
 
 
 if __name__ == "__main__":

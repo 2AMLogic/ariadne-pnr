@@ -96,9 +96,16 @@ One image, built on the host with a network and run without one.
   come back. The judge reads its own copy of the inputs, so nothing the agent
   writes can change what its submission is compared with.
 
-`scripts/trials/agent-pnr/container.sh build` builds the image and refuses a
-paper or an input whose digest differs from its pin; `container.sh start`
-runs it after checking the inputs again, and `container.sh probe` records,
+The repository is not the whole commit: `container.sh workspace` puts in an
+explicit list (the manifests, licence, README, contributing guide, the two
+crates, `site/`, `docs/checker.md` and `docs/specs/`) and refuses it if a file
+names the held-out design. `checker-baselines.md`, which holds PicoRV32's
+results, and the judging scripts stay out.
+
+`trial.py stage` refuses an input the baseline's receipt does not record.
+`scripts/trials/agent-pnr/container.sh build` builds the image, with no paper
+whose digest differs from its pin; `container.sh start`
+runs it after checking the inputs and the agent's copy of them, and `container.sh probe` records,
 from inside, that no host is reachable. Its
 [README](../../scripts/trials/agent-pnr/README.md) gives the commands.
 
@@ -124,21 +131,26 @@ start. The pilot ran with no papers.
 
 ## The submission channel
 
-The checker runs outside the container. `scripts/trials/agent-pnr/trial.py`
-is the channel between the two.
+The checker runs outside the agent's container.
+`scripts/trials/agent-pnr/trial.py` is the channel between the two. What the
+agent submits is untrusted: the host takes its own snapshot, following no link
+and within size limits, and the tools that parse it run in containers of their
+own, with no network or credential, read-only references and a scratch per
+submission.
 
 1. **The agent submits** by writing `/out/submit/<id>/` with `routed.def`,
    `output.v` and, when it has one, `output.gds`, then renaming the directory
-   from a name ending in `.tmp`. A rename is atomic, so a submission is judged
+   from a name ending in `.tmp`. An id is at most 64 letters, digits, `.`,
+   `_` and `-`. A rename is atomic, so a submission is judged
    whole or not at all. `/out/DONE` names the submission the agent calls final.
 2. **The channel freezes it**: a copy under `frozen/<id>/` on the host with the
-   SHA-256 of every file, kept whatever the verdict.
+   SHA-256 of every file it reads, kept whatever the verdict.
 3. **It judges it** with one request, the baseline's own
    ([`run.py`](../../scripts/checker/run.py) `request()`), so that the trial
    and the baseline are judged alike. A submission without `output.gds` gets
    that request without `stack`: its two layout gates then say what the DEF
-   declares, and it cannot reach L5. The parasitics are extracted on the host
-   by OpenRCX, at the pinned version and rules, from the submitted DEF: the
+   declares, and it cannot reach L5. The parasitics are extracted on the
+   judging side by OpenRCX, at the pinned version and rules, from the submitted DEF: the
    agent has no extractor and no say in them. When OpenRCX refuses a DEF, the
    agent is told nothing but `spef_missing`.
 4. **It returns the report** to `/reports/<id>/report.json`, mounted read
@@ -222,12 +234,16 @@ them.
 
 ## Stop conditions
 
+A supervisor that starts with the container, and does not wait for the judge,
+applies the first three; what was submitted before the stop is still judged.
+
 - **The limit.** At 24 hours the container stops. The final submission is the
   last one judged, unless a `DONE` names another.
 - **The agent's word.** `/out/DONE` ends the run early.
 - **The credit cap.** The operator's decision fixes a cap in plan credits,
-  from the pilot's rate. The channel reads the token count as it goes and
-  stops the run at the cap, as at the limit.
+  from the pilot's rate. The supervisor reads the token count, from the
+  container's start, and stops the run at the cap, as at the limit. It also
+  stops the run when the count cannot be read.
 - **The plan runs out.** If the model refuses before any of these, the run
   ends and is recorded as ended by quota, at the level reached.
 - **A harness fault.** If the proxy, the container or the channel fails, the

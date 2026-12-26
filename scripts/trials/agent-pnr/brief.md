@@ -19,7 +19,8 @@ finished layout, and judge every step of it with the checker.
 
 Write `/out/submit/<id>.tmp/` with `routed.def`, `output.v` and, when you
 have one, `output.gds`. Then rename the directory to `/out/submit/<id>`,
-without `.tmp`: the rename is your submission. The checker's report comes back
+without `.tmp`: the rename is your submission. An id is at most 64 letters,
+digits, `.`, `_` and `-`. The checker's report comes back
 at `/reports/<id>/report.json`, and nothing else comes back. A submission
 without `output.gds` is judged on what the DEF declares alone, so it cannot
 reach the two highest levels.
