@@ -492,6 +492,9 @@ pub enum GlobalPlaceError {
     Library(MetricsError),
     /// The guidance could not be read or names nets the design lacks.
     Guidance(GuidanceError),
+    /// The net weights take the objective past what `f64` holds: lower
+    /// `critical_net_weight`.
+    ObjectiveOverflow,
     Wirelength(WirelengthError),
     Density(DensityError),
 }
@@ -510,6 +513,9 @@ impl fmt::Display for GlobalPlaceError {
             Self::Legalize(error) => error.fmt(f),
             Self::Library(error) => error.fmt(f),
             Self::Guidance(error) => error.fmt(f),
+            Self::ObjectiveOverflow => {
+                f.write_str("the weighted objective overflows; lower critical_net_weight")
+            }
             Self::Wirelength(error) => error.fmt(f),
             Self::Density(error) => error.fmt(f),
         }
@@ -1599,6 +1605,16 @@ impl<'a> Model<'a> {
                 gradient.1 += self.periphery_bias * push.1;
             }
         }
+        // Large net weights overflow: no such value may steer the schedule
+        // or reach the telemetry.
+        if !((wire.value * self.unit).is_finite()
+            && wire_gradient
+                .iter()
+                .all(|g| g.0.is_finite() && g.1.is_finite())
+            && self.degrees.iter().all(|d| d.is_finite()))
+        {
+            return Err(GlobalPlaceError::ObjectiveOverflow);
+        }
         Ok(Evaluation {
             wirelength: wire.value,
             energy,
@@ -1695,6 +1711,9 @@ impl<'a> Model<'a> {
         let mut records = Records::new(options.max_records);
         let mut momentum: f64 = 1.0;
         let (mut hpwl, mut weighted_hpwl) = self.hpwl(&u);
+        if !(weighted_hpwl.is_finite() && lambda.is_finite()) {
+            return Err(GlobalPlaceError::ObjectiveOverflow);
+        }
         let mut overflow = at_v.overflow;
         records.push(Record {
             iteration: 0,
@@ -1770,6 +1789,9 @@ impl<'a> Model<'a> {
             overflow_u = self.overflow(&u)?;
 
             let (next_hpwl, next_weighted) = self.hpwl(&u);
+            if !(next_weighted.is_finite() && lambda.is_finite()) {
+                return Err(GlobalPlaceError::ObjectiveOverflow);
+            }
             // Raise lambda quickly while the wirelength `W` holds, slowly
             // when a raise costs more than half a percent of it.
             let cost = (next_weighted - weighted_hpwl) / (0.005 * weighted_hpwl.max(self.unit));

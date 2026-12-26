@@ -111,6 +111,35 @@ pub(crate) fn parse(text: &str) -> Result<Value, String> {
     }
 }
 
+/// The text of the value of the first member `key` of the object `text`
+/// holds, as written, for a caller that must judge a number more exactly than
+/// [`Value`] keeps it. `None` when `text` is no object with that member.
+pub(crate) fn member_text<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let mut parser = Parser { text, pos: 0 };
+    parser.space();
+    if !parser.eat('{') {
+        return None;
+    }
+    loop {
+        parser.space();
+        let name = parser.string().ok()?;
+        parser.space();
+        if !parser.eat(':') {
+            return None;
+        }
+        parser.space();
+        let start = parser.pos;
+        parser.value(1).ok()?;
+        if name == key {
+            return Some(&text[start..parser.pos]);
+        }
+        parser.space();
+        if !parser.eat(',') {
+            return None;
+        }
+    }
+}
+
 struct Parser<'a> {
     text: &'a str,
     pos: usize,
@@ -285,20 +314,30 @@ impl Parser<'_> {
         let start = self.pos;
         self.eat('-');
         let integer_start = self.pos;
-        let digits = |parser: &mut Self| parser.skip_while(|c| c.is_ascii_digit());
-        digits(self);
+        // RFC 8259 asks for a digit in the integer part and after `.` and
+        // `e`; Rust's float parser, used below, does not.
+        let digits = |parser: &mut Self| {
+            let from = parser.pos;
+            parser.skip_while(|c| c.is_ascii_digit());
+            if parser.pos > from {
+                Ok(())
+            } else {
+                Err(format!("invalid number at byte {start}"))
+            }
+        };
+        digits(self)?;
         if self.text[integer_start..self.pos].starts_with('0') && self.pos > integer_start + 1 {
             return Err(format!("leading zero in a number at byte {start}"));
         }
         if self.eat('.') {
-            digits(self);
+            digits(self)?;
         }
         if matches!(self.peek(), Some('e' | 'E')) {
             self.pos += 1;
             if !self.eat('+') {
                 self.eat('-');
             }
-            digits(self);
+            digits(self)?;
         }
         let text = &self.text[start..self.pos];
         if let Ok(int) = text.parse::<i64>() {
@@ -362,6 +401,13 @@ mod tests {
             "+1",
             "\"a\nb\"",
             ".5",
+            "-",
+            "-.0",
+            "1.",
+            "1.e2",
+            "1e",
+            "1e+",
+            "[-.5]",
         ] {
             assert!(
                 parse(text).is_err(),

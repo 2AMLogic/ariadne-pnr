@@ -53,7 +53,8 @@
 //! At most [`MAX_BYTES`] bytes are read, judged before anything is parsed,
 //! and the document may nest at most 256 levels. An error lists at most
 //! [`MAX_DIAGNOSTICS`] diagnostics and counts the rest in
-//! [`GuidanceError::omitted`], in document order.
+//! [`GuidanceError::omitted`]. `summary.nets_truncated` is judged first,
+//! wherever `summary` stands, then `nets`, its records in document order.
 //!
 //! # Weight mapping
 //!
@@ -80,8 +81,6 @@ pub const SCHEMA: &str = "ariadne-pnr/chronos-guidance/1";
 pub const MAX_BYTES: usize = 64 << 20;
 /// The diagnostics an error lists before it counts the rest as omitted.
 pub const MAX_DIAGNOSTICS: usize = 16;
-/// The `version` a document may state.
-const VERSION: f64 = 1.0;
 
 /// The net criticality of a guidance document.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +133,9 @@ pub enum GuidanceCode {
     DuplicateNet,
     /// A record names no net of the design.
     UnknownNet,
+    /// The critical net weight given to [`Guidance::weights`] is not a
+    /// finite number of at least one.
+    InvalidWeight,
 }
 
 impl GuidanceCode {
@@ -150,6 +152,7 @@ impl GuidanceCode {
             Self::CriticalityOutOfRange => "criticality_out_of_range",
             Self::DuplicateNet => "duplicate_net",
             Self::UnknownNet => "unknown_net",
+            Self::InvalidWeight => "invalid_weight",
         }
     }
 }
@@ -250,14 +253,30 @@ impl Found {
     }
 }
 
-/// A JSON value as a diagnostic names it: a number as it reads, the rest
-/// by its kind.
-fn spell(value: &Value) -> String {
-    match value {
-        Value::Int(int) => int.to_string(),
-        Value::Float(float) => float.to_string(),
-        other => other.to_string(),
+/// A JSON value as a diagnostic names it: a number as `text` writes it, the
+/// rest by its kind.
+fn spell(value: &Value, text: Option<&str>) -> String {
+    match (value, text) {
+        (Value::Int(_) | Value::Float(_), Some(text)) => text.to_owned(),
+        (other, _) => other.to_string(),
     }
+}
+
+/// Whether `text`, one well-formed JSON value, is a number equal to one
+/// exactly: rounding to `f64` would also admit its near neighbours.
+fn is_one(text: &str) -> bool {
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{integer}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    // One is a single `1` whose place the exponent and the point put at units.
+    let Some(zeros) = significant.strip_prefix('1') else {
+        return false;
+    };
+    zeros.bytes().all(|b| b == b'0')
+        && exponent
+            .parse::<i128>()
+            .is_ok_and(|e| e == fraction.len() as i128 - zeros.len() as i128)
 }
 
 /// The wirelength weight of a net of `criticality`: see the module
@@ -311,13 +330,13 @@ impl Guidance {
             ));
         }
         if let Some(version) = document.get("version") {
-            if version.as_f64() != Some(VERSION) {
+            if !json::member_text(text, "version").is_some_and(is_one) {
                 return Err(GuidanceError::single(
                     GuidanceCode::UnsupportedVersion,
                     "version",
                     format!(
                         "the guidance states version {}; this crate reads version 1",
-                        spell(version)
+                        spell(version, json::member_text(text, "version"))
                     ),
                 ));
             }
@@ -421,11 +440,13 @@ impl Guidance {
     /// The net weights of `design`'s `NETS`, in that order: that of the
     /// record naming each net, and the unit weight for a net that no record
     /// names or whose record states `null`. `critical_net_weight` is the
-    /// weight of a net of criticality one, as [`super::global`] checks it.
+    /// weight of a net of criticality one.
     ///
     /// # Errors
     ///
-    /// [`GuidanceError`] with an [`GuidanceCode::UnknownNet`] diagnostic per
+    /// [`GuidanceError`] with one [`GuidanceCode::InvalidWeight`] diagnostic
+    /// when `critical_net_weight` is not a finite number of at least one, and
+    /// otherwise with an [`GuidanceCode::UnknownNet`] diagnostic per
     /// record that names no net of `NETS` or `SPECIALNETS`, in document
     /// order.
     pub fn weights(
@@ -433,6 +454,13 @@ impl Guidance {
         design: &Design,
         critical_net_weight: f64,
     ) -> Result<Vec<f64>, GuidanceError> {
+        if !(critical_net_weight.is_finite() && critical_net_weight >= 1.0) {
+            return Err(GuidanceError::single(
+                GuidanceCode::InvalidWeight,
+                "critical_net_weight",
+                "must be a finite number of at least one",
+            ));
+        }
         let mut weights = vec![1.0; design.nets.len()];
         let by_name: HashMap<&str, usize> = self
             .nets
@@ -587,7 +615,7 @@ mod tests {
             ("{\"version\":2,", "2"),
             ("{\"version\":0,", "0"),
             ("{\"version\":1.5,", "1.5"),
-            ("{\"version\":1e999,", "inf"),
+            ("{\"version\":1e999,", "1e999"),
             ("{\"version\":\"1\",", "a string"),
             ("{\"version\":null,", "null"),
             ("{\"version\":true,", "a boolean"),

@@ -126,7 +126,7 @@ register-to-register path, and
 400-cell mesh around a tight path of five nets with three slack
 alternatives, uniformly and with the tight path at criticality 1 and every
 other net at 0.2, with the same options and seed. The Steiner sums of the
-five nets, in half DBU from `ariadne_pnr::metrics`, were 116,200 uniform
+five nets, in half DBU from `ariadne_pnr::metrics`, were 114,200 uniform
 and 79,000 guided at the default weight, on an 8-vCPU AWS dispatch worker
 in a debug build; both placements are legal. Run it with:
 

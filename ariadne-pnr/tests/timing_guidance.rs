@@ -271,14 +271,14 @@ fn multipath() -> Design {
             ],
         ));
     }
-    // `crit1` to `crit3` fan out to the alternative of their index.
+    // `crit1` to `crit3` fan out to the alternatives `s1` to `s3`.
     let stage = |k: usize| -> Vec<Connection> {
         let mut pins = vec![
             component(&format!("t{k}"), "Y"),
             component(&format!("t{}", k + 1), "A"),
         ];
-        if (1..=SLACKS).contains(&k) {
-            pins.push(component(&format!("s{k}"), "A"));
+        if k < SLACKS {
+            pins.push(component(&format!("s{}", k + 1), "A"));
         }
         pins
     };
@@ -401,12 +401,15 @@ fn bytes(placed: &Placed) -> (String, String) {
     )
 }
 
-/// The smallest benchmark, with a net of one pin the placer drops.
+/// The smallest benchmark, with a net of one pin the placer drops between
+/// the kept `n1` and `n2` of `NETS`.
 fn with_dropped_net() -> Design {
     let mut design = benchmark(Kind::Grid, Size::Hundreds, SEED);
+    let at = design.nets.iter().position(|n| n.name == "n2").unwrap();
+    assert_eq!(design.nets[at - 1].name, "n1");
     design
         .nets
-        .push(net("dropped", vec![Connection::Pin("io0".into())]));
+        .insert(at, net("dropped", vec![Connection::Pin("io0".into())]));
     design
 }
 
@@ -705,6 +708,17 @@ fn guidance_shortens_the_tight_path_of_the_multipath_fixture() {
     for net in TIGHT_PATH {
         assert!(design.nets.iter().any(|n| n.name == net), "{net}");
     }
+    // Each of `crit1` to `crit3` reaches its alternative.
+    for k in 1..=SLACKS {
+        let stage = design.nets.iter().find(|n| n.name == format!("crit{k}"));
+        assert!(
+            stage
+                .unwrap()
+                .connections
+                .contains(&component(&format!("s{k}"), "A")),
+            "crit{k} does not drive s{k}"
+        );
+    }
     let guidance = multipath_guidance(&design);
     let uniform = place(&design, &technology, &options()).unwrap();
     let weighted = place(&design, &technology, &guided(guidance)).unwrap();
@@ -778,4 +792,76 @@ fn guidance_shortens_the_tight_path_of_the_multipath_fixture() {
     };
     assert_eq!(serialize(&again), serialize(&weighted));
     assert_ne!(serialize(&again), serialize(&uniform));
+}
+
+#[test]
+fn malformed_numbers_and_inexact_versions_are_refused() {
+    let document = |version: &str, criticality: &str| {
+        format!(
+            "{{\"version\":{version},\"nets\":[{{\"net_name\":\"clk\",\
+             \"criticality\":{criticality}}}],\"summary\":{{\"nets_truncated\":false}}}}"
+        )
+    };
+    let code = |text: String| Guidance::parse(&text).unwrap_err().diagnostics[0].code;
+    for (version, criticality) in [("1.", "0"), ("1", "-.0"), ("1", "1.e-1"), ("1e", "0")] {
+        assert_eq!(
+            code(document(version, criticality)),
+            GuidanceCode::MalformedJson,
+            "version {version}, criticality {criticality}"
+        );
+    }
+    for version in [
+        "1.0000000000000001",
+        "0.99999999999999999",
+        "10000000000000000001e-19",
+        "-1",
+        "10",
+        "0",
+        "\"1\"",
+    ] {
+        assert_eq!(
+            code(document(version, "0")),
+            GuidanceCode::UnsupportedVersion,
+            "version {version}"
+        );
+    }
+    for version in ["1", "1.0", "1.000", "1e0", "1E+0", "0.1e1", "10e-1"] {
+        assert!(
+            Guidance::parse(&document(version, "0")).is_ok(),
+            "version {version}"
+        );
+    }
+}
+
+#[test]
+fn the_critical_net_weight_is_checked_at_both_entry_points() {
+    let design = reg_to_reg();
+    let technology = lef::parse(CELL_LIBRARY).unwrap();
+    let guidance = Guidance::parse(REG_GUIDANCE).unwrap();
+    for weight in [0.5, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let error = guidance.weights(&design, weight).unwrap_err();
+        assert_eq!(
+            error.diagnostics[0].code,
+            GuidanceCode::InvalidWeight,
+            "{weight}"
+        );
+    }
+    // Finite, but past what the objective can hold.
+    for critical_net_weight in [1e306, f64::MAX] {
+        let options = GlobalPlaceOptions {
+            guidance: Some(guidance.clone()),
+            critical_net_weight,
+            ..options()
+        };
+        assert_eq!(
+            global_place(&design, &technology, &options).map(|placed| placed.telemetry),
+            Err(GlobalPlaceError::ObjectiveOverflow),
+            "{critical_net_weight}"
+        );
+        assert_eq!(
+            place(&design, &technology, &options).map(|placed| placed.global.telemetry),
+            Err(GlobalPlaceError::ObjectiveOverflow),
+            "{critical_net_weight}"
+        );
+    }
 }
