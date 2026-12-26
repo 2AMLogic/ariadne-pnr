@@ -148,7 +148,7 @@ pub struct DieArea {
 }
 
 impl DieArea {
-    fn validate(&self) -> Result<(), WriteError> {
+    pub(crate) fn validate(&self) -> Result<(), WriteError> {
         match self.points.len() {
             0 | 1 => return Err(WriteError::TooFewDiePoints),
             2 => return Ok(()), // Opposite corners of a rectangle.

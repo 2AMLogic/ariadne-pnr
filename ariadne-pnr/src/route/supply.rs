@@ -36,6 +36,12 @@
 //! to its right, and one on the last line lies in no cell. The cell `(c, r)`
 //! is the kernel's `Node { x: c, y: r, layer }`.
 //!
+//! A design with a `DIEAREA` needs the whole GCell grid, from the first
+//! line to the last on each axis, inside that outline. Otherwise an edge
+//! could count track length off the die, so supply reports
+//! [`SupplyError::GcellGridOutsideDie`]. A rectilinear outline is accepted
+//! when the grid lies inside it. Without a `DIEAREA` no extent is checked.
+//!
 //! The layer stack is every LEF `ROUTING` layer in declaration order,
 //! bottom first, whatever tracks it has, and [`Supply::layers`] names each.
 //! A layer without tracks keeps capacity zero on every wire edge, so a
@@ -112,13 +118,16 @@
 //! - The design needs `UNITS` and a `GCELLGRID` on each axis. Each grid
 //!   declaration needs at least two lines, a positive step and coordinates
 //!   representable in signed 64-bit database units.
+//! - A `DIEAREA`, when present, needs a valid outline that contains the
+//!   GCell grid.
 //! - Each `TRACKS` statement needs explicit routing layers of the matching
 //!   direction, a positive count and step, and coordinates inside the grid.
 //!   The total number of track coordinates is bounded by [`MAX_TRACKS`].
 //! - Supply reports diagonal routing layers, undeclared obstacle layers,
 //!   unsupported blockage options, routing halos on fixed or covered
 //!   components, and fixed components whose macros are unknown or lack
-//!   `SIZE`. LEF coordinates must scale exactly to DEF units.
+//!   `SIZE` or declare a negative one. LEF coordinates must scale exactly to
+//!   DEF units.
 //! - Wire blockages and LEF obstruction layers need at least one shape.
 //!   LEF obstruction shapes must have nonzero area. Obstruction polygons
 //!   need at least three vertices and their edges must be horizontal,
@@ -132,14 +141,18 @@
 //! give the same [`Supply`]. Inserting `G` declared grid coordinates with
 //! `U` distinct values costs `O(G log U)` and stores `O(U)` boundaries.
 //! Sorting the `T` track coordinates costs `O(T log T)`. With `O_l`
-//! obstacles of a layer, `E_lr` the edges of a row or column, `T_lr` its tracks and
-//! `O_lr` the obstacles whose extent meets it, setting the capacities takes
-//! `O(sum over layers and rows of O_l + E_lr * T_lr * O_lr)`. No step
-//! depends on a coordinate's magnitude beyond 128-bit integer arithmetic.
+//! obstacles of a layer, `E_lr` the edges of a row or column, `T_lr` its
+//! tracks, `O_lr` the obstacles whose extent meets it and `V_o` the vertices
+//! of obstacle `o`, testing one track against `o` visits its vertices and
+//! sorts its crossings, `O(V_o log V_o)`. Setting the capacities therefore
+//! takes `O(sum over layers and rows of O_l + E_lr * T_lr * sum over the
+//! O_lr obstacles of V_o log V_o)`. Checking a die outline of `D` points
+//! takes `O(D)`. No step depends on a coordinate's magnitude beyond 128-bit
+//! integer arithmetic.
 
 use super::global::{Direction, Edge, EdgeKind, Grid, Node, RouteError, MAX_CELLS};
 use crate::def::{
-    self, Axis, Blockage, Design, GcellGrid, LayerBlockage, PinRule, Placement, Position,
+    self, Axis, Blockage, Design, DieArea, GcellGrid, LayerBlockage, PinRule, Placement, Position,
     ViaGeometry,
 };
 use crate::geometry::{Dbu, DbuScale};
@@ -197,6 +210,13 @@ pub enum SupplyError {
         /// The axis.
         axis: Axis,
     },
+    /// The `DIEAREA` outline fails the DEF geometry checks.
+    InvalidDieArea {
+        /// The DEF geometry error.
+        error: def::WriteError,
+    },
+    /// Part of the GCell grid lies outside the `DIEAREA` outline.
+    GcellGridOutsideDie,
     /// A `TRACKS` statement has a nonpositive `DO` count.
     TrackCount {
         /// Index of the statement.
@@ -293,6 +313,14 @@ pub enum SupplyError {
         /// The macro.
         model: String,
     },
+    /// The macro of a fixed component has a `SIZE` that fails the LEF
+    /// dimension check.
+    InvalidMacroSize {
+        /// The component name.
+        component: String,
+        /// The LEF dimension error.
+        error: lef::WriteError,
+    },
     /// A LEF value of the macro has no exact value in DEF database units.
     InexactScale {
         /// The macro.
@@ -329,6 +357,10 @@ impl fmt::Display for SupplyError {
                 "a GCELLGRID along {} declares fewer than two lines or a nonpositive step",
                 axis_name(*axis)
             ),
+            Self::InvalidDieArea { error } => write!(f, "invalid DIEAREA ({error})"),
+            Self::GcellGridOutsideDie => {
+                f.write_str("the GCell grid extends outside the DIEAREA outline")
+            }
             Self::TrackCount { statement } => {
                 write!(f, "TRACKS statement {statement} has a nonpositive DO count")
             }
@@ -381,6 +413,10 @@ impl fmt::Display for SupplyError {
                 write!(f, "component {component} uses unknown macro {model}")
             }
             Self::MissingSize { model } => write!(f, "macro {model} declares no SIZE"),
+            Self::InvalidMacroSize { component, error } => write!(
+                f,
+                "component {component} has a macro with an invalid SIZE ({error})"
+            ),
             Self::InexactScale { model } => write!(
                 f,
                 "a LEF value of macro {model} has no exact value in DEF database units"
@@ -476,6 +512,9 @@ pub fn supply(
     let def_scale = design.scale.ok_or(SupplyError::MissingUnits)?;
     let x_lines = lines(&design.gcell_grids, Axis::X)?;
     let y_lines = lines(&design.gcell_grids, Axis::Y)?;
+    if let Some(die) = &design.die_area {
+        check_die(die, &x_lines, &y_lines)?;
+    }
     let mut stack = stack_of(technology)?;
     read_tracks(design, &mut stack, &x_lines, &y_lines)?;
     read_obstacles(design, technology, def_scale, &mut stack)?;
@@ -571,6 +610,38 @@ fn lines(grids: &[GcellGrid], axis: Axis) -> Result<Vec<Dbu>, SupplyError> {
         return Err(SupplyError::MissingGcellGrid { axis });
     }
     Ok(lines.into_iter().collect())
+}
+
+/// Require the rectangle of the GCell grid lines to lie inside the die.
+fn check_die(die: &DieArea, x_lines: &[Dbu], y_lines: &[Dbu]) -> Result<(), SupplyError> {
+    die.validate()
+        .map_err(|error| SupplyError::InvalidDieArea { error })?;
+    let (left, bottom) = widen((x_lines[0], y_lines[0]));
+    let (right, top) = widen((x_lines[x_lines.len() - 1], y_lines[y_lines.len() - 1]));
+    let mut points: Vec<(i128, i128)> = die.points.iter().map(|&p| widen(p)).collect();
+    if let [first, second] = points[..] {
+        points = Polygon::of_rect([first, second]).points;
+    }
+    // Whether a boundary edge enters the open grid rectangle, and whether a
+    // ray from just inside its lower left corner leaves an odd number of
+    // times. With no entering edge, that corner speaks for the whole grid.
+    let mut entered = false;
+    let mut inside = false;
+    for (&(ax, ay), &(bx, by)) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let (x_low, x_high) = (ax.min(bx), ax.max(bx));
+        let (y_low, y_high) = (ay.min(by), ay.max(by));
+        if ax == bx {
+            entered |= left < ax && ax < right && y_low.max(bottom) < y_high.min(top);
+            // The ray runs towards +x at `y` just above `bottom`.
+            inside ^= ax > left && y_low <= bottom && bottom < y_high;
+        } else {
+            entered |= bottom < ay && ay < top && x_low.max(left) < x_high.min(right);
+        }
+    }
+    if entered || !inside {
+        return Err(SupplyError::GcellGridOutsideDie);
+    }
+    Ok(())
 }
 
 /// Read the `TRACKS` statements into the tracks of their layers.
@@ -719,6 +790,14 @@ fn read_obstacles(
         let size = macro_.size.ok_or_else(|| SupplyError::MissingSize {
             model: macro_.name.clone(),
         })?;
+        for (value, dimension) in [(size.0, "width"), (size.1, "height")] {
+            lef::check_macro_dimension(value, dimension).map_err(|error| {
+                SupplyError::InvalidMacroSize {
+                    component: component.name.clone(),
+                    error,
+                }
+            })?;
+        }
         let scale = LefToDef::new(def_scale, technology.scale, &macro_.name);
         let size = (
             scale.convert(i128::from(size.0))?,

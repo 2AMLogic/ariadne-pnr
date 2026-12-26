@@ -476,7 +476,10 @@ pub struct Macro {
     pub obstructions: Vec<LayerGeometry>,
 }
 
-fn check_macro_dimension(value: Dbu, dimension: &'static str) -> Result<Dbu, WriteError> {
+pub(crate) fn check_macro_dimension(
+    value: Dbu,
+    dimension: &'static str,
+) -> Result<Dbu, WriteError> {
     if value < 0 {
         Err(WriteError::NegativeMacroDimension(dimension))
     } else {

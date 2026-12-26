@@ -505,6 +505,7 @@ fn grid_limit_counts_cells_between_distinct_lines() {
     library.layers.retain(|layer| layer.name == "M1");
     let mut design = design("");
     design.tracks.clear();
+    design.die_area = None; // These grids are far wider than the die.
     design.gcell_grids[0].count = MAX_CELLS as i64 + 1;
     design.gcell_grids[0].step = 1;
     design.gcell_grids[1].count = 2;
@@ -566,7 +567,9 @@ fn invalid_grids_are_refused() {
         .replace(
             "GCELLGRID Y 0 DO 3 STEP 1000",
             "GCELLGRID Y 0 DO 2000 STEP 1000",
-        );
+        )
+        // These grids reach past the die.
+        .replace("DIEAREA ( 0 0 ) ( 4000 2000 ) ;\n", "");
     assert_eq!(
         derive(&designed(&huge, ""), &library),
         Err(SupplyError::Route(RouteError::GridTooLarge))
@@ -637,6 +640,7 @@ fn invalid_tracks_are_refused() {
 #[test]
 fn track_budget_counts_all_declarations() {
     let mut design = design("");
+    design.die_area = None; // The tall grid reaches past the die.
     design.gcell_grids[1].step = MAX_TRACKS as i64;
     let mut tracks = design.tracks[0].clone();
     tracks.count = MAX_TRACKS as i64 / 2 + 1;
@@ -849,4 +853,70 @@ fn lef_values_convert_exactly_or_not_at_all() {
     assert_eq!(capacities(&at_two_thousand), capacities(&at_one_thousand));
     assert_eq!(capacities(&at_two_thousand)[0], [3, 3, 1, 2, 2, 1]);
     assert_eq!(capacities(&at_two_thousand)[1], [1, 1, 1, 0]);
+}
+
+#[test]
+fn gcell_grid_must_lie_inside_the_die_outline() {
+    let header = |die: &str| {
+        HEADER
+            .replace("( 0 0 ) ( 4000 2000 )", die)
+            .replace("DO 5 STEP 1000 ;", "DO 4 STEP 1000 ;")
+            .replace("DO 4 STEP 1000 LAYER M2", "DO 3 STEP 1000 LAYER M2")
+    };
+    let read = |die: &str| derive(&designed(&header(die), ""), &library());
+
+    // The U's bounding box is the grid, but its top middle cell is off the die.
+    let u = "( 0 0 ) ( 3000 0 ) ( 3000 2000 ) ( 2000 2000 ) ( 2000 1000 ) \
+             ( 1000 1000 ) ( 1000 2000 ) ( 0 2000 )";
+    assert_eq!(read(u), Err(SupplyError::GcellGridOutsideDie));
+    for outside in [
+        "( 0 0 ) ( 2999 2000 )",
+        "( 1 0 ) ( 3000 2000 )",
+        "( 0 0 ) ( 3000 1999 )",
+        "( 0 1 ) ( 3000 2000 )",
+        "( 5000 0 ) ( 8000 2000 )",
+    ] {
+        assert_eq!(
+            read(outside),
+            Err(SupplyError::GcellGridOutsideDie),
+            "{outside}"
+        );
+    }
+
+    for inside in [
+        "( 0 0 ) ( 3000 2000 )",
+        "( 3000 2000 ) ( 0 0 )",
+        "( -1 -1 ) ( 4000 3000 )",
+        // An L whose notch is clear of the grid.
+        "( 0 0 ) ( 4000 0 ) ( 4000 1000 ) ( 3000 1000 ) ( 3000 2000 ) ( 0 2000 )",
+    ] {
+        let supply = read(inside).expect(inside);
+        let routing = two_pin(&supply, node(0, 1, 0), node(2, 1, 0)).expect("the net routes");
+        assert_eq!((routing.wirelength, routing.vias), (2, 0), "{inside}");
+    }
+
+    let mut invalid = design("");
+    invalid.die_area.as_mut().expect("a die").points.truncate(1);
+    assert_eq!(
+        derive(&invalid, &library()),
+        Err(SupplyError::InvalidDieArea {
+            error: def::WriteError::TooFewDiePoints
+        })
+    );
+}
+
+#[test]
+fn negative_macro_dimensions_are_rejected() {
+    let design = design("COMPONENTS 1 ; - u BLOCK + FIXED ( 0 0 ) FN ; END COMPONENTS\n");
+    for (dimension, size) in [("width", (-1000, 1000)), ("height", (2000, -1000))] {
+        let mut technology = library();
+        technology.macros[0].size = Some(size);
+        assert_eq!(
+            derive(&design, &technology),
+            Err(SupplyError::InvalidMacroSize {
+                component: "u".to_owned(),
+                error: lef::WriteError::NegativeMacroDimension(dimension),
+            })
+        );
+    }
 }
