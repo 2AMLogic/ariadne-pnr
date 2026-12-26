@@ -157,7 +157,7 @@ pub(crate) fn displacement(
     Displacement {
         count,
         l1_sum,
-        mean: (count > 0).then(|| l1_sum as f64 / count as f64),
+        mean: (count > 0).then_some(l1_sum as f64 / count as f64),
         p95: nearest_rank(&values, 95),
         max: values.last().copied(),
     }

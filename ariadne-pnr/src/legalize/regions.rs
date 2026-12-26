@@ -838,6 +838,30 @@ impl<'a> RegionSites<'a> {
         Ok(Self { model, intervals })
     }
 
+    pub(crate) fn check_partial_capacity(
+        &self,
+        membership: &crate::def::RegionMembership,
+    ) -> Result<(), LegalizeError> {
+        let model = &self.model;
+        if model.partials.iter().any(|cap| cap.capacity < cap.usable) {
+            super::partial::check_partial_capacity(
+                model,
+                &Confinement::with(model.design, membership),
+                &demands(model.design, model)?,
+                &self.intervals,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn caps(&self) -> impl Iterator<Item = (Rect, f64)> + '_ {
+        self.model
+            .partials
+            .iter()
+            .filter(|partial| partial.capacity < partial.usable)
+            .map(|partial| (partial.rect, partial.fraction.to_f64().value()))
+    }
+
     pub(crate) fn check_capacity(
         &self,
         membership: &crate::def::RegionMembership,

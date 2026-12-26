@@ -235,7 +235,7 @@ impl Report {
             envelope_area,
             core_area,
             packing_efficiency: (envelope_area > 0)
-                .then(|| block_area as f64 / envelope_area as f64),
+                .then_some(block_area as f64 / envelope_area as f64),
             dead_space_fraction: (core_area - block_area) as f64 / core_area as f64,
         };
         let listed = blocks.len().min(MAX_LISTED_BLOCKS);

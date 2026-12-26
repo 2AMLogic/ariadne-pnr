@@ -3,7 +3,7 @@
 
     trial.py stage --design DESIGN --work DIR --baseline DIR
     trial.py judge --work DIR --image IMAGE [--once]
-    trial.py supervise --work DIR --container NAME --limit S [--cap N --store DIR --session ID]
+    trial.py supervise --work DIR --container NAME --limit S [--cap N --meter DIR | --cap N --store DIR --session ID]
     trial.py check-inputs --inputs DIR [--copy DIR]
     trial.py table --work DIR
 
@@ -13,7 +13,8 @@ is judged with. `judge` watches the directory the agent submits into: it takes
 a snapshot of each submission, has it judged by tools in a container of their
 own, with no network and no credential, and returns the checker's report
 alone. `supervise` stops the agent's container at the deadline, at `DONE` or
-at the credit cap. `table` prints the ledger as Markdown. The protocol is
+at the credit cap, counted from the proxy's meter, which the agent cannot
+reach, or from the harness's store. `table` prints the ledger as Markdown. The protocol is
 `docs/trials/agent-pnr-protocol.md`. Standard library only; the tools run as
 programs.
 """
@@ -63,6 +64,9 @@ LIMITS = {"routed.def": 512 << 20, "output.v": 128 << 20, "output.gds": 1 << 30}
 MAX_ENTRIES = 16
 MAX_DONE = 256
 MAX_REPORT = 64 << 20
+# Seconds the supervisor waits, once the container has stopped, for turns the
+# proxy is still reading to their usage.
+SETTLE = 180
 NO_FOLLOW_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 NO_FOLLOW_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
@@ -557,15 +561,37 @@ class IncompleteAccounting(LookupError):
 
 
 def credits_since(args, since):
-    """Plan credits spent since `since`; raises when they cannot be known."""
-    report = tokens.usage(args.store, args.session, args.directory, since, None)
+    """Plan credits spent since `since`, from the proxy's meter or the store;
+    raises when they cannot be known."""
+    if args.meter:
+        report = tokens.metered(args.meter, since, None)
+    else:
+        report = tokens.usage(args.store, args.session, args.directory, since, None)
     if not report["sessions"]:
-        raise LookupError("the store holds no such session")
+        raise LookupError("no turn of this run is on record")
     if report["incomplete_turns"]:
         raise IncompleteAccounting("an assistant turn has incomplete token counts")
     if None in report["credits"].values():
         raise IncompleteAccounting("a model has no credit multipliers")
     return sum(report["credits"].values()), report["turns"]
+
+
+def settled(args, since, spent, wait):
+    """Credits once no turn is in flight, or `wait` seconds have passed. The
+    proxy reads an answer to its usage even after the harness stops reading it,
+    so the cost of the last turn arrives after the stop."""
+    if not args.meter:
+        return spent
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            report = tokens.metered(args.meter, since, None)
+        except (OSError, ValueError):
+            return spent
+        if not report.get("in_flight") or time.monotonic() >= deadline:
+            known = report["sessions"] and not report["incomplete_turns"] and None not in report["credits"].values()
+            return sum(report["credits"].values()) if known else None
+        time.sleep(1)
 
 
 def running(container):
@@ -629,8 +655,9 @@ def supervise(work, args):
         while not stop(args.container):
             print(f"{args.container} is still running; trying again", file=sys.stderr, flush=True)
             time.sleep(args.poll)
+        spent = settled(args, since, spent, SETTLE)
         append(work, {"record": "stopped", "at": now(), "reason": reason or "the supervisor failed",
-                      "credits": spent, "cap": args.cap})
+                      "credits": spent, "cap": args.cap, "metered_by": "proxy" if args.meter else "store"})
 
 
 def table(work, args):
@@ -678,6 +705,7 @@ def main():
     watch.add_argument("--limit", type=int, required=True, help="seconds from the container's start")
     watch.add_argument("--poll", type=float, default=10.0, help="seconds between looks")
     watch.add_argument("--cap", type=float, help="plan credits that stop the run")
+    watch.add_argument("--meter", type=Path, help="the directory proxy.py writes meter.jsonl to, for the cap")
     watch.add_argument("--store", type=Path, help="the harness's session store, for the cap")
     watch.add_argument("--session", action="append", default=[], help="a session id in the store; repeatable")
     watch.add_argument("--directory", action="append", default=[], help="a directory the store attributes sessions to")
@@ -697,8 +725,8 @@ def main():
     if args.command == "judge":
         return judge(args.work.resolve(), args.image, args)
     if args.command == "supervise":
-        if args.cap and not (args.store and (args.session or args.directory)):
-            parser.error("--cap needs --store and --session or --directory")
+        if args.cap and not (args.meter or (args.store and (args.session or args.directory))):
+            parser.error("--cap needs --meter, or --store and --session or --directory")
         return supervise(args.work.resolve(), args)
     return table(args.work.resolve(), args)
 

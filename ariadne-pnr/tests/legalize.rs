@@ -12,8 +12,9 @@ use ariadne_pnr::def::{
 use ariadne_pnr::geometry::DbuScale;
 use ariadne_pnr::lef::{self, Technology};
 use ariadne_pnr::legalize::{
-    keep_outs, legalize, site_intervals, verify, BlockageOption, KeepOut, KeepOuts, LegalizeError,
-    Legalized, Rect, RowDefect, SiteInterval, Verification, ViolationKind, MAX_VIOLATIONS,
+    keep_outs, legalize, owned_site_intervals, partial_occupancy, site_intervals, verify,
+    BlockageOption, KeepOut, KeepOuts, LegalizeError, Legalized, PartialOccupancy, Rect, RowDefect,
+    SiteInterval, Verification, ViolationKind, MAX_VIOLATIONS,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::process::Command;
@@ -1930,9 +1931,11 @@ fn unsupported_keep_outs_are_typed_errors_for_every_entry_point() {
     };
     let option = |blockage, option| UnsupportedBlockageOption { blockage, option };
 
-    // A layer blockage is not a keep-out and counts in the index.
+    // A layer blockage is not a keep-out and counts in the index. A
+    // partial blockage is a cap and no refusal; with `+ PUSHDOWN` it is
+    // refused like any other blockage.
     let layer =
-        "- LAYER m1 RECT ( 0 0 ) ( 1 1 ) ; - PLACEMENT + PARTIAL 50 RECT ( 0 0 ) ( 400 2000 ) ;";
+        "- LAYER m1 RECT ( 0 0 ) ( 1 1 ) ; - PLACEMENT + PARTIAL 50 + PUSHDOWN RECT ( 0 0 ) ( 400 2000 ) ;";
     refused(
         &base(
             def::parse(&format!(
@@ -1942,7 +1945,19 @@ fn unsupported_keep_outs_are_typed_errors_for_every_entry_point() {
             .blockages,
             None,
         ),
-        &option(1, BlockageOption::Partial),
+        &option(1, BlockageOption::Pushdown),
+    );
+    // Bound to a component as well.
+    let mut bound = blockage(
+        Some(PlacementLimit::Partial("50".into())),
+        [(0, 0), (400, 2000)],
+    );
+    if let Blockage::Placement(blockage) = &mut bound {
+        blockage.component = Some("u".into());
+    }
+    refused(
+        &base(vec![bound], None),
+        &option(0, BlockageOption::Component),
     );
     for (modifier, kind) in [
         ("PUSHDOWN", BlockageOption::Pushdown),
@@ -2006,4 +2021,775 @@ fn unsupported_keep_outs_are_typed_errors_for_every_entry_point() {
             subject: "far".into()
         })
     );
+}
+
+/// The `PARTIAL` cap of `density` over the four sites 2 to 5 of a row of
+/// ten, as [`rect`]: its capacity is half of the four sites it covers.
+fn partial(density: &str) -> Blockage {
+    blockage(
+        Some(PlacementLimit::Partial(density.into())),
+        [(2 * SITE, 0), (6 * SITE, ROW)],
+    )
+}
+
+/// The area of the placed movable footprints of `design` inside `region`,
+/// from the footprints alone: each clipped to the rectangle.
+fn area_inside(design: &Design, region: Rect) -> i128 {
+    design
+        .components
+        .iter()
+        .filter(|c| matches!(c.placement, Placement::Placed(_)))
+        .map(footprint)
+        .map(|[x0, y0, x1, y1]| {
+            i128::from((x1.min(region.x1) - x0.max(region.x0)).max(0))
+                * i128::from((y1.min(region.y1) - y0.max(region.y0)).max(0))
+        })
+        .sum()
+}
+
+#[test]
+fn partial_blockages_cap_the_area_inside_them() {
+    let library = library();
+    let site_area = |sites: i128| sites * 200 * 2000;
+    let cells = |count: usize| -> Vec<Component> {
+        (0..count)
+            .map(|i| placed(&format!("u{i}"), "W1", (2 + i as i64) * SITE, 0, N))
+            .collect()
+    };
+    let layout = |blockages: Vec<Blockage>, cells: Vec<Component>| {
+        let mut design = design((10 * SITE, ROW), rows(1, 10), cells);
+        design.blockages = blockages;
+        design
+    };
+    // A row of ten sites; the rectangle covers sites 2 to 5 and half of
+    // their area is the capacity: two sites, the rest of the row unchanged.
+    let half = layout(vec![partial("50")], Vec::new());
+    let region = rect(400, 0, 1200, 2000);
+    let occupancy = |occupied: i128| {
+        vec![PartialOccupancy {
+            blockage: 0,
+            nth: 0,
+            rect: region,
+            max_density: "50".into(),
+            usable_area: site_area(4),
+            capacity: site_area(2),
+            occupied_area: occupied,
+        }]
+    };
+    assert_eq!(partial_occupancy(&half, &library).unwrap(), occupancy(0));
+    assert_eq!(
+        runs(&site_intervals(&half, &library).unwrap()),
+        [(0, 0, 10)],
+        "the capped sites stay free"
+    );
+    assert_eq!(partial_occupancy(&half, &library).unwrap()[0].excess(), 0);
+    let owned = owned_site_intervals(&half, &library).unwrap();
+    assert_eq!(owned.len(), 1);
+    assert_eq!((owned[0].interval.x, owned[0].interval.sites), (0, 10));
+
+    // Four cells wanted on the four sites: only two sites inside may be
+    // taken, so the first three move left by one, putting one of them
+    // outside, and the last goes past the rectangle. The squared cost is
+    // four sites, against eight for keeping two cells where they are.
+    let four = layout(vec![partial("50")], cells(4));
+    let legal = legalize(&four, &library, &Targets::new()).unwrap();
+    for (name, x) in [("u0", 200), ("u1", 400), ("u2", 600), ("u3", 1200)] {
+        assert_eq!(location(&legal.design, name).location.0, x, "{name}");
+    }
+    audit(&legal.design);
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
+    let found = partial_occupancy(&legal.design, &library).unwrap();
+    assert_eq!(found, occupancy(site_area(2)));
+    assert_eq!(area_inside(&legal.design, region), site_area(2));
+    assert_eq!((found[0].excess(), found[0].is_exceeded()), (0, false));
+
+    // Three hand-placed cells inside exceed the cap: each of them is one
+    // violation naming the blockage and its rectangle, in declaration
+    // order, and nothing else is wrong with the row.
+    let over = layout(vec![partial("50")], cells(3));
+    assert_eq!(area_inside(&over, region), site_area(3));
+    let found = partial_occupancy(&over, &library).unwrap();
+    assert_eq!(found[0].occupied_area, site_area(3));
+    assert_eq!(
+        (found[0].excess(), found[0].is_exceeded()),
+        (site_area(1), true)
+    );
+    let report = verify(&over, &library).unwrap();
+    assert_eq!(
+        violations(&over),
+        [
+            (
+                ViolationKind::PartialDensity,
+                "u0".into(),
+                Some("blockage 0 rect 0".into())
+            ),
+            (
+                ViolationKind::PartialDensity,
+                "u1".into(),
+                Some("blockage 0 rect 0".into())
+            ),
+            (
+                ViolationKind::PartialDensity,
+                "u2".into(),
+                Some("blockage 0 rect 0".into())
+            ),
+        ]
+    );
+    assert!(!report.is_legal());
+
+    // A two-site cell that straddles the boundary counts for the site it
+    // has inside only: with one cell inside it reaches the cap exactly and
+    // is legal; one DBU further in, it is not on its site and exceeds it.
+    let straddle = layout(
+        vec![partial("50")],
+        vec![placed("a", "W1", 400, 0, N), placed("b", "W2", 1000, 0, N)],
+    );
+    assert_eq!(area_inside(&straddle, region), site_area(2));
+    let found = partial_occupancy(&straddle, &library).unwrap();
+    assert_eq!(found[0].occupied_area, site_area(2));
+    assert!(verify(&straddle, &library).unwrap().is_legal());
+    let legal = legalize(&straddle, &library, &Targets::new()).unwrap();
+    assert_eq!(legal.design.components, straddle.components);
+    let mut nudge = straddle.clone();
+    nudge.components[1].placement = Placement::Placed(at(999, 0, N));
+    assert_eq!(
+        partial_occupancy(&nudge, &library).unwrap()[0].occupied_area,
+        site_area(2) + 2000
+    );
+    assert_eq!(
+        violations(&nudge)
+            .into_iter()
+            .filter(|v| v.0 == ViolationKind::PartialDensity)
+            .collect::<Vec<_>>(),
+        [
+            (
+                ViolationKind::PartialDensity,
+                "a".into(),
+                Some("blockage 0 rect 0".into())
+            ),
+            (
+                ViolationKind::PartialDensity,
+                "b".into(),
+                Some("blockage 0 rect 0".into())
+            ),
+        ]
+    );
+
+    // At 0 percent nothing fits: a cell wanted inside moves out, and one
+    // left there violates the cap with any area inside. At 100 percent the
+    // capacity is the usable area, nothing is cut, and the four cells stay.
+    let zero = layout(vec![partial("0")], vec![placed("u0", "W1", 400, 0, N)]);
+    assert_eq!(partial_occupancy(&zero, &library).unwrap()[0].capacity, 0);
+    let legal = legalize(&zero, &library, &Targets::new()).unwrap();
+    assert_eq!(location(&legal.design, "u0").location.0, 200);
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
+    assert_eq!(
+        violations(&zero),
+        [(
+            ViolationKind::PartialDensity,
+            "u0".into(),
+            Some("blockage 0 rect 0".into())
+        )]
+    );
+    let full = layout(vec![partial("100")], cells(4));
+    let found = partial_occupancy(&full, &library).unwrap();
+    assert_eq!(
+        (
+            found[0].usable_area,
+            found[0].capacity,
+            found[0].occupied_area
+        ),
+        (site_area(4), site_area(4), site_area(4))
+    );
+    assert_eq!(
+        runs(&site_intervals(&full, &library).unwrap()),
+        [(0, 0, 10)]
+    );
+    let carved: Vec<(i64, i64)> = owned_site_intervals(&full, &library)
+        .unwrap()
+        .iter()
+        .map(|piece| (piece.interval.x / SITE, piece.interval.sites))
+        .collect();
+    assert_eq!(carved, [(0, 10)]);
+    let legal = legalize(&full, &library, &Targets::new()).unwrap();
+    for (index, component) in legal.design.components.iter().enumerate() {
+        assert_eq!(
+            location(&legal.design, &component.name).location.0,
+            (2 + index as i64) * SITE
+        );
+    }
+    assert!(verify(&full, &library).unwrap().is_legal());
+
+    // A rectangle off the site grid: site 2 and site 6 each share 100 DBU
+    // with it, the three between lie whole inside, and a cell is charged
+    // what its own sites share. The usable area and the cap are the same
+    // half of the rectangle's width over the row.
+    let skewed = layout(
+        vec![blockage(
+            Some(PlacementLimit::Partial("50".into())),
+            [(500, 0), (1300, ROW)],
+        )],
+        Vec::new(),
+    );
+    assert_eq!(
+        partial_occupancy(&skewed, &library).unwrap()[0],
+        PartialOccupancy {
+            blockage: 0,
+            nth: 0,
+            rect: rect(500, 0, 1300, 2000),
+            max_density: "50".into(),
+            usable_area: site_area(4),
+            capacity: site_area(2),
+            occupied_area: 0,
+        }
+    );
+    // Five cells wanted on sites 2 to 6: the first three move left by
+    // one, leaving sites 2 and 3 charged 600,000, which admits the 200,000
+    // of site 6 but not the 400,000 of site 4; the last two move right.
+    let mut five = skewed.clone();
+    five.components = (2..7)
+        .map(|site| placed(&format!("u{site}"), "W1", site * SITE, 0, N))
+        .collect();
+    let legal = legalize(&five, &library, &Targets::new()).unwrap();
+    let x = |name: &str| location(&legal.design, name).location.0;
+    assert_eq!(
+        (x("u2"), x("u3"), x("u4"), x("u5"), x("u6")),
+        (200, 400, 600, 1200, 1400)
+    );
+    audit(&legal.design);
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
+    let found = partial_occupancy(&legal.design, &library).unwrap();
+    assert_eq!(found[0].occupied_area, 800_000);
+    assert_eq!(
+        area_inside(&legal.design, rect(500, 0, 1300, 2000)),
+        800_000
+    );
+
+    // Overlapping and repeated rectangles are each charged the same cell
+    // and checked one against the other: the blockage names its rectangle
+    // twice, and a second blockage caps sites 3 and 4 at half of them. A
+    // hard exclusion takes sites 5 and 6, which lowers the usable area of
+    // the first rectangles and is verified on its own.
+    let mixed = layout(
+        vec![
+            Blockage::Placement(PlacementBlockage {
+                limit: Some(PlacementLimit::Partial("50".into())),
+                pushdown: false,
+                component: None,
+                rects: vec![[(400, 0), (1200, ROW)], [(400, 0), (1200, ROW)]],
+            }),
+            blockage(
+                Some(PlacementLimit::Partial("50".into())),
+                [(600, 0), (1000, ROW)],
+            ),
+            blockage(None, [(1000, 0), (1400, ROW)]),
+        ],
+        Vec::new(),
+    );
+    let found = partial_occupancy(&mixed, &library).unwrap();
+    let (cap, half_of_two) = (site_area(2) * 3 / 4, site_area(1));
+    assert_eq!(
+        found
+            .iter()
+            .map(|o| (
+                o.blockage,
+                o.nth,
+                o.usable_area,
+                o.capacity,
+                o.occupied_area
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (0, 0, site_area(3), cap, 0),
+            (0, 1, site_area(3), cap, 0),
+            (1, 0, site_area(2), half_of_two, 0),
+        ]
+    );
+    // Three cells wanted on sites 2, 3 and 4: one site of the zone can be
+    // taken, so the first two move left by one together, and the third
+    // goes right of the exclusion.
+    let mut three = mixed.clone();
+    three.components = (2..5)
+        .map(|site| placed(&format!("u{site}"), "W1", site * SITE, 0, N))
+        .collect();
+    let legal = legalize(&three, &library, &Targets::new()).unwrap();
+    let x = |name: &str| location(&legal.design, name).location.0;
+    assert_eq!((x("u2"), x("u3"), x("u4")), (200, 400, 1400));
+    audit(&legal.design);
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
+    let found = partial_occupancy(&legal.design, &library).unwrap();
+    assert_eq!(
+        found.iter().map(|o| o.occupied_area).collect::<Vec<_>>(),
+        [site_area(1), site_area(1), 0]
+    );
+    for (item, region) in found.iter().zip([
+        rect(400, 0, 1200, 2000),
+        rect(400, 0, 1200, 2000),
+        rect(600, 0, 1000, 2000),
+    ]) {
+        assert_eq!(item.occupied_area, area_inside(&legal.design, region));
+    }
+    // Hand-placed cells over every cap and one on the exclusion: the
+    // exclusion and each rectangle are reported on their own.
+    let mut clash = mixed.clone();
+    clash.components = vec![
+        placed("a", "W1", 400, 0, N),
+        placed("b", "W1", 600, 0, N),
+        placed("c", "W1", 800, 0, N),
+        placed("d", "W1", 1000, 0, N),
+    ];
+    let over = |name: &str, nth: usize| {
+        (
+            ViolationKind::PartialDensity,
+            name.into(),
+            Some(format!("blockage 0 rect {nth}")),
+        )
+    };
+    assert_eq!(
+        violations(&clash),
+        [
+            (ViolationKind::KeepOut, "d".into(), None),
+            over("a", 0),
+            over("b", 0),
+            over("c", 0),
+            over("d", 0),
+            over("a", 1),
+            over("b", 1),
+            over("c", 1),
+            over("d", 1),
+            (
+                ViolationKind::PartialDensity,
+                "b".into(),
+                Some("blockage 1 rect 0".into())
+            ),
+            (
+                ViolationKind::PartialDensity,
+                "c".into(),
+                Some("blockage 1 rect 0".into())
+            ),
+        ]
+    );
+    assert_eq!(
+        partial_occupancy(&clash, &library)
+            .unwrap()
+            .iter()
+            .map(|o| o.excess())
+            .collect::<Vec<_>>(),
+        [
+            site_area(4) - cap,
+            site_area(4) - cap,
+            site_area(2) - half_of_two
+        ]
+    );
+
+    // A cap that cannot be met is a typed, repeating diagnostic with the
+    // blockage and the excess, never a placement: three cells on a row of
+    // four sites all under the same half cap. Two fit.
+    let tight = |count: usize| {
+        let cells: Vec<Component> = (0..count)
+            .map(|site| placed(&format!("u{site}"), "W1", site as i64 * SITE, 0, N))
+            .collect();
+        let mut design = design((4 * SITE, ROW), rows(1, 4), cells);
+        design.blockages = vec![blockage(
+            Some(PlacementLimit::Partial("50".into())),
+            [(0, 0), (4 * SITE, ROW)],
+        )];
+        design
+    };
+    let error = LegalizeError::PartialCapacity {
+        blockage: 0,
+        required: site_area(3),
+        available: site_area(2),
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            legalize(&tight(3), &library, &Targets::new()),
+            Err(error.clone())
+        );
+    }
+    // A fourth cell adds its own area to what the cells need.
+    let fourth = LegalizeError::PartialCapacity {
+        blockage: 0,
+        required: site_area(4),
+        available: site_area(2),
+    };
+    assert_eq!(legalize(&tight(4), &library, &Targets::new()), Err(fourth));
+    let text = error.to_string();
+    assert!(
+        text.contains("partial blockage 0") && text.contains("1200000") && text.contains("800000"),
+        "{text}"
+    );
+    // Hand-placed, the three cells are over the cap: three violations and
+    // an excess of one site.
+    assert_eq!(verify(&tight(3), &library).unwrap().violation_count, 3);
+    assert_eq!(
+        partial_occupancy(&tight(3), &library).unwrap()[0].excess(),
+        site_area(1)
+    );
+    let legal = legalize(&tight(2), &library, &Targets::new()).unwrap();
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
+
+    // The written DEF keeps the cap and reads back the same.
+    let written = def::write(&four).unwrap();
+    assert!(written.contains("+ PARTIAL 50"), "{written}");
+    assert_eq!(&def::parse(&written).unwrap(), &four);
+}
+
+#[test]
+fn partial_blockages_admit_cells_crossing_their_boundaries() {
+    let library = library();
+    let partial = |left, bottom, right, top| {
+        blockage(
+            Some(PlacementLimit::Partial("50".into())),
+            [(left, bottom), (right, top)],
+        )
+    };
+    for (sites, block, cell, occupied) in [
+        (
+            2,
+            partial(0, 0, 2 * SITE, ROW / 2),
+            placed("a", "W1", 0, 0, N),
+            200_000,
+        ),
+        (
+            3,
+            partial(SITE, 0, 3 * SITE, ROW),
+            placed("a", "W2", 0, 0, N),
+            400_000,
+        ),
+    ] {
+        let mut design = design((sites * SITE, ROW), rows(1, sites), vec![cell]);
+        design.blockages = vec![block];
+        let original = verify(&design, &library).unwrap();
+        assert!(original.is_legal(), "{original:?}");
+        let result = legalize(&design, &library, &Targets::new()).unwrap();
+        let cap = &partial_occupancy(&result.design, &library).unwrap()[0];
+        assert_eq!(area_inside(&result.design, cap.rect), occupied);
+        assert_eq!((cap.occupied_area, cap.capacity), (occupied, occupied));
+        assert!(verify(&result.design, &library).unwrap().is_legal());
+    }
+}
+
+#[test]
+fn partial_density_spelling_is_exact_and_invalid_values_are_typed() {
+    let library = library();
+    let mut layout = design(
+        (2 * SITE, ROW),
+        rows(1, 2),
+        vec![placed("a", "W1", 0, 0, N)],
+    );
+    let block = |spelling: &str| {
+        blockage(
+            Some(PlacementLimit::Partial(spelling.into())),
+            [(0, 0), (2 * SITE, ROW)],
+        )
+    };
+    let below_half = format!("49.{}", "9".repeat(40));
+    layout.blockages = vec![block(&below_half)];
+    let written = def::write(&layout).unwrap();
+    assert_eq!(def::parse(&written).unwrap(), layout);
+    let cap = &partial_occupancy(&layout, &library).unwrap()[0];
+    assert_eq!(
+        (cap.capacity, cap.occupied_area, cap.excess()),
+        (399_999, 400_000, 1)
+    );
+    assert_eq!(
+        verify(&layout, &library).unwrap().violations[0].kind,
+        ViolationKind::PartialDensity
+    );
+    for invalid in [
+        "abc",
+        "100.000000000000000000000000000000000000001",
+        "-1e-999999999999999999999",
+    ] {
+        layout.blockages = vec![block(invalid)];
+        assert_eq!(
+            partial_occupancy(&layout, &library),
+            Err(LegalizeError::InvalidPartialDensity {
+                blockage: 0,
+                density: invalid.into(),
+            })
+        );
+        assert!(def::write(&layout).is_err());
+        let invalid_def = written.replace(&below_half, invalid);
+        assert!(def::parse(&invalid_def).is_err());
+    }
+    for (spelling, expected) in [
+        ("5e1", 400_000),
+        ("+5.0E-1", 4_000),
+        ("1e-999999999999999999999", 0),
+    ] {
+        layout.blockages = vec![block(spelling)];
+        assert_eq!(
+            partial_occupancy(&layout, &library).unwrap()[0].capacity,
+            expected
+        );
+    }
+}
+
+#[test]
+fn partial_budget_tracks_clusters_that_move_and_gaps_they_leave() {
+    let library = library();
+    let cap = |density: &str| {
+        blockage(
+            Some(PlacementLimit::Partial(density.into())),
+            [(SITE, 0), (3 * SITE, ROW)],
+        )
+    };
+    let mut merged = design(
+        (3 * SITE, ROW),
+        rows(1, 3),
+        vec![placed("a", "W1", SITE, 0, N), placed("b", "W1", SITE, 0, N)],
+    );
+    merged.blockages = vec![cap("50")];
+    let legal = legalize(&merged, &library, &Targets::new()).unwrap();
+    assert!(legal.stats.merges > 0);
+    // The first cell leaves the cap as the new cell enters it. The total is
+    // one site, even though the original cluster and its replacement overlap.
+    assert_eq!(location(&legal.design, "a").location.0, 0);
+    assert_eq!(location(&legal.design, "b").location.0, SITE);
+    let cap_before = &partial_occupancy(&legal.design, &library).unwrap()[0];
+    assert_eq!(
+        area_inside(&legal.design, cap_before.rect),
+        cap_before.capacity
+    );
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
+
+    let mut gap = design(
+        (4 * SITE, ROW),
+        rows(1, 4),
+        vec![
+            placed("a", "W1", 3 * SITE, 0, N),
+            placed("b", "W1", 3 * SITE, 0, N),
+        ],
+    );
+    gap.blockages = vec![cap("0")];
+    let legal = legalize(&gap, &library, &Targets::new()).unwrap();
+    assert_eq!(location(&legal.design, "a").location.0, 3 * SITE);
+    assert_eq!(location(&legal.design, "b").location.0, 0);
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
+}
+
+#[test]
+fn a_cap_that_moves_a_merged_cluster_is_compared_with_leaving_a_gap() {
+    let library = library();
+    let mut input = design(
+        (5 * SITE, ROW),
+        rows(1, 5),
+        vec![
+            placed("a", "W1", 0, 0, N),
+            placed("b", "W1", 0, 0, N),
+            placed("c", "W2", 3 * SITE, 0, N),
+        ],
+    );
+    input.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("50".into())),
+        [(SITE, 0), (2 * SITE, ROW)],
+    )];
+    // Moving the merged pair past the cap would leave no room for `c`.
+    let legal = legalize(&input, &library, &Targets::new()).unwrap();
+    for (name, x) in [("a", 0), ("b", 2 * SITE), ("c", 3 * SITE)] {
+        assert_eq!(location(&legal.design, name).location.0, x, "{name}");
+    }
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
+}
+
+#[test]
+fn disjoint_caps_add_up_to_a_shortfall() {
+    let (mut input, tech) = unit_grid(
+        0,
+        0,
+        4,
+        1,
+        (0..3)
+            .map(|i| placed(&format!("u{i}"), "W1", 0, 0, N))
+            .collect(),
+    );
+    let cap = |from, until| {
+        blockage(
+            Some(PlacementLimit::Partial("50".into())),
+            [(from, 0), (until, 1)],
+        )
+    };
+    input.blockages = vec![cap(0, 2), cap(2, 4)];
+    assert_eq!(
+        legalize(&input, &tech, &Targets::new()),
+        Err(LegalizeError::PartialCapacity {
+            blockage: 0,
+            required: 2,
+            available: 1,
+        })
+    );
+}
+
+#[test]
+fn occupied_area_past_the_integer_range_is_a_typed_error() {
+    let tech = lef::parse(
+        "UNITS DATABASE MICRONS 1000 ; END UNITS
+        SITE huge CLASS CORE ; SIZE 9223372036854775.807 BY 9223372036854775.807 ; END huge
+        MACRO BIG CLASS CORE ; SIZE 9223372036854775.807 BY 9223372036854775.807 ;
+        SITE huge ; END BIG END LIBRARY",
+    )
+    .unwrap();
+    let mut only = row("r0", 0, 1, N);
+    only.site = "huge".into();
+    only.repeat.as_mut().unwrap().step = Some((i64::MAX, 0));
+    let cells = (0..3)
+        .map(|i| placed(&format!("u{i}"), "BIG", 0, 0, N))
+        .collect();
+    let mut input = design((i64::MAX, i64::MAX), vec![only], cells);
+    input.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("50".into())),
+        [(0, 0), (i64::MAX, i64::MAX)],
+    )];
+    let error = LegalizeError::Overflow {
+        subject: "partial blockage 0".into(),
+    };
+    assert_eq!(partial_occupancy(&input, &tech), Err(error.clone()));
+    assert_eq!(verify(&input, &tech), Err(error));
+}
+
+#[test]
+fn a_local_cap_leaves_the_other_rows_pruned() {
+    let (mut input, targets) = crowded(5000, 54, 360);
+    let library = library();
+    let open = legalize(&input, &library, &targets).unwrap().stats;
+    let row = input.rows[0].origin;
+    input.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("50".into())),
+        [(row.0 + 4 * SITE, row.1), (row.0 + 5 * SITE, row.1 + ROW)],
+    )];
+    let capped = legalize(&input, &library, &targets).unwrap().stats;
+    // At most the capped row is visited in addition, once per cell.
+    assert!(
+        capped.row_trials <= open.row_trials + 5000,
+        "{capped:?} {open:?}"
+    );
+    assert!(
+        capped.interval_trials <= open.interval_trials + 2 * 5000,
+        "{capped:?} {open:?}"
+    );
+}
+
+#[test]
+fn an_unusable_site_separates_abacus_clusters() {
+    let tech = library();
+    let mut input = design(
+        (6 * SITE, ROW),
+        rows(1, 6),
+        ["W1", "W1", "W1", "W2"]
+            .iter()
+            .enumerate()
+            .map(|(i, model)| placed(&format!("u{i}"), model, 3 * SITE, 0, N))
+            .collect(),
+    );
+    let corners = [(2 * SITE, 0), (3 * SITE, ROW)];
+    input.blockages = vec![blockage(None, corners)];
+    let expected = legalize(&input, &tech, &Targets::new()).unwrap().design;
+    // Both caps forbid occupying even a single site at index two.
+    for percent in ["0", "50"] {
+        input.blockages = vec![blockage(
+            Some(PlacementLimit::Partial(percent.into())),
+            corners,
+        )];
+        let legal = legalize(&input, &tech, &Targets::new()).unwrap().design;
+        assert_eq!(legal.components, expected.components);
+        assert!(verify(&legal, &tech).unwrap().is_legal());
+    }
+}
+
+#[test]
+fn a_barrier_that_fragments_wide_cells_names_the_cap() {
+    let tech = library();
+    let mut input = design(
+        (7 * SITE, ROW),
+        rows(1, 7),
+        (0..3)
+            .map(|i| placed(&format!("w{i}"), "W2", 0, 0, N))
+            .collect(),
+    );
+    // There are six usable sites and every cell fits in either run, but
+    // each three-site run can take only one two-site cell.
+    input.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("0".into())),
+        [(3 * SITE, 0), (4 * SITE, ROW)],
+    )];
+    assert_eq!(
+        legalize(&input, &tech, &Targets::new()),
+        Err(LegalizeError::PartialCapacity {
+            blockage: 0,
+            required: i128::from(SITE * ROW),
+            available: 0,
+        })
+    );
+}
+
+#[test]
+fn only_sites_whose_own_overlap_exceeds_the_budget_separate_runs() {
+    let tech = library();
+    let mut input = design(
+        (3 * SITE, ROW),
+        rows(1, 3),
+        vec![
+            placed("left", "W1", 0, 0, N),
+            placed("right", "W1", 2 * SITE, 0, N),
+        ],
+    );
+    // The middle site alone costs 200 * ROW, over the 120 * ROW
+    // budget. Each adjacent site touches only 20 * ROW and can be used.
+    input.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("50".into())),
+        [(SITE - 20, 0), (2 * SITE + 20, ROW)],
+    )];
+    let legal = legalize(&input, &tech, &Targets::new()).unwrap().design;
+    assert_eq!(legal.components, input.components);
+    assert_eq!(
+        partial_occupancy(&legal, &tech).unwrap()[0].occupied_area,
+        i128::from(40 * ROW)
+    );
+
+    // Neither site can absorb this sliver. The excess is measured in
+    // overlap area, even though the cut removes two entire sites.
+    let mut sliver = design(
+        (2 * SITE, ROW),
+        rows(1, 2),
+        vec![placed("one", "W1", 0, 0, N)],
+    );
+    sliver.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("25".into())),
+        [(SITE - 1, 0), (SITE + 1, ROW)],
+    )];
+    assert_eq!(
+        legalize(&sliver, &tech, &Targets::new()),
+        Err(LegalizeError::PartialCapacity {
+            blockage: 0,
+            required: i128::from(ROW),
+            available: i128::from(ROW / 2),
+        })
+    );
+}
+
+#[test]
+fn a_cap_collision_moves_abutting_cells_together() {
+    let library = library();
+    // The targets abut, and only moving both leaves the two-site cell
+    // one site inside the cap.
+    let mut input = design(
+        (4 * SITE, ROW),
+        rows(1, 4),
+        vec![
+            placed("a", "W1", SITE, 0, N),
+            placed("b", "W2", 2 * SITE, 0, N),
+        ],
+    );
+    input.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("50".into())),
+        [(2 * SITE, 0), (4 * SITE, ROW)],
+    )];
+    let legal = legalize(&input, &library, &Targets::new()).unwrap();
+    for (name, x) in [("a", 0), ("b", SITE)] {
+        assert_eq!(location(&legal.design, name).location.0, x, "{name}");
+    }
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
 }

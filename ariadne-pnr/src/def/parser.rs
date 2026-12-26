@@ -788,7 +788,7 @@ impl<'a> Parser<'a> {
                 "SOFT" => set_once(&mut limit, key, PlacementLimit::Soft)?,
                 "PARTIAL" => {
                     let token = self.tokens.next();
-                    if density(token.text).is_none() {
+                    if density_fraction(token.text).is_none() {
                         return Err(token.span.error("expected a density from 0 to 100"));
                     }
                     set_once(&mut limit, key, PlacementLimit::Partial(token.text.into()))?;

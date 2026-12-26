@@ -3,7 +3,7 @@
 //! intervals and row assignment, and a footprint's keep-out hits by
 //! comparing rectangles rather than through the blocked sites.
 use super::regions::{contains, rects, Confinement};
-use super::{flipped, overlap_witnesses, LegalizeError, Model, Rect};
+use super::{flipped, occupy, overlap_witnesses, LegalizeError, Model, Rect};
 use crate::def::{Design, Placement};
 use crate::lef::Technology;
 
@@ -32,6 +32,10 @@ pub enum ViolationKind {
     /// blockage or with the halo of an immutable component. `other` names
     /// the component of the halo, and is absent for a blockage.
     KeepOut,
+    /// The footprint of a movable component shares area with a rectangle
+    /// of a `PARTIAL` blockage whose capacity the placed cells that lie in
+    /// it exceed. `other` names the blockage and the rectangle.
+    PartialDensity,
     /// The component is a member of a `FENCE` or inclusive region and its
     /// footprint is not inside it.
     OutsideRegion,
@@ -45,8 +49,10 @@ pub struct Violation {
     pub kind: ViolationKind,
     /// The component at fault. For an overlap, the one declared first.
     pub component: String,
-    /// The other component of an overlap, the owner of a halo hit, or
-    /// the region named in a region violation.
+    /// The other component of an overlap, the owner of a halo hit, the
+    /// region named in a region violation, or the blockage and rectangle
+    /// of a `PARTIAL` blockage whose capacity is exceeded, as
+    /// `blockage {i} rect {n}`.
     pub other: Option<String>,
 }
 
@@ -59,7 +65,10 @@ pub struct Verification {
     pub violation_count: u64,
     /// The first [`MAX_VIOLATIONS`] violations: those of single components
     /// in declaration order, a component's keep-outs in `BLOCKAGES` then
-    /// `COMPONENTS` order, then the overlaps in order of their pair.
+    /// `COMPONENTS` order, then the capped rectangles whose capacity is
+    /// exceeded in `BLOCKAGES` then `RECT` order with the placed cells
+    /// that share area with each in declaration order, then the overlaps
+    /// in order of their pair.
     pub violations: Vec<Violation>,
     /// Footprint comparisons made by the overlap check.
     pub overlap_tests: u64,
@@ -95,6 +104,13 @@ impl Verification {
 /// placement blockage and no halo of a `FIXED` or `COVER` component; each
 /// keep-out it meets is one violation. `FIXED` and `COVER` components are
 /// otherwise taken as they are, and may lie in a keep-out.
+///
+/// The area a placed movable footprint shares with a rectangle of a
+/// `PARTIAL` blockage counts against the rectangle's capacity, the
+/// `maxDensity` percent of the area it shares with the free row sites.
+/// When the placed cells fill more than that, every placed movable
+/// component that shares area with the rectangle is one
+/// [`ViolationKind::PartialDensity`] violation naming it.
 ///
 /// An overlap is reported as a pair. Every component whose footprint
 /// overlaps another is named in at least one pair, but not every
@@ -137,6 +153,10 @@ pub(crate) fn verify_with(
     let mut footprints = Vec::with_capacity(design.components.len());
     let mut owners = Vec::with_capacity(design.components.len());
     let mut hits = Vec::new();
+    // The area the placed cells fill in each `PARTIAL` rectangle, and
+    // the placed cells that share area with one.
+    let mut occupied = vec![0_i128; model.partials.len()];
+    let mut capped: Vec<(usize, Vec<usize>)> = Vec::new();
     for (index, component) in design.components.iter().enumerate() {
         let name = component.name.as_str();
         let position = match component.placement {
@@ -163,6 +183,14 @@ pub(crate) fn verify_with(
                 name,
                 model.keep_outs[keep_out].halo.as_deref(),
             );
+        }
+        if !model.partials.is_empty() {
+            let mut inside = Vec::new();
+            model.partial_hits(footprint, &mut inside);
+            for &partial in &inside {
+                occupy(&mut occupied[partial], &model.partials[partial], footprint)?;
+            }
+            capped.push((index, inside));
         }
         let own = confinement.confined[index];
         if let Some(region) = own {
@@ -221,6 +249,21 @@ pub(crate) fn verify_with(
         }
     }
     result.placed = footprints.len();
+    for (partial, region) in model.partials.iter().enumerate() {
+        if occupied[partial] <= region.capacity {
+            continue;
+        }
+        let other = format!("blockage {} rect {}", region.blockage, region.nth);
+        for &(index, ref inside) in &capped {
+            if inside.contains(&partial) {
+                result.record(
+                    ViolationKind::PartialDensity,
+                    &design.components[index].name,
+                    Some(&other),
+                );
+            }
+        }
+    }
     for (first, second) in overlap_witnesses(&footprints, &mut result.overlap_tests) {
         let name = |footprint: usize| design.components[owners[footprint]].name.as_str();
         result.record(ViolationKind::Overlap, name(first), Some(name(second)));

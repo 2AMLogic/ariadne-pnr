@@ -256,7 +256,7 @@ pub(crate) fn rudy(
                 let dx = x1.min(2 * x_high) - x0.max(2 * x_low);
                 let area = dx
                     .checked_mul(dy)
-                    .map_or_else(|| dx as f64 * dy as f64, |area| area as f64);
+                    .map_or(dx as f64 * dy as f64, |area| area as f64);
                 let bin = grid.index(ix, iy);
                 horizontal[bin] += area / (2.0 * height as f64);
                 vertical[bin] += area / (2.0 * width as f64);
@@ -301,7 +301,7 @@ pub(crate) fn rudy(
                         direction,
                         demand,
                         supply: track,
-                        ratio: (track > 0).then(|| demand / track as f64),
+                        ratio: (track > 0).then_some(demand / track as f64),
                     });
                 }
             }

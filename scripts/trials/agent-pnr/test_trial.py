@@ -369,8 +369,9 @@ class Intake(unittest.TestCase):
 
 
 class Supervise(unittest.TestCase):
-    def run_it(self, usage, **overrides):
-        args = argparse.Namespace(container="c", limit=10**9, cap=100, store=Path("/s"), session=["x"],
+    def run_it(self, usage, meter=None, **overrides):
+        """`usage` answers `tokens.usage` (store) or `tokens.metered` (proxy meter)."""
+        args = argparse.Namespace(container="c", limit=10**9, cap=100, store=Path("/s"), session=["x"], meter=meter,
                                   directory=[], grace=0, poll=0)
         vars(args).update(overrides)
         started = subprocess.CompletedProcess([], 0, "2026-01-01T00:00:00.123456789Z\n", "")
@@ -378,7 +379,7 @@ class Supervise(unittest.TestCase):
                 mock.patch.object(trial.subprocess, "run", return_value=started), \
                 mock.patch.object(trial, "running", return_value=True), \
                 mock.patch.object(trial, "stop", side_effect=[False, True]) as stop, \
-                mock.patch.object(trial.tokens, "usage", usage):
+                mock.patch.object(trial.tokens, "usage", usage), mock.patch.object(trial.tokens, "metered", usage):
             work = Path(temp)
             (work / "out").mkdir()
             trial.supervise(work, args)
@@ -391,6 +392,26 @@ class Supervise(unittest.TestCase):
     def test_the_cap_stops_the_run_with_nothing_submitted(self):
         report = {"sessions": 1, "turns": 3, "incomplete_turns": 0, "credits": {"glm-5.4": 125.0}}
         self.assertEqual(self.run_it(lambda *a: report, limit=10**12), "credit cap")
+        self.assertEqual(self.run_it(lambda *a: report, meter=Path("/m"), limit=10**12), "credit cap")
+
+    def test_the_meter_stops_the_run_and_is_named_in_the_record(self):
+        report = {"sessions": 1, "turns": 3, "incomplete_turns": 0, "credits": {"glm-5.4": 125.0}}
+        args = argparse.Namespace(container="c", limit=10**12, cap=100, store=None, session=[], meter=Path("/m"),
+                                  directory=[], grace=0, poll=0)
+        started = subprocess.CompletedProcess([], 0, "2026-01-01T00:00:00.123456789Z\n", "")
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(trial.subprocess, "run", return_value=started), \
+                mock.patch.object(trial, "running", return_value=True), \
+                mock.patch.object(trial, "stop", return_value=True), \
+                mock.patch.object(trial.tokens, "metered", return_value=report) as metered, \
+                mock.patch.object(trial.tokens, "usage") as usage:
+            work = Path(temp)
+            (work / "out").mkdir()
+            trial.supervise(work, args)
+            record, = trial.recorded(work, "stopped")
+        self.assertEqual((record["reason"], record["credits"], record["metered_by"]), ("credit cap", 125.0, "proxy"))
+        self.assertEqual(metered.call_args.args[0], Path("/m"))
+        usage.assert_not_called()
 
     def test_unknown_accounting_stops_the_run(self):
         for report in ({"sessions": 0, "turns": 0, "incomplete_turns": 0, "credits": {}},
@@ -411,6 +432,35 @@ class Supervise(unittest.TestCase):
 
     def test_the_deadline_stops_the_run(self):
         self.assertEqual(self.run_it(None, cap=None, limit=1), "time limit")
+
+    def test_the_record_waits_for_a_turn_still_being_read(self):
+        flowing = {"sessions": 1, "turns": 1, "incomplete_turns": 0, "in_flight": 1, "credits": {"glm-5.4": 10.0}}
+        drained = {"sessions": 1, "turns": 2, "incomplete_turns": 0, "in_flight": 0, "credits": {"glm-5.4": 14.0}}
+        args = argparse.Namespace(container="c", limit=1, cap=100, store=None, session=[], meter=Path("/m"),
+                                  directory=[], grace=0, poll=0)
+        started = subprocess.CompletedProcess([], 0, "2026-01-01T00:00:00.123456789Z\n", "")
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(trial.subprocess, "run", return_value=started), \
+                mock.patch.object(trial, "running", return_value=True), \
+                mock.patch.object(trial, "stop", return_value=True), \
+                mock.patch.object(trial.tokens, "metered", side_effect=[flowing, flowing, drained]) as metered:
+            work = Path(temp)
+            (work / "out").mkdir()
+            trial.supervise(work, args)
+            record, = trial.recorded(work, "stopped")
+        self.assertEqual((record["reason"], record["credits"]), ("time limit", 14.0))
+        self.assertGreaterEqual(metered.call_count, 3)
+
+    def test_a_cap_names_where_it_is_counted(self):
+        command = [sys.executable, str(Path(trial.__file__)), "supervise", "--work", "/w", "--container", "c",
+                   "--limit", "1", "--cap", "5"]
+        for extra in ([], ["--store", "/s"], ["--session", "x"]):
+            with self.subTest(extra=extra):
+                refused = subprocess.run([*command, *extra], capture_output=True, text=True)
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn("--cap needs --meter", refused.stderr)
+        accepted = subprocess.run([*command, "--meter", "/m"], capture_output=True, text=True)
+        self.assertNotIn("--cap needs", accepted.stderr)
 
 
 class Pins(unittest.TestCase):
@@ -542,6 +592,29 @@ class Workspace(unittest.TestCase):
         self.assertIn("already holds trial evidence", self.workspace().stderr)
         self.assertEqual(report.read_text(), "{}\n")
         self.assertEqual(done.read_text(), "0001\n")
+
+    def test_the_agent_runs_only_on_a_network_with_the_proxy(self):
+        self.workspace()
+        start = subprocess.run(["bash", self.container, "start", "--work", self.work, "--name", "trial",
+                                "--image", "fixture", "--limit", "1", "--agent"], capture_output=True, text=True)
+        self.assertEqual(start.returncode, 2)
+        self.assertIn("--agent needs --network", start.stderr)
+        self.assertFalse((self.work / "started").exists())
+        self.assertFalse(subprocess.run(["docker", "inspect", "trial"], capture_output=True).returncode == 0)
+
+    def test_a_network_with_a_route_out_is_refused(self):
+        self.workspace()
+        docker = self.work / "bin" / "docker"
+        docker.parent.mkdir()
+        docker.write_text("#!/bin/sh\necho false\n")
+        docker.chmod(0o755)
+        start = subprocess.run(["bash", self.container, "start", "--work", self.work, "--name", "trial",
+                                "--image", "fixture", "--limit", "1", "--network", "bridge", "--agent"],
+                               capture_output=True, text=True,
+                               env={**os.environ, "PATH": f"{docker.parent}{os.pathsep}{os.environ['PATH']}"})
+        self.assertEqual(start.returncode, 2)
+        self.assertIn("not an internal network", start.stderr)
+        self.assertFalse((self.work / "started").exists())
 
 
 if __name__ == "__main__":

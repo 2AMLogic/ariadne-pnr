@@ -9,8 +9,8 @@ use super::liberty::Library;
 use super::netlist::{Netlist, Port};
 use super::{Failure, Finding, Gate, Part, Status};
 use crate::def::{
-    density, Blockage, BlockagePurpose, BlockageShape, Component, Connection, Design, Net, PinRule,
-    Placement, PlacementLimit, Use,
+    density_fraction, Blockage, BlockagePurpose, BlockageShape, Component, Connection, Design, Net,
+    PinRule, Placement, PlacementLimit, Use,
 };
 use crate::geometry::{Dbu, Orientation};
 use std::borrow::Cow;
@@ -470,7 +470,8 @@ fn blockage_shapes(design: &Design) -> impl Iterator<Item = (String, Vec<(i128, 
                 match &blockage.limit {
                     Some(PlacementLimit::Soft) => restriction.push_str(" SOFT"),
                     Some(PlacementLimit::Partial(text)) => {
-                        if let Some(value) = density(text) {
+                        if let Some(fraction) = density_fraction(text) {
+                            let value = fraction * dashu_ratio::RBig::from(100);
                             restriction.push_str(&format!(" PARTIAL {value}"));
                         }
                     }
@@ -951,6 +952,18 @@ mod tests {
              - LAYER m + SPACING 10 RECT ( 0 0 ) ( 20 20 ) ;",
         );
         assert!(reference.iter().all(|shape| super::covered(&same, shape)));
+        let exact_half = shapes(
+            1000,
+            "1 ; - PLACEMENT + PARTIAL 50 RECT ( 0 0 ) ( 10 20 ) ;",
+        );
+        let above_half = shapes(
+            1000,
+            &format!(
+                "1 ; - PLACEMENT + PARTIAL 50.{}1 RECT ( 0 0 ) ( 10 20 ) ;",
+                "0".repeat(70)
+            ),
+        );
+        assert!(!super::covered(&above_half, exact_half.first().unwrap()));
         // Adding `EXCEPTPGNET` loosens a blockage.
         let loose = shapes(1000, "1 ; - LAYER m + EXCEPTPGNET RECT ( 0 0 ) ( 1 1 ) ;");
         let strict = shapes(1000, "1 ; - LAYER m RECT ( 0 0 ) ( 1 1 ) ;");
