@@ -80,10 +80,11 @@
 //! positive `SPACING` they are legal. Contact between different nets is a short. Two cuts on one cut layer are too close when
 //! their edge gap is less than the layer's edge-to-edge `SPACING` on both
 //! axes, or their centre gap less than its `CENTERTOCENTER` `SPACING` on
-//! both. Every slab of a polygonal cut uses the center of its original
-//! bounding box. The distinct cuts of one via definition must keep the same
-//! spacings, or the `SAMENET` ones when the layer has any; cuts that share
-//! area or an edge are one cut. `SAMENET` rules are not otherwise checked.
+//! both. Within a via definition, outlines connected by area or edge contact
+//! form one cut. Its pieces share the center of the connected cut's bounding
+//! box. The same rules apply to distinct cuts within a via, between selected
+//! moves of a net, and against that net's existing cuts. Where a cut layer
+//! declares `SAMENET` spacing, those entries govern the same-net checks.
 //! The enclosure of a cut by the metal of a via definition is checked against the
 //! cut layer's unconditional `ENCLOSURE` entries, on the pad of the side each
 //! names: the pad covers the cut by the first overhang on two opposite sides
@@ -116,8 +117,8 @@
 //!
 //! Ordinary moves must clear every obstacle, including existing metal of
 //! their own net. During terminal access, a via meeting only the owner's
-//! metal can be reserved for that net. The search checks this reservation
-//! on every traversal, whichever attachment the owner ultimately selects.
+//! conductor metal can be reserved for that net if its cuts also clear
+//! existing cuts. The search checks this reservation on every traversal.
 //! A placed via remains an obstacle, with its known conductor transition,
 //! even when a missing cut or failed enclosure excludes it from new routes.
 //!
@@ -148,8 +149,9 @@
 //!   The nearest clear stop also qualifies when another terminal can attach
 //!   there on the same net. Farther stops qualify where the ordinary wire
 //!   from the stop before is blocked but the access wire is clear, as past
-//!   the net's own metal. The distance from the edge is the wire length
-//!   and cost.
+//!   the net's own metal. A stop reachable by ordinary wire can still
+//!   reserve a via for the net. The distance from the edge is the wire
+//!   length and cost.
 //! - *Jog*: also try the nearest noncrossing track on either side within
 //!   one local track interval. Beyond the outermost track, use the adjacent
 //!   interval, or the stated step for a single track. Each stop on that track
@@ -174,9 +176,10 @@
 //! layer; a via that is unknown, has a `PATTERN` or an array
 //! beyond the bound. Omitted routing restrictions such as `MINIMUMCUT`,
 //! minimum area, and qualified spacing are reported at the granularity kept
-//! by the reader. Manufacturing-grid alignment, cut `WIDTH` and `SAMENET`
-//! cut spacing are also reported when present. Mask assignments on LEF via
-//! shapes and DEF routing blockages are reported as unverified. A mask-specific
+//! by the reader. Manufacturing-grid alignment and cut `WIDTH` are also
+//! reported when present. A nonpositive existing-wire width is an error.
+//! Mask assignments on LEF via shapes and DEF routing blockages are
+//! reported as unverified. A mask-specific
 //! blockage conservatively restricts every mask on its layer.
 //!
 //! # Determinism and bounds
@@ -194,7 +197,7 @@
 //! 2²² candidate access rectangles, 2²⁴ spatial index entries per index,
 //! and 2²⁵ shape comparisons each for conflicts and endpoint contacts.
 //! Polygon decomposition has a cumulative budget of 4,000,000 slab-edge
-//! visits. The pad connectivity and enclosure checks have a separate
+//! visits. Cut grouping, pad connectivity and enclosure checks share a
 //! 4,000,000-comparison budget. Exceeding a budget returns [`Error::WorkLimit`].
 
 use super::detailed::{
@@ -293,6 +296,12 @@ pub enum Error {
         /// What is wrong.
         reason: &'static str,
     },
+    /// A placed wire has a nonpositive resolved width.
+    WireWidth {
+        net: String,
+        layer: String,
+        width: i64,
+    },
     /// The graph has no layers, tracks or stops. Includes the bounded findings
     /// from derivation, such as the missing rules that excluded a layer.
     IncompleteGrid {
@@ -316,6 +325,12 @@ impl fmt::Display for Error {
             ),
             Self::Grid { layer, reason } => {
                 write!(f, "the track grid of layer {layer}: {reason}")
+            }
+            Self::WireWidth { net, layer, width } => {
+                write!(
+                    f,
+                    "wire of net {net} on {layer} has nonpositive width {width}"
+                )
             }
             Self::IncompleteGrid {
                 cause,
@@ -443,6 +458,10 @@ pub struct Inputs {
     pub blocked: Vec<Move>,
     /// The pairs of moves too close for two nets, in graph order.
     pub conflicts: Vec<[Move; 2]>,
+    /// The pairs of moves whose cuts are too close for one net, in graph order.
+    pub same_net_conflicts: Vec<[Move; 2]>,
+    /// Otherwise clear vias excluded for the owners of nearby existing cuts.
+    excluded: Vec<(Move, usize)>,
     /// Vias overlapping existing metal, usable only by the given net index.
     pub reserved: Vec<(Move, usize)>,
     /// Every obstacle, in the order the design declares them.
@@ -477,6 +496,8 @@ impl Inputs {
             &landings(&self.nets, &self.layers)?,
             &self.reserved,
         )?;
+        graph.set_same_net_conflicts(&self.same_net_conflicts)?;
+        graph.exclude_moves(&self.excluded)?;
         self.contacts.install(&mut graph, &self.nets)?;
         Ok(graph)
     }
@@ -582,7 +603,7 @@ fn bound(points: &[(i128, i128)]) -> Rect {
 struct LayerRect {
     layer: usize,
     rect: Rect,
-    /// Center of the original cut polygon, shared by its slabs.
+    /// Center of the cut's bounding box, shared by its pieces.
     cut_center: Option<(i128, i128)>,
 }
 
@@ -729,6 +750,28 @@ impl Bins {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CutSpacing {
+    edge: Option<i64>,
+    center: Option<i64>,
+}
+
+impl CutSpacing {
+    fn radius(self) -> i128 {
+        2 * i128::from(self.edge.max(self.center).unwrap_or(0))
+    }
+
+    fn violated(self, a: &LayerRect, b: &LayerRect) -> bool {
+        let (dx, dy) = gap(&a.rect, &b.rect);
+        self.edge.is_some_and(|s| {
+            let s = 2 * i128::from(s);
+            dx < s && dy < s
+        }) || self
+            .center
+            .is_some_and(|s| centres_close(a, b, 2 * i128::from(s)))
+    }
+}
+
 /// What the slice knows of one LEF layer.
 enum Info {
     /// A routing layer of the graph: its index there, and its width and
@@ -740,10 +783,8 @@ enum Info {
         spacing: i64,
     },
     Cut {
-        /// Edge-to-edge spacings between cuts of different nets.
-        edge: Option<i64>,
-        /// Centre-to-center spacings between cuts of different nets.
-        center: Option<i64>,
+        spacing: CutSpacing,
+        same_net_spacing: CutSpacing,
         /// The unconditional enclosure entries, with the side each names.
         enclosures: Vec<(Option<Side>, i64, i64)>,
         /// The enclosure entries with a condition, which are not checked.
@@ -754,31 +795,41 @@ enum Info {
 }
 
 impl Info {
-    /// Broad-phase search distance in doubled DBU, covering both cut rules.
-    fn search_radius(&self) -> i128 {
-        let dbu = match self {
-            Info::Routing { spacing, .. } => *spacing,
-            Info::Cut { edge, center, .. } => edge.max(center).unwrap_or(0),
-            Info::Other => 0,
-        };
-        2 * i128::from(dbu)
+    fn uses_cut_center(&self) -> bool {
+        matches!(self, Info::Cut { spacing, same_net_spacing, .. }
+            if spacing.center.is_some() || same_net_spacing.center.is_some())
     }
 
-    /// Whether two shapes on a layer of the graph are too close for two
-    /// nets, in doubled units.
-    fn rule_broken(&self, a: &LayerRect, b: &LayerRect) -> bool {
+    /// Broad-phase search distance in doubled DBU, covering both cut rules.
+    fn search_radius(&self) -> i128 {
+        match self {
+            Info::Routing { spacing, .. } => 2 * i128::from(*spacing),
+            Info::Cut {
+                spacing,
+                same_net_spacing,
+                ..
+            } => spacing.radius().max(same_net_spacing.radius()),
+            Info::Other => 0,
+        }
+    }
+
+    /// Whether the layer applies a spacing rule to these two shapes.
+    fn rule_broken(&self, a: &LayerRect, b: &LayerRect, same_net: bool) -> bool {
+        if same_net {
+            return matches!(self, Info::Cut { same_net_spacing, .. }
+                if same_net_spacing.violated(a, b));
+        }
         let (dx, dy) = gap(&a.rect, &b.rect);
         // Distinct nets may never touch.
         if dx <= 0 && dy <= 0 {
             return true;
         }
-        let closer_than = |spacing| dx < spacing && dy < spacing;
         match self {
-            Info::Cut { edge, center, .. } => {
-                edge.is_some_and(|s| closer_than(2 * i128::from(s)))
-                    || center.is_some_and(|s| centres_close(a, b, 2 * i128::from(s)))
+            Info::Cut { spacing, .. } => spacing.violated(a, b),
+            _ => {
+                let spacing = self.search_radius();
+                dx < spacing && dy < spacing
             }
-            _ => closer_than(self.search_radius()),
         }
     }
 }
@@ -872,12 +923,17 @@ struct Ctx<'c> {
     /// Bounding box of usable via pads about the origin, by routing layer.
     pad_bounds: &'c [Rect],
     blocked: &'c [bool],
+    excluded: &'c BTreeSet<(usize, &'c str)>,
     bins: &'c Bins,
     /// The shapes of each move, in graph order.
     shapes: &'c [MoveShapes],
 }
 
 impl Ctx<'_> {
+    fn free_for(&self, m: usize, net: &str) -> bool {
+        !self.blocked[m] && !self.excluded.contains(&(m, net))
+    }
+
     /// An intermediate node occupied by a via stack has no landing there.
     fn exits_at(&self, node: Node) -> impl Iterator<Item = usize> + '_ {
         self.graph.index(node).into_iter().flat_map(move |at| {
@@ -1097,31 +1153,34 @@ fn layer_info(tech: &Technology, findings: &mut Findings) -> Vec<Info> {
                     spacing,
                 }
             }
-            LayerKind::Cut(c) => Info::Cut {
-                edge: c
-                    .spacing
-                    .iter()
-                    .filter(|s| !s.same_net && !s.center_to_center)
-                    .map(|s| s.distance)
-                    .max(),
-                center: c
-                    .spacing
-                    .iter()
-                    .filter(|s| !s.same_net && s.center_to_center)
-                    .map(|s| s.distance)
-                    .max(),
-                enclosures: c
-                    .enclosures
-                    .iter()
-                    .filter(|e| e.condition.is_none())
-                    .map(|e| (e.side, e.overhang.0, e.overhang.1))
-                    .collect(),
-                conditional: c
-                    .enclosures
-                    .iter()
-                    .filter(|e| e.condition.is_some())
-                    .count(),
-            },
+            LayerKind::Cut(c) => {
+                let largest = |same_net, center| {
+                    c.spacing
+                        .iter()
+                        .filter(|s| s.same_net == same_net && s.center_to_center == center)
+                        .map(|s| s.distance)
+                        .max()
+                };
+                let spacing = |same_net| CutSpacing {
+                    edge: largest(same_net, false),
+                    center: largest(same_net, true),
+                };
+                Info::Cut {
+                    spacing: spacing(false),
+                    same_net_spacing: spacing(c.spacing.iter().any(|s| s.same_net)),
+                    enclosures: c
+                        .enclosures
+                        .iter()
+                        .filter(|e| e.condition.is_none())
+                        .map(|e| (e.side, e.overhang.0, e.overhang.1))
+                        .collect(),
+                    conditional: c
+                        .enclosures
+                        .iter()
+                        .filter(|e| e.condition.is_some())
+                        .count(),
+                }
+            }
             LayerKind::Masterslice | LayerKind::Overlap => Info::Other,
         })
         .collect()
@@ -1211,6 +1270,14 @@ fn on_component(
 fn conducts(a: &Rect, b: &Rect) -> bool {
     let (dx, dy) = gap(a, b);
     dx <= 0 && dy <= 0 && (dx < 0 || dy < 0)
+}
+
+fn cut_root(parents: &mut [usize], mut cut: usize) -> usize {
+    while parents[cut] != cut {
+        parents[cut] = parents[parents[cut]];
+        cut = parents[cut];
+    }
+    cut
 }
 
 fn contains_point(r: &Rect, (x, y): (i128, i128)) -> bool {
@@ -1533,14 +1600,7 @@ impl<'a> Derive<'a> {
         room: usize,
         resource: &'static str,
     ) -> Result<(Vec<LayerRect>, bool), Error> {
-        let cut_center = matches!(
-            self.info[layer],
-            Info::Cut {
-                center: Some(_),
-                ..
-            }
-        )
-        .then(|| {
+        let cut_center = self.info[layer].uses_cut_center().then(|| {
             let [x0, y0, x1, y1] = bound(points);
             ((x0 + x1) / 2, (y0 + y1) / 2)
         });
@@ -1699,15 +1759,29 @@ impl<'a> Derive<'a> {
             Err(cause) => return Err(Error::Kernel(cause)),
         };
         let (mut move_shapes, flags) = self.moves(&graph, &grids, &defs, &bins)?;
+        let excluded = self.existing_cut_exclusions(&move_shapes, &flags, &bins)?;
         let ctx = Ctx {
             graph: &graph,
             grids: &grids,
             pad_bounds: &pad_bounds,
             blocked: &flags,
+            excluded: &excluded,
             bins: &bins,
             shapes: &move_shapes,
         };
         let (nets, opened) = self.terminals(&ctx, &pins)?;
+        let indices: BTreeMap<_, _> = nets
+            .iter()
+            .enumerate()
+            .map(|(i, net)| (net.name.as_str(), i))
+            .collect();
+        let excluded = excluded
+            .into_iter()
+            .filter_map(|(m, net)| {
+                let &net = indices.get(net)?;
+                Some((graph.get(m).expect("a move of the graph"), net))
+            })
+            .collect();
         let blocked: Vec<Move> = (0..graph.move_count())
             .filter(|&m| flags[m] && !opened.contains_key(&m))
             .map(|m| graph.get(m).expect("a move of the graph"))
@@ -1754,7 +1828,9 @@ impl<'a> Derive<'a> {
             vias,
             contacts,
             blocked,
-            conflicts,
+            conflicts: conflicts.different_net,
+            same_net_conflicts: conflicts.same_net,
+            excluded,
             reserved,
             nets,
             findings: self.findings.items,
@@ -1774,14 +1850,6 @@ impl<'a> Derive<'a> {
         }
         for layer in &self.tech.layers {
             if let LayerKind::Cut(cut) = &layer.kind {
-                if cut.spacing.iter().any(|r| r.same_net) {
-                    self.add(
-                        Status::Unverified,
-                        "same_net_spacing_unverified",
-                        &layer.name,
-                        "SAMENET spacing between cuts of a single route is not checked",
-                    );
-                }
                 if cut.width.is_some() {
                     self.add(
                         Status::Unverified,
@@ -2320,6 +2388,7 @@ impl<'a> Derive<'a> {
             conductors,
             shapes,
         };
+        let cuts = self.group_cuts(&mut def.shapes, &outlines)?;
         if def.stack.is_some() {
             let pads = [def.conductors[0], def.conductors[1]].map(|layer| {
                 def.shapes
@@ -2328,11 +2397,7 @@ impl<'a> Derive<'a> {
                     .map(|s| s.rect)
                     .collect::<Vec<_>>()
             });
-            if !def
-                .shapes
-                .iter()
-                .any(|s| matches!(self.info[s.layer], Info::Cut { .. }) && has_area(&s.rect))
-            {
+            if cuts.is_empty() {
                 self.add(
                     Status::Illegal,
                     "via_without_cut",
@@ -2340,10 +2405,10 @@ impl<'a> Derive<'a> {
                     format!("via {name} has no cut with positive area"),
                 );
                 def.stack = None;
-            } else if let Some(problem) = self.check_enclosure(&def, &outlines, &pads, reported)? {
+            } else if let Some(problem) = self.check_enclosure(&def, &cuts, &pads, reported)? {
                 self.add(Status::Illegal, "via_enclosure", name, problem);
                 def.stack = None;
-            } else if let Some(problem) = self.check_cut_spacing(&def, &outlines)? {
+            } else if let Some(problem) = self.check_cut_spacing(name, &cuts)? {
                 self.add(Status::Illegal, "via_cut_spacing", name, problem);
                 def.stack = None;
             } else {
@@ -2372,16 +2437,15 @@ impl<'a> Derive<'a> {
     fn check_enclosure(
         &mut self,
         def: &ViaDef,
-        outlines: &[Range<usize>],
+        cuts: &[Vec<LayerRect>],
         pads: &[Vec<Rect>; 2],
         reported: &mut BTreeSet<usize>,
     ) -> Result<Option<String>, Error> {
         let [below, above] = pads;
-        for outline in outlines {
-            let cut = &def.shapes[outline.clone()];
+        for cut in cuts {
             let cut_layer = cut[0].layer;
             let Info::Cut {
-                edge,
+                spacing,
                 enclosures,
                 conditional,
                 ..
@@ -2396,7 +2460,7 @@ impl<'a> Derive<'a> {
                     def.name
                 )));
             }
-            let (missing_spacing, conditional) = (edge.is_none(), *conditional);
+            let (missing_spacing, conditional) = (spacing.edge.is_none(), *conditional);
             let enclosures: Vec<(Option<Side>, i64, i64)> = enclosures.clone();
             if reported.insert(cut_layer) {
                 if missing_spacing {
@@ -2406,7 +2470,7 @@ impl<'a> Derive<'a> {
                         name.clone(),
                         format!(
                             "cut layer {name} declares no edge-to-edge SPACING between cuts of \
-                             different nets; the spacing between cuts on it is not checked"
+                             different nets; edge clearance between cuts of different nets is unverified"
                         ),
                     );
                 }
@@ -2459,58 +2523,109 @@ impl<'a> Derive<'a> {
         Ok(None)
     }
 
-    /// Whether the distinct cuts of `def` keep their spacing from each
-    /// other; the first failure, as a message. The cuts of one via are on one
-    /// net, so the `SAMENET` entries of a layer that has any replace its
-    /// others. Outlines that share area or an edge are one cut.
-    fn check_cut_spacing(
+    /// Group the connected outlines before checking enclosure or spacing.
+    /// An outline starts as one cut, even when decomposed into slabs.
+    fn group_cuts(
         &mut self,
-        def: &ViaDef,
+        shapes: &mut [LayerRect],
         outlines: &[Range<usize>],
-    ) -> Result<Option<String>, Error> {
-        let mut pieces: Vec<(usize, LayerRect)> = outlines
+    ) -> Result<Vec<Vec<LayerRect>>, Error> {
+        let pieces: Vec<(usize, usize)> = outlines
             .iter()
             .enumerate()
-            .flat_map(|(cut, range)| def.shapes[range.clone()].iter().map(move |&s| (cut, s)))
-            .filter(|(_, s)| matches!(self.info[s.layer], Info::Cut { .. }))
+            .flat_map(|(cut, range)| range.clone().map(move |i| (cut, i)))
+            .filter(|&(_, i)| {
+                matches!(self.info[shapes[i].layer], Info::Cut { .. }) && has_area(&shapes[i].rect)
+            })
             .collect();
-        pieces.sort_unstable_by_key(|(_, s)| (s.layer, s.extent().1[0]));
-        for (i, (cut, shape)) in pieces.iter().enumerate() {
-            let layer = &self.tech.layers[shape.layer];
-            let LayerKind::Cut(rules) = &layer.kind else {
-                continue;
-            };
-            let same_net = rules.spacing.iter().any(|r| r.same_net);
-            let largest = |center| {
-                rules
-                    .spacing
-                    .iter()
-                    .filter(|r| r.same_net == same_net && r.center_to_center == center)
-                    .map(|r| 2 * i128::from(r.distance))
-                    .max()
-            };
-            let (edge, center) = (largest(false), largest(true));
-            let reach = edge.max(center).unwrap_or(0);
-            let end = shape.extent().1[2];
-            for (other_cut, other) in &pieces[i + 1..] {
-                // Sorted by layer and low edge: the rest are farther still.
-                if other.layer != shape.layer || other.extent().1[0] - end >= reach {
-                    break;
-                }
+        let bins = Bins::new(
+            pieces
+                .iter()
+                .map(|&(_, i)| (shapes[i].layer, shapes[i].rect)),
+            0,
+        )?;
+        let mut parents: Vec<_> = (0..outlines.len()).collect();
+        for (p, &(cut, i)) in pieces.iter().enumerate() {
+            let shape = &shapes[i];
+            for found in bins.near(&LayerRect::new(shape.layer, shape.rect), 0) {
                 self.pad_budget = self
                     .pad_budget
                     .checked_sub(1)
                     .ok_or(Error::WorkLimit("via pad comparisons"))?;
-                if cut == other_cut || conducts(&shape.rect, &other.rect) {
-                    continue;
+                let (other_cut, j) = pieces[found];
+                if found > p && cut != other_cut && conducts(&shape.rect, &shapes[j].rect) {
+                    let a = cut_root(&mut parents, cut);
+                    let b = cut_root(&mut parents, other_cut);
+                    parents[a.max(b)] = a.min(b);
                 }
-                let (dx, dy) = gap(&shape.rect, &other.rect);
-                if edge.is_some_and(|s| dx < s && dy < s)
-                    || center.is_some_and(|s| centres_close(shape, other, s))
-                {
+            }
+        }
+        let mut groups = vec![Vec::new(); outlines.len()];
+        for (cut, i) in pieces {
+            groups[cut_root(&mut parents, cut)].push(i);
+        }
+        let mut cuts = Vec::new();
+        for group in groups.into_iter().filter(|g| !g.is_empty()) {
+            let center = self.info[shapes[group[0]].layer]
+                .uses_cut_center()
+                .then(|| {
+                    let bounds = group
+                        .iter()
+                        .map(|&i| shapes[i].rect)
+                        .reduce(|a, b| {
+                            [
+                                a[0].min(b[0]),
+                                a[1].min(b[1]),
+                                a[2].max(b[2]),
+                                a[3].max(b[3]),
+                            ]
+                        })
+                        .expect("a cut contains at least one rectangle");
+                    ((bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2)
+                });
+            cuts.push(
+                group
+                    .into_iter()
+                    .map(|i| {
+                        shapes[i].cut_center = center;
+                        shapes[i]
+                    })
+                    .collect(),
+            );
+        }
+        Ok(cuts)
+    }
+
+    /// Find the first pair of distinct cuts that breaks the same-net spacing.
+    fn check_cut_spacing(
+        &mut self,
+        name: &str,
+        cuts: &[Vec<LayerRect>],
+    ) -> Result<Option<String>, Error> {
+        let pieces: Vec<_> = cuts
+            .iter()
+            .enumerate()
+            .flat_map(|(cut, shapes)| shapes.iter().map(move |s| (cut, s)))
+            .collect();
+        let bins = Bins::new(pieces.iter().map(|(_, s)| s.extent()), 0)?;
+        for (i, &(cut, shape)) in pieces.iter().enumerate() {
+            let Info::Cut {
+                same_net_spacing, ..
+            } = self.info[shape.layer]
+            else {
+                continue;
+            };
+            for found in bins.near(shape, same_net_spacing.radius()) {
+                self.pad_budget = self
+                    .pad_budget
+                    .checked_sub(1)
+                    .ok_or(Error::WorkLimit("via pad comparisons"))?;
+                let (other_cut, other) = pieces[found];
+                if found > i && cut != other_cut && same_net_spacing.violated(shape, other) {
+                    let layer = &self.tech.layers[shape.layer];
                     return Ok(Some(format!(
-                        "two cuts of via {} on {} are closer than its SPACING",
-                        def.name, layer.name
+                        "two cuts of via {name} on {} are closer than its SPACING",
+                        layer.name
                     )));
                 }
             }
@@ -2884,6 +2999,13 @@ impl<'a> Derive<'a> {
         special: bool,
         segment: &RouteSegment,
     ) -> Result<(), Error> {
+        if let Some(width) = segment.width.filter(|&width| width <= 0) {
+            return Err(Error::WireWidth {
+                net: record.name.clone(),
+                layer: segment.layer.clone(),
+                width,
+            });
+        }
         let net = self
             .records
             .contains_key(record.name.as_str())
@@ -2904,41 +3026,33 @@ impl<'a> Derive<'a> {
         let mut incoming = None;
         for point in &segment.points {
             let here = doubled(point.location);
-            if let Some(from) = previous.filter(|from| from.location == point.location) {
-                self.zero_length_wire(record, special, segment, layer, [from, point], net)?;
-            } else if let Some(from) = previous {
-                let previous_delta = incoming
-                    .filter(|(previous_layer, _)| *previous_layer == layer)
-                    .map(|(_, delta)| delta);
-                let stroke = self
-                    .wire_size(record, special, segment, layer)
-                    .and_then(|size| {
-                        existing_wire(from, point, size, special, previous_delta).ok_or_else(|| {
-                            PinProblem {
-                                code: "wire_not_manhattan",
-                                message: format!(
-                                    "a wire of net {} on {} is diagonal and cannot be drawn",
-                                    record.name, self.tech.layers[layer].name
-                                ),
-                            }
-                        })
-                    });
-                incoming = match stroke {
-                    Ok(stroke) => {
-                        if let Some((bounds, short_arm)) = stroke.bend {
-                            if short_arm {
-                                self.add(
-                                    Status::Unverified,
-                                    "short_bend_unverified",
-                                    &record.name,
-                                    format!("on {} the bend at {:?} has an arm shorter than half the wire width. Its square envelope is blocked",
-                                        self.tech.layers[layer].name, from.location),
-                                );
-                            }
-                            self.push(LayerRect::new(layer, bounds), Source::Wiring, net)?;
-                        }
-                        self.push(LayerRect::new(layer, stroke.body), Source::Wiring, net)?;
-                        Some((layer, stroke.delta))
+            if let Some(from) = previous {
+                match self.wire_size(record, special, segment, layer) {
+                    Ok((width, _)) if width <= 0 => {
+                        return Err(Error::WireWidth {
+                            net: record.name.clone(),
+                            layer: self.tech.layers[layer].name.clone(),
+                            width,
+                        });
+                    }
+                    Ok(size) if from.location == point.location => {
+                        self.zero_length_wire(record, special, size, layer, [from, point], net)?;
+                    }
+                    Ok(size) => {
+                        let previous_delta = incoming
+                            .filter(|(previous_layer, _)| *previous_layer == layer)
+                            .map(|(_, delta)| delta);
+                        incoming = self
+                            .draw_wire(
+                                record,
+                                special,
+                                size,
+                                layer,
+                                [from, point],
+                                net,
+                                previous_delta,
+                            )?
+                            .map(|delta| (layer, delta));
                     }
                     Err(problem) => {
                         self.add(
@@ -2947,9 +3061,11 @@ impl<'a> Derive<'a> {
                             &record.name,
                             problem.message,
                         );
-                        None
+                        if from.location != point.location {
+                            incoming = None;
+                        }
                     }
-                };
+                }
             }
             for via in &point.vias {
                 layer = self.place_via(via, here, layer, &record.name, net)?;
@@ -2966,29 +3082,58 @@ impl<'a> Derive<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wire(
+        &mut self,
+        record: &DefNet,
+        special: bool,
+        size: (i64, Option<i64>),
+        layer: usize,
+        [from, to]: [&RoutePoint; 2],
+        net: Option<&'a str>,
+        previous_delta: Option<(i128, i128)>,
+    ) -> Result<Option<(i128, i128)>, Error> {
+        let Some(stroke) = existing_wire(from, to, size, special, previous_delta) else {
+            self.add(
+                Status::Unsupported,
+                "wire_not_manhattan",
+                &record.name,
+                format!(
+                    "a wire of net {} on {} is diagonal and cannot be drawn",
+                    record.name, self.tech.layers[layer].name
+                ),
+            );
+            return Ok(None);
+        };
+        if let Some((bounds, short_arm)) = stroke.bend {
+            if short_arm {
+                self.add(
+                    Status::Unverified,
+                    "short_bend_unverified",
+                    &record.name,
+                    format!(
+                        "on {} the bend at {:?} has an arm shorter than half the wire width. Its square envelope is blocked",
+                        self.tech.layers[layer].name, from.location
+                    ),
+                );
+            }
+            self.push(LayerRect::new(layer, bounds), Source::Wiring, net)?;
+        }
+        self.push(LayerRect::new(layer, stroke.body), Source::Wiring, net)?;
+        Ok(Some(stroke.delta))
+    }
+
     /// The metal of two coincident path points. They give the extensions
     /// no direction, so the longer one is blocked both ways along both axes.
     fn zero_length_wire(
         &mut self,
         record: &'a DefNet,
         special: bool,
-        segment: &RouteSegment,
+        (width, rule_extension): (i64, Option<i64>),
         layer: usize,
         ends: [&RoutePoint; 2],
         net: Option<&'a str>,
     ) -> Result<(), Error> {
-        let (width, rule_extension) = match self.wire_size(record, special, segment, layer) {
-            Ok(size) => size,
-            Err(problem) => {
-                self.add(
-                    Status::Unsupported,
-                    problem.code,
-                    &record.name,
-                    problem.message,
-                );
-                return Ok(());
-            }
-        };
         let half = i128::from(width);
         let [a, b] = ends.map(|p| end_reach(p, width, special, rule_extension));
         let reach = a.max(b);
@@ -3071,6 +3216,7 @@ impl<'a> Derive<'a> {
                     defs[via]
                         .shapes
                         .iter()
+                        .filter(|s| has_area(&s.rect))
                         .map(|s| s.placed(|(px, py)| (px + x, py + y)))
                         .collect()
                 }
@@ -3082,7 +3228,52 @@ impl<'a> Derive<'a> {
         Ok((shapes, blocked))
     }
 
-    /// Check the die and all obstacles, with an exemption for access by the owning net.
+    /// A via that clears the ordinary spacing may still be too close to an
+    /// existing cut for that cut's net. Preserve its use by other nets.
+    fn existing_cut_exclusions(
+        &self,
+        moves: &[MoveShapes],
+        blocked: &[bool],
+        bins: &Bins,
+    ) -> Result<BTreeSet<(usize, &'a str)>, Error> {
+        let mut excluded = BTreeSet::new();
+        let mut probes = MAX_SHAPE_PROBES;
+        for (m, shapes) in moves.iter().enumerate().filter(|&(m, _)| !blocked[m]) {
+            for shape in shapes {
+                let Info::Cut {
+                    spacing,
+                    same_net_spacing,
+                    ..
+                } = self.info[shape.layer]
+                else {
+                    continue;
+                };
+                if same_net_spacing.edge <= spacing.edge
+                    && same_net_spacing.center <= spacing.center
+                {
+                    continue;
+                }
+                for i in bins.near(shape, same_net_spacing.radius()) {
+                    probes = probes
+                        .checked_sub(1)
+                        .ok_or(Error::WorkLimit("same-net cut comparisons"))?;
+                    let obstacle = &self.shapes[i];
+                    if let Some(net) = obstacle.net {
+                        if same_net_spacing.violated(shape, &obstacle.geometry) {
+                            excluded.insert((m, net));
+                            if excluded.len() > detailed::MAX_CONFLICTS {
+                                return Err(Error::WorkLimit("same-net cut exclusions"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(excluded)
+    }
+
+    /// Check the die and all obstacles. Access can touch its own conductor
+    /// metal. Distinct cuts still require the layer's same-net clearance.
     fn shape_blocked(&self, bins: &Bins, shape: &LayerRect, net: Option<&str>) -> bool {
         if !has_area(&shape.rect) {
             return false;
@@ -3097,8 +3288,8 @@ impl<'a> Derive<'a> {
         let info = &self.info[shape.layer];
         bins.near(shape, info.search_radius()).any(|i| {
             let obstacle = &self.shapes[i];
-            obstacle.net.is_none_or(|other| Some(other) != net)
-                && info.rule_broken(shape, &obstacle.geometry)
+            let same_net = net.is_some() && net == obstacle.net;
+            info.rule_broken(shape, &obstacle.geometry, same_net)
         })
     }
 
@@ -3110,23 +3301,19 @@ impl<'a> Derive<'a> {
             .map(|s| s.rect)
     }
 
-    /// All conducting via exits at a candidate. The search chooses which
-    /// transition to use after the other terminals and conflicts are known.
-    fn access_vias<'s>(
-        &'s self,
-        ctx: &'s Ctx,
-        net: &'s str,
-        node: Node,
-        contact: &'s Rect,
-    ) -> impl Iterator<Item = usize> + 's {
-        let layer = ctx.grids[node.layer].tech;
-        ctx.exits_at(node).filter(move |&m| {
-            matches!(ctx.graph.get(m), Some(Move::Via { .. }))
-                && Self::pads(ctx, m, layer).any(|pad| conducts(&pad, contact))
-                && !ctx.shapes[m]
-                    .iter()
-                    .any(|s| self.shape_blocked(ctx.bins, s, Some(net)))
-        })
+    fn via_clears_access(
+        &self,
+        ctx: &Ctx,
+        net: &str,
+        m: usize,
+        layer: usize,
+        contact: &Rect,
+    ) -> bool {
+        matches!(ctx.graph.get(m), Some(Move::Via { .. }))
+            && Self::pads(ctx, m, layer).any(|pad| conducts(&pad, contact))
+            && !ctx.shapes[m]
+                .iter()
+                .any(|s| self.shape_blocked(ctx.bins, s, Some(net)))
     }
 
     /// Reserve the vias that meet a stub and clear every other net.
@@ -3138,7 +3325,11 @@ impl<'a> Derive<'a> {
         stub: &Rect,
         opened: &mut BTreeSet<usize>,
     ) -> bool {
-        let mut vias = self.access_vias(ctx, net, node, stub).peekable();
+        let layer = ctx.grids[node.layer].tech;
+        let mut vias = ctx
+            .exits_at(node)
+            .filter(|&m| ctx.blocked[m] && self.via_clears_access(ctx, net, m, layer, stub))
+            .peekable();
         let has_via = vias.peek().is_some();
         opened.extend(vias);
         has_via
@@ -3186,7 +3377,7 @@ impl<'a> Derive<'a> {
                 [across[0], along[0], across[1], along[1]]
             }
         };
-        let free = |at| ctx.exits_at(at).any(|m| !ctx.blocked[m]);
+        let free = |at| ctx.exits_at(at).any(|m| ctx.free_for(m, net));
         // Whether an ordinary wire of this track can run between two nodes.
         let joined = |a: Node, b: Node| {
             ctx.exits_at(b).any(|m| {
@@ -3227,7 +3418,10 @@ impl<'a> Derive<'a> {
                         shapes: vec![contact],
                     });
                 }
-                for m in self.access_vias(ctx, net, node, rect) {
+                for m in ctx
+                    .exits_at(node)
+                    .filter(|&m| self.via_clears_access(ctx, net, m, tech, rect))
+                {
                     let pads = || Self::pads(ctx, m, tech);
                     charge_access(remaining, pads().count())?;
                     opened.insert(m);
@@ -3256,17 +3450,18 @@ impl<'a> Derive<'a> {
                     let s = 2 * i128::from(stop);
                     let node = node(track, stop);
                     let walked = previous.replace(node).is_some_and(|p| joined(p, node));
-                    // A wire reaches this node from one already open to it.
-                    if walked && left {
-                        clear = s;
-                        continue;
-                    }
-                    if crosses(wire(across, [clear.min(s), clear.max(s)])) {
+                    let redundant = walked && left;
+                    if !redundant && crosses(wire(across, [clear.min(s), clear.max(s)])) {
                         break;
                     }
                     clear = s;
                     let access = wire(across, [edge.min(s), edge.max(s)]);
                     let has_via = self.reserve_stub_vias(ctx, net, node, &access, opened);
+                    // The wire can reach this stop. It still needs any
+                    // owner-only vias reserved before we prune the stub.
+                    if redundant {
+                        continue;
+                    }
                     let free = free(node);
                     left |= free;
                     // The nearest stub can also join a second attachment at this node.
@@ -3350,6 +3545,7 @@ impl<'a> Derive<'a> {
     fn finish_terminals(
         &mut self,
         ctx: &Ctx,
+        net: &str,
         terminals: &mut [Terminal],
         opened: &BTreeSet<usize>,
     ) -> bool {
@@ -3377,7 +3573,7 @@ impl<'a> Derive<'a> {
                     || (a.kind != AccessKind::Pin
                         && ctx
                             .exits_at(a.node)
-                            .any(|m| !ctx.blocked[m] || opened.contains(&m)))
+                            .any(|m| ctx.free_for(m, net) || opened.contains(&m)))
             });
             terminal.access.sort_by(|a, b| {
                 let order = |a: &Access| (a.cost, a.node.layer, a.node.x, a.node.y, a.kind);
@@ -3467,7 +3663,10 @@ impl<'a> Derive<'a> {
                     }
                 }
             }
-            if self.finish_terminals(ctx, &mut terminals, &opened) && ok && !terminals.is_empty() {
+            if self.finish_terminals(ctx, name, &mut terminals, &opened)
+                && ok
+                && !terminals.is_empty()
+            {
                 reserved.extend(
                     opened
                         .into_iter()
@@ -3595,6 +3794,12 @@ fn charge_access(remaining: &mut usize, shapes: usize) -> Result<(), Error> {
     Ok(())
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MoveConflicts {
+    different_net: Vec<[Move; 2]>,
+    same_net: Vec<[Move; 2]>,
+}
+
 fn conflicts(
     info: &[Info],
     graph: &Graph,
@@ -3602,16 +3807,16 @@ fn conflicts(
     least: i128,
     max_pairs: usize,
     mut probes: usize,
-) -> Result<Vec<[Move; 2]>, Error> {
+) -> Result<MoveConflicts, Error> {
     let items: Vec<_> = move_shapes
         .iter()
         .enumerate()
         .flat_map(|(m, shapes)| shapes.iter().map(move |s| (m, s)))
         .collect();
     let bins = Bins::new(items.iter().map(|(_, s)| s.extent()), least)?;
-    let mut pairs = Vec::new();
+    let mut pairs = MoveConflicts::default();
     for (m, shapes) in move_shapes.iter().enumerate() {
-        let mut hits = BTreeSet::new();
+        let (mut different_net, mut same_net) = (BTreeSet::new(), BTreeSet::new());
         for shape in shapes {
             let rule = &info[shape.layer];
             for i in bins.near(shape, rule.search_radius()) {
@@ -3619,26 +3824,37 @@ fn conflicts(
                     .checked_sub(1)
                     .ok_or(Error::WorkLimit("conflict comparisons"))?;
                 let (other, candidate) = items[i];
-                if other > m
-                    && !hits.contains(&other)
-                    && rule.rule_broken(shape, candidate)
+                if other <= m {
+                    continue;
+                }
+                if !different_net.contains(&other)
+                    && rule.rule_broken(shape, candidate, false)
                     && !graph
                         .nodes_of(m)
                         .iter()
                         .any(|n| graph.nodes_of(other).contains(n))
                 {
-                    if pairs.len() + hits.len() == max_pairs {
-                        return Err(Error::Kernel(DetailedError::TooManyConflicts));
-                    }
-                    hits.insert(other);
+                    different_net.insert(other);
+                }
+                if !same_net.contains(&other) && rule.rule_broken(shape, candidate, true) {
+                    same_net.insert(other);
+                }
+                if pairs.different_net.len()
+                    + pairs.same_net.len()
+                    + different_net.len()
+                    + same_net.len()
+                    > max_pairs
+                {
+                    return Err(Error::Kernel(DetailedError::TooManyConflicts));
                 }
             }
         }
         let first = graph.get(m).expect("a move of the graph");
-        pairs.extend(
-            hits.into_iter()
-                .map(|other| [first, graph.get(other).expect("a move of the graph")]),
-        );
+        let pair = |other| [first, graph.get(other).expect("a move of the graph")];
+        pairs
+            .different_net
+            .extend(different_net.into_iter().map(pair));
+        pairs.same_net.extend(same_net.into_iter().map(pair));
     }
     Ok(pairs)
 }
@@ -3715,7 +3931,7 @@ mod tests {
         let shapes = [0, 10, 20].map(|y| vec![LayerRect::new(0, [0, y - 4, 20, y + 4])]);
         let pairs = |budget, limit| conflicts(&info, &graph, &shapes, 10, limit, budget);
         // Adjacent wires are exactly two doubled DBU apart, under SPACING 2 DBU.
-        assert_eq!(pairs(100, 2).unwrap().len(), 2);
+        assert_eq!(pairs(100, 2).unwrap().different_net.len(), 2);
         assert_eq!(
             pairs(100, 1),
             Err(Error::Kernel(DetailedError::TooManyConflicts))

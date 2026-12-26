@@ -3558,3 +3558,259 @@ fn an_on_track_stub_continues_past_a_dead_end_on_the_nets_own_wire() {
     let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
     assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
 }
+
+#[test]
+fn a_single_net_cannot_select_two_vias_that_break_cut_spacing() {
+    let tracks = ONE_CROSSING.replace("X 100 DO 1 STEP 1000", "X 100 DO 2 STEP 100");
+    let pins = HV_PINS
+        .replace("+ LAYER H", "+ LAYER V")
+        .replace("( 50 100 )", "( 200 50 )");
+    let design = format!("{HEADER}{tracks} {pins}");
+    // The selected 10-DBU cuts have a 90-DBU edge gap and are 100 DBU apart.
+    for (spacing, legal) in [
+        ("SPACING 0.090 ;", true),
+        ("SPACING 0.091 ;", false),
+        ("SPACING 0.091 ; SPACING 0.090 SAMENET ;", true),
+        ("SPACING 0.090 ; SPACING 0.091 SAMENET ;", false),
+        ("SPACING 0.100 CENTERTOCENTER ;", true),
+        ("SPACING 0.101 CENTERTOCENTER ;", false),
+    ] {
+        let tech = SPARSE.replace(
+            "TYPE CUT ; SPACING 0.010 ;",
+            &format!("TYPE CUT ; {spacing}"),
+        );
+        let library = lef::parse(&tech).unwrap();
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert_eq!(routed.success, legal, "{spacing}: {:?}", routed.findings);
+        let moves = [via(0, 100, 100), via(0, 200, 100)];
+        assert_eq!(inputs.same_net_conflicts.contains(&moves), !legal);
+        if legal {
+            assert_eq!(routed.vias, 2);
+        } else {
+            assert_eq!(
+                routed.findings,
+                [ariadne_pnr::route::detailed::Finding::Conflict {
+                    nets: [0, 0],
+                    moves,
+                }]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_net_can_change_vias_to_resolve_its_own_cut_conflict() {
+    let tech = SPARSE
+        .replace("TYPE CUT ; SPACING 0.010", "TYPE CUT ; SPACING 0.091")
+        .replace(
+            "END LIBRARY",
+            "VIA shifted
+             LAYER H ; RECT ( -0.030 -0.030 ) ( 0.030 0.030 ) ;
+             LAYER C ; RECT ( -0.003 -0.005 ) ( 0.007 0.005 ) ;
+             LAYER V ; RECT ( -0.010 -0.010 ) ( 0.012 0.010 ) ;
+             END shifted END LIBRARY",
+        );
+    let tracks = ONE_CROSSING.replace("X 100 DO 1 STEP 1000", "X 100 DO 2 STEP 100");
+    let pins = HV_PINS
+        .replace("+ LAYER H", "+ LAYER V")
+        .replace("( 50 100 )", "( 200 50 )");
+    let design = format!("{HEADER}{tracks} {pins}");
+    let inputs = derive_from(&design, &tech).unwrap();
+    let routed = inputs.route(&Options::default()).unwrap();
+    assert!(routed.success, "{:?}", routed.findings);
+    assert_eq!(routed.vias, 2);
+    assert!(routed.routes[0].contains(&via(0, 100, 100)));
+    assert!(routed.routes[0].contains(&via(1, 200, 100)));
+}
+
+#[test]
+fn a_reserved_via_must_clear_its_own_nets_existing_cut() {
+    let library = lef::parse(SPARSE).unwrap();
+    for (x, legal) in [(119, false), (120, true)] {
+        let pins = HV_PINS.replace(
+            "( PIN b ) ;",
+            &format!("( PIN b ) + ROUTED H ( {x} 100 ) HV ;"),
+        );
+        let design = format!("{HEADER}{ONE_CROSSING}{pins}");
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        assert_eq!(blocked(&inputs, via(0, 100, 100)), !legal);
+        assert_eq!(
+            inputs.reserved,
+            if legal {
+                vec![(via(0, 100, 100), 0)]
+            } else {
+                vec![]
+            }
+        );
+        if legal {
+            let routed = inputs.route(&Options::default()).unwrap();
+            assert!(routed.success, "{:?}", routed.findings);
+            assert_eq!(routed.vias, 1);
+        }
+    }
+}
+
+#[test]
+fn a_stricter_same_net_cut_rule_applies_at_an_otherwise_clear_crossing() {
+    let tech = SPARSE.replace(
+        "LAYER H ; RECT ( -0.030 -0.030 ) ( 0.030 0.030 )",
+        "LAYER H ; RECT ( -0.010 -0.010 ) ( 0.010 0.010 )",
+    );
+    let tech = tech.replace("ENCLOSURE", "SPACING 0.021 SAMENET ; ENCLOSURE");
+    let tracks = ONE_CROSSING
+        .replace("X 100 DO 1 STEP 1000", "X 100 DO 2 STEP 200")
+        .replace("Y 100 DO 1 STEP 1000", "Y 100 DO 2 STEP 300");
+    for (x, owner, legal) in [(130, "n", false), (131, "n", true), (130, "other", true)] {
+        let pins = if owner == "n" {
+            HV_PINS.replace(
+                "( PIN b ) ;",
+                &format!("( PIN b ) + ROUTED H ( {x} 130 ) HV ;"),
+            )
+        } else {
+            HV_PINS.replace(
+                "END DESIGN",
+                &format!(
+                    "SPECIALNETS 1 ; - other + USE POWER + ROUTED H 10 ( {x} 130 ) HV ;
+                 END SPECIALNETS END DESIGN"
+                ),
+            )
+        };
+        let design = format!("{HEADER}{tracks}{pins}");
+        let inputs = derive_from(&design, &tech).unwrap();
+        assert!(!blocked(&inputs, via(0, 100, 100)));
+        assert_eq!(inputs.nets.len(), 1);
+        let graph = inputs.graph().unwrap();
+        let m = graph.move_index(via(0, 100, 100)).unwrap();
+        assert_eq!(graph.is_blocked_for(m, 0), !legal);
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert_eq!(
+            routed.success && routed.vias == 1,
+            legal,
+            "{x} {owner}: {routed:?}"
+        );
+    }
+}
+
+#[test]
+fn an_existing_power_wire_requires_positive_width() {
+    let library = lef::parse(SPARSE).unwrap();
+    for path in ["( 80 120 ) ( 120 120 )", "( 100 100 4 ) ( 100 100 7 )"] {
+        for width in [-10, 0, 10] {
+            let special = HV_PINS.replace(
+                "END DESIGN",
+                &format!(
+                    "SPECIALNETS 1 ; - pwr + USE POWER + ROUTED H {width} {path} ;
+                     END SPECIALNETS END DESIGN"
+                ),
+            );
+            let regular = HV_PINS.replace("NETS 1", "NETS 2").replace(
+                "; END NETS",
+                &format!(
+                    "; - pwr + USE POWER + NONDEFAULTRULE power_width + ROUTED H {path} ;
+                     END NETS"
+                ),
+            );
+            let rule = format!(
+                "NONDEFAULTRULES 1 ; - power_width + LAYER H WIDTH {width} SPACING 10 ;
+                 END NONDEFAULTRULES"
+            );
+            for body in [special, format!("{rule} {regular}")] {
+                let design = format!("{HEADER}{ONE_CROSSING}{body}");
+                let result = derive(&def::validate(&design, &library).unwrap(), &library);
+                if width > 0 {
+                    assert!(blocked(&result.unwrap(), via(0, 100, 100)));
+                } else {
+                    assert_eq!(
+                        result,
+                        Err(Error::WireWidth {
+                            net: "pwr".to_owned(),
+                            layer: "H".to_owned(),
+                            width,
+                        }),
+                        "{body}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn abutting_strips_form_one_cut_for_spacing() {
+    let tech = sparse_without_via();
+    let library = lef::parse(&tech).unwrap();
+    for cuts in [
+        "+ RECT C ( -5 -5 ) ( 24 5 )",
+        "+ RECT C ( -5 -5 ) ( 5 5 ) + RECT C ( 5 -5 ) ( 14 5 ) + RECT C ( 14 -5 ) ( 24 5 )",
+    ] {
+        let design = format!(
+            "{HEADER}{ONE_CROSSING} VIAS 1 ;
+             - joined + RECT H ( -10 -10 ) ( 29 10 ) {cuts}
+             + RECT V ( -10 -10 ) ( 29 10 ) ; END VIAS {HV_PINS}"
+        );
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        assert!(inputs.findings.is_empty(), "{cuts}: {:?}", inputs.findings);
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert!(routed.success, "{cuts}: {:?}", routed.findings);
+        assert_eq!(routed.vias, 1);
+        let drawn = physical_connectivity(&tech, &design, &["H", "V"], &inputs, &routed.routes);
+        assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+
+        let design = design
+            .replace(
+                "+ RECT V ( -10 -10 ) ( 29 10 )",
+                "+ RECT C ( 34 -5 ) ( 44 5 ) + RECT V ( -10 -10 ) ( 49 10 )",
+            )
+            .replace(
+                "+ RECT H ( -10 -10 ) ( 29 10 )",
+                "+ RECT H ( -10 -10 ) ( 49 10 )",
+            );
+        // The edge gap is 10 DBU. The cut centers at x=9.5 and x=39
+        // are 29.5 DBU apart, regardless of the strip boundaries.
+        for (spacing, legal) in [("0.029", true), ("0.030", false)] {
+            let tech = tech.replacen(
+                "ENCLOSURE",
+                &format!("SPACING {spacing} CENTERTOCENTER ; ENCLOSURE"),
+                1,
+            );
+            let inputs = derive_from(&design, &tech).unwrap();
+            assert_eq!(
+                findings(&inputs, Status::Illegal, "via_cut_spacing").is_empty(),
+                legal,
+                "{cuts}, center spacing {spacing}: {:?}",
+                inputs.findings
+            );
+        }
+    }
+}
+
+#[test]
+fn a_reachable_crossing_reserves_its_owner_only_via() {
+    let tech = SPARSE.replace(
+        "LAYER V ; RECT ( -0.010 -0.010 ) ( 0.010 0.010 )",
+        "LAYER V ; RECT ( -0.030 -0.030 ) ( 0.030 0.030 )",
+    );
+    let library = lef::parse(&tech).unwrap();
+    let tracks = ONE_CROSSING
+        .replace("X 100 DO 1 STEP 1000", "X 100 DO 2 STEP 200")
+        .replace("Y 100 DO 1 STEP 1000", "Y 100 DO 2 STEP 300");
+    let pins = HV_PINS
+        .replace("+ LAYER V", "+ LAYER H")
+        .replace("( 100 50 )", "( 350 400 )")
+        .replace(
+            "( PIN b ) ;",
+            "( PIN b ) + ROUTED V ( 318 98 ) RECT ( 0 0 2 4 ) ;",
+        );
+    let design = format!(
+        "{HEADER}{tracks} BLOCKAGES 1 ;
+         - LAYER C RECT ( 95 95 ) ( 105 105 ) ; END BLOCKAGES {pins}"
+    );
+    let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+    assert_eq!(inputs.reserved, [(via(0, 300, 100), 0)]);
+    let routed = inputs.route(&Options::default()).unwrap();
+    assert!(routed.success, "{:?}", routed.findings);
+    assert_eq!((routed.vias, routed.wirelength), (2, 590));
+    let drawn = physical_connectivity(&tech, &design, &["H", "V"], &inputs, &routed.routes);
+    assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+}

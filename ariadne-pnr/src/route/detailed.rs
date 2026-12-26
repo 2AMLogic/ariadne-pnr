@@ -59,6 +59,8 @@
 //! geometry is too close. A node belongs to one net, so two different nets
 //! never use two moves that share a node, a crossing or a touching point.
 //! The moves of one net may share nodes: that is how its branches meet.
+//! The placed-design builder also supplies conflict pairs for moves that
+//! cannot coexist within one net, such as vias with insufficient cut spacing.
 //!
 //! # Trees
 //!
@@ -101,8 +103,10 @@
 //! [`Options::present_factor`] and is multiplied by
 //! [`Options::present_growth`] after each iteration, up to
 //! [`Options::present_max`]. After each iteration with a violation, `h` of
-//! each move in a violation grows by [`Options::history_increment`]; zero
-//! turns the history term off. Routing stops after the first iteration
+//! each move in a different-net violation grows by [`Options::history_increment`].
+//! For a same-net violation, alternate which of the two moves receives the
+//! increment. This lets one via change without also changing its equal-cost
+//! neighbor. Zero turns the history term off. Routing stops after the first iteration
 //! without a violation, or after [`Options::max_iterations`]. In the second
 //! case the last routes are returned with [`Routing::success`] false. The
 //! negotiation is a heuristic: a failed run does not prove that no legal
@@ -126,7 +130,7 @@
 //! the same graph, nets and options give the same routing.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 
 pub use super::global::Direction;
@@ -545,6 +549,8 @@ pub struct Graph {
     contacts: ContactStates,
     /// Owner-only moves overlapping pre-existing terminal metal.
     owners: HashMap<usize, usize>,
+    /// Moves excluded for particular nets by existing cuts.
+    excluded: HashSet<(usize, usize)>,
     /// The nodes of each move: `move_at[m]..move_at[m + 1]` of `move_nodes`.
     move_nodes: Vec<usize>,
     move_at: Vec<usize>,
@@ -558,6 +564,8 @@ pub struct Graph {
     node_moves: Adjacency,
     /// The moves each move conflicts with, ascending and without repeats.
     conflicts: Adjacency,
+    /// Conflict pairs that apply between moves of one net.
+    same_net_conflicts: Option<Adjacency>,
 }
 
 /// Each node is one resource for different nets. Within a net, endpoints
@@ -831,6 +839,7 @@ impl Graph {
                 ..ContactStates::default()
             },
             owners: Default::default(),
+            excluded: Default::default(),
             move_nodes,
             move_at,
             ends,
@@ -838,6 +847,7 @@ impl Graph {
             blocked: vec![false; move_count],
             node_moves: Adjacency::new(nodes, &pairs),
             conflicts: Adjacency::new(move_count, &[]),
+            same_net_conflicts: None,
         };
         for &(m, net) in reserved {
             let index = graph.move_index(m).ok_or(NoSuchMove(m))?;
@@ -847,14 +857,46 @@ impl Graph {
             let index = graph.move_index(*m).ok_or(NoSuchMove(*m))?;
             graph.blocked[index] = true;
         }
-        if conflicts.len() > MAX_CONFLICTS {
+        graph.conflicts = graph.conflict_adjacency(conflicts, MAX_CONFLICTS)?;
+        Ok(graph)
+    }
+
+    pub(super) fn set_same_net_conflicts(
+        &mut self,
+        conflicts: &[[Move; 2]],
+    ) -> Result<(), DetailedError> {
+        if !conflicts.is_empty() {
+            let remaining = MAX_CONFLICTS - self.conflicts.entries.len() / 2;
+            self.same_net_conflicts = Some(self.conflict_adjacency(conflicts, remaining)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn exclude_moves(
+        &mut self,
+        exclusions: &[(Move, usize)],
+    ) -> Result<(), DetailedError> {
+        for &(m, net) in exclusions {
+            let index = self.move_index(m).ok_or(DetailedError::NoSuchMove(m))?;
+            self.excluded.insert((index, net));
+        }
+        Ok(())
+    }
+
+    fn conflict_adjacency(
+        &self,
+        conflicts: &[[Move; 2]],
+        limit: usize,
+    ) -> Result<Adjacency, DetailedError> {
+        use DetailedError::*;
+        if conflicts.len() > limit {
             return Err(TooManyConflicts);
         }
         let mut pairs = Vec::with_capacity(2 * conflicts.len());
         for pair in conflicts {
             let (a, b) = (
-                graph.move_index(pair[0]).ok_or(NoSuchMove(pair[0]))?,
-                graph.move_index(pair[1]).ok_or(NoSuchMove(pair[1]))?,
+                self.move_index(pair[0]).ok_or(NoSuchMove(pair[0]))?,
+                self.move_index(pair[1]).ok_or(NoSuchMove(pair[1]))?,
             );
             if a == b {
                 return Err(SelfConflict(pair[0]));
@@ -864,8 +906,7 @@ impl Graph {
         }
         pairs.sort_unstable();
         pairs.dedup();
-        graph.conflicts = Adjacency::new(move_count, &pairs);
-        Ok(graph)
+        Ok(Adjacency::new(self.move_count, &pairs))
     }
 
     /// The layers.
@@ -990,6 +1031,7 @@ impl Graph {
     pub fn is_blocked_for(&self, m: usize, net: usize) -> bool {
         self.blocked[m]
             || self.owners.get(&m).is_some_and(|&owner| owner != net)
+            || (!self.excluded.is_empty() && self.excluded.contains(&(m, net)))
             || m.checked_sub(self.move_count - self.landings.len())
                 .is_some_and(|i| self.landings[i].id.net != net)
     }
@@ -1026,6 +1068,11 @@ impl Graph {
     /// The moves a move conflicts with, ascending.
     pub fn conflicts_of(&self, m: usize) -> &[usize] {
         self.conflicts.slice(m)
+    }
+
+    /// Moves that conflict with this move when used by the same net.
+    pub fn same_net_conflicts_of(&self, m: usize) -> &[usize] {
+        self.same_net_conflicts.as_ref().map_or(&[], |c| c.slice(m))
     }
 }
 
@@ -1125,9 +1172,10 @@ pub enum Finding {
         /// The moves, in graph order.
         moves: [Move; 2],
     },
-    /// The moves conflict and different nets use them.
+    /// The moves conflict for the nets using them.
     Conflict {
-        /// The nets, ascending.
+        /// The nets, ascending. When one net uses both moves, its index
+        /// appears twice.
         nets: [usize; 2],
         /// The moves, in graph order.
         moves: [Move; 2],
@@ -1176,7 +1224,7 @@ struct Tip {
     attachment: Option<usize>,
 }
 
-/// Moves of two different nets that share a node or that conflict.
+/// Moves with a shared resource or a spacing conflict.
 struct Violation {
     moves: [usize; 2],
     /// The lowest shared node, or `None` for a conflict pair.
@@ -1245,8 +1293,13 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
         }
         let increment = u128::from(options.history_increment);
         for violation in &violations {
-            history[violation.moves[0]] += increment;
-            history[violation.moves[1]] += increment;
+            if violation.nets[0] == violation.nets[1] {
+                let side = (iterations % 2) as usize;
+                history[violation.moves[side]] += increment;
+            } else {
+                history[violation.moves[0]] += increment;
+                history[violation.moves[1]] += increment;
+            }
         }
         present = present
             .saturating_mul(u128::from(options.present_growth))
@@ -1374,9 +1427,9 @@ fn nets_of(a: &[usize], b: &[usize]) -> [usize; 2] {
     nets
 }
 
-/// Every pair of moves of different nets that share a node or that conflict,
-/// in move order. A pair appears once, as a shared node when it both shares
-/// and conflicts.
+/// Pairs of moves with shared resources or spacing violations. A
+/// different-net pair sharing a node takes precedence over its spacing
+/// conflict. A same-net pair is checked independently.
 fn find_violations(graph: &Graph, users: &[Vec<usize>]) -> Vec<Violation> {
     let mut out = Vec::new();
     for m in 0..graph.move_count() {
@@ -1417,6 +1470,18 @@ fn find_violations(graph: &Graph, users: &[Vec<usize>]) -> Vec<Violation> {
                 node: (kind == 0).then_some(node),
                 nets: nets_of(a, &users[other]),
             });
+        }
+        for &other in graph.same_net_conflicts_of(m) {
+            if other > m {
+                // At the end of a pass, users are in ascending net order.
+                if let Some(&net) = a.iter().find(|net| users[other].binary_search(net).is_ok()) {
+                    out.push(Violation {
+                        moves: [m, other],
+                        node: None,
+                        nets: [net, net],
+                    });
+                }
+            }
         }
     }
     out
