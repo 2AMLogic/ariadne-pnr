@@ -25,6 +25,21 @@ pub(super) enum Pin {
     Port(String),
 }
 
+/// A signal terminal as seen from inside its net.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EndpointKind {
+    Load,
+    Driver,
+    TristateDriver,
+    Undirected,
+}
+
+impl EndpointKind {
+    pub(super) fn is_driver(self) -> bool {
+        matches!(self, Self::Driver | Self::TristateDriver)
+    }
+}
+
 /// One endpoint of a net, placed.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Endpoint {
@@ -33,13 +48,23 @@ pub(super) struct Endpoint {
     pub pin: Pin,
     /// Twice the representative point of the pin, in DEF database units.
     pub position: (i128, i128),
-    /// Whether the pin drives the net it is on.
-    pub output: bool,
-    /// Whether the pin can only drive or only load: false for an `INOUT` or
-    /// `FEEDTHRU` pin, and for a port that declares no direction.
-    pub directed: bool,
+    pub kind: EndpointKind,
     /// The declared capacitance of the pin in fF, when it is a load.
     pub capacitance: Option<f64>,
+}
+
+impl Endpoint {
+    /// Why an ordinary buffer cannot preserve this endpoint's behavior.
+    pub(super) fn split_objection(&self) -> Option<String> {
+        let reason = match self.kind {
+            EndpointKind::TristateDriver => {
+                "can go high impedance, which a repeater cannot preserve"
+            }
+            EndpointKind::Undirected => "may drive the net or load it, so no repeater can split it",
+            EndpointKind::Load | EndpointKind::Driver => return None,
+        };
+        Some(format!("{} {reason}", self.spelling))
+    }
 }
 
 /// The wire of a net.
@@ -120,33 +145,6 @@ impl<'a> Geometry<'a> {
         }
     }
 
-    /// The direction of the signal pin `pin` of `cell`: `None` for a pin
-    /// the cell does not declare or that carries power or ground.
-    fn direction(
-        macros: &HashMap<&str, Option<&Macro>>,
-        cell: &str,
-        pin: &str,
-    ) -> Option<PinDirection> {
-        let macro_ = macros.get(cell).copied().flatten()?;
-        macro_
-            .pins
-            .iter()
-            .find(|declared| declared.name == pin)
-            .filter(|declared| !matches!(declared.purpose, PinUse::Power | PinUse::Ground))
-            .map(|declared| declared.direction)
-    }
-
-    /// Whether the signal pin `pin` of `cell` is an output; `None` when the
-    /// cell does not declare it as a signal pin.
-    pub(super) fn is_output(&self, cell: &str, pin: &str) -> Option<bool> {
-        Self::direction(&self.macros, cell, pin).map(|direction| {
-            matches!(
-                direction,
-                PinDirection::Output | PinDirection::OutputTristate
-            )
-        })
-    }
-
     /// The supply pins of `cell`: each power or ground pin's name, and
     /// whether it is ground.
     pub(super) fn supplies(&self, cell: &str) -> BTreeSet<(&'a str, bool)> {
@@ -170,7 +168,6 @@ impl<'a> Geometry<'a> {
         Some(match (declared.purpose, declared.direction) {
             (PinUse::Power, _) => Role::Power,
             (PinUse::Ground, _) => Role::Ground,
-            (_, PinDirection::OutputTristate) => Role::Signal(PinDirection::Output),
             (_, direction) => Role::Signal(direction),
         })
     }
@@ -486,22 +483,34 @@ impl<'a> Geometry<'a> {
         Some((convert(width)?, convert(height)?))
     }
 
-    /// Whether the connection drives the net it is on: an output pin of an
-    /// instance, or a top-level `INPUT` pin, which feeds the net from
-    /// outside. `None` when it names no pin of the design or a pin no cell
-    /// declares.
-    pub(super) fn drives(&self, connection: &Connection) -> Option<bool> {
-        match connection {
+    /// The behavior of a signal connection. A top-level input feeds its
+    /// net from outside the design.
+    pub(super) fn endpoint_kind(&self, connection: &Connection) -> Option<EndpointKind> {
+        Some(match connection {
             Connection::Component { component, pin } => {
                 let index = *self.components.get(component.as_str())?;
                 let cell = &self.design.components[index].model;
-                self.is_output(cell, pin)
+                let Role::Signal(direction) = self.role(cell, pin)? else {
+                    return None;
+                };
+                match direction {
+                    PinDirection::Input => EndpointKind::Load,
+                    PinDirection::Output => EndpointKind::Driver,
+                    PinDirection::OutputTristate => EndpointKind::TristateDriver,
+                    PinDirection::Inout | PinDirection::Feedthru => EndpointKind::Undirected,
+                }
             }
             Connection::Pin(name) => {
                 let index = *self.ports.get(name.as_str())?;
-                Some(self.design.pins[index].direction == Some(PortDirection::Input))
+                match self.design.pins[index].direction {
+                    Some(PortDirection::Input) => EndpointKind::Driver,
+                    Some(PortDirection::Output) => EndpointKind::Load,
+                    Some(PortDirection::Inout | PortDirection::Feedthru) | None => {
+                        EndpointKind::Undirected
+                    }
+                }
             }
-        }
+        })
     }
 
     /// The placed endpoint of a connection, or `None` when it names no pin
@@ -509,7 +518,8 @@ impl<'a> Geometry<'a> {
     /// location. A pin that drives is no load, so it has no capacitance.
     pub(super) fn endpoint(&self, connection: &Connection) -> Option<Endpoint> {
         let spelling = Self::spelling(connection);
-        let (pin, position, output, directed, capacitance) = match connection {
+        let kind = self.endpoint_kind(connection)?;
+        let (pin, position, capacitance) = match connection {
             Connection::Component { component, pin } => {
                 let index = *self.components.get(component.as_str())?;
                 let component = &self.design.components[index];
@@ -519,7 +529,6 @@ impl<'a> Geometry<'a> {
                 };
                 let macro_ = self.library.macros.get(component.model.as_str())?;
                 let centre = macro_.pin_center(pin, position).ok()?;
-                let output = self.is_output(&component.model, pin)?;
                 let capacitance = self
                     .pin_capacitance
                     .get(component.model.as_str())
@@ -532,11 +541,6 @@ impl<'a> Geometry<'a> {
                         pin: pin.clone(),
                     },
                     centre,
-                    output,
-                    !matches!(
-                        Self::direction(&self.macros, &component.model, pin)?,
-                        PinDirection::Inout | PinDirection::Feedthru
-                    ),
                     capacitance,
                 )
             }
@@ -544,27 +548,16 @@ impl<'a> Geometry<'a> {
                 let index = *self.ports.get(name.as_str())?;
                 let port = &self.design.pins[index];
                 let [x0, y0, x1, y1] = pin_bounds(port).ok()?;
-                let output = port.direction == Some(PortDirection::Input);
                 let capacitance = self.port_capacitance.get(name.as_str()).copied();
-                (
-                    Pin::Port(name.clone()),
-                    (x0 + x1, y0 + y1),
-                    output,
-                    matches!(
-                        port.direction,
-                        Some(PortDirection::Input | PortDirection::Output)
-                    ),
-                    capacitance,
-                )
+                (Pin::Port(name.clone()), (x0 + x1, y0 + y1), capacitance)
             }
         };
         Some(Endpoint {
             spelling,
             pin,
             position,
-            output,
-            directed,
-            capacitance: if output { None } else { capacitance },
+            kind,
+            capacitance: if kind.is_driver() { None } else { capacitance },
         })
     }
 }

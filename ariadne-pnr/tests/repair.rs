@@ -1572,6 +1572,67 @@ fn does_not_split_a_net_with_a_bidirectional_port() {
 }
 
 #[test]
+fn preserves_a_tristate_drivers_connection_to_every_sink() {
+    let mut design = chain_design();
+    let driver = design
+        .components
+        .iter_mut()
+        .find(|c| c.name == "drv")
+        .unwrap();
+    driver.model = "RBUF_T".into();
+    design.pins.push(input("en", (1475, 975)));
+    design
+        .nets
+        .push(net("en", vec![pin("en"), comp("drv", "EN")]));
+
+    let repaired = run(&design, CHAIN, &options());
+    assert!(repaired.report.edits.kept.is_empty());
+    assert_eq!(repaired.design.nets, design.nets);
+    let long = net_report(&repaired, "long");
+    assert_eq!(
+        (long.origin, long.wire),
+        (Origin::Untouched, Standing::Fail)
+    );
+    assert!(repaired
+        .report
+        .diagnostics
+        .kept
+        .iter()
+        .any(|d| d.code == Code::UndirectedPin
+            && d.subject == "net long"
+            && d.message.contains("drv/Z")));
+}
+
+#[test]
+fn upsizing_preserves_tristate_output_behavior() {
+    let design = upsizing_design();
+    let guidance = Guidance::parse(&with_group(&format!("{RBUF_1}, {RBUF_2}"))).unwrap();
+    let tristate = |lef: &str| {
+        lef.replace(
+            "PIN Z DIRECTION OUTPUT ;",
+            "PIN Z DIRECTION OUTPUT TRISTATE ;",
+        )
+    };
+    // A difference on Z alone disqualifies the stronger cell in either direction.
+    for cell in ["RBUF_1", "RBUF_2"] {
+        let technology = library_with(cell, tristate);
+        let repaired = repair::repair(&design, &technology, &guidance, &options()).unwrap();
+        assert_eq!(
+            model(&repaired.design, "u1"),
+            "RBUF_1",
+            "tristate cell {cell}"
+        );
+        assert!(diagnostics(&repaired).contains(&("no_candidate", "net n1")));
+        assert_eq!(net_report(&repaired, "n1").capacitance, Standing::Fail);
+    }
+    // A stronger cell with the same tristate output can repair the overload.
+    let technology = ariadne_pnr::lef::parse(&tristate(&lef_text())).unwrap();
+    let repaired = repair::repair(&design, &technology, &guidance, &options()).unwrap();
+    assert_eq!(model(&repaired.design, "u1"), "RBUF_2");
+    assert_eq!(net_report(&repaired, "n1").capacitance, Standing::Pass);
+}
+
+#[test]
 fn does_not_lift_a_supply_pin_off_its_routed_wire() {
     let mut design = upsizing_design();
     supplied(&mut design, (0, 225), (40_000, 225));

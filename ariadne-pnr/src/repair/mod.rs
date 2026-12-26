@@ -66,7 +66,7 @@
 //! capacitance is not declared makes the load of its net unknown. The
 //! longest branch of a net is the longest path of that tree from the driver
 //! to a load. A pin drives when LEF gives it `DIRECTION OUTPUT` or
-//! `OUTPUTTRISTATE`, and a top-level pin when its `DIRECTION` is `INPUT`,
+//! `OUTPUT TRISTATE`, and a top-level pin when its `DIRECTION` is `INPUT`,
 //! since it feeds the net from outside; a power or ground pin drives
 //! nothing. Every other endpoint is a load, an `OUTPUT` pin included.
 //!
@@ -90,7 +90,9 @@
 //!   the same LEF role, it has the same power and ground pins, the routed
 //!   wiring that touches the instance's supply pins still would, and its
 //!   `drive_ps_per_ff` is below the driver cell's, both stated. A candidate
-//!   that cannot be shown compatible is not used.
+//!   that cannot be shown compatible is not used. For a driver with several
+//!   outputs, the first successful upsize in `NETS` order selects the cell
+//!   for all its outputs. Each instance can be upsized once per pass.
 //! - **Repeater insertion**, for a long net, and for an overloaded one that
 //!   upsizing cannot repair: the loads are taken in order of position, then
 //!   spelling, and joined into a chain of segments. The first is driven by
@@ -149,13 +151,19 @@
 //! - **Supplies.** A replacement has the same power and ground pins. A
 //!   repeater is used only when each of its supply pins is reached by a
 //!   `( * pin )` connection, or the design connects no supply pin of that
-//!   kind; otherwise [`Code::NoRepeater`]. A pin is connected by name or by a `( * pin )` connection its cell
-//!   declares; the replacement is connected by the same pins, each of the
-//!   same LEF role. An instance legalization would take off routed wiring
-//!   of a supply pin is held where it was.
-//! - **Bidirectional pins.** A net with an `INOUT` or `FEEDTHRU` pin, or a
-//!   port that declares no direction, is not split
-//!   ([`Code::UndirectedPin`]): repeaters drive one way only.
+//!   kind; otherwise [`Code::NoRepeater`]. A pin is connected by name or by
+//!   a `( * pin )` connection its cell declares. The replacement must preserve
+//!   each connected pin's LEF role. Legalization holds an instance in place if
+//!   moving it would lose a supply contact. The contact check uses bounding
+//!   rectangles for pin shapes and wires, so a wire in the recess of a
+//!   non-convex pin can count as touching it. A via is represented by the wire
+//!   width at its location. After a via, the check accepts contact on any layer.
+//! - **Repeater direction.** Repeaters require a one-way signal and an
+//!   always-enabled driver. Repair leaves the net intact and reports
+//!   [`Code::UndirectedPin`] for an `OUTPUT TRISTATE`, `INOUT` or `FEEDTHRU`
+//!   pin or a port with no declared direction when a split is needed. A
+//!   tristate output still counts as a driver for load evaluation, and
+//!   upsizing must preserve its ability to go high impedance.
 //! - **Routing rules.** A new segment keeps the net's `NONDEFAULTRULE`.
 //! - **Incomplete nets.** A net with a connection that names no placed pin
 //!   is not edited, and its limits are `unverified`, as they are for a net
@@ -466,7 +474,8 @@ pub enum Code {
     TwoDrivers,
     /// The net has no output pin and cannot be split.
     NoDriver,
-    /// A pin of the net may drive or load, so the net cannot be split.
+    /// A pin has an uncertain direction or can go high impedance, so a
+    /// one-way repeater cannot preserve the signal.
     UndirectedPin,
     /// A record's `driver_pin` disagrees with the LEF directions.
     DriverMismatch,

@@ -1,7 +1,7 @@
 //! The repair pass: which nets are judged, how each is edited, and what
 //! the edited design's model says of each. The documentation of [`super`]
 //! states the rules and the policies.
-use super::electrical::{wire, Endpoint, Geometry, Pin, Wire};
+use super::electrical::{wire, Endpoint, EndpointKind, Geometry, Pin, Wire};
 use super::guidance::{CellDrive, NetRecord, ViolationKind};
 use super::{
     Code, Diagnostic, Edit, Guidance, Items, NetReport, Origin, Outcome, RepairError,
@@ -184,7 +184,7 @@ fn driver_of(endpoints: &[Endpoint]) -> Option<usize> {
     let mut outputs = endpoints
         .iter()
         .enumerate()
-        .filter(|(_, endpoint)| endpoint.output);
+        .filter(|(_, endpoint)| endpoint.kind.is_driver());
     let driver = outputs.next()?;
     outputs.next().is_none().then_some(driver.0)
 }
@@ -219,7 +219,10 @@ fn measure_with(
     options: &RepairOptions,
     complete: bool,
 ) -> Measured {
-    let fanout = endpoints.iter().filter(|endpoint| !endpoint.output).count();
+    let fanout = endpoints
+        .iter()
+        .filter(|endpoint| !endpoint.kind.is_driver())
+        .count();
     let fanout_standing = match (options.max_fanout, complete) {
         (Some(max), true) if fanout > max => Standing::Fail,
         (Some(_), true) => Standing::Pass,
@@ -355,7 +358,8 @@ pub(super) fn run(
         }
     }
     // An instance that legalization would take off its routed supplies is
-    // held where it was and the design legalized again.
+    // held where it was and the design legalized again. Each retry fixes at
+    // least one more instance at its original placement.
     let legalized = loop {
         let mut legalized = legalize::legalize_with(&edited, technology, &targets, &membership)?;
         let stranded = plan.stranded(&geometry, &legalized.design);
@@ -482,7 +486,7 @@ impl<'a> Plan<'a> {
             state.outputs = state
                 .endpoints
                 .iter()
-                .filter(|endpoint| endpoint.output)
+                .filter(|endpoint| endpoint.kind.is_driver())
                 .count();
             if let Some((at, record)) = self
                 .guidance
@@ -501,7 +505,7 @@ impl<'a> Plan<'a> {
                     .find(|endpoint| endpoint.spelling == named);
                 let unknown = state.wildcard || state.unresolved > 0;
                 match found {
-                    Some(endpoint) if endpoint.output => {}
+                    Some(endpoint) if endpoint.kind.is_driver() => {}
                     Some(_) => self.note(
                         Code::DriverMismatch,
                         format!("net {}", net.name),
@@ -774,25 +778,14 @@ impl<'a> Plan<'a> {
             let action = match upsize {
                 Some(action) => Some(action),
                 None => {
-                    let undirected = self.nets[index]
-                        .endpoints
-                        .iter()
-                        .find(|endpoint| !endpoint.directed)
-                        .map(|endpoint| endpoint.spelling.clone());
-                    let action = match &buffer {
-                        _ if undirected.is_some() => {
-                            self.note(
-                                Code::UndirectedPin,
-                                name.clone(),
-                                format!(
-                                    "{} may drive the net or load it, so no repeater can split it",
-                                    undirected.unwrap_or_default()
-                                ),
-                            );
+                    let objection = state.endpoints.iter().find_map(Endpoint::split_objection);
+                    let action = match (objection, &buffer) {
+                        (Some(reason), _) => {
+                            self.note(Code::UndirectedPin, name.clone(), reason);
                             None
                         }
-                        Ok(buffer) => self.split(index, driver, buffer),
-                        Err(defect) => {
+                        (None, Ok(buffer)) => self.split(index, driver, buffer),
+                        (None, Err(defect)) => {
                             self.note(
                                 Code::NoRepeater,
                                 name.clone(),
@@ -1361,7 +1354,10 @@ impl<'a> Plan<'a> {
                 };
                 let mut outputs = 0;
                 for connection in &net.connections {
-                    if geometry.drives(connection) == Some(true) {
+                    if geometry
+                        .endpoint_kind(connection)
+                        .is_some_and(EndpointKind::is_driver)
+                    {
                         outputs += 1;
                         continue;
                     }
@@ -1411,7 +1407,7 @@ impl<'a> Plan<'a> {
             let (code, message) = special.unwrap_or_else(|| {
                 let undeclared = endpoints
                     .iter()
-                    .filter(|endpoint| !endpoint.output && endpoint.capacitance.is_none())
+                    .filter(|endpoint| !endpoint.kind.is_driver() && endpoint.capacitance.is_none())
                     .map(|endpoint| endpoint.spelling.clone())
                     .next();
                 match undeclared {

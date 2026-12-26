@@ -157,9 +157,11 @@ documentation states the model, the compatibility contract, the edits, the
 policies for special nets, `( * pin )` connections and routed wiring, and
 the report schema `ariadne-pnr/repair/1`, whose `edits`, `nets`,
 `violations` and `diagnostics` lists are each bounded with their total and
-omitted counts and byte-identical across runs. A net with a bidirectional
-pin is not split, and a cell is neither replaced nor moved off routed wiring
-of its supply pins.
+omitted counts and byte-identical across runs. Repeater insertion preserves
+bidirectional and tristate nets by leaving their sinks connected directly.
+Upsizing preserves each connected pin's LEF direction, including
+`OUTPUT TRISTATE`. Both replacement and legalization check routed supply
+contacts using the bounding rectangles described in the module documentation.
 
 The report judges capacitance, wire and fanout from the declared model and
 slew not at all: a `max_transition` violation is `unverified`, never
