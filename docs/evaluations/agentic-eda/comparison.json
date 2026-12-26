@@ -3305,13 +3305,13 @@
   "ng45-bp_fe": {
    "gates": {
     "ariadne_check": {
-     "def_netlist_agree": "unverified",
+     "def_netlist_agree": "pass",
      "drc_clean": "unverified",
      "equivalence": "unverified",
      "inputs_unchanged": "unverified",
-     "nets_routed": "unverified",
-     "placement_legal": "unverified",
-     "power_connected": "unverified"
+     "nets_routed": "pass",
+     "placement_legal": "pass",
+     "power_connected": "pass"
     },
     "def_verilog_agreement": {
      "concatenated_pins": {
@@ -3557,7 +3557,7 @@
       ],
       "report": "6_lef_drc.lyrdb",
       "schema_version": 1,
-      "seconds": 67.6,
+      "seconds": 46.8,
       "sources": {
        "lef": {
         "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lef/NangateOpenCellLibrary.tech.lef",

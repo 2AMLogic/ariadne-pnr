@@ -43,12 +43,17 @@
 //! `ANTENNACUMSIDEAREARATIO`, `ANTENNACUMDIFFSIDEAREARATIO` and
 //! `ANTENNASIDEAREAFACTOR`.
 //!
-//! The library-level `SPACING` block is read in the form the Nangate45
-//! platform writes: `SAMENET layerName layerName minSpacing [STACK] ;`
-//! entries, closed by `END SPACING`. Other entries the reference may give
-//! the block are not read; a keyword inside it that is not `SAMENET` is a
-//! diagnostic at that keyword. The block counts as one statement whatever
-//! its number of entries.
+//! The reference gives the library-level `SPACING` block no statement of its
+//! own: “LEF Statement Definitions” has none for it and “Order of LEF
+//! Statements” does not list it. It writes the block once, among the
+//! statements Appendix B “Optimizing LEF Technology for Place and Route”
+//! discusses: `SAMENET layerName layerName minSpace [STACK] ;` entries,
+//! closed by `END SPACING`. `SAMENET` is thus the one entry kind the
+//! reference gives, and the reader reads exactly that: zero or more
+//! `SAMENET layerName layerName minSpacing [STACK] ;` entries, closed by
+//! `END SPACING`. A keyword inside the block that is not `SAMENET` is a
+//! diagnostic at that keyword; the reference gives no such entry to read.
+//! The block counts as one statement whatever its number of entries.
 //!
 //! A statement in a block the table does not give it, and a keyword outside
 //! both the model and the table, is a diagnostic at that keyword. So is a
@@ -104,13 +109,18 @@
 //! GENERATE produce a diagnostic, as does PROPERTY in a generated rule.
 //!
 //! A macro keeps its class, origin, foreign references, size, symmetry and site.
-//! Its `CLASS`, `FOREIGN`, `ORIGIN`, `SIZE`, `SYMMETRY` and `SITE` statements
-//! are read in any order: each states one property on its own, all but
-//! `FOREIGN` at most once, so the order does not change what a macro means.
-//! The Nangate45 platform writes `CLASS ORIGIN FOREIGN SIZE SYMMETRY SITE`
-//! in one of its standard-cell LEFs, `CLASS FOREIGN ORIGIN SYMMETRY SITE
-//! SIZE` in its other two, and `FOREIGN SYMMETRY SIZE CLASS` in its
-//! memories, so the reader does not require the one sequence “Macro” lists.
+//! “Macro” lists `CLASS`, `FOREIGN`, `ORIGIN`, `SIZE`, `SYMMETRY` and `SITE`
+//! in that order, before `PIN` and `OBS`, and makes the order mandatory:
+//! “The keywords must be specified in the given order. For example if ORIGIN
+//! and SITE are both defined, ORIGIN must be specified first.” The reader
+//! does not enforce it, a deliberate relaxation. Each of the six states one
+//! property on its own, all but `FOREIGN` at most once, so the order does
+//! not change what a macro means. The Nangate45 platform writes
+//! `CLASS ORIGIN FOREIGN SIZE SYMMETRY SITE` in one of its standard-cell
+//! LEFs, `CLASS FOREIGN ORIGIN SYMMETRY SITE SIZE` in its other two, and
+//! `FOREIGN SYMMETRY SIZE CLASS` in its memories, none of them the
+//! reference's order, so a reader that required the order would refuse all
+//! three.
 //! Its class keeps the subclass of a `CORE` or `ENDCAP` macro. A pin keeps its
 //! direction and use. Each `PORT` keeps `RECT` and `POLYGON` geometry on
 //! explicit layers. Geometry from all `OBS` blocks is kept in declaration
@@ -118,6 +128,7 @@
 //! then [`load_cells`] for each cell file.
 
 use crate::geometry::{Dbu, DbuScale};
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 mod omitted;
@@ -147,6 +158,25 @@ impl Technology {
     /// The macro declared with this name, compared case-sensitively.
     pub fn macro_by_name(&self, name: &str) -> Option<&Macro> {
         self.macros.iter().find(|mac| mac.name == name)
+    }
+
+    /// The macros by name, compared case-sensitively, for the stages that
+    /// must not let declaration order decide geometry: placement, metrics
+    /// and routing supply. A name declared once maps to its macro and a
+    /// name declared again to `None`, whatever the order and content of its
+    /// declarations. [`HashMap::get`] therefore tells the three cases apart:
+    /// `Some(Some(_))` is one macro, `Some(None)` a repeated name and `None`
+    /// a name the library does not declare. Unlike [`Technology::macro_by_name`],
+    /// the index never returns the first of several macros of one name.
+    pub(crate) fn macro_index(&self) -> HashMap<&str, Option<&Macro>> {
+        let mut macros = HashMap::with_capacity(self.macros.len());
+        for macro_ in &self.macros {
+            macros
+                .entry(macro_.name.as_str())
+                .and_modify(|unique| *unique = None)
+                .or_insert(Some(macro_));
+        }
+        macros
     }
 }
 
@@ -466,7 +496,10 @@ pub struct Macro {
     pub obstructions: Vec<LayerGeometry>,
 }
 
-fn check_macro_dimension(value: Dbu, dimension: &'static str) -> Result<Dbu, WriteError> {
+pub(crate) fn check_macro_dimension(
+    value: Dbu,
+    dimension: &'static str,
+) -> Result<Dbu, WriteError> {
     if value < 0 {
         Err(WriteError::NegativeMacroDimension(dimension))
     } else {
@@ -572,6 +605,15 @@ pub struct LayerGeometry {
     pub shapes: Vec<Shape>,
 }
 
+impl LayerGeometry {
+    pub(crate) fn validate_nonempty(&self) -> Result<(), WriteError> {
+        if self.shapes.is_empty() {
+            return Err(WriteError::EmptyLayerGeometry(self.layer.clone()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shape {
     Rect((Dbu, Dbu), (Dbu, Dbu)),
@@ -579,6 +621,21 @@ pub enum Shape {
 }
 
 impl Shape {
+    pub(crate) fn validate_geometry(&self) -> Result<(), WriteError> {
+        self.validate_area()?;
+        let Self::Polygon(points) = self else {
+            return Ok(());
+        };
+        if points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .any(|(&a, &b)| !valid_polygon_edge(a, b))
+        {
+            return Err(WriteError::InvalidPolygonEdge);
+        }
+        Ok(())
+    }
+
     fn validate_area(&self) -> Result<(), WriteError> {
         match self {
             Self::Rect((x1, y1), (x2, y2)) if x1 == x2 || y1 == y2 => {
@@ -616,7 +673,7 @@ fn valid_polygon_edge((x1, y1): (Dbu, Dbu), (x2, y2): (Dbu, Dbu)) -> bool {
 
 // LEF/DEF 5.8, “Units”, table of LEF convert factors. DEF and the shared
 // geometry API can have their own constraints on the scale.
-fn valid_lef_scale(scale: i64) -> bool {
+pub(crate) fn valid_lef_scale(scale: i64) -> bool {
     matches!(
         scale,
         100 | 200 | 400 | 800 | 1000 | 2000 | 4000 | 8000 | 10000 | 20000

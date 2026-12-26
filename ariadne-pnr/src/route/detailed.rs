@@ -1,0 +1,1581 @@
+//! Track-assigned detailed routing: A* search over wire and via moves, with
+//! bounded rip-up and reroute.
+//!
+//! The kernel works on plain data: a [`Graph`] of tracks and vias, the
+//! [`Net`]s to join and an obstacle and conflict relation. It reads no LEF or
+//! DEF, applies no spacing rule and writes no wiring. A builder derives the
+//! graph from geometry, and whatever it cannot express as moves it must add
+//! to the blocked moves or to the conflict pairs.
+//!
+//! # Sources
+//!
+//! Each connection is a cheapest path under A*: P. E. Hart, N. J. Nilsson and
+//! B. Raphael, "A formal basis for the heuristic determination of minimum
+//! cost paths", IEEE Transactions on Systems Science and Cybernetics 4(2),
+//! 1968. The rip-up and reroute schedule follows L. McMurchie and C.
+//! Ebeling, "PathFinder: a negotiation-based performance-driven router for
+//! FPGAs", FPGA 1995, with the growing present-use factor of V. Betz and J.
+//! Rose, "VPR: a new packing, placement and routing tool for FPGA
+//! research", FPL 1997.
+//!
+//! # Graph
+//!
+//! A [`Layer`] has a preferred [`Direction`], strictly increasing `tracks`
+//! across it and strictly increasing `stops` along it, in the caller's units:
+//! database units for a LEF or DEF design. Its nodes are every track at every
+//! stop, ordered by track, then stop. A [`Move::Wire`] joins consecutive
+//! stops of one track and costs its length times the layer's `wire_cost`. A
+//! [`Via`] names a stack from layer `bottom` to layer `top`; a [`Move::Via`]
+//! of it exists wherever each of those layers has a node, joins its bottom
+//! and top layers and costs the via's `cost`. The route occupies every
+//! layer of the stack: a move of another net on a layer in between, at that
+//! position, shares a node with it.
+//!
+//! # Terminals and guides
+//!
+//! A terminal of a net is one electrical node, reached at one or more
+//! [`Candidate`] nodes: the places a route may attach to it. The route pays
+//! a candidate's access cost when a branch first attaches there, so a
+//! builder whose access needs a jog or a via that the graph cannot express
+//! gives its cost there.
+//!
+//! A net routes only inside its guide: the [`Rect`]s of [`Net::guide`] or,
+//! when there are none, the bounding box of its candidates, each grown by
+//! [`Options::expansion`] on every side. A candidate must lie in the
+//! unexpanded guide.
+//!
+//! # Obstacles, conflicts and nodes
+//!
+//! A blocked move is used by no net. Two moves that conflict may not be used
+//! by two different nets: the relation is given as pairs, for moves whose
+//! geometry is too close. A node belongs to one net, so two different nets
+//! never use two moves that share a node, a crossing or a touching point.
+//! The moves of one net may share nodes: that is how its branches meet.
+//!
+//! # Trees
+//!
+//! A net's tree starts at its first terminal, so a branch may begin at any
+//! candidate of that terminal. Every further terminal is joined by a search
+//! to its cheapest candidate, as in [`super::global`]. The search starts
+//! from every node of the tree and from every candidate of a terminal
+//! already joined: the terminal conducts between them. A terminal whose
+//! search fails is searched again while another one keeps joining, because
+//! a branch added later can open a way to it. The tree is a heuristic: it
+//! is not a minimum Steiner tree.
+//!
+//! # Search
+//!
+//! The cost of a move for a net is
+//!
+//! ```text
+//! (b + h) * (1 + p * over)
+//! ```
+//!
+//! where `b` is its wire or via cost, `h` its history and `over` a count of
+//! the moves of other nets in its way: one for each node of this move that
+//! a move of another net occupies, and one for each move of another net in
+//! conflict with it. So a move that another net holds can be taken at a
+//! price, and that net is rerouted afterwards. The heuristic is the
+//! Manhattan distance to the cheapest candidate, times the least wire cost
+//! of the graph, plus that candidate's access cost. It never overestimates,
+//! so each connection is a cheapest path under the costs of its iteration.
+//! Among equal costs the search settles the lowest node index, and a later
+//! path of equal cost never replaces an earlier one.
+//!
+//! # Schedule
+//!
+//! Every iteration rips up every net and reroutes them in input order, each
+//! under the routes of the others. The present-use factor `p` starts at
+//! [`Options::present_factor`] and is multiplied by
+//! [`Options::present_growth`] after each iteration, up to
+//! [`Options::present_max`]. After each iteration with a violation, `h` of
+//! each move in a violation grows by [`Options::history_increment`]; zero
+//! turns the history term off. Routing stops after the first iteration
+//! without a violation, or after [`Options::max_iterations`]. In the second
+//! case the last routes are returned with [`Routing::success`] false. The
+//! negotiation is a heuristic: a failed run does not prove that no legal
+//! routing exists.
+//!
+//! # Work limits and findings
+//!
+//! No limit depends on time. [`Options::max_iterations`] bounds the
+//! iterations, [`Options::max_expansions`] the nodes one search may settle
+//! and [`Options::expansion`] the guide. A run succeeds when every terminal
+//! is joined, no two nets share a node and no conflicting pair is used.
+//! Otherwise it reports [`Finding`]s, at most [`MAX_FINDINGS`], that name
+//! the nets: the terminals that failed come first, in net and terminal
+//! order, then the violations, in move order. [`Routing::dropped_findings`]
+//! counts the rest.
+//!
+//! # Determinism
+//!
+//! Nets are routed in input order, costs are exact integers and every choice
+//! falls to the lowest index. Nothing depends on hash order or on time, so
+//! the same graph, nets and options give the same routing.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::fmt;
+
+pub use super::global::Direction;
+
+/// The most layers a graph may have.
+pub const MAX_LAYERS: usize = 16;
+/// The most via definitions a graph may have.
+pub const MAX_VIAS: usize = 256;
+/// The largest magnitude of a coordinate.
+pub const MAX_COORDINATE: i64 = 1 << 40;
+/// The most nodes, counted over all layers, that a graph may have.
+pub const MAX_NODES: usize = 1 << 20;
+/// The most moves a graph may have.
+pub const MAX_MOVES: usize = 1 << 20;
+/// The most conflict pairs a graph may have.
+pub const MAX_CONFLICTS: usize = 1 << 22;
+/// The most nets one run accepts.
+pub const MAX_NETS: usize = 100_000;
+/// The most terminals, counted over all nets, that one run accepts.
+pub const MAX_TERMINALS: usize = 1_000_000;
+/// The most access candidates one terminal may have.
+pub const MAX_CANDIDATES: usize = 64;
+/// The most findings in [`Routing::findings`].
+pub const MAX_FINDINGS: usize = 100;
+/// The largest [`Options::max_iterations`].
+pub const MAX_ITERATIONS: u32 = 1_000;
+/// The largest [`Options::max_expansions`]: enough to settle every node.
+pub const MAX_EXPANSIONS: u32 = 1 << 20;
+/// The largest wire cost, via cost, access cost, present-use factor and
+/// history increment.
+pub const MAX_FACTOR: u32 = 1_000_000;
+/// The largest [`Options::present_growth`].
+pub const MAX_GROWTH: u32 = 16;
+
+/// A node: a track at a stop, on a layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Node {
+    /// Layer, from 0 at the bottom of the stack.
+    pub layer: usize,
+    pub x: i64,
+    pub y: i64,
+}
+
+/// A wire segment or a via stack, named by its geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Move {
+    /// Consecutive stops of one track, on `from`'s layer, in either order.
+    Wire {
+        /// One end.
+        from: Node,
+        /// The other end.
+        to: Node,
+    },
+    /// Via definition `via` at `(x, y)`: the stack from its bottom layer
+    /// to its top layer.
+    Via {
+        /// Index of the via definition.
+        via: usize,
+        /// The position of the stack.
+        x: i64,
+        /// The position of the stack.
+        y: i64,
+    },
+}
+
+/// One routing layer and its tracks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layer {
+    /// The direction of its wires.
+    pub direction: Direction,
+    /// Where its tracks are, across the direction: `y` for
+    /// [`Direction::Horizontal`], `x` for [`Direction::Vertical`].
+    pub tracks: Vec<i64>,
+    /// Where a wire may end, along the direction: `x` for
+    /// [`Direction::Horizontal`], `y` for [`Direction::Vertical`].
+    pub stops: Vec<i64>,
+    /// The cost of a wire per unit of length, from 1 to [`MAX_FACTOR`].
+    pub wire_cost: u32,
+}
+
+/// A via definition: the stack of layers it joins and its cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Via {
+    /// A non-empty name, for reports.
+    pub name: String,
+    /// The lowest layer the via occupies.
+    pub bottom: usize,
+    /// The highest layer the via occupies, above `bottom`.
+    pub top: usize,
+    /// The cost of the via, from 1 to [`MAX_FACTOR`].
+    pub cost: u32,
+}
+
+/// An axis-aligned rectangle in coordinate units, edges included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    /// The least `x`.
+    pub x0: i64,
+    /// The least `y`.
+    pub y0: i64,
+    /// The largest `x`.
+    pub x1: i64,
+    /// The largest `y`.
+    pub y1: i64,
+}
+
+impl Rect {
+    /// The smallest rectangle holding every point.
+    pub fn bounding(points: impl IntoIterator<Item = (i64, i64)>) -> Option<Self> {
+        let mut points = points.into_iter();
+        let (x, y) = points.next()?;
+        let mut rect = Self {
+            x0: x,
+            y0: y,
+            x1: x,
+            y1: y,
+        };
+        for (x, y) in points {
+            rect.x0 = rect.x0.min(x);
+            rect.y0 = rect.y0.min(y);
+            rect.x1 = rect.x1.max(x);
+            rect.y1 = rect.y1.max(y);
+        }
+        Some(rect)
+    }
+
+    /// The rectangle grown by `by` on every side.
+    pub fn grown(&self, by: i64) -> Self {
+        Self {
+            x0: self.x0 - by,
+            y0: self.y0 - by,
+            x1: self.x1 + by,
+            y1: self.y1 + by,
+        }
+    }
+
+    /// Whether `(x, y)` lies in the rectangle.
+    pub fn contains(&self, x: i64, y: i64) -> bool {
+        self.x0 <= x && x <= self.x1 && self.y0 <= y && y <= self.y1
+    }
+}
+
+/// A node at which a terminal is reached, and what reaching it costs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Candidate {
+    /// A node of the graph.
+    pub node: Node,
+    /// Added to the route when it reaches the node, from 0 to [`MAX_FACTOR`].
+    pub cost: u32,
+}
+
+/// A net to join: its terminals, each with its access candidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Net {
+    /// At least one. Each terminal is joined or reported in a
+    /// [`Finding::Inaccessible`] or a [`Finding::SearchExhausted`].
+    pub terminals: Vec<Vec<Candidate>>,
+    /// Where the net may route; empty for the bounding box of the candidates.
+    pub guide: Vec<Rect>,
+}
+
+impl Net {
+    /// A net without a guide.
+    pub fn new(terminals: Vec<Vec<Candidate>>) -> Self {
+        Self {
+            terminals,
+            guide: Vec::new(),
+        }
+    }
+}
+
+/// Why a graph or a run was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetailedError {
+    /// No layer was given.
+    EmptyGraph,
+    /// More than [`MAX_LAYERS`] layers.
+    TooManyLayers,
+    /// The layer has no track or no stop.
+    EmptyLayer {
+        /// Index of the layer.
+        layer: usize,
+    },
+    /// The layer's tracks or stops repeat or decrease.
+    UnsortedLayer {
+        /// Index of the layer.
+        layer: usize,
+    },
+    /// A track or stop of the layer exceeds [`MAX_COORDINATE`] in magnitude.
+    CoordinateOutOfRange {
+        /// Index of the layer.
+        layer: usize,
+    },
+    /// The layer's wire cost is zero or above [`MAX_FACTOR`].
+    WireCostOutOfRange {
+        /// Index of the layer.
+        layer: usize,
+    },
+    /// More than [`MAX_VIAS`] via definitions.
+    TooManyVias,
+    /// The via's name is empty.
+    EmptyViaName {
+        /// Index of the via.
+        via: usize,
+    },
+    /// The via's layers are not `bottom < top < layers`.
+    ViaLayers {
+        /// Index of the via.
+        via: usize,
+    },
+    /// The via's cost is zero or above [`MAX_FACTOR`].
+    ViaCostOutOfRange {
+        /// Index of the via.
+        via: usize,
+    },
+    /// More than [`MAX_NODES`] nodes.
+    TooManyNodes,
+    /// More than [`MAX_MOVES`] moves.
+    TooManyMoves,
+    /// More than [`MAX_CONFLICTS`] conflict pairs.
+    TooManyConflicts,
+    /// A blocked move or a move of a conflict pair is not in the graph.
+    NoSuchMove(Move),
+    /// A conflict pair names the same move twice.
+    SelfConflict(Move),
+    /// More than [`MAX_NETS`] nets.
+    TooManyNets,
+    /// The net lists no terminal.
+    EmptyNet {
+        /// Index of the net.
+        net: usize,
+    },
+    /// More than [`MAX_TERMINALS`] terminals over all nets.
+    TooManyTerminals,
+    /// The terminal lists no candidate.
+    EmptyTerminal {
+        /// Index of the net.
+        net: usize,
+        /// Index of the terminal in the net.
+        terminal: usize,
+    },
+    /// The terminal lists more than [`MAX_CANDIDATES`] candidates.
+    TooManyCandidates {
+        /// Index of the net.
+        net: usize,
+        /// Index of the terminal in the net.
+        terminal: usize,
+    },
+    /// The candidate's access cost is above [`MAX_FACTOR`].
+    CandidateCostOutOfRange {
+        /// Index of the net.
+        net: usize,
+        /// Index of the terminal in the net.
+        terminal: usize,
+    },
+    /// The candidate's node is not in the graph.
+    NoSuchNode {
+        /// Index of the net.
+        net: usize,
+        /// Index of the terminal in the net.
+        terminal: usize,
+    },
+    /// The rectangle has `x0 > x1` or `y0 > y1`, or a coordinate beyond
+    /// [`MAX_COORDINATE`].
+    BadRect {
+        /// Index of the net.
+        net: usize,
+        /// Index of the rectangle in the net's guide.
+        rect: usize,
+    },
+    /// The candidate's node is outside the net's guide.
+    CandidateOutsideGuide {
+        /// Index of the net.
+        net: usize,
+        /// Index of the terminal in the net.
+        terminal: usize,
+    },
+    /// An option is outside its stated range.
+    ParameterOutOfRange(&'static str),
+}
+
+impl fmt::Display for DetailedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyGraph => f.write_str("the graph has no layer"),
+            Self::TooManyLayers => write!(f, "more than {MAX_LAYERS} layers"),
+            Self::EmptyLayer { layer } => write!(f, "layer {layer} has no track or no stop"),
+            Self::UnsortedLayer { layer } => {
+                write!(f, "the tracks or stops of layer {layer} repeat or decrease")
+            }
+            Self::CoordinateOutOfRange { layer } => write!(
+                f,
+                "a track or stop of layer {layer} exceeds {MAX_COORDINATE} in magnitude"
+            ),
+            Self::WireCostOutOfRange { layer } => {
+                write!(
+                    f,
+                    "the wire cost of layer {layer} is zero or above {MAX_FACTOR}"
+                )
+            }
+            Self::TooManyVias => write!(f, "more than {MAX_VIAS} vias"),
+            Self::EmptyViaName { via } => write!(f, "via {via} has an empty name"),
+            Self::ViaLayers { via } => write!(f, "the layers of via {via} are not in range"),
+            Self::ViaCostOutOfRange { via } => {
+                write!(f, "the cost of via {via} is zero or above {MAX_FACTOR}")
+            }
+            Self::TooManyNodes => write!(f, "more than {MAX_NODES} nodes"),
+            Self::TooManyMoves => write!(f, "more than {MAX_MOVES} moves"),
+            Self::TooManyConflicts => write!(f, "more than {MAX_CONFLICTS} conflict pairs"),
+            Self::NoSuchMove(m) => write!(f, "the graph has no move {m:?}"),
+            Self::SelfConflict(m) => write!(f, "move {m:?} conflicts with itself"),
+            Self::TooManyNets => write!(f, "more than {MAX_NETS} nets"),
+            Self::EmptyNet { net } => write!(f, "net {net} has no terminal"),
+            Self::TooManyTerminals => write!(f, "more than {MAX_TERMINALS} terminals"),
+            Self::EmptyTerminal { net, terminal } => {
+                write!(f, "terminal {terminal} of net {net} has no candidate")
+            }
+            Self::TooManyCandidates { net, terminal } => write!(
+                f,
+                "terminal {terminal} of net {net} has more than {MAX_CANDIDATES} candidates"
+            ),
+            Self::CandidateCostOutOfRange { net, terminal } => write!(
+                f,
+                "a candidate of terminal {terminal} of net {net} costs above {MAX_FACTOR}"
+            ),
+            Self::NoSuchNode { net, terminal } => write!(
+                f,
+                "a candidate of terminal {terminal} of net {net} is not a node of the graph"
+            ),
+            Self::BadRect { net, rect } => {
+                write!(f, "rectangle {rect} of net {net} is empty or out of range")
+            }
+            Self::CandidateOutsideGuide { net, terminal } => write!(
+                f,
+                "a candidate of terminal {terminal} of net {net} is outside its guide"
+            ),
+            Self::ParameterOutOfRange(name) => write!(f, "`{name}` is out of range"),
+        }
+    }
+}
+
+impl std::error::Error for DetailedError {}
+
+/// A flat adjacency: `at[i]..at[i + 1]` of `entries` holds the neighbours of
+/// `i`, in the order the pairs were added.
+#[derive(Debug, Clone)]
+struct Adjacency {
+    at: Vec<usize>,
+    entries: Vec<usize>,
+}
+
+impl Adjacency {
+    /// The neighbours of each `from`, in the order its pairs were given.
+    fn new(len: usize, pairs: &[(usize, usize)]) -> Self {
+        let mut at = vec![0; len + 1];
+        for &(from, _) in pairs {
+            at[from + 1] += 1;
+        }
+        for i in 1..at.len() {
+            at[i] += at[i - 1];
+        }
+        let mut fill = at[..len].to_vec();
+        let mut entries = vec![0; pairs.len()];
+        for &(from, to) in pairs {
+            entries[fill[from]] = to;
+            fill[from] += 1;
+        }
+        Self { at, entries }
+    }
+
+    fn slice(&self, from: usize) -> &[usize] {
+        &self.entries[self.at[from]..self.at[from + 1]]
+    }
+}
+
+/// A track graph: its layers, vias and moves, the blocked moves and the
+/// conflict pairs.
+#[derive(Debug, Clone)]
+pub struct Graph {
+    layers: Vec<Layer>,
+    vias: Vec<Via>,
+    /// Node indices by layer: `node_base[l]..node_base[l + 1]`.
+    node_base: Vec<usize>,
+    /// Wire move indices by layer: `wire_base[l]..wire_base[l + 1]`.
+    wire_base: Vec<usize>,
+    /// Via positions by via: `via_base[v]..via_base[v + 1]`, ascending.
+    via_base: Vec<usize>,
+    via_positions: Vec<(i64, i64)>,
+    /// `(x, y)` of each node.
+    coords: Vec<(i64, i64)>,
+    move_count: usize,
+    /// The nodes of each move: `move_at[m]..move_at[m + 1]` of `move_nodes`.
+    move_nodes: Vec<usize>,
+    move_at: Vec<usize>,
+    /// The ends of each move: both nodes of a wire, the bottom and top
+    /// nodes of a via.
+    ends: Vec<[usize; 2]>,
+    /// The base cost of each move.
+    cost: Vec<u64>,
+    blocked: Vec<bool>,
+    /// The moves at each node, ascending.
+    node_moves: Adjacency,
+    /// The moves each move conflicts with, ascending and without repeats.
+    conflicts: Adjacency,
+}
+
+fn find(sorted: &[i64], value: i64) -> Option<usize> {
+    sorted.binary_search(&value).ok()
+}
+
+fn node_index(layers: &[Layer], node_base: &[usize], node: Node) -> Option<usize> {
+    let layer = layers.get(node.layer)?;
+    let (track, stop) = match layer.direction {
+        Direction::Horizontal => (find(&layer.tracks, node.y)?, find(&layer.stops, node.x)?),
+        Direction::Vertical => (find(&layer.tracks, node.x)?, find(&layer.stops, node.y)?),
+    };
+    Some(node_base[node.layer] + track * layer.stops.len() + stop)
+}
+
+fn place(layers: &[Layer], node_base: &[usize], index: usize) -> Option<Node> {
+    let l = (0..layers.len()).find(|&l| index < node_base[l + 1])?;
+    let spec = &layers[l];
+    let local = index - node_base[l];
+    let stops = spec.stops.len();
+    let (track, stop) = (local / stops, local % stops);
+    if track >= spec.tracks.len() {
+        return None;
+    }
+    Some(match spec.direction {
+        Direction::Horizontal => Node {
+            layer: l,
+            x: spec.stops[stop],
+            y: spec.tracks[track],
+        },
+        Direction::Vertical => Node {
+            layer: l,
+            x: spec.tracks[track],
+            y: spec.stops[stop],
+        },
+    })
+}
+
+/// Count the nets that use the moves, other than `net`, with repeats.
+fn other_users(users: &[Vec<usize>], moves: impl IntoIterator<Item = usize>, net: usize) -> u128 {
+    moves
+        .into_iter()
+        .map(|m| users[m].iter().filter(|&&other| other != net).count() as u128)
+        .sum()
+}
+
+impl Graph {
+    /// A graph of `layers` and `vias`. No net may use a move of `blocked`,
+    /// and two different nets may not use both moves of a pair of
+    /// `conflicts`.
+    pub fn new(
+        layers: &[Layer],
+        vias: &[Via],
+        blocked: &[Move],
+        conflicts: &[[Move; 2]],
+    ) -> Result<Self, DetailedError> {
+        use DetailedError::*;
+        if layers.is_empty() {
+            return Err(EmptyGraph);
+        }
+        if layers.len() > MAX_LAYERS {
+            return Err(TooManyLayers);
+        }
+        for (l, layer) in layers.iter().enumerate() {
+            if layer.tracks.is_empty() || layer.stops.is_empty() {
+                return Err(EmptyLayer { layer: l });
+            }
+            let increasing = [&layer.tracks, &layer.stops]
+                .iter()
+                .all(|list| list.windows(2).all(|w| w[0] < w[1]));
+            if !increasing {
+                return Err(UnsortedLayer { layer: l });
+            }
+            let bound = MAX_COORDINATE.unsigned_abs();
+            if layer
+                .tracks
+                .iter()
+                .chain(&layer.stops)
+                .any(|&c| c.unsigned_abs() > bound)
+            {
+                return Err(CoordinateOutOfRange { layer: l });
+            }
+            if !(1..=MAX_FACTOR).contains(&layer.wire_cost) {
+                return Err(WireCostOutOfRange { layer: l });
+            }
+        }
+        if vias.len() > MAX_VIAS {
+            return Err(TooManyVias);
+        }
+        for (v, via) in vias.iter().enumerate() {
+            if via.name.is_empty() {
+                return Err(EmptyViaName { via: v });
+            }
+            if via.bottom >= via.top || via.top >= layers.len() {
+                return Err(ViaLayers { via: v });
+            }
+            if !(1..=MAX_FACTOR).contains(&via.cost) {
+                return Err(ViaCostOutOfRange { via: v });
+            }
+        }
+        let mut node_base = vec![0usize];
+        let mut wire_base = vec![0usize];
+        for layer in layers {
+            let tracks = layer.tracks.len();
+            let stops = layer.stops.len();
+            let total = |base: &[usize], per_track: usize| {
+                tracks
+                    .checked_mul(per_track)
+                    .and_then(|count| base.last().and_then(|&t| t.checked_add(count)))
+            };
+            let (nodes, wires) = (total(&node_base, stops), total(&wire_base, stops - 1));
+            match (nodes, wires) {
+                (Some(nodes), Some(wires)) => {
+                    node_base.push(nodes);
+                    wire_base.push(wires);
+                }
+                _ => return Err(TooManyNodes),
+            }
+        }
+        let nodes = node_base[layers.len()];
+        if nodes > MAX_NODES {
+            return Err(TooManyNodes);
+        }
+        let mut via_positions = Vec::new();
+        let mut via_base = vec![0];
+        for via in vias {
+            let start = via_positions.len();
+            let range = node_base[via.bottom]..node_base[via.bottom + 1];
+            for placed in range.map(|index| place(layers, &node_base, index).expect("a node")) {
+                let Node { x, y, .. } = placed;
+                let everywhere = (via.bottom + 1..=via.top)
+                    .all(|layer| node_index(layers, &node_base, Node { layer, x, y }).is_some());
+                if everywhere {
+                    via_positions.push((x, y));
+                }
+            }
+            via_positions[start..].sort_unstable();
+            via_base.push(via_positions.len());
+        }
+        let wire_count = wire_base[layers.len()];
+        let move_count = wire_count
+            .checked_add(via_positions.len())
+            .ok_or(TooManyMoves)?;
+        if move_count > MAX_MOVES {
+            return Err(TooManyMoves);
+        }
+        let mut move_nodes = Vec::with_capacity(2 * wire_count);
+        let mut move_at = vec![0];
+        let mut ends = Vec::with_capacity(move_count);
+        let mut cost = Vec::with_capacity(move_count);
+        for (l, layer) in layers.iter().enumerate() {
+            let stops = layer.stops.len();
+            for track in 0..layer.tracks.len() {
+                for stop in 0..stops - 1 {
+                    let at = node_base[l] + track * stops + stop;
+                    move_nodes.extend([at, at + 1]);
+                    move_at.push(move_nodes.len());
+                    ends.push([at, at + 1]);
+                    let length = (layer.stops[stop + 1] - layer.stops[stop]) as u64;
+                    cost.push(length * u64::from(layer.wire_cost));
+                }
+            }
+        }
+        for (v, via) in vias.iter().enumerate() {
+            let range = via_base[v]..via_base[v + 1];
+            for &(x, y) in &via_positions[range.clone()] {
+                let mut stack = Vec::with_capacity(via.top - via.bottom + 1);
+                for layer in via.bottom..=via.top {
+                    let node = node_index(layers, &node_base, Node { layer, x, y })
+                        .expect("a via position is a node on every layer of its stack");
+                    move_nodes.push(node);
+                    stack.push(node);
+                }
+                let [bottom, .., top] = stack[..] else {
+                    unreachable!("a via stack has a bottom and a top layer")
+                };
+                ends.push([bottom, top]);
+                move_at.push(move_nodes.len());
+                cost.push(u64::from(via.cost));
+            }
+        }
+        let pairs = (0..move_count)
+            .flat_map(|m| {
+                move_nodes[move_at[m]..move_at[m + 1]]
+                    .iter()
+                    .map(move |&u| (u, m))
+            })
+            .collect::<Vec<_>>();
+        let coords = (0..nodes)
+            .map(|index| {
+                let placed = place(layers, &node_base, index).expect("a node of the graph");
+                (placed.x, placed.y)
+            })
+            .collect();
+        let mut graph = Self {
+            layers: layers.to_vec(),
+            vias: vias.to_vec(),
+            node_base,
+            wire_base,
+            via_base,
+            via_positions,
+            coords,
+            move_count,
+            move_nodes,
+            move_at,
+            ends,
+            cost,
+            blocked: vec![false; move_count],
+            node_moves: Adjacency::new(nodes, &pairs),
+            conflicts: Adjacency::new(move_count, &[]),
+        };
+        for m in blocked {
+            let index = graph.move_index(*m).ok_or(NoSuchMove(*m))?;
+            graph.blocked[index] = true;
+        }
+        if conflicts.len() > MAX_CONFLICTS {
+            return Err(TooManyConflicts);
+        }
+        let mut pairs = Vec::with_capacity(2 * conflicts.len());
+        for pair in conflicts {
+            let (a, b) = (
+                graph.move_index(pair[0]).ok_or(NoSuchMove(pair[0]))?,
+                graph.move_index(pair[1]).ok_or(NoSuchMove(pair[1]))?,
+            );
+            if a == b {
+                return Err(SelfConflict(pair[0]));
+            }
+            pairs.push((a, b));
+            pairs.push((b, a));
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        graph.conflicts = Adjacency::new(move_count, &pairs);
+        Ok(graph)
+    }
+
+    /// The layers.
+    pub fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    /// The via definitions.
+    pub fn vias(&self) -> &[Via] {
+        &self.vias
+    }
+
+    /// The number of nodes.
+    pub fn node_count(&self) -> usize {
+        self.coords.len()
+    }
+
+    /// The number of moves.
+    pub fn move_count(&self) -> usize {
+        self.move_count
+    }
+
+    /// The node at `index`, in graph order: by layer, then track, then stop.
+    pub fn place(&self, index: usize) -> Option<Node> {
+        place(&self.layers, &self.node_base, index)
+    }
+
+    /// The index of `node`, or `None` if the graph has no such node.
+    pub fn index(&self, node: Node) -> Option<usize> {
+        node_index(&self.layers, &self.node_base, node)
+    }
+
+    /// The move at `index`, in graph order: wires by layer, track and stop,
+    /// then vias by definition and position. A wire runs from its lower stop.
+    pub fn get(&self, index: usize) -> Option<Move> {
+        let wires = self.wire_base[self.layers.len()];
+        if index < wires {
+            let l = (0..self.layers.len())
+                .rev()
+                .find(|&l| self.wire_base[l] <= index)?;
+            let stops = self.layers[l].stops.len();
+            let local = index - self.wire_base[l];
+            let (track, stop) = (local / (stops - 1), local % (stops - 1));
+            let at = self.node_base[l] + track * stops + stop;
+            Some(Move::Wire {
+                from: place(&self.layers, &self.node_base, at)?,
+                to: place(&self.layers, &self.node_base, at + 1)?,
+            })
+        } else {
+            let index = index.checked_sub(wires)?;
+            let &(x, y) = self.via_positions.get(index)?;
+            let via = (0..self.vias.len())
+                .rev()
+                .find(|&v| self.via_base[v] <= index)?;
+            Some(Move::Via { via, x, y })
+        }
+    }
+
+    /// The index of `m`, or `None` if the graph has no such move.
+    pub fn move_index(&self, m: Move) -> Option<usize> {
+        match m {
+            Move::Wire { from, to } => {
+                if from.layer != to.layer {
+                    return None;
+                }
+                let stops = self.layers.get(from.layer)?.stops.len();
+                let (a, b) = (self.index(from)?, self.index(to)?);
+                if a.abs_diff(b) != 1 {
+                    return None;
+                }
+                let local = a.min(b) - self.node_base[from.layer];
+                // The last stop of a track neighbours the first of the next.
+                if local % stops == stops - 1 {
+                    return None;
+                }
+                Some(self.wire_base[from.layer] + local - local / stops)
+            }
+            Move::Via { via, x, y } => {
+                if via >= self.vias.len() {
+                    return None;
+                }
+                let range = self.via_base[via]..self.via_base[via + 1];
+                let rank = self.via_positions[range.clone()]
+                    .binary_search(&(x, y))
+                    .ok()?;
+                Some(self.wire_base[self.layers.len()] + range.start + rank)
+            }
+        }
+    }
+
+    /// Whether no net may use the move.
+    pub fn is_blocked(&self, m: usize) -> bool {
+        self.blocked[m]
+    }
+
+    /// The base cost of the move: its wire or via cost.
+    pub fn cost(&self, m: usize) -> u64 {
+        self.cost[m]
+    }
+
+    /// The nodes the move occupies, ascending: its two ends for a wire, one
+    /// per layer of its stack for a via.
+    pub fn nodes_of(&self, m: usize) -> &[usize] {
+        &self.move_nodes[self.move_at[m]..self.move_at[m + 1]]
+    }
+
+    /// The ends of the move, ascending: both nodes of a wire, the bottom and
+    /// top nodes of a via. A route takes the move from one end to the other.
+    pub fn ends_of(&self, m: usize) -> [usize; 2] {
+        self.ends[m]
+    }
+
+    /// The end of the move across from `node`, or `None` if `node` is not
+    /// an end.
+    fn across(&self, m: usize, node: usize) -> Option<usize> {
+        let ends = self.ends[m];
+        (ends.contains(&node)).then(|| ends[0] ^ ends[1] ^ node)
+    }
+
+    /// The moves at a node, ascending.
+    pub fn moves_at(&self, node: usize) -> &[usize] {
+        self.node_moves.slice(node)
+    }
+
+    /// The moves a move conflicts with, ascending.
+    pub fn conflicts_of(&self, m: usize) -> &[usize] {
+        self.conflicts.slice(m)
+    }
+}
+
+/// Settings of one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// The iteration limit, from 1 to [`MAX_ITERATIONS`].
+    pub max_iterations: u32,
+    /// The most nodes one search may settle, from 1 to [`MAX_EXPANSIONS`].
+    pub max_expansions: u32,
+    /// How far each net may route beyond its guide, in coordinate units,
+    /// from 0 to [`MAX_COORDINATE`].
+    pub expansion: i64,
+    /// The first present-use factor, from 0 to [`Options::present_max`].
+    pub present_factor: u32,
+    /// The factor's multiplier per iteration, from 1 to [`MAX_GROWTH`].
+    pub present_growth: u32,
+    /// The largest present-use factor, at most [`MAX_FACTOR`].
+    pub present_max: u32,
+    /// History added per violation and iteration, at most [`MAX_FACTOR`].
+    pub history_increment: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_iterations: 50,
+            max_expansions: MAX_EXPANSIONS,
+            expansion: 0,
+            present_factor: 1,
+            present_growth: 2,
+            present_max: 1_000,
+            history_increment: 1,
+        }
+    }
+}
+
+impl Options {
+    fn validate(&self) -> Result<(), DetailedError> {
+        let checks = [
+            (
+                "max_iterations",
+                (1..=MAX_ITERATIONS).contains(&self.max_iterations),
+            ),
+            (
+                "max_expansions",
+                (1..=MAX_EXPANSIONS).contains(&self.max_expansions),
+            ),
+            ("expansion", (0..=MAX_COORDINATE).contains(&self.expansion)),
+            ("present_factor", self.present_factor <= self.present_max),
+            (
+                "present_growth",
+                (1..=MAX_GROWTH).contains(&self.present_growth),
+            ),
+            ("present_max", self.present_max <= MAX_FACTOR),
+            ("history_increment", self.history_increment <= MAX_FACTOR),
+        ];
+        match checks.iter().find(|(_, valid)| !valid) {
+            Some((name, _)) => Err(DetailedError::ParameterOutOfRange(name)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Something wrong with a routing, naming the nets it concerns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finding {
+    /// No path inside the guide joins the terminal to its net's tree, and
+    /// the search settled every node it could reach.
+    Inaccessible {
+        /// Index of the net.
+        net: usize,
+        /// Index of the terminal in the net.
+        terminal: usize,
+    },
+    /// The search settled [`Options::max_expansions`] nodes before it
+    /// reached the terminal.
+    SearchExhausted {
+        /// Index of the net.
+        net: usize,
+        /// Index of the terminal in the net.
+        terminal: usize,
+    },
+    /// Both nets use the move.
+    Contested {
+        /// The nets, ascending.
+        nets: [usize; 2],
+        /// The move.
+        m: Move,
+    },
+    /// Moves of the two nets share the node.
+    SharedNode {
+        /// The nets, ascending.
+        nets: [usize; 2],
+        /// The node.
+        node: Node,
+        /// The moves, in graph order.
+        moves: [Move; 2],
+    },
+    /// The moves conflict and different nets use them.
+    Conflict {
+        /// The nets, ascending.
+        nets: [usize; 2],
+        /// The moves, in graph order.
+        moves: [Move; 2],
+    },
+}
+
+/// The result of a run. Each route is ascending in graph order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Routing {
+    /// Whether every terminal is joined, no two nets share a node and no
+    /// conflicting pair is used. If false, [`Routing::findings`] or
+    /// [`Routing::dropped_findings`] says what is wrong.
+    pub success: bool,
+    /// The iterations run.
+    pub iterations: u32,
+    /// The nodes settled by all searches, summed: the work of the run.
+    pub expansions: u64,
+    /// The moves of each net, in input order. A net whose terminal failed
+    /// keeps the moves that join its other terminals.
+    pub routes: Vec<Vec<Move>>,
+    /// What is wrong, at most [`MAX_FINDINGS`]: first every terminal that
+    /// failed, in net and terminal order, then every violation, in move
+    /// order.
+    pub findings: Vec<Finding>,
+    /// The findings beyond [`MAX_FINDINGS`].
+    pub dropped_findings: usize,
+    /// The length of all wire moves, in coordinate units.
+    pub wirelength: u64,
+    /// The via moves of all nets.
+    pub vias: u64,
+}
+
+/// A net resolved for the search: candidate nodes by index, and its guide
+/// grown by the expansion.
+struct NetData {
+    terminals: Vec<Vec<(usize, u32)>>,
+    guide: Vec<Rect>,
+}
+
+/// Moves of two different nets that share a node or that conflict.
+struct Violation {
+    moves: [usize; 2],
+    /// The lowest shared node, or `None` for a conflict pair.
+    node: Option<usize>,
+    /// The nets, ascending.
+    nets: [usize; 2],
+}
+
+/// Route every net. A bad graph, net or option is an error; a net that
+/// cannot be joined is a [`Finding`] in the result.
+pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, DetailedError> {
+    options.validate()?;
+    let nets = prepare(graph, nets, options.expansion)?;
+    let moves = graph.move_count();
+    let mut users: Vec<Vec<usize>> = vec![Vec::new(); moves];
+    let mut history = vec![0u128; moves];
+    let mut routes: Vec<Vec<usize>> = vec![Vec::new(); nets.len()];
+    let mut failures: Vec<Finding> = Vec::new();
+    let mut search = Search::new(graph.node_count());
+    let min_wire = graph
+        .layers
+        .iter()
+        .map(|layer| u64::from(layer.wire_cost))
+        .min()
+        .expect("a graph has a layer");
+    let mut expansions = 0u64;
+    let mut iterations = 0u32;
+    let mut present = u128::from(options.present_factor);
+    let violations = loop {
+        iterations += 1;
+        failures.clear();
+        for net in 0..nets.len() {
+            let route = &mut routes[net];
+            for &m in route.iter() {
+                let at = users[m]
+                    .iter()
+                    .position(|&other| other == net)
+                    .expect("the net uses the move");
+                users[m].swap_remove(at);
+            }
+            route.clear();
+            let ctx = Ctx {
+                users: &users,
+                history: &history,
+                present,
+                guide: &nets[net].guide,
+                net,
+                min_wire,
+                max_expansions: options.max_expansions,
+            };
+            search.connect(
+                graph,
+                &nets[net],
+                &ctx,
+                route,
+                &mut failures,
+                &mut expansions,
+            );
+            for &m in route.iter() {
+                users[m].push(net);
+            }
+        }
+        let violations = find_violations(graph, &users);
+        if violations.is_empty() || iterations == options.max_iterations {
+            break violations;
+        }
+        let increment = u128::from(options.history_increment);
+        for violation in &violations {
+            history[violation.moves[0]] += increment;
+            history[violation.moves[1]] += increment;
+        }
+        present = present
+            .saturating_mul(u128::from(options.present_growth))
+            .min(u128::from(options.present_max));
+    };
+    let findings: Vec<Finding> = failures
+        .into_iter()
+        .chain(
+            violations
+                .iter()
+                .map(|violation| finding_of(graph, violation)),
+        )
+        .collect();
+    Ok(report(graph, routes, findings, iterations, expansions))
+}
+
+/// Check the nets, resolve their candidates to node indices and grow their
+/// guides.
+fn prepare(graph: &Graph, nets: &[Net], expansion: i64) -> Result<Vec<NetData>, DetailedError> {
+    use DetailedError::*;
+    if nets.len() > MAX_NETS {
+        return Err(TooManyNets);
+    }
+    let mut total = 0usize;
+    let mut prepared = Vec::with_capacity(nets.len());
+    for (net, spec) in nets.iter().enumerate() {
+        if spec.terminals.is_empty() {
+            return Err(EmptyNet { net });
+        }
+        total += spec.terminals.len();
+        if total > MAX_TERMINALS {
+            return Err(TooManyTerminals);
+        }
+        let mut terminals = Vec::with_capacity(spec.terminals.len());
+        for (terminal, candidates) in spec.terminals.iter().enumerate() {
+            if candidates.is_empty() {
+                return Err(EmptyTerminal { net, terminal });
+            }
+            if candidates.len() > MAX_CANDIDATES {
+                return Err(TooManyCandidates { net, terminal });
+            }
+            let list = candidates
+                .iter()
+                .map(|candidate| {
+                    if candidate.cost > MAX_FACTOR {
+                        return Err(CandidateCostOutOfRange { net, terminal });
+                    }
+                    let node = graph
+                        .index(candidate.node)
+                        .ok_or(NoSuchNode { net, terminal })?;
+                    Ok((node, candidate.cost))
+                })
+                .collect::<Result<Vec<_>, DetailedError>>()?;
+            terminals.push(list);
+        }
+        let guide = if spec.guide.is_empty() {
+            let points = terminals
+                .iter()
+                .flatten()
+                .map(|&(node, _)| graph.coords[node]);
+            vec![Rect::bounding(points).expect("a net has a candidate")]
+        } else {
+            for (rect, Rect { x0, y0, x1, y1 }) in spec.guide.iter().enumerate() {
+                let bound = MAX_COORDINATE;
+                let ordered = x0 <= x1 && y0 <= y1;
+                let bounded = [x0, y0, x1, y1]
+                    .iter()
+                    .all(|c| (-bound..=bound).contains(c));
+                if !ordered || !bounded {
+                    return Err(BadRect { net, rect });
+                }
+            }
+            spec.guide.clone()
+        };
+        for (terminal, list) in terminals.iter().enumerate() {
+            let outside = list.iter().any(|&(node, _)| {
+                let (x, y) = graph.coords[node];
+                !guide.iter().any(|rect| rect.contains(x, y))
+            });
+            if outside {
+                return Err(CandidateOutsideGuide { net, terminal });
+            }
+        }
+        let guide = guide.iter().map(|rect| rect.grown(expansion)).collect();
+        prepared.push(NetData { terminals, guide });
+    }
+    Ok(prepared)
+}
+
+/// Whether some net of `a` differs from some net of `b`.
+fn contend(a: &[usize], b: &[usize]) -> bool {
+    a.iter().any(|&x| b.iter().any(|&y| x != y))
+}
+
+/// Two nets that differ, one from each list: the lowest of `a` that has a
+/// different net in `b`, and the lowest such net of `b`. Ascending.
+fn nets_of(a: &[usize], b: &[usize]) -> [usize; 2] {
+    let (x, y) = a
+        .iter()
+        .flat_map(|&x| b.iter().map(move |&y| (x, y)))
+        .find(|&(x, y)| x != y)
+        .expect("the lists contend");
+    let mut nets = [x, y];
+    nets.sort_unstable();
+    nets
+}
+
+/// Every pair of moves of different nets that share a node or that conflict,
+/// in move order. A pair appears once, as a shared node when it both shares
+/// and conflicts.
+fn find_violations(graph: &Graph, users: &[Vec<usize>]) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for m in 0..graph.move_count() {
+        let a = &users[m];
+        if a.is_empty() {
+            continue;
+        }
+        if a.len() >= 2 {
+            let mut sorted = a.clone();
+            sorted.sort_unstable();
+            let [low, next, ..] = sorted.as_slice() else {
+                unreachable!("two users or more")
+            };
+            out.push(Violation {
+                moves: [m, m],
+                node: Some(graph.nodes_of(m)[0]),
+                nets: [*low, *next],
+            });
+        }
+        let mut pairs: Vec<(usize, u8, usize)> = Vec::new();
+        for &node in graph.nodes_of(m) {
+            for &other in graph.moves_at(node) {
+                if other > m && contend(a, &users[other]) {
+                    pairs.push((other, 0, node));
+                }
+            }
+        }
+        for &other in graph.conflicts_of(m) {
+            if other > m && contend(a, &users[other]) {
+                pairs.push((other, 1, 0));
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup_by_key(|pair| pair.0);
+        for (other, kind, node) in pairs {
+            out.push(Violation {
+                moves: [m, other],
+                node: (kind == 0).then_some(node),
+                nets: nets_of(a, &users[other]),
+            });
+        }
+    }
+    out
+}
+
+fn report(
+    graph: &Graph,
+    routes: Vec<Vec<usize>>,
+    mut findings: Vec<Finding>,
+    iterations: u32,
+    expansions: u64,
+) -> Routing {
+    let dropped = findings.len().saturating_sub(MAX_FINDINGS);
+    findings.truncate(MAX_FINDINGS);
+    let (mut wirelength, mut vias) = (0u64, 0u64);
+    let routes = routes
+        .into_iter()
+        .map(|route| {
+            route
+                .into_iter()
+                .map(|m| {
+                    let m = graph.get(m).expect("a move of the graph");
+                    match m {
+                        Move::Wire { from, to } => {
+                            wirelength +=
+                                (from.x - to.x).unsigned_abs() + (from.y - to.y).unsigned_abs();
+                        }
+                        Move::Via { .. } => vias += 1,
+                    }
+                    m
+                })
+                .collect()
+        })
+        .collect();
+    Routing {
+        success: findings.is_empty() && dropped == 0,
+        iterations,
+        expansions,
+        routes,
+        findings,
+        dropped_findings: dropped,
+        wirelength,
+        vias,
+    }
+}
+
+/// The finding for a violation.
+fn finding_of(graph: &Graph, violation: &Violation) -> Finding {
+    let [a, b] = violation
+        .moves
+        .map(|m| graph.get(m).expect("a move of the graph"));
+    let nets = violation.nets;
+    match violation.node {
+        Some(_) if a == b => Finding::Contested { nets, m: a },
+        Some(node) => Finding::SharedNode {
+            nets,
+            node: graph.place(node).expect("a node of the graph"),
+            moves: [a, b],
+        },
+        None => Finding::Conflict {
+            nets,
+            moves: [a, b],
+        },
+    }
+}
+
+/// What a search runs against: the routes of the other nets, the history
+/// and the limits of one net.
+struct Ctx<'a> {
+    users: &'a [Vec<usize>],
+    history: &'a [u128],
+    present: u128,
+    guide: &'a [Rect],
+    net: usize,
+    min_wire: u64,
+    max_expansions: u32,
+}
+
+impl Ctx<'_> {
+    /// The moves of other nets at the nodes of `m` and in conflict with it.
+    fn contention(&self, graph: &Graph, m: usize) -> u128 {
+        let at_nodes = graph
+            .nodes_of(m)
+            .iter()
+            .flat_map(|&node| graph.moves_at(node).iter().copied());
+        other_users(
+            self.users,
+            at_nodes.chain(graph.conflicts_of(m).iter().copied()),
+            self.net,
+        )
+    }
+
+    fn in_guide(&self, graph: &Graph, node: usize) -> bool {
+        let (x, y) = graph.coords[node];
+        self.guide.iter().any(|rect| rect.contains(x, y))
+    }
+}
+
+/// The tree of a net while its terminals are joined.
+struct Tree {
+    /// The ends of the moves of the route, where a branch may leave at no
+    /// cost.
+    nodes: Vec<usize>,
+    /// Whether each terminal is joined.
+    joined: Vec<bool>,
+}
+
+enum Outcome {
+    /// The moves of the path and the node it starts from.
+    Found(Vec<usize>, usize),
+    Inaccessible,
+    Exhausted,
+}
+
+/// Scratch space for the searches, reused between them. A per-node entry is
+/// current only if its stamp matches, so that nothing is cleared per search.
+/// Index `nodes` is the sink: reaching it means reaching a wanted node.
+struct Search {
+    cost: Vec<u128>,
+    /// The previous node and the move from it; `None` at a source.
+    from: Vec<Option<(usize, Option<usize>)>>,
+    seen: Vec<u64>,
+    closed: Vec<u64>,
+    /// Matches the stamp for a candidate of the wanted terminal.
+    wanted: Vec<u64>,
+    /// The access cost that goes with `wanted`.
+    access: Vec<u32>,
+    queue: BinaryHeap<Reverse<(u128, usize)>>,
+    stamp: u64,
+}
+
+impl Search {
+    fn new(nodes: usize) -> Self {
+        let size = nodes + 1;
+        Self {
+            cost: vec![0; size],
+            from: vec![None; size],
+            seen: vec![0; size],
+            closed: vec![0; size],
+            wanted: vec![0; size],
+            access: vec![0; size],
+            queue: BinaryHeap::new(),
+            stamp: 0,
+        }
+    }
+
+    /// Join every further terminal of the net to its tree, or report it.
+    /// The search for a terminal starts at the tree and at the candidates
+    /// of the joined terminals; a failed terminal is tried again while
+    /// another one keeps joining.
+    fn connect(
+        &mut self,
+        graph: &Graph,
+        net: &NetData,
+        ctx: &Ctx<'_>,
+        route: &mut Vec<usize>,
+        failures: &mut Vec<Finding>,
+        expansions: &mut u64,
+    ) {
+        let mut tree = Tree {
+            nodes: Vec::new(),
+            joined: vec![false; net.terminals.len()],
+        };
+        tree.joined[0] = true;
+        let mut pending: Vec<usize> = (1..net.terminals.len()).collect();
+        // Each failed terminal, with whether its last search was cut short.
+        let mut failed: Vec<(usize, bool)> = Vec::new();
+        loop {
+            let mut progress = false;
+            failed.clear();
+            for terminal in pending.drain(..) {
+                match self.search(graph, &tree, net, terminal, ctx, expansions) {
+                    Outcome::Found(path, start) => {
+                        if path.is_empty() {
+                            tree.nodes.push(start);
+                        }
+                        tree.nodes
+                            .extend(path.iter().flat_map(|&m| graph.ends_of(m)));
+                        route.extend_from_slice(&path);
+                        tree.joined[terminal] = true;
+                        progress = true;
+                    }
+                    Outcome::Inaccessible => failed.push((terminal, false)),
+                    Outcome::Exhausted => failed.push((terminal, true)),
+                }
+            }
+            if !progress || failed.is_empty() {
+                break;
+            }
+            pending = failed.iter().map(|&(terminal, _)| terminal).collect();
+        }
+        for &(terminal, exhausted) in &failed {
+            failures.push(if exhausted {
+                Finding::SearchExhausted {
+                    net: ctx.net,
+                    terminal,
+                }
+            } else {
+                Finding::Inaccessible {
+                    net: ctx.net,
+                    terminal,
+                }
+            });
+        }
+        route.sort_unstable();
+    }
+
+    /// Search to the cheapest wanted node, or until the queue empties or
+    /// the expansion budget is spent.
+    fn search(
+        &mut self,
+        graph: &Graph,
+        tree: &Tree,
+        net: &NetData,
+        terminal: usize,
+        ctx: &Ctx<'_>,
+        expansions: &mut u64,
+    ) -> Outcome {
+        self.stamp += 1;
+        let stamp = self.stamp;
+        let sink = graph.node_count();
+        self.queue.clear();
+        let targets = &net.terminals[terminal];
+        for &(node, access) in targets {
+            if self.wanted[node] != stamp || access < self.access[node] {
+                self.wanted[node] = stamp;
+                self.access[node] = access;
+            }
+        }
+        for (list, joined) in net.terminals.iter().zip(&tree.joined) {
+            if *joined {
+                for &(node, access) in list {
+                    self.enter(graph, node, u128::from(access), None, targets, ctx);
+                }
+            }
+        }
+        for &node in &tree.nodes {
+            self.enter(graph, node, 0, None, targets, ctx);
+        }
+        let mut settled = 0u32;
+        let outcome = loop {
+            let Some(Reverse((_, at))) = self.queue.pop() else {
+                break Outcome::Inaccessible;
+            };
+            if self.closed[at] == stamp {
+                continue;
+            }
+            if at == sink {
+                break self.walk(sink);
+            }
+            if settled == ctx.max_expansions {
+                break Outcome::Exhausted;
+            }
+            self.closed[at] = stamp;
+            settled += 1;
+            let from = self.cost[at];
+            if self.wanted[at] == stamp {
+                let reach = from + u128::from(self.access[at]);
+                self.enter(graph, sink, reach, Some((at, None)), targets, ctx);
+            }
+            for &m in graph.moves_at(at) {
+                if graph.blocked[m] {
+                    continue;
+                }
+                let Some(next) = graph.across(m, at) else {
+                    continue;
+                };
+                if ctx.in_guide(graph, next) {
+                    let through = (u128::from(graph.cost[m]) + ctx.history[m])
+                        * (1 + ctx.present * ctx.contention(graph, m));
+                    self.enter(
+                        graph,
+                        next,
+                        from + through,
+                        Some((at, Some(m))),
+                        targets,
+                        ctx,
+                    );
+                }
+            }
+        };
+        *expansions += u64::from(settled);
+        outcome
+    }
+
+    /// Offer `node` the cost `cost` from `from`, if that is an improvement.
+    fn enter(
+        &mut self,
+        graph: &Graph,
+        node: usize,
+        cost: u128,
+        from: Option<(usize, Option<usize>)>,
+        targets: &[(usize, u32)],
+        ctx: &Ctx<'_>,
+    ) {
+        let stamp = self.stamp;
+        if self.seen[node] != stamp || cost < self.cost[node] {
+            self.seen[node] = stamp;
+            self.cost[node] = cost;
+            self.from[node] = from;
+            let h = if node == graph.node_count() {
+                0
+            } else {
+                heuristic(graph, node, targets, ctx.min_wire)
+            };
+            self.queue.push(Reverse((cost + h, node)));
+        }
+    }
+
+    /// Walk back from the sink to the node the path starts from.
+    fn walk(&mut self, sink: usize) -> Outcome {
+        let mut path = Vec::new();
+        let mut at = sink;
+        while let Some((previous, m)) = self.from[at] {
+            at = previous;
+            if let Some(m) = m {
+                path.push(m);
+            }
+        }
+        Outcome::Found(path, at)
+    }
+}
+
+/// The Manhattan distance to the cheapest wanted node, in the least wire
+/// cost of the graph, plus that node's access cost. It never overestimates.
+fn heuristic(graph: &Graph, node: usize, targets: &[(usize, u32)], min_wire: u64) -> u128 {
+    let (x, y) = graph.coords[node];
+    targets
+        .iter()
+        .map(|&(target, access)| {
+            let (tx, ty) = graph.coords[target];
+            let distance = x.abs_diff(tx) + y.abs_diff(ty);
+            u128::from(distance) * u128::from(min_wire) + u128::from(access)
+        })
+        .min()
+        .unwrap_or(0)
+}

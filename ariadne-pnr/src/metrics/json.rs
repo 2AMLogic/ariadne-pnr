@@ -4,7 +4,11 @@
 //! evaluation never produces, prints as `null` rather than as an invalid
 //! token.
 use super::steiner::{Method, EXACT_POINTS, HEURISTIC_POINTS};
-use super::{BinDensity, Displacement, NetMetrics, UnsupportedTracks, SCHEMA};
+use super::{
+    BinDensity, Displacement, GroupMetrics, NetClass, NetMetrics, Tightness, UnsupportedTracks,
+    SCHEMA,
+};
+use crate::legalize::KeepOut;
 use std::fmt::Write as _;
 
 /// Writes one JSON value, keeping one comma state per open container.
@@ -219,6 +223,8 @@ impl super::Report {
         w.usize(self.top_hotspots);
         w.key("top_nets");
         w.usize(self.top_nets);
+        w.key("top_groups");
+        w.usize(self.top_groups);
         w.end_object();
         w.key("population");
         let population = self.population;
@@ -247,10 +253,59 @@ impl super::Report {
         self.write_wirelength(&mut w);
         w.key("density");
         self.write_density(&mut w);
+        w.key("tightness");
+        self.write_tightness(&mut w, &self.tightness);
+        w.key("empty_sites");
+        match self.empty_sites {
+            None => w.null(),
+            Some(empty) => {
+                w.begin_object();
+                w.key("vacant_area");
+                w.int(empty.vacant_area);
+                w.key("largest_area");
+                w.int(empty.largest_area);
+                w.end_object();
+            }
+        }
+        w.key("keep_outs");
+        match &self.keep_outs {
+            None => w.null(),
+            Some(keep_outs) => {
+                w.begin_object();
+                for (name, value) in [
+                    ("removed_area", keep_outs.removed_area),
+                    ("blockage_area", keep_outs.blockage_area),
+                    ("halo_area", keep_outs.halo_area),
+                ] {
+                    w.key(name);
+                    w.int(value);
+                }
+                w.key("overlapping_cells");
+                w.usize(keep_outs.overlapping_cells);
+                w.key("detail");
+                w.begin_object();
+                w.key("total");
+                w.usize(keep_outs.total);
+                w.key("returned");
+                w.usize(keep_outs.items.len());
+                w.key("omitted");
+                w.usize(keep_outs.total - keep_outs.items.len());
+                w.key("items");
+                w.begin_array();
+                for item in &keep_outs.items {
+                    write_keep_out(&mut w, item);
+                }
+                w.end_array();
+                w.end_object();
+                w.end_object();
+            }
+        }
         w.key("displacement");
         self.write_displacement(&mut w);
         w.key("rudy");
         self.write_rudy(&mut w);
+        w.key("groups");
+        self.write_groups(&mut w);
         w.key("operations");
         w.begin_object();
         w.key("footprint_bin_visits");
@@ -316,6 +371,8 @@ impl super::Report {
             w.half(net.steiner);
             w.key("steiner_method");
             w.string(net.steiner_method.as_str());
+            w.key("class");
+            w.string(net.class.as_str());
             w.key("bbox");
             match net.bbox {
                 Some(bbox) => {
@@ -378,6 +435,80 @@ impl super::Report {
             }
             w.key("count");
             w.usize(count);
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+        w.end_object();
+    }
+
+    fn write_tightness(&self, w: &mut Writer<'_>, tightness: &Tightness) {
+        w.begin_object();
+        w.key("footprint_area");
+        w.int(tightness.footprint_area);
+        write_box(w, tightness.bbox);
+        w.key("fill");
+        w.optional_float(tightness.fill);
+        w.end_object();
+    }
+
+    fn write_groups(&self, w: &mut Writer<'_>) {
+        let groups = &self.groups;
+        w.begin_object();
+        w.key("total");
+        w.usize(groups.total);
+        w.key("mean_fill");
+        w.optional_float(groups.mean_fill);
+        let classes = [
+            NetClass::IntraGroup,
+            NetClass::CrossBoundary,
+            NetClass::Ungrouped,
+        ];
+        w.key("hpwl");
+        w.begin_object();
+        for (class, hpwl) in classes.into_iter().zip(groups.split.hpwl) {
+            w.key(class.as_str());
+            w.half(hpwl);
+        }
+        w.end_object();
+        w.key("nets");
+        w.begin_object();
+        for (class, count) in classes.into_iter().zip(groups.split.nets) {
+            w.key(class.as_str());
+            w.usize(count);
+        }
+        w.end_object();
+        w.key("detail");
+        w.begin_object();
+        w.key("total");
+        w.usize(groups.total);
+        w.key("returned");
+        w.usize(groups.items.len());
+        w.key("omitted");
+        w.usize(groups.total - groups.items.len());
+        w.key("items");
+        w.begin_array();
+        for GroupMetrics {
+            name,
+            members,
+            movable,
+            footprint_area,
+            bbox,
+            fill,
+        } in &groups.items
+        {
+            w.begin_object();
+            w.key("name");
+            w.string(name);
+            w.key("members");
+            w.usize(*members);
+            w.key("movable");
+            w.usize(*movable);
+            w.key("footprint_area");
+            w.int(*footprint_area);
+            write_box(w, *bbox);
+            w.key("fill");
+            w.optional_float(*fill);
             w.end_object();
         }
         w.end_array();
@@ -504,6 +635,21 @@ impl super::Report {
     }
 }
 
+/// The `bbox` key: `[x_low, y_low, x_high, y_high]` or `null`.
+fn write_box(w: &mut Writer<'_>, bbox: Option<[super::HalfDbu; 4]>) {
+    w.key("bbox");
+    match bbox {
+        Some(bbox) => {
+            w.begin_array();
+            for coordinate in bbox {
+                w.half(coordinate);
+            }
+            w.end_array();
+        }
+        None => w.null(),
+    }
+}
+
 fn bin_area(bin: &BinDensity) -> i128 {
     bin.area
 }
@@ -538,4 +684,16 @@ impl super::MetricsError {
         w.end_object();
         out
     }
+}
+
+fn write_keep_out(w: &mut Writer<'_>, keep_out: &KeepOut) {
+    w.begin_object();
+    w.key("soft");
+    w.boolean(keep_out.soft);
+    w.key("component");
+    w.optional_string(keep_out.halo.as_deref());
+    w.key("rect");
+    let rect = keep_out.rect;
+    w.int_array([rect.x0, rect.y0, rect.x1, rect.y1].map(i128::from));
+    w.end_object();
 }

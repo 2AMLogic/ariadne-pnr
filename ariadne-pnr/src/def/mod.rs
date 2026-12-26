@@ -22,8 +22,15 @@
 //! `PUSHDOWN`, `COMPONENT` and its rectangles. “Regions”: the rectangles and
 //! `TYPE`. “Groups”: the member names or patterns and `REGION`. The writer
 //! emits `REGIONS` before the components, `BLOCKAGES` after the pins and
-//! `GROUPS` last. The placer's metrics, the density surfaces and the legalizer
-//! of this crate do not use blockages, regions, groups or halos.
+//! `GROUPS` last. Groups without a `REGION` carry the placer's cohesion
+//! term and the metrics' group fill and net split ([`Design::unbound_groups`]);
+//! [`Design::region_membership`] resolves which components a region holds,
+//! from the `+ REGION` of a component and of the groups that name it, which
+//! the placer, the legalizer and the verifier enforce: a `FENCE` confines
+//! its members and keeps other cells out, a region without `+ TYPE` confines
+//! its members alone ([`RegionType`]), and a `GUIDE` only attracts them.
+//! Placement blockages and component halos are the keep-outs of
+//! [`crate::legalize`], which the placer honours and the metrics report.
 //!
 //! A g-cell grid keeps its axis, start, `DO` count and `STEP`. The writer
 //! emits the statements after the tracks, in declaration order.
@@ -64,8 +71,9 @@ mod writer;
 pub use crate::geometry::Orientation;
 pub(crate) use constraints::{density, is_pattern};
 pub use constraints::{
-    Blockage, BlockagePurpose, BlockageShape, ComponentOptions, ComponentSource, Group, Halo,
-    LayerBlockage, PlacementBlockage, PlacementLimit, Region, RegionKind, RouteHalo,
+    matches, Blockage, BlockagePurpose, BlockageShape, ComponentOptions, ComponentSource, Group,
+    Halo, LayerBlockage, Members, PlacementBlockage, PlacementLimit, Region, RegionError,
+    RegionKind, RegionMembership, RegionType, RouteHalo,
 };
 pub use parser::parse;
 pub use validate::validate;
@@ -108,7 +116,7 @@ pub struct Design {
 }
 
 /// Database units per micron that DEF 5.8 allows (“Units” table).
-const DEF_CONVERSION_FACTORS: [i64; 10] =
+pub(crate) const DEF_CONVERSION_FACTORS: [i64; 10] =
     [100, 200, 400, 800, 1000, 2000, 4000, 8000, 10000, 20000];
 
 impl Design {
@@ -140,7 +148,7 @@ pub struct DieArea {
 }
 
 impl DieArea {
-    fn validate(&self) -> Result<(), WriteError> {
+    pub(crate) fn validate(&self) -> Result<(), WriteError> {
         match self.points.len() {
             0 | 1 => return Err(WriteError::TooFewDiePoints),
             2 => return Ok(()), // Opposite corners of a rectangle.

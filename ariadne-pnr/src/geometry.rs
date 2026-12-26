@@ -44,6 +44,15 @@ impl DbuScale {
         self.0
     }
 
+    /// Convert `value` from the DBU of `self` to the DBU of `target`,
+    /// exactly: `None` when it has no exact value there. `value` times the
+    /// units per micron of `target` must fit in 128 bits.
+    pub(crate) fn convert_to(self, target: Self, value: i128) -> Option<i128> {
+        let scaled = value * i128::from(target.0);
+        let from = i128::from(self.0);
+        (scaled % from == 0).then(|| scaled / from)
+    }
+
     /// Convert a signed decimal, optionally with a base-ten exponent, without rounding.
     pub fn parse_microns(self, input: &str) -> Result<Dbu, CoordinateError> {
         use CoordinateError::{InvalidDecimal, OffGrid, Overflow};

@@ -36,6 +36,18 @@
 //! Accumulation follows slice order and row-major bin order. For B bins and R
 //! rectangles the time is O(B log B + B + R + K), where K counts rectangle/bin
 //! intersections (O(R B) in the worst case). Storage including outputs is O(B + R).
+//!
+//! # Periphery potential
+//!
+//! [`periphery`] is the smooth bias of compact placement: a potential over
+//! points, least at the walls of the region, that the placer applies to the
+//! fillers only. A point's soft minimum distance to the four walls,
+//! `-tau ln(sum exp(-d / tau))` for the softness `tau`, lies within
+//! `tau ln 4` below its true minimum distance, equals it near a wall and
+//! blends the directions to the nearest walls elsewhere. Its gradient has
+//! magnitude at most one and points away from the nearest wall, so descent
+//! moves a point to the periphery. The value is evaluated relative to the
+//! nearest wall, so no exponential has a positive argument.
 
 use std::f64::consts::PI;
 use std::fmt;
@@ -68,6 +80,16 @@ pub struct Density {
     pub filler_gradient: Vec<(f64, f64)>,
 }
 
+/// A smooth periphery potential and its gradient.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Periphery {
+    /// The sum over the points of their soft minimum distance to the walls.
+    pub value: f64,
+    /// The derivative of [`Periphery::value`] with respect to the `x` and
+    /// the `y` coordinate of each point, in input order.
+    pub gradient: Vec<(f64, f64)>,
+}
+
 /// Identifies the input slice in a rectangle diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RectKind {
@@ -90,6 +112,13 @@ pub enum DensityError {
         kind: RectKind,
         index: usize,
     },
+    /// The softness of the periphery potential is not a positive finite
+    /// number.
+    InvalidSoftness,
+    /// The point at this index has a coordinate that is NaN or infinite.
+    NonFinitePoint {
+        index: usize,
+    },
     /// A derived quantity exceeds the numerical range of the kernel.
     NumericalRange,
 }
@@ -105,6 +134,10 @@ impl fmt::Display for DensityError {
             }
             Self::OutsideRegion { kind, index } => {
                 write!(f, "{kind:?} rectangle {index} lies outside the region")
+            }
+            Self::InvalidSoftness => f.write_str("softness must be a positive finite number"),
+            Self::NonFinitePoint { index } => {
+                write!(f, "point {index} has a coordinate that is not finite")
             }
             Self::NumericalRange => f.write_str("density evaluation exceeds floating-point range"),
         }
@@ -407,6 +440,59 @@ pub fn evaluate(
     })
 }
 
+/// The smooth periphery potential of `points` in `region`, and its
+/// gradient; see the module documentation. An empty slice gives a value of
+/// zero. Points need not lie inside the region: the potential is smooth
+/// everywhere, and a point outside it is drawn to the wall it lies beyond.
+///
+/// # Errors
+///
+/// [`DensityError::InvalidRegion`] for a region like the density kernel
+/// rejects, [`DensityError::InvalidSoftness`] for a softness that is not a
+/// positive finite number, [`DensityError::NonFinitePoint`] for the first
+/// point without finite coordinates, and [`DensityError::NumericalRange`]
+/// for a value or gradient that is not finite.
+pub fn periphery(
+    region: Rect,
+    points: &[(f64, f64)],
+    softness: f64,
+) -> Result<Periphery, DensityError> {
+    if !region.valid()
+        || !(region.x + region.width).is_finite()
+        || !(region.y + region.height).is_finite()
+    {
+        return Err(DensityError::InvalidRegion);
+    }
+    if !(softness.is_finite() && softness > 0.0) {
+        return Err(DensityError::InvalidSoftness);
+    }
+    let mut value = 0.0;
+    let mut gradient = Vec::with_capacity(points.len());
+    for (index, &(x, y)) in points.iter().enumerate() {
+        if !(x.is_finite() && y.is_finite()) {
+            return Err(DensityError::NonFinitePoint { index });
+        }
+        let (x, y) = (x - region.x, y - region.y);
+        // Left, right, bottom and top, relative to the nearest wall.
+        let distances = [x, region.width - x, y, region.height - y];
+        let nearest = distances.iter().copied().fold(f64::INFINITY, f64::min);
+        let weights: [f64; 4] = distances.map(|d| (-(d - nearest) / softness).exp());
+        // The nearest wall weighs one, so the sum is at least one.
+        let sum: f64 = weights.iter().sum();
+        let [left, right, bottom, top] = weights.map(|w| w / sum);
+        value += nearest - softness * sum.ln();
+        gradient.push((left - right, bottom - top));
+    }
+    if !value.is_finite()
+        || gradient
+            .iter()
+            .any(|g| !g.0.is_finite() || !g.1.is_finite())
+    {
+        return Err(DensityError::NumericalRange);
+    }
+    Ok(Periphery { value, gradient })
+}
+
 fn solve(grid: &Grid, density: &[f64]) -> (Vec<f64>, f64) {
     // Subtract a reference before averaging. A uniform charge then has
     // identically zero residual even if its mean would round differently.
@@ -609,5 +695,119 @@ mod tests {
         let (psi, energy) = solve(&grid, &vec![0.7; grid.nx * grid.ny]);
         assert!(psi.iter().all(|&p| p == 0.0));
         assert_eq!(energy, 0.0);
+    }
+
+    #[test]
+    fn periphery_gradient_matches_central_differences() {
+        let region = Rect {
+            x: -3.0,
+            y: 1.5,
+            width: 20.0,
+            height: 12.0,
+        };
+        // Interior points off the medial axes, at x = 7 and y = 7.5: near
+        // a wall, near a corner and in the blend between two walls; then
+        // one beyond the region.
+        let points = [(2.5, 3.25), (15.0, 11.0), (7.1, 7.3), (-1.0, 20.0)];
+        for softness in [0.25, 2.0, 50.0] {
+            let periphery = super::periphery(region, &points, softness).unwrap();
+            let h = 1e-5;
+            for (index, _) in points.iter().enumerate() {
+                for axis in [0, 1] {
+                    let mut plus = points;
+                    let mut minus = points;
+                    if axis == 0 {
+                        plus[index].0 += h;
+                        minus[index].0 -= h;
+                    } else {
+                        plus[index].1 += h;
+                        minus[index].1 -= h;
+                    }
+                    let difference = (super::periphery(region, &plus, softness).unwrap().value
+                        - super::periphery(region, &minus, softness).unwrap().value)
+                        / (2.0 * h);
+                    let actual = if axis == 0 {
+                        periphery.gradient[index].0
+                    } else {
+                        periphery.gradient[index].1
+                    };
+                    assert!(
+                        (actual - difference).abs() < 1e-7 * difference.abs().max(1.0),
+                        "softness {softness}, point {index}, axis {axis}: {actual} vs {difference}"
+                    );
+                }
+            }
+            for &(gx, gy) in &periphery.gradient {
+                assert!(gx.hypot(gy) <= 1.0 + 1e-12);
+            }
+            // Within tau ln 4 of the true minimum distance, and not above it.
+            for (index, &(x, y)) in points.iter().enumerate() {
+                let nearest = [
+                    x - region.x,
+                    region.x + region.width - x,
+                    y - region.y,
+                    region.y + region.height - y,
+                ]
+                .into_iter()
+                .fold(f64::INFINITY, f64::min);
+                let point_value = super::periphery(region, &[points[index]], softness)
+                    .unwrap()
+                    .value;
+                assert!(point_value <= nearest + 1e-12);
+                assert!(point_value >= nearest - softness * 4.0f64.ln() - 1e-12);
+            }
+        }
+        let empty = super::periphery(region, &[], 1.0).unwrap();
+        assert_eq!((empty.value, empty.gradient.len()), (0.0, 0));
+    }
+
+    #[test]
+    fn periphery_rejects_defects_in_order() {
+        let region = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 8.0,
+            height: 8.0,
+        };
+        assert_eq!(
+            super::periphery(
+                Rect {
+                    width: 0.0,
+                    ..region
+                },
+                &[],
+                1.0
+            ),
+            Err(DensityError::InvalidRegion)
+        );
+        for softness in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                super::periphery(region, &[], softness),
+                Err(DensityError::InvalidSoftness)
+            );
+        }
+        assert_eq!(
+            super::periphery(region, &[(0.0, 0.0), (f64::NAN, 1.0)], 1.0),
+            Err(DensityError::NonFinitePoint { index: 1 })
+        );
+        // A point whose distance to a wall is not representable.
+        assert_eq!(
+            super::periphery(
+                Rect {
+                    x: -f64::MAX,
+                    y: 0.0,
+                    width: f64::MAX,
+                    height: 8.0,
+                },
+                &[(f64::MAX, 4.0)],
+                1.0,
+            ),
+            Err(DensityError::NumericalRange)
+        );
+        // A point far outside is drawn to the wall it lies beyond, with a
+        // gradient of unit length.
+        let outside = super::periphery(region, &[(30.0, 4.0)], 1.0).unwrap();
+        assert!((outside.gradient[0].0 + 1.0).abs() < 1e-9);
+        assert_eq!(outside.gradient[0].1, 0.0);
     }
 }

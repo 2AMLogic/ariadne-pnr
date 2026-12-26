@@ -5,9 +5,13 @@
 //! the `COMPONENTS` and `PINS` placement statements; LEF syntax, `MACRO`
 //! `ORIGIN`, `SIZE`, `PIN` and `PORT`. The conventions below are checked
 //! against OpenROAD as a black-box oracle in `tests/metrics.rs`.
+use super::groups::{classify, Membership};
 use super::steiner;
-use super::{Code, Collector, HalfDbu, MetricDiagnostic, NetMetrics, Operations, Wirelength};
+use super::{
+    Code, Collector, GroupSplit, HalfDbu, MetricDiagnostic, NetMetrics, Operations, Wirelength,
+};
 use crate::def::{Connection, Design, Orientation, Pin, PinShape, Placement, Position};
+use crate::geometry::DbuScale;
 use crate::lef::{Macro, Shape, Technology};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -110,31 +114,29 @@ impl<'a> MacroGeometry<'a> {
 
 /// Converts LEF database units into DEF database units, exactly.
 pub(crate) struct Scale {
-    lef_per_micron: i128,
-    def_per_micron: i128,
+    lef: DbuScale,
+    def: DbuScale,
 }
 
 impl Scale {
-    pub fn new(def_per_micron: i64, lef_per_micron: i64) -> Self {
-        Self {
-            lef_per_micron: i128::from(lef_per_micron),
-            def_per_micron: i128::from(def_per_micron),
-        }
+    pub fn new(def: DbuScale, lef: DbuScale) -> Self {
+        Self { lef, def }
     }
 
     fn convert(&self, value: i64, subject: &str) -> Result<i128, MetricDiagnostic> {
-        let scaled = i128::from(value) * self.def_per_micron;
-        if scaled % self.lef_per_micron != 0 {
-            return Err(MetricDiagnostic::new(
-                Code::InexactScaleConversion,
-                subject.to_owned(),
-                format!(
-                    "{value} LEF DBU has no exact value at {} LEF and {} DEF DBU per micron",
-                    self.lef_per_micron, self.def_per_micron
-                ),
-            ));
-        }
-        Ok(scaled / self.lef_per_micron)
+        self.lef
+            .convert_to(self.def, i128::from(value))
+            .ok_or_else(|| {
+                MetricDiagnostic::new(
+                    Code::InexactScaleConversion,
+                    subject.to_owned(),
+                    format!(
+                        "{value} LEF DBU has no exact value at {} LEF and {} DEF DBU per micron",
+                        self.lef.dbu_per_micron(),
+                        self.def.dbu_per_micron()
+                    ),
+                )
+            })
     }
 
     /// The geometry of `macro_`, or the first value that does not convert.
@@ -217,13 +219,7 @@ impl<'a> Library<'a> {
         scale: &Scale,
         collector: &mut Collector,
     ) -> Self {
-        let mut source_macros = HashMap::with_capacity(technology.macros.len());
-        for macro_ in &technology.macros {
-            source_macros
-                .entry(macro_.name.as_str())
-                .and_modify(|unique| *unique = None)
-                .or_insert(Some(macro_));
-        }
+        let source_macros = technology.macro_index();
         let mut models: Vec<&'a str> = design
             .components
             .iter()
@@ -424,22 +420,27 @@ fn endpoint(
 /// Per regular net, the bounding box, HPWL and Steiner estimate of its
 /// endpoints, which are held as twice their coordinates throughout. A
 /// `( * pin )` connection is one endpoint for each component it stands for.
+/// Each net is also classed against `membership`; see [`super::groups`].
 pub(crate) fn wirelength(
     design: &Design,
     library: &Library<'_>,
     components: &HashMap<&str, usize>,
     pins: &HashMap<&str, usize>,
+    membership: &Membership<'_>,
     collector: &mut Collector,
     operations: &mut Operations,
 ) -> Wirelength {
     let mut nets = Vec::with_capacity(design.nets.len());
     let mut total = 0_i128;
     let mut total_steiner = 0_i128;
+    let mut by_class = GroupSplit::default();
     let mut points = Vec::new();
+    let mut classes = Vec::new();
     for net in &design.nets {
         let mut low = (i128::MAX, i128::MAX);
         let mut high = (i128::MIN, i128::MIN);
         points.clear();
+        classes.clear();
         let mut endpoints = 0;
         let mut include = |x: i128, y: i128| {
             low = (low.0.min(x), low.1.min(y));
@@ -468,6 +469,11 @@ pub(crate) fn wirelength(
                         component_endpoint(component, pin, library, &net.name, collector)
                     {
                         include(x, y);
+                        classes.push(Some(
+                            membership
+                                .get(component.name.as_str())
+                                .map_or(&[] as &[usize], Vec::as_slice),
+                        ));
                     }
                 }
                 continue;
@@ -477,8 +483,18 @@ pub(crate) fn wirelength(
                 connection, design, library, components, pins, &net.name, collector,
             ) {
                 include(x, y);
+                classes.push(match connection {
+                    Connection::Component { component, .. } => Some(
+                        membership
+                            .get(component.as_str())
+                            .map_or(&[] as &[usize], Vec::as_slice),
+                    ),
+                    Connection::Pin(_) => None,
+                });
             }
         }
+        let class = classify(&classes);
+        by_class.nets[class.index()] += 1;
         let bbox = (!points.is_empty()).then_some([
             HalfDbu(low.0),
             HalfDbu(low.1),
@@ -490,6 +506,7 @@ pub(crate) fn wirelength(
             None => HalfDbu(0),
         };
         total += hpwl.0;
+        by_class.hpwl[class.index()].0 += hpwl.0;
         let (steiner, steiner_method) = match steiner::tree(&points) {
             Ok(tree) => {
                 operations.steiner_steps += u128::from(tree.steps);
@@ -509,6 +526,7 @@ pub(crate) fn wirelength(
             name: net.name.clone(),
             pins: endpoints,
             hpwl,
+            class,
             steiner,
             steiner_method,
             bbox,
@@ -517,6 +535,7 @@ pub(crate) fn wirelength(
     Wirelength {
         total: HalfDbu(total),
         total_steiner: HalfDbu(total_steiner),
+        by_class,
         nets,
     }
 }

@@ -17,10 +17,12 @@
 //! with no row for the block it stands in is a diagnostic: nothing is matched
 //! by prefix or skipped to the next semicolon.
 //!
-//! The library-level `SPACING` block is read in the form the Nangate45
-//! platform writes: `SAMENET layerName layerName minSpacing [STACK] ;`
-//! entries, closed by `END SPACING`. Other entries the reference may give
-//! the block are not read.
+//! The reference gives the library-level `SPACING` block no statement of its
+//! own. It writes the block once, in Appendix B “Optimizing LEF Technology
+//! for Place and Route”, as `SAMENET layerName layerName minSpace [STACK] ;`
+//! entries closed by `END SPACING`, so `SAMENET` is the one entry kind it
+//! gives. The reader reads that kind; a keyword inside the block that is not
+//! `SAMENET` is a diagnostic at that keyword.
 
 use crate::diagnostic::{Diagnostic, Span};
 use crate::tokens::{valid_name, Token, Tokens};
@@ -292,8 +294,9 @@ static STATEMENTS: &[Statement] = &[
         ])])],
         close: Close::End,
     },
-    // The library-level SPACING block, as the Nangate45 platform writes it:
-    // SAMENET entries, each closed by `;`, the block by END SPACING.
+    // The library-level SPACING block in the one form the reference writes
+    // (Appendix B, “Overview”): SAMENET layerName layerName minSpace [STACK]
+    // entries, each closed by `;`, the block by END SPACING.
     Statement {
         keyword: "SPACING",
         contexts: IN_LIBRARY,

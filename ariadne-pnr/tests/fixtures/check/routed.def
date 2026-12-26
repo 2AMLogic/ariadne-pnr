@@ -7,9 +7,10 @@ DIEAREA ( 0 0 ) ( 14000 8000 ) ;
 
 # The complete submission of the floorplan in floorplan.def: output.def with
 # every signal net wired and the two supply nets drawn as SPECIALNETS. M1 runs
-# vertically and M2 horizontally; M1_V1_M2 is the only via. A wire reaches the
-# centre of each pin it serves. The supply nets name every VPWR and VGND pin
-# and carry one wire each at the top-level supply pins.
+# vertically and M2 horizontally; M1_V1_M2 is the only via. The wiring joins
+# the pins of each net and touches no other net. The supply nets name every
+# VPWR and VGND pin and draw rails, straps and vias to them; a segment of
+# width 0 places a via alone.
 ROW ROW_0 LCSite 0 0 N DO 14 BY 1 STEP 1000 0 ;
 ROW ROW_1 LCSite 0 2000 FS DO 14 BY 1 STEP 1000 0 ;
 ROW ROW_2 LCSite 0 4000 N DO 14 BY 1 STEP 1000 0 ;
@@ -53,31 +54,62 @@ END PINS
 
 NETS 8 ;
     - clk ( PIN clk ) ( u_dff0 CLK ) ( u_dff1 CLK )
-      + ROUTED M2 ( 500 0 ) ( 4325 0 ) M1_V1_M2 ( 4325 925 )
-      NEW M2 ( 4325 0 ) ( 5325 0 ) M1_V1_M2 ( 5325 3075 ) ;
+      + ROUTED M2 ( 500 0 ) M1_V1_M2 ( 500 2000 ) M1_V1_M2 ( 4325 2000 ) M1_V1_M2 ( 4325 925 )
+      NEW M2 ( 4325 2000 ) ( 5325 2000 ) M1_V1_M2 ( 5325 3075 ) ;
     - n_0 ( PIN d[0] ) ( u_inv0 A )
-      + ROUTED M2 ( 1500 0 ) ( 3175 0 ) M1_V1_M2 ( 3175 1075 ) ;
+      + ROUTED M2 ( 1500 0 ) M1_V1_M2 ( 1500 1075 ) M1_V1_M2 ( 3175 1075 ) M1_V1_M2 ;
     - n_1 ( u_inv0 Y ) ( u_dff0 D )
-      + ROUTED M1 ( 3775 1075 ) M1_V1_M2 ( 3775 1500 ) ( 4175 1500 ) M1_V1_M2 ( 4175 925 ) ;
+      + ROUTED M1 ( 3775 1075 ) ( 3775 1500 ) M1_V1_M2 ( 4175 1500 ) M1_V1_M2 ( 4175 925 ) ;
     - n_2 ( u_dff0 Q ) ( PIN q[0] )
-      + ROUTED M1 ( 4775 925 ) M1_V1_M2 ( 4775 7000 ) ( 1500 7000 ) ( 1500 8000 ) ;
+      + ROUTED M1 ( 4775 925 ) ( 4775 7000 ) M1_V1_M2 ( 1500 7000 ) ( 1500 8000 ) ;
     - n_3 ( PIN d[1] ) ( u_dff1 D )
-      + ROUTED M2 ( 2500 0 ) ( 5175 0 ) M1_V1_M2 ( 5175 3075 ) ;
+      + ROUTED M2 ( 2500 0 ) M1_V1_M2 ( 2500 500 ) M1_V1_M2 ( 5175 500 ) M1_V1_M2 ( 5175 3075 ) ;
     - n_4 ( u_dff1 Q ) ( u_buf0 A )
-      + ROUTED M1 ( 5775 3075 ) M1_V1_M2 ( 5775 3500 ) ( 6175 3500 ) M1_V1_M2 ( 6175 2925 ) ;
+      + ROUTED M1 ( 5775 3075 ) ( 5775 3500 ) M1_V1_M2 ( 6175 3500 ) M1_V1_M2 ( 6175 2925 ) ;
     - n_5 ( u_buf0 Y ) ( u_inv2 A )
-      + ROUTED M1 ( 6775 2925 ) M1_V1_M2 ( 6775 3600 ) ( 7175 3600 ) M1_V1_M2 ( 7175 3075 ) ;
+      + ROUTED M1 ( 6775 2925 ) ( 6775 3600 ) M1_V1_M2 ( 7175 3600 ) M1_V1_M2 ( 7175 3075 ) ;
     - n_6 ( u_inv2 Y ) ( PIN q[1] )
-      + ROUTED M1 ( 7775 3075 ) M1_V1_M2 ( 7775 7200 ) ( 2500 7200 ) ( 2500 8000 ) ;
+      + ROUTED M1 ( 7775 3075 ) ( 7775 7200 ) M1_V1_M2 ( 2500 7200 ) ( 2500 8000 ) ;
 END NETS
 
 SPECIALNETS 2 ;
     - VPWR ( u_cap0 VPWR ) ( u_inv0 VPWR ) ( u_dff0 VPWR ) ( u_dff1 VPWR ) ( u_buf0 VPWR ) ( u_inv2 VPWR ) ( u_fill0 VPWR ) ( PIN vdd )
       + USE POWER
-      + ROUTED M2 200 ( 13900 7950 ) ( 13500 7950 ) ;
+      + ROUTED M2 200 ( 13900 7950 ) ( 13500 7950 )
+      NEW M2 150 ( 3000 225 ) ( 4700 225 )
+      NEW M2 150 ( 3300 2225 ) ( 8000 2225 )
+      NEW M2 150 ( 3300 4225 ) ( 9000 4225 )
+      NEW M2 100 ( 3300 7950 ) ( 10000 7950 )
+      NEW M1 100 ( 4550 150 ) ( 4550 1850 )
+      NEW M1 100 ( 6450 2150 ) ( 6450 3850 )
+      NEW M1 100 ( 3350 150 ) ( 3350 7950 )
+      NEW M1 0 ( 4550 225 ) M1_V1_M2
+      NEW M1 0 ( 4550 1775 ) M1_V1_M2
+      NEW M1 0 ( 6450 2225 ) M1_V1_M2
+      NEW M1 0 ( 6450 3775 ) M1_V1_M2
+      NEW M1 0 ( 3350 225 ) M1_V1_M2
+      NEW M1 0 ( 3350 2225 ) M1_V1_M2
+      NEW M1 0 ( 3350 4225 ) M1_V1_M2
+      NEW M1 0 ( 3350 7950 ) M1_V1_M2 ;
     - VGND ( u_cap0 VGND ) ( u_inv0 VGND ) ( u_dff0 VGND ) ( u_dff1 VGND ) ( u_buf0 VGND ) ( u_inv2 VGND ) ( u_fill0 VGND ) ( PIN vss )
       + USE GROUND
-      + ROUTED M2 200 ( 13900 50 ) ( 13500 50 ) ;
+      + ROUTED M2 200 ( 13900 50 ) ( 13500 50 )
+      NEW M2 150 ( 3000 675 ) ( 10200 675 )
+      NEW M1 80 ( 4040 675 ) ( 4040 1325 )
+      NEW M2 150 ( 3500 2675 ) ( 8000 2675 )
+      NEW M1 80 ( 6040 2675 ) ( 6040 3325 )
+      NEW M2 150 ( 3500 4675 ) ( 9000 4675 )
+      NEW M1 100 ( 3550 600 ) ( 3550 4750 )
+      NEW M1 100 ( 10150 0 ) ( 10150 750 )
+      NEW M1 0 ( 3550 675 ) M1_V1_M2
+      NEW M1 0 ( 3550 2675 ) M1_V1_M2
+      NEW M1 0 ( 3550 4675 ) M1_V1_M2
+      NEW M1 0 ( 10150 50 ) M1_V1_M2
+      NEW M1 0 ( 10150 675 ) M1_V1_M2
+      NEW M1 0 ( 4040 675 ) M1_V1_M2
+      NEW M1 0 ( 4040 1325 ) M1_V1_M2
+      NEW M1 0 ( 6040 2675 ) M1_V1_M2
+      NEW M1 0 ( 6040 3325 ) M1_V1_M2 ;
 END SPECIALNETS
 
 END DESIGN

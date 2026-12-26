@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const FIXTURE: &str = "tests/fixtures/check";
-const FILES: [&str; 10] = [
+const FILES: [&str; 11] = [
     "cells.lib",
     "technology.lef",
     "cells.lef",
@@ -18,6 +18,7 @@ const FILES: [&str; 10] = [
     "floorplan.def",
     "output.def",
     "routed.def",
+    "routed_unjoined.def",
     "input.v",
     "output.v",
 ];
@@ -1715,7 +1716,7 @@ fn layouts(dir: &Path) {
 const NO_OPENROAD: &str = r#", "tools": {"openroad": {"binary": "ariadne-no-openroad"}} "#;
 const NO_KLT: &str = r#", "tools": {"klt": {"binary": "ariadne-no-klt"}} "#;
 const N5_WIRED: &str =
-    "    - n_5 ( u_buf0 Y ) ( u_inv2 A )\n      + ROUTED M1 ( 6775 2925 ) M1_V1_M2 ( 6775 3600 ) ( 7175 3600 ) M1_V1_M2 ( 7175 3075 ) ;\n";
+    "    - n_5 ( u_buf0 Y ) ( u_inv2 A )\n      + ROUTED M1 ( 6775 2925 ) ( 6775 3600 ) M1_V1_M2 ( 7175 3600 ) M1_V1_M2 ( 7175 3075 ) ;\n";
 const N5_BARE: &str = "    - n_5 ( u_buf0 Y ) ( u_inv2 A ) ;\n";
 const INV0: &str = "- u_inv0 LC_INV_2 + PLACED ( 3000 0 ) N ;";
 
@@ -1742,11 +1743,14 @@ fn an_overlapping_cell_fails_placement() {
         "{:?}",
         findings(placement)
     );
+    let routed = gate(&report, "nets_routed");
     assert_eq!(
-        gate(&report, "nets_routed").status(),
+        routed.checks[0].status(),
         Status::Pass,
         "the wiring is still there"
     );
+    // The wiring stayed where the cell was, so its pins are cut off.
+    assert!(has(routed, Status::Fail, "net_open", "n_0"), "{routed:?}");
     assert_eq!(report.verdict(), Status::Fail);
 }
 
@@ -2131,13 +2135,13 @@ fn a_layout_that_reaches_every_pin_passes_routing_and_power() {
     for name in ["nets_routed", "power_connected"] {
         let gate = gate(&report, name);
         assert_eq!(gate.status(), Status::Pass);
-        assert_eq!(gate.checks.len(), 1, "{name}");
+        assert_eq!(gate.checks.len(), 2, "{name}");
     }
 
     let report = check::run(&stack_request(&dir, LAYOUT, NO_OPENROAD, STACK));
     let routed = gate(&report, "nets_routed");
     assert_eq!(routed.status(), Status::Pass, "{:?}", routed.checks);
-    assert_eq!(routed.checks.len(), 2);
+    assert_eq!(routed.checks.len(), 3);
     assert_eq!(routed.checks[1].name, "klt_components");
     assert_eq!(
         routed.checks[1].counts,
@@ -3249,4 +3253,82 @@ fn defects_past_the_twenty_thousandth_probe_are_still_judged() {
         "power_pin_unreached",
         "u_buf0/VPWR"
     ));
+}
+
+/// The subjects `def_geometry` fails with `code` in the gate `name`.
+fn drawn<'a>(report: &'a Report, name: &str, code: &str) -> Vec<&'a str> {
+    gate(report, name)
+        .checks
+        .iter()
+        .filter(|part| part.name == "def_geometry")
+        .flat_map(|part| &part.findings)
+        .filter(|finding| finding.status == Status::Fail && finding.code == code)
+        .map(|finding| finding.subject.as_str())
+        .collect()
+}
+
+#[test]
+fn def_wiring_that_names_every_pin_and_does_not_reach_it_fails() {
+    let dir = fixture("unjoined");
+    let report = check::run(&request_on(&dir, "routed_unjoined.def", NO_OPENROAD, ""));
+    for name in ["nets_routed", "power_connected"] {
+        assert_eq!(gate(&report, name).checks[0].status(), Status::Pass);
+        assert_eq!(gate(&report, name).status(), Status::Fail);
+    }
+    assert_eq!(drawn(&report, "nets_routed", "net_open"), [""; 0]);
+    assert_eq!(
+        drawn(&report, "power_connected", "net_open"),
+        ["VPWR", "VGND"]
+    );
+    // Six pairs of nets: clk/n_0, clk/n_3, n_0/n_3, n_2/VPWR, n_2/VGND and
+    // n_5/VGND.
+    assert_eq!(
+        drawn(&report, "nets_routed", "net_short"),
+        ["clk", "n_0", "n_2", "n_3", "n_5"]
+    );
+    assert_eq!(
+        drawn(&report, "power_connected", "power_net_short"),
+        ["VPWR", "VGND"]
+    );
+}
+
+#[test]
+fn faults_seeded_in_the_repaired_def_fail_the_supplies() {
+    // The strap of VPWR stops one unit short of the capacitor's pin.
+    let dir = fixture("supply-open");
+    edit(&dir, "routed.def", "( 10000 7950 )", "( 9999 7950 )");
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    assert_eq!(drawn(&report, "power_connected", "net_open"), ["VPWR"]);
+    assert_eq!(gate(&report, "nets_routed").status(), Status::Pass);
+
+    // A bar of VGND over the via of n_1.
+    let dir = fixture("supply-short");
+    edit(
+        &dir,
+        "routed.def",
+        "NEW M2 150 ( 3000 675 ) ( 10200 675 )",
+        "NEW M2 150 ( 3000 675 ) ( 10200 675 )\n      NEW M2 100 ( 3775 1500 ) ( 3775 675 )",
+    );
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    assert!(drawn(&report, "nets_routed", "net_short").contains(&"n_1"));
+    assert_eq!(
+        drawn(&report, "power_connected", "power_net_short"),
+        ["VGND"]
+    );
+}
+
+#[test]
+fn a_supply_wildcard_is_expanded_before_its_metal_is_judged() {
+    let dir = fixture("drawn-wildcard");
+    let explicit = [
+        "u_cap0", "u_inv0", "u_dff0", "u_dff1", "u_buf0", "u_inv2", "u_fill0",
+    ]
+    .map(|component| format!("( {component} VPWR )"))
+    .join(" ");
+    edit(&dir, "routed.def", &explicit, "( * VPWR )");
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    assert_eq!(gate(&report, "power_connected").status(), Status::Pass);
+    edit(&dir, "routed.def", "( 10000 7950 )", "( 9999 7950 )");
+    let report = check::run(&request_on(&dir, "routed.def", NO_OPENROAD, ""));
+    assert_eq!(drawn(&report, "power_connected", "net_open"), ["VPWR"]);
 }

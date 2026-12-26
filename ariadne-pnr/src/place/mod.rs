@@ -1,6 +1,8 @@
-//! Analytical global placement over plain floating-point cell coordinates,
-//! independent of the LEF and DEF readers. The wirelength and electrostatic
-//! density kernels supply objectives and gradients for global placement.
+//! Analytical global placement. The wirelength and electrostatic density
+//! kernels supply objectives and gradients over plain floating-point cell
+//! coordinates, independent of the LEF and DEF readers; [`global`] runs the
+//! optimizer over a LEF and DEF design.
 
 pub mod density;
+pub mod global;
 pub mod wirelength;

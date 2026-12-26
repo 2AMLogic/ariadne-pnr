@@ -54,8 +54,8 @@
 //! | `def_netlist_agree` | The submitted DEF and netlist name the same instances with the same cells, except physical-only cells, and join the same endpoints. | DEF reader, Yosys, Liberty |
 //! | `equivalence` | The submitted netlist is logically equivalent to the input, by `klt equiv` with `engine: "yosys-sequential"`. | `klt`, Yosys |
 //! | `placement_legal` | OpenROAD's `check_placement` finds no cell unplaced, off a site, outside the rows or overlapping another. The DEF and LEF files are given to OpenROAD as the request names them. | OpenROAD |
-//! | `nets_routed` | Every signal net with two or more connections carries wiring. With a `stack`, also that the pins of every signal net lie on one component of `submission.gds` and no other net's pin lies on it. | DEF reader; `klt` and a layout for the second |
-//! | `power_connected` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`. With a `stack`, also that every pin of a supply net lies where the net's other pins lie. | DEF reader, LEF reader; `klt` and a layout for the second |
+//! | `nets_routed` | Every signal net with two or more connections carries wiring, and the DEF's wiring, drawn as metal, joins each signal net's pins and touches no other net. With a `stack`, also that the pins of every signal net lie on one component of `submission.gds` and no other net's pin lies on it. | DEF reader; `klt` and a layout for the second |
+//! | `power_connected` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`, and the DEF's metal joins the pins of each supply net and touches no other. With a `stack`, also that every pin of a supply net lies where the net's other pins lie. | DEF reader, LEF reader; `klt` and a layout for the second |
 //! | `drc_clean` | `klt drc` on `submission.gds` reports `clean` with the request's deck. | `klt`, a layout, a deck |
 //!
 //! # Metrics
@@ -83,14 +83,13 @@
 //! `unverified`, never `pass`. Equivalence is register-correspondence
 //! equivalence: any state group other than `ff`, or a renamed register,
 //! is `unverified`.
-//! `nets_routed` and `power_connected` judge the DEF's declaration alone
-//! unless the request names a `stack`: then `klt components` judges where
-//! the wiring of `submission.gds` reaches, and a net wired up to an open, a
-//! short and a supply pin that nothing reaches fail there. The well shapes
-//! set aside by `stack.wells` are not asked about, so neither is whether a
-//! well is tied to its supply. Nothing compares
-//! the layout's wires with the DEF's routing, and the DEF's wiring itself
-//! is never judged as geometry. Signal integrity is not judged yet. `klt sta`
+//! `nets_routed` and `power_connected` judge the DEF's wiring as metal
+//! (`def_geometry`), and, when the request names a `stack`, `klt components`
+//! judges where the wiring of `submission.gds` reaches. The well shapes
+//! set aside by `stack.wells` are judged by neither, so neither is whether a
+//! well is tied to its supply. Spacing and width rules are not judged from
+//! the DEF, and nothing compares the layout's wires with the DEF's routing.
+//! Signal integrity is not judged yet. `klt sta`
 //! reads the LEF and Liberty of a PDK it resolves by `cell_library` and
 //! `corner`, not the files of the request; the deck it timed against is
 //! recorded in each metric's basis.
@@ -110,6 +109,7 @@ mod netlist;
 mod sha256;
 mod tools;
 mod unused_ports;
+mod wiring;
 
 use gates::Sides;
 use json::Value;
@@ -989,13 +989,14 @@ impl Run<'_> {
             technology: lef.as_ref(),
         };
         let reach = self.layout_reach(&klt, &scratch, &layout_file, &sides);
+        let (signal_drawn, supply_drawn) = self.def_geometry(&sides);
         let gates = vec![
             gates::inputs_unchanged(&sides, limit),
             gates::def_netlist_agree(&sides, limit),
             self.equivalence(&klt, &scratch, &sides),
             self.placement_legal(&openroad, &scratch, &sides),
-            layout::nets_routed(&sides, limit, reach.as_ref()),
-            layout::power_connected(&sides, limit, reach.as_ref()),
+            layout::nets_routed(&sides, limit, reach.as_ref(), signal_drawn),
+            layout::power_connected(&sides, limit, reach.as_ref(), supply_drawn),
             self.drc_clean(&klt, &scratch, &layout_file),
         ];
         let spef = self.texts("spef");
@@ -1376,6 +1377,20 @@ impl Run<'_> {
     /// What `klt components` answered about where the layout's wiring
     /// reaches, when the request names a stack. `None` when it names none:
     /// the DEF-level checks then say all these gates say.
+    /// The `def_geometry` check of `nets_routed` and of `power_connected`.
+    fn def_geometry(&self, sides: &Sides<'_>) -> (Part, Part) {
+        let limit = self.request.max_findings;
+        let mut signal = Part::new("def_geometry", limit);
+        let design = gates::load(&mut signal, "submission_def", &sides.submission);
+        let technology = gates::load(&mut signal, "lef", &sides.technology);
+        match (design, technology) {
+            (Some(design), Some(technology)) => {
+                wiring::def_geometry(design, technology, self.request.stack.as_ref(), limit)
+            }
+            _ => (signal.clone(), signal),
+        }
+    }
+
     fn layout_reach(
         &self,
         klt: &Tool,

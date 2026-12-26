@@ -55,3 +55,82 @@ cargo run -p ariadne-pnr --bin ariadne-check -- tests/fixtures/check/request.jso
 
 The exit status is 0 for `pass`, 1 for `fail`, 3 for `unverified`, 2 for a
 request that does not read and 4 for a report that could not be written.
+
+## Global placement
+
+`ariadne_pnr::place::global::place` globally places the standard cells of a
+DEF design around its fixed pins and macros and legalizes the result; the
+module documentation gives the model, the inputs it refuses and the
+convergence telemetry schema `ariadne-pnr/global-place/2`, which keeps at
+most a bounded number of per-iteration records and reports how many it
+dropped. `tests/global_place.rs` generates three synthetic benchmarks from
+one fixed seed, 7: a mesh, a systolic array and random logic cones, each
+with I/O pins around the die and four fixed macros, at about 400 to 600
+cells and at about 2300 to 3100 cells. For each it asserts that the overflow
+threshold of 10% is reached before the iteration limit, that
+`legalize::verify` reports the legalized placement legal, that the written
+DEF reads back unchanged, and that the legalized HPWL is at most 65% of that
+of a seeded random placement through the same legalizer. Run it with:
+
+```
+cargo test -p ariadne-pnr --test global_place -- --nocapture --test-threads 2
+```
+
+Each benchmark then prints one line with its cell count, iterations, final
+overflow, global-placement HPWL, legalized HPWL, baseline HPWL and the ratio
+of legalized to baseline; lengths are DEF database units.
+
+Two optional terms, both off by default and byte-for-byte neutral at zero,
+compact a design with room to spare: a periphery bias on the fillers and a
+cohesion term over the movable members of `GROUPS` entries without a
+`REGION`; the module documentation gives each. `compact_placement_and_cohesion_on_an_under_utilized_die`
+places the cones benchmark of seed 7 on a 56,000 by 56,000 DBU die, where
+the 576 cells fill 23.76% of the free row area, in six groups of 96 cells,
+with both terms off and with a periphery bias of 0.003 and a cohesion
+weight of 5, and prints the effective density target, the stop reason, the
+final overflow, the legalized HPWL, the six group fill factors, their mean
+and the largest connected empty-site area of each run, with a sweep around
+those weights. With the default target of 1.0 and the overflow threshold of
+0.10 on the host that ran it, the disabled run stopped at overflow 0.098968
+with a legalized HPWL of 2,365,212 DBU and a mean group fill of 0.622283,
+and the enabled run at 0.099455 with 2,291,428 DBU and 0.671951; both are
+legal with no violation. The gain is the cohesion term's: at a bias of
+0.003 the periphery potential is a perturbation, and from about 0.03 upward
+it packs the fillers into a ring that pushes the cells away from the
+boundary pins and costs wirelength (0.3 gives 7,960,832 DBU), so treat it
+as a knob to tune per floorplan rather than as a default. The metrics of
+each run come from `ariadne_pnr::metrics`, whose `tightness`, `empty_sites`
+and `groups` objects report those quantities on any placed design.
+
+### Placement keep-outs
+
+A `PLACEMENT` blockage and the `HALO` of a `FIXED` or `COVER` component
+are keep-outs: `legalize::site_intervals` leaves out every site a keep-out
+shares area with, `legalize::legalize` therefore never places a cell in
+one, `legalize::verify` reports a `KeepOut` violation for a placed cell
+that is in one, and `place` builds its density on the sites that remain,
+so a cell that starts inside an exclusion is moved out. A keep-out takes a
+site it only partly covers, a footprint that merely touches one is legal,
+a halo may reach over another fixed footprint, and a soft blockage or
+halo is enforced like a hard one, its flag kept for the reports. The
+margins of a `HALO` are the macro's own and follow the component's
+orientation; `openroad_agrees_on_the_halo_of_every_orientation` in
+`tests/legalize.rs` checks all eight against OpenROAD's transformed halo
+as a black-box oracle (skipped without an `openroad` on `PATH`).
+`+ PARTIAL`, `+ PUSHDOWN`, `+ COMPONENT` on a placement blockage and a
+`HALO` on a movable component are refused by every placement entry point
+with a typed error. `legalize::keep_outs` lists the keep-out rectangles
+with the free row-site area they remove, by kind, and the placed cells
+they hit; the metrics report repeats this as its `keep_outs` object
+(schema `ariadne-pnr/metrics/4`), and `empty_sites` now excludes
+keep-out sites instead of being `null` for a design with a blockage.
+`tests/legalize.rs` hand-counts a fixture with overlapping halos,
+overlapping blockages and an exclusion that clips a row,
+`tests/global_place.rs` places the smallest benchmark under a hard and a
+soft blockage and two halos and holds a design without keep-outs to its
+former placement, and `tests/metrics.rs` checks the `keep_outs` object on
+a hand-counted design. Run them with:
+
+```
+cargo test -p ariadne-pnr --test legalize --test global_place --test metrics
+```

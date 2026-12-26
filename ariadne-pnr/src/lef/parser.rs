@@ -337,9 +337,11 @@ impl<'a> Parser<'a> {
         let mut foreign = Vec::new();
         let mut obstructions = Vec::new();
         let mut pins: Vec<Pin> = Vec::new();
-        // LEF/DEF 5.8, “Macro”: CLASS, FOREIGN, ORIGIN, SIZE, SYMMETRY and
-        // SITE stand on their own, so the reader takes them in any order. All
-        // but FOREIGN at most once; FOREIGN, PIN and OBS as written.
+        // LEF/DEF 5.8, “Macro”, requires CLASS, FOREIGN, ORIGIN, SIZE,
+        // SYMMETRY and SITE in that order. The reader relaxes it, for the
+        // reason the module documentation gives, and takes them in any order:
+        // each stands on its own. All but FOREIGN at most once; FOREIGN, PIN
+        // and OBS as written.
         loop {
             let key = self.tokens.next();
             let keyword = key.text.to_ascii_uppercase();

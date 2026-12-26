@@ -67,14 +67,15 @@ The layout gates are held to this in different degrees.
   is reported as `off_site`.
 - **`nets_routed` and `power_connected` are the crate's own reader judging
   the submission with no reference side.** They read wiring and net
-  membership, which a reader bug could misread the same way the engine's
-  writer wrote it. Where wiring reaches is judged by `klt components` on the
+  membership, and `def_geometry` draws the DEF's wiring with the LEF's
+  shapes, all of which a reader bug could misread the same way the engine's
+  writer wrote it. Apart from that, `klt components` judges where the
   layout the request names, when the request names a `stack`: the checker
   asks which component each pin's point lies on, and `klt`, not this crate,
-  answers from the geometry. The points come from this crate's LEF and DEF
+  answers from that geometry. The points come from this crate's LEF and DEF
   readers, so a misread placement would be asked about in the wrong place;
   OpenROAD confirms those placement conventions as an oracle in the metrics
-  tests. Without a stack these two gates say only what the DEF declares.
+  tests. Without a stack these two gates judge the DEF alone.
 
 ## Request
 
@@ -187,8 +188,10 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | `placement_legal` | `check_placement` | OpenROAD's `check_placement` on the submitted DEF and LEF files finds nothing: no cell unplaced (`unplaced`), off a site (`off_site`), outside the rows (`outside_rows`), overlapping another (`overlap`, naming both cells) or violating its padding (`padding`). A legal placement counts `instances`. Without OpenROAD, or with a version that differs from its pin, `unverified` |
 | `nets_routed` | `wired` | Every regular net with two or more connections carries wiring (`+ ROUTED`, `+ FIXED` or `+ COVER`); one without fails as `net_unrouted`. Nets of one connection are counted `single_pin` (a lone `( * pinName )` is not one: unwired, it is `unverified` as `wildcard_unrouted`), a regular net of `USE POWER` or `GROUND` is left to the power gate and counted `supply`, and a routed net counts `routed` |
 | | `klt_components` | Only when the request names a `stack`. `klt components` on `submission.gds` is asked which component one point of each shape of every pin's geometry lies on, on the conductor the stack maps the shape's layer to. The pins of every signal net must lie on one component, and no other net's pin on it. A net whose pins lie apart, or lie on no conductor at all, fails as `net_open`, naming up to three pins and the component each lies on beside the one the rest share; a net that shares a component with another fails as `net_short`. A pin that cannot be asked about, because its component is unplaced, its layer is not in the stack or its cell is not described, is `unverified`, as are a missing layout or `klt`, a `klt` of another version than its pin, and a run that fails |
+| | `def_geometry` | The DEF's wiring of every signal net, drawn as metal ([below](#the-def-geometry-check)), joins the net's pins and touches no other net. A net whose pins fall into more than one group fails as `net_open`, naming up to three pins outside the largest group; one that meets another net fails as `net_short`, naming up to three nets and where they first meet. A net with a part that cannot be drawn is `unverified` and never `net_open`, though what was drawn can still be shorted |
 | `power_connected` | `pins` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`, either outright or as `( * pinName )`, and so is every such top-level pin. An outright connection takes precedence over a wildcard one. A pin no net names fails as `power_pin_disconnected`; one on a net of another use, or of no declared use, as `power_pin_wrong_use`. Each pin counts `pins` and each matched one `connected` |
 | | `klt_components` | The same run: every pin of each supply net must lie on the component the net's other pins lie on. One apart fails as `power_pin_unreached`, naming the pin, and a supply net that shares a component with another net as `power_net_short`. What is `unverified` is as for `nets_routed` |
+| | `def_geometry` | The same for the nets of `USE POWER` or `GROUND`, whose shorts fail as `power_net_short` |
 | `drc_clean` | `klt_drc` | `klt drc` on `submission.gds` with the request's deck. `status: clean` passes and records the deck's name, content hash, release state, the `klt` and KLayout versions, the rules checked and skipped and the layers in the stream no rule covers; `violations` fails, one `drc_violation` per finding up to `max_findings`, subject the rule, with `violations` counting the deck's own total. `clean_partial` is `coverage_partial`, `coverage_unknown` and `not_checked` are `coverage_unknown`, and a deck that does not run is `tool_failed`: all `unverified`. No deck named is `deck_missing`, no layout `layout_missing`, a layout that cannot be read `input_unreadable`, no `klt` `tool_missing` |
 
 A bus bit is compared by the index its declaration gives it, so a bus that
@@ -234,6 +237,72 @@ and `layers_without_rules` details say which deck ran and what it did not
 look at; the gate passes on what the deck checked, and the deck is the
 request's choice.
 
+### The DEF geometry check
+
+`def_geometry` needs the submitted DEF and the LEF files and no external
+tool. It draws, in integers of half a database unit:
+
+- **Wires.** Regular wires take the layer's `WIDTH`, or the width of the
+  DEF's nondefault rule (`+ NONDEFAULTRULE`, `TAPERRULE`; `TAPER` is the
+  default again); special wires take their own. `RECT` patches are drawn.
+- **Wire ends**, per DEF 5.8 "Nets" (regular wiring statement): a regular
+  wire reaches past each end by the point's extension value, else the rule's
+  `WIREEXT`, else half its width. Per "Special Nets" (special wiring
+  statement), a special wire ends at its points unless a point states an
+  extension.
+- **Vias**, fixed ones of the DEF or LEF and generated ones of the DEF, with
+  their orientation.
+- **Pins**: the LEF pin shapes under each component's placement, in any of
+  the eight orientations, and the shapes of each port of a top-level pin.
+  `( * pinName )` stands for the components it does at `connectivity`.
+
+**Joining.** Two shapes of one net on one layer are joined when they overlap
+or share an edge of positive length. Two nets are shorted when their shapes
+on one layer meet at all, a single corner included. The LEF/DEF 5.8
+reference gives no rule for a contact at one point; each side takes the
+reading that cannot pass a fault. Layers are joined by a via, whose cuts join
+the metal they lie over, and by a pin's port that draws on several.
+
+**Pin ports.** The shapes of one `PORT` are one terminal, joined by the pin:
+LEF 5.8 "Macro" (pin statement) calls them strongly connected. Separate ports
+of a macro pin or of a top-level pin are separate terminals that drawn metal
+must join. A library that means its ports to be joined inside the cell
+therefore fails here unless the DEF joins them.
+
+**What is `unverified`.** A part that cannot be drawn leaves its net
+`unverified`: an unknown cell, pin, component, via or rule, an unplaced
+component or port, a polygon or wire that is not rectilinear, a via with a
+`PATTERN` or more than 4 096 cuts, or a via that does not lead from the
+wire's layer. With `NOWIREEXTENSIONATPIN` in the LEF, whose value the reader
+does not keep, each net is also judged without the default extension of its
+regular wire ends, and is `unverified` as `wire_extension_at_pin` where the
+two differ. A supply pin's shapes on a `MASTERSLICE` layer named in
+`stack.wells` are set aside and counted `well_pins_set_aside`; without that,
+a net left apart only at well shapes is `unverified` as `well_unjudged`, not
+`fail`. A design of more than 20 000 000 shapes is `unverified` as
+`shape_limit`.
+
+**Cost.** The shapes of each layer are searched with a packed tree of
+rectangles, and identical shapes of a net are drawn once, so the search does
+not compare every pair of shapes. Many distinct shapes piled on one place
+still cost the square of their number. On 2026-12-25, on a shared
+22-thread Intel Core Ultra 7 155H under other load, a release build of
+`ariadne-check` (rustc 1.100.1) took 0.29 s and 109 MiB for 25 000 cells
+(125 502 shapes drawn) and 1.36 s and 425 MiB for 100 000 cells (501 002
+shapes), the whole run with no external tool present, one run each:
+
+```
+python3 tests/fixtures/check/layout/make-grid.py 200 500 /tmp/grid
+cargo run --release --bin ariadne-check -- /tmp/grid/request.json
+```
+
+(from the `ariadne-pnr` directory; `100 250` for the smaller one).
+
+On the SERV baseline of [`checker-baselines.md`](checker-baselines.md),
+routed by OpenROAD and rebuilt on 2026-12-25 with the versions recorded
+there, `def_geometry` passes all 774 signal nets and both supply nets (38 195
+shapes), as `klt_components` does on its GDS.
+
 **What the layout check judges.** `klt_components` judges the wiring of
 `submission.gds` as it is written: `klt components` is given the stream and
 nothing is merged, repaired or redrawn first. The points it is asked about
@@ -242,9 +311,9 @@ every pin, where the LEF puts them under the component's placement and the
 DEF puts a top-level pin's port, except the well shapes `stack.wells` sets
 aside. It does not compare the layout's wires with
 the DEF's routing. A layout can reach every pin by another route than the
-DEF's wiring, and the two checks still pass; so a `pass` at `wired` says the
-DEF declares wiring, a `pass` at `klt_components` says the layout is
-connected, and neither says the two describe the same wires. The layout is
+DEF's wiring, and both checks still pass; so a `pass` at `def_geometry` says
+the DEF's wiring is connected, a `pass` at `klt_components` says the layout
+is connected, and neither says the two describe the same wires. The layout is
 assumed to share the DEF's origin and scale. Same-layer shapes that touch
 are one component to `klt components`, and two conductors join only under a
 via the stack declares, so a layout whose cell pins abut, as the abstracts
@@ -394,7 +463,7 @@ others it found, mean on two real designs.
 - **Hierarchical netlists** are `unverified`: the checker reads one module.
 - **A cell with a bus pin** leaves `equivalence` `unverified`: `klt equiv`
   proves nothing for it. `def_netlist_agree` still holds.
-- **Supply nets.** The wiring of a supply is not judged here, and a DEF
+- **Supply nets.** The netlist comparison does not judge a supply, and a DEF
   supply that the netlist does not carry is set aside at `connectivity`. The
   checker cannot tell a supply net in the netlist, so a netlist that
   connects power pins is held to the DEF for them: one whose DEF nets them
@@ -403,23 +472,19 @@ others it found, mean on two real designs.
 - **Well ties.** With `stack.wells`, whether the layout ties each well to
   its supply is not judged, by this check or by any other here but what
   `klt drc`'s deck happens to check.
-- **Where the DEF's wiring reaches.** `nets_routed` sees that a net has
-  wiring, not that the wiring joins its pins, and `power_connected` sees
-  that a supply net names each supply pin, not that the net's wiring reaches
-  it. Where the wiring of `submission.gds` reaches is judged by
-  `klt components` when the request names a `stack`; without one a net wired
-  up to an open passes, and so does a supply pin named but never wired to.
-  The wiring of `routed.def` itself is still not judged as geometry, which
-  needs a DEF to GDS merge that adds nothing; OpenROAD's
-  `check_power_grid -net` is not used either. Measured on 2026-12-24 with
-  OpenROAD `26Q3-1510-g6cb3f2b704` on this fixture, with `-error_file`: it
-  reports every instance whose pin the wiring does not reach but one, the
-  instance that comes first in its own order, and moving another instance
-  in front of it moves the omission; with every instance reached it still
-  reports the top-level supply pin as an unconnected shape and fails the
-  check, whatever the pin's rectangle, its `SPECIAL` mark or its placement;
-  and without a top-level supply pin it refuses with `PSM-0025`. It can fail
-  a net, then, but cannot pass one on this design.
+- **Spacing and width in the DEF.** `def_geometry` judges what the DEF's
+  metal joins and touches, not spacing, width, enclosure or any other design
+  rule, and not resistance. Cell obstructions and pins that no net names are
+  not drawn, so a wire over either is not reported.
+- **The DEF against the layout.** Nothing compares the wires of
+  `submission.gds` with those of the DEF. OpenROAD's `check_power_grid -net`
+  is not used: measured on 2026-12-24 with OpenROAD `26Q3-1510-g6cb3f2b704`
+  on an earlier form of this fixture, with `-error_file`, it reported every
+  instance whose pin the wiring did not reach but one, the instance first in
+  its own order; with every instance reached it still reported the top-level
+  supply pin as an unconnected shape and failed, whatever the pin's
+  rectangle, `SPECIAL` mark or placement; and without a top-level supply pin
+  it refused with `PSM-0025`.
 - **A DEF OpenROAD will not read** leaves `placement_legal` `unverified` as
   `tool_failed`, whatever this crate's reader made of it.
 - **Timing at other corners.** The report times one corner, the one the
@@ -530,18 +595,22 @@ has 64 tests, which passed in 320 s with the same command, none skipped, on a
 | the same with `LC_BUF_1`'s `VPB` also drawn on `M2`; then `layout/routed_power.gds` | `pass` with 34 probes; then `power_pin_unreached` on `u_buf0/VPWR` and `u_buf0/VPB` |
 | the well pins with no `wells` or `wells: ["nwell"]`; `M2` unmapped and named in `wells`; a signal pin moved to `nwell` | `layer_unmapped` on the pin concerned; these need no tool |
 | `( * VPB )` dropped from the `VPWR` net | `power_connected` `fail`, 7 `power_pin_disconnected` |
-| a request that names no `stack`, with or without a layout | `nets_routed` and `power_connected` have their DEF check alone, as before |
+| a request that names no `stack`, with or without a layout | `nets_routed` and `power_connected` have their DEF checks alone, `wired` or `pins` and `def_geometry` |
+| `routed_unjoined.def`, whose wiring names every connection and does not make it | `wired` and `pins` `pass`; `def_geometry` fails `VPWR` and `VGND` as open and, for `clk`/`n_0`, `clk`/`n_3`, `n_0`/`n_3`, `n_2`/`VPWR`, `n_2`/`VGND` and `n_5`/`VGND`, as shorted |
+| in `routed.def`, the `VPWR` strap one unit short of `u_cap0`; a `VGND` wire over the via of `n_1` | `power_connected` `fail`, `net_open` on `VPWR`; `net_short` on `n_1` and `power_net_short` on `VGND` |
+| `u_inv0` moved away from its wiring | `def_geometry` `fail`, `net_open` on `n_0`, where `wired` still passes |
 
 The four layouts under `tests/fixtures/check/layout/` that begin with
 `routed` are made by `make-routed.py`, run as `klayout -b -r
 make-routed.py`. Each is a drawing of `routed.def` in `M1` (1, 0), `V1`
 (2, 0) and `M2` (3, 0): the cells sit where the DEF places them with the
-pins `cells.lef` gives them, and the supply network of straps, bars and
-spines is the layout's own, since the DEF draws one short wire per supply
-net. The signal routes follow the DEF for `n_1`, `n_2`, `n_4`, `n_5` and
-`n_6`; `clk`, `n_0` and `n_3` take tracks of their own, because the DEF
-draws all three along y = 0, one over another. `routed.gds` has one
-component per net; each other layout takes one via out or adds one bar.
+pins `cells.lef` gives them. The wires are spelled out in the script and
+follow the DEF's, but for two `VGND` stubs to the flipped cells' rails, which
+the layout draws on `M2` and the DEF on `M1`, since OpenROAD's
+`check_placement` rejects a vertical special wire on `M2` over a cell.
+`routed.gds` has one component per net; each other layout takes one via out
+or adds one bar. `tests/check_wiring.rs` holds `def_geometry` on small
+designs of its own, with no external tool.
 
 A change that only shows after a register, such as an inverter made a buffer
 on a flop's output, came back `inconclusive` from `klt equiv` on this
