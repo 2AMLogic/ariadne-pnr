@@ -20,8 +20,9 @@
 //! # Model
 //!
 //! The objective is `W(v) + lambda * D(v)`: the weighted-average wirelength
-//! of [`super::wirelength`] over the regular nets, all of weight one, plus
-//! the electrostatic energy of [`super::density`].
+//! of [`super::wirelength`] over the regular nets, each at the weight its
+//! net criticality gives, one without guidance, plus the electrostatic
+//! energy of [`super::density`].
 //!
 //! - Movable components are those `PLACED` or unplaced, as for the
 //!   legalizer. `FIXED` and `COVER` components never move.
@@ -39,9 +40,9 @@
 //! - Lengths are divided by the largest power of two not above the row
 //!   height, which is exact in binary floating point.
 //!
-//! The start is a few Gauss-Seidel sweeps that put each cell at the mean of
-//! the centres of its nets, plus a seeded jitter. The loop stops when the
-//! overflow is at most the threshold, or at the iteration limit;
+//! The start is a few Gauss-Seidel sweeps that put each cell at the unweighted
+//! mean of the centres of its nets, plus a seeded jitter. The loop stops when
+//! the overflow is at most the threshold, or at the iteration limit;
 //! [`Telemetry::stop`] says which.
 //!
 //! # Optional terms
@@ -94,6 +95,24 @@
 //!   (`tests/regions.rs::a_guide_attracts_its_members`, debug build on an
 //!   8-vCPU AWS dispatch worker); at weights of 1 and 2 the median stays
 //!   above 21,000 DBU.
+//! - **Net criticality**, [`GlobalPlaceOptions::guidance`] with
+//!   [`GlobalPlaceOptions::critical_net_weight`]. The guidance of
+//!   [`super::guidance`] is read from a timing analysis's export, and each
+//!   of its records is matched to a net of the design by name before the
+//!   placer keeps or drops a net; [`GlobalPlacement::net_weights`] lists
+//!   what the kept nets weigh. A net of criticality `c` weighs
+//!   `1 + (critical_net_weight - 1) c`, so one of no criticality, one no
+//!   record names or one whose record states `null` weighs one, and a more
+//!   critical net never weighs less. The weight scales the net's smoothed
+//!   span and its gradient in `W`; the start puts a cell at the unweighted
+//!   mean of its nets. Two schedules follow it. The `lambda` update judges
+//!   the weighted HPWL, the wirelength `W` holds, against the same half
+//!   percent, while `hpwl` in the telemetry stays the wirelength as the
+//!   pins span it. The diagonal of the preconditioner sums the weights of
+//!   the cell's nets beside `lambda` times its area, as it counts pins
+//!   without guidance, so a weighted net's larger gradient keeps its share
+//!   of the step rather than scaling it. Without guidance every weight is
+//!   one and no byte of a placement or its telemetry changes.
 //!
 //! # Regions
 //!
@@ -143,7 +162,7 @@
 //!   `"no_movable_cells"`;
 //! - `iterations`: iterations run; `final_overflow`; `final_hpwl`, the
 //!   half-perimeter wirelength of the model's pins at the final positions,
-//!   before legalization;
+//!   before legalization, whatever the net weights;
 //! - `regions`: `null` from [`global_place`], whose targets are not legal,
 //!   and from [`place`] the [`Regions`] report of the legalized design
 //!   ([`legalize::region_compliance`]): `total`, `returned`, `omitted` and
@@ -160,6 +179,9 @@
 //!   (in scaled units) and `backtracks`, as [`Record`] describes them.
 //!   Record 0 is the start. `final_overflow` and `final_hpwl` repeat those
 //!   of the last item.
+//!
+//! `hpwl` and `final_hpwl` are the wirelength as the pins span it, whatever
+//! the net weights; the `lambda` update judges the weighted one.
 //!
 //! At most [`GlobalPlaceOptions::max_records`] items are kept, itself at most
 //! [`MAX_RECORDS`]. A longer run keeps the first half and the last half and
@@ -208,6 +230,7 @@ use crate::legalize::{
 use crate::metrics::json::Writer;
 use crate::metrics::{macro_library, pin_bounds, MetricsError};
 use crate::place::density::{self, DensityError, Rect};
+use crate::place::guidance::{Guidance, GuidanceError};
 use crate::place::wirelength::{self, Net, Pin, WirelengthError};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -222,6 +245,8 @@ const GUIDE_SHARPNESS: i32 = 4;
 /// The largest number of fillers a placement may need. A design that needs
 /// more is refused with [`GlobalPlaceError::TooManyFillers`].
 pub const MAX_FILLERS: usize = 1 << 22;
+/// The default [`GlobalPlaceOptions::critical_net_weight`].
+pub const DEFAULT_CRITICAL_NET_WEIGHT: f64 = 2.0;
 
 /// Settings of one global placement.
 #[derive(Debug, Clone, PartialEq)]
@@ -246,6 +271,13 @@ pub struct GlobalPlaceOptions {
     /// The weight of the `GUIDE` attraction, a finite number of at least
     /// zero; zero turns it off. See the module documentation for the scale.
     pub guide_weight: f64,
+    /// The net criticality of a timing analysis, read by
+    /// [`Guidance::parse`]; `None` weighs every net one.
+    pub guidance: Option<Guidance>,
+    /// The weight of a net of criticality one, a finite number of at least
+    /// one: a net of criticality `c` weighs `1 + (critical_net_weight - 1) c`.
+    /// See the module documentation.
+    pub critical_net_weight: f64,
 }
 
 impl Default for GlobalPlaceOptions {
@@ -259,6 +291,8 @@ impl Default for GlobalPlaceOptions {
             periphery_bias: 0.0,
             cohesion_weight: 0.0,
             guide_weight: 3.0,
+            guidance: None,
+            critical_net_weight: DEFAULT_CRITICAL_NET_WEIGHT,
         }
     }
 }
@@ -421,6 +455,10 @@ pub struct GlobalPlacement {
     /// The wanted lower left corner of each movable component in DEF
     /// database units, as [`legalize()`](crate::legalize::legalize) takes them.
     pub targets: HashMap<String, (f64, f64)>,
+    /// The wirelength weight of every net the model holds, in `NETS` order:
+    /// the name and its weight, one for every net without guidance. A net
+    /// the placer drops, of one pin or without a movable one, is not held.
+    pub net_weights: Vec<(String, f64)>,
     pub telemetry: Telemetry,
 }
 
@@ -452,6 +490,8 @@ pub enum GlobalPlaceError {
     Legalize(LegalizeError),
     /// The macro library could not be converted.
     Library(MetricsError),
+    /// The guidance could not be read or names nets the design lacks.
+    Guidance(GuidanceError),
     Wirelength(WirelengthError),
     Density(DensityError),
 }
@@ -469,6 +509,7 @@ impl fmt::Display for GlobalPlaceError {
             ),
             Self::Legalize(error) => error.fmt(f),
             Self::Library(error) => error.fmt(f),
+            Self::Guidance(error) => error.fmt(f),
             Self::Wirelength(error) => error.fmt(f),
             Self::Density(error) => error.fmt(f),
         }
@@ -490,6 +531,11 @@ impl From<WirelengthError> for GlobalPlaceError {
 impl From<DensityError> for GlobalPlaceError {
     fn from(error: DensityError) -> Self {
         Self::Density(error)
+    }
+}
+impl From<GuidanceError> for GlobalPlaceError {
+    fn from(error: GuidanceError) -> Self {
+        Self::Guidance(error)
     }
 }
 
@@ -540,7 +586,9 @@ fn regions_of(
 ///
 /// Rejects options out of range, the unsupported constraints of the module
 /// documentation, whatever [`legalize::verify`] cannot read, a net endpoint
-/// without a position, and any error of the two kernels.
+/// without a position, and any error of the two kernels. Guidance that
+/// cannot be read, or that names a net the design lacks, is
+/// [`GlobalPlaceError::Guidance`].
 pub fn global_place(
     design: &Design,
     technology: &Technology,
@@ -559,6 +607,8 @@ fn place_globally(
 ) -> Result<GlobalPlacement, GlobalPlaceError> {
     // Rejects multi-row movable cells and every other unreadable input.
     legalize::verify_with(design, technology, membership)?;
+    // Matched by name before the model keeps or drops a net.
+    let weights = net_weights(design, options)?;
 
     let mut telemetry = Telemetry {
         design: design.name.clone(),
@@ -585,6 +635,7 @@ fn place_globally(
     {
         return Ok(GlobalPlacement {
             targets: HashMap::new(),
+            net_weights: Vec::new(),
             telemetry,
         });
     }
@@ -601,7 +652,14 @@ fn place_globally(
     if constrained {
         rows.check_capacity(membership)?;
     }
-    let model = Model::build(design, technology, &rows.intervals, membership, options)?;
+    let model = Model::build(
+        design,
+        technology,
+        &rows.intervals,
+        membership,
+        options,
+        &weights,
+    )?;
     if !constrained {
         rows.check_capacity(membership)?;
     }
@@ -626,7 +684,31 @@ fn place_globally(
             )
         })
         .collect();
-    Ok(GlobalPlacement { targets, telemetry })
+    let net_weights = model
+        .nets
+        .iter()
+        .zip(&model.net_names)
+        .map(|(net, name)| (name.to_string(), net.weight))
+        .collect();
+    Ok(GlobalPlacement {
+        targets,
+        net_weights,
+        telemetry,
+    })
+}
+
+/// The wirelength weight of every net of `design.nets`, in order: what
+/// [`Guidance::weights`] matches, or one for each without guidance.
+fn net_weights(
+    design: &Design,
+    options: &GlobalPlaceOptions,
+) -> Result<Vec<f64>, GlobalPlaceError> {
+    match &options.guidance {
+        Some(guidance) => guidance
+            .weights(design, options.critical_net_weight)
+            .map_err(GlobalPlaceError::Guidance),
+        None => Ok(vec![1.0; design.nets.len()]),
+    }
 }
 
 fn check_options(options: &GlobalPlaceOptions) -> Result<(), GlobalPlaceError> {
@@ -648,6 +730,9 @@ fn check_options(options: &GlobalPlaceOptions) -> Result<(), GlobalPlaceError> {
         if !(weight.is_finite() && weight >= 0.0) {
             return Err(invalid(name));
         }
+    }
+    if !(options.critical_net_weight.is_finite() && options.critical_net_weight >= 1.0) {
+        return Err(invalid("critical_net_weight"));
     }
     Ok(())
 }
@@ -717,7 +802,8 @@ struct Model<'a> {
     names: Vec<&'a str>,
     /// Sizes of the movable cells and then of the fillers.
     sizes: Vec<(f64, f64)>,
-    /// Pins per movable cell.
+    /// Per movable cell, the sum over its kept nets' pins of the weight of
+    /// the net: the wire-level scale of [`Model::direction`].
     degrees: Vec<f64>,
     /// Per movable cell, the bound `guide_weight * max(softness, 1)` of its
     /// `GUIDE` force, zero for a cell no guide names.
@@ -728,7 +814,10 @@ struct Model<'a> {
     /// within the shared density field, in the model's coordinates.
     inclusive_bounds: Vec<Option<Rect>>,
     partitions: Vec<Partition>,
+    /// The kept regular nets, in `NETS` order, each at its weight.
     nets: Vec<Net>,
+    /// The name of each of `nets`, in its order.
+    net_names: Vec<&'a str>,
     /// One cohesion net per group of at least two movable members, its
     /// pins at the centres of the members and its weight the cohesion
     /// weight.
@@ -814,6 +903,7 @@ impl<'a> Model<'a> {
         owned: &[OwnedInterval],
         membership: &RegionMembership,
         options: &GlobalPlaceOptions,
+        net_weights: &[f64],
     ) -> Result<Self, GlobalPlaceError> {
         if owned.is_empty() {
             return Err(GlobalPlaceError::InsufficientArea);
@@ -905,8 +995,9 @@ impl<'a> Model<'a> {
             .map(|pin| (pin.name.as_str(), pin))
             .collect();
         let mut nets = Vec::with_capacity(design.nets.len());
+        let mut net_names = Vec::with_capacity(design.nets.len());
         let mut degrees = vec![0.0; names.len()];
-        for net in &design.nets {
+        for (net, &weight) in design.nets.iter().zip(net_weights) {
             let fail = |reason: String| GlobalPlaceError::Connectivity {
                 net: net.name.clone(),
                 reason,
@@ -972,10 +1063,11 @@ impl<'a> Model<'a> {
             if pins.len() > 1 && moves {
                 for pin in &pins {
                     if let Pin::Movable { cell, .. } = *pin {
-                        degrees[cell] += 1.0;
+                        degrees[cell] += weight;
                     }
                 }
-                nets.push(Net { weight: 1.0, pins });
+                nets.push(Net { weight, pins });
+                net_names.push(net.name.as_str());
             }
         }
 
@@ -1179,6 +1271,7 @@ impl<'a> Model<'a> {
             inclusive_bounds,
             partitions,
             nets,
+            net_names,
             groups,
             guides,
         })
@@ -1539,9 +1632,11 @@ impl<'a> Model<'a> {
             .collect()
     }
 
-    /// The half-perimeter wirelength of the nets in DEF DBU.
-    fn hpwl(&self, at: &[(f64, f64)]) -> f64 {
-        let mut total = 0.0;
+    /// The half-perimeter wirelength of the nets in DEF DBU: as the pins
+    /// span it, and as the wirelength objective weighs it. The two are
+    /// equal without guidance.
+    fn hpwl(&self, at: &[(f64, f64)]) -> (f64, f64) {
+        let (mut total, mut weighted) = (0.0, 0.0);
         for net in &self.nets {
             let mut low = (f64::INFINITY, f64::INFINITY);
             let mut high = (f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -1553,9 +1648,11 @@ impl<'a> Model<'a> {
                 low = (low.0.min(x), low.1.min(y));
                 high = (high.0.max(x), high.1.max(y));
             }
-            total += high.0 - low.0 + high.1 - low.1;
+            let span = high.0 - low.0 + high.1 - low.1;
+            total += span;
+            weighted += net.weight * span;
         }
-        total * self.unit
+        (total * self.unit, weighted * self.unit)
     }
 
     /// ePlace's schedule: smooth while cells overlap, sharp once spread.
@@ -1597,7 +1694,7 @@ impl<'a> Model<'a> {
 
         let mut records = Records::new(options.max_records);
         let mut momentum: f64 = 1.0;
-        let mut hpwl = self.hpwl(&u);
+        let (mut hpwl, mut weighted_hpwl) = self.hpwl(&u);
         let mut overflow = at_v.overflow;
         records.push(Record {
             iteration: 0,
@@ -1672,12 +1769,13 @@ impl<'a> Model<'a> {
             // Overflow is judged at `u`, the positions that are returned.
             overflow_u = self.overflow(&u)?;
 
-            let next_hpwl = self.hpwl(&u);
-            // Raise lambda quickly while wirelength holds, slowly when a
-            // raise costs more than half a percent of it.
-            let cost = (next_hpwl - hpwl) / (0.005 * hpwl.max(self.unit));
+            let (next_hpwl, next_weighted) = self.hpwl(&u);
+            // Raise lambda quickly while the wirelength `W` holds, slowly
+            // when a raise costs more than half a percent of it.
+            let cost = (next_weighted - weighted_hpwl) / (0.005 * weighted_hpwl.max(self.unit));
             let factor = 1.1f64.powf(1.0 - cost).clamp(0.95, 1.1);
             hpwl = next_hpwl;
+            weighted_hpwl = next_weighted;
             records.push(Record {
                 iteration,
                 hpwl,
@@ -1788,6 +1886,7 @@ mod tests {
                 fillers: 1..1,
             }],
             nets: Vec::new(),
+            net_names: Vec::new(),
             groups: Vec::new(),
             guides: Vec::new(),
         }
@@ -1835,6 +1934,7 @@ mod tests {
                 weight: 1.0,
                 pins: vec![centre(0), centre(1)],
             }],
+            net_names: vec!["n0"],
             groups: (cohesion > 0.0)
                 .then(|| Net {
                     weight: cohesion,
@@ -2034,6 +2134,150 @@ mod tests {
             assert_eq!(term.value, 0.0);
             assert!(term.gradient.iter().all(|&g| g == (0.0, 0.0)));
         }
+    }
+
+    /// A net's weight scales its smoothed span, its gradient and the
+    /// degree the preconditioner counts for it, and nothing else.
+    #[test]
+    fn net_weights_scale_the_objective_its_gradient_and_the_degree() {
+        let at = positions();
+        let unit = populated(0.0, 0.0);
+        let plain = unit.evaluate(&at, 2.0).unwrap();
+        let h = 1e-6;
+        for weight in [0.5, 2.0, 5.0] {
+            let mut model = populated(0.0, 0.0);
+            model.nets[0].weight = weight;
+            model.degrees = vec![weight, weight, 0.0, 0.0];
+            let weighted = model.evaluate(&at, 2.0).unwrap();
+            // The objective and the gradient of the two cells of the net
+            // scale with the weight; the rest is untouched.
+            assert!(
+                (weighted.wirelength - weight * plain.wirelength).abs()
+                    <= 1e-12 * weighted.wirelength,
+                "{weight}"
+            );
+            for (index, (w, u)) in weighted
+                .wire_gradient
+                .iter()
+                .zip(&plain.wire_gradient)
+                .enumerate()
+            {
+                if index < 2 {
+                    assert!(
+                        (w.0 - weight * u.0).abs() <= 1e-12 * u.0.abs().max(1.0)
+                            && (w.1 - weight * u.1).abs() <= 1e-12 * u.1.abs().max(1.0),
+                        "{weight}, cell {index}: {w:?} against {u:?}"
+                    );
+                    assert_ne!(w, u, "the net pulls its cells");
+                } else {
+                    assert_eq!(w, u, "cell {index} is in no net");
+                }
+            }
+            assert_eq!(weighted.energy, plain.energy);
+            assert_eq!(weighted.overflow, plain.overflow);
+            assert_eq!(weighted.density_gradient, plain.density_gradient);
+            // The gradient is that of the weighted objective, by central
+            // differences, and what the kernel states for the weighted net.
+            let value = |at: &[(f64, f64)]| model.evaluate(at, 2.0).unwrap().wirelength;
+            for index in [0, 1] {
+                for axis in [0, 1] {
+                    let mut plus = at.clone();
+                    let mut minus = at.clone();
+                    if axis == 0 {
+                        plus[index].0 += h;
+                        minus[index].0 -= h;
+                    } else {
+                        plus[index].1 += h;
+                        minus[index].1 -= h;
+                    }
+                    let difference = (value(&plus) - value(&minus)) / (2.0 * h);
+                    let analytic = if axis == 0 {
+                        weighted.wire_gradient[index].0
+                    } else {
+                        weighted.wire_gradient[index].1
+                    };
+                    assert!(
+                        (analytic - difference).abs() <= 1e-7 * difference.abs().max(1.0),
+                        "{weight}, cell {index}, axis {axis}: {analytic} vs {difference}"
+                    );
+                }
+            }
+            let direct = wirelength::evaluate(&at[..4], &model.nets, 2.0).unwrap();
+            assert_eq!(direct.value, weighted.wirelength);
+            assert_eq!(direct.gradient[..4], weighted.wire_gradient[..4]);
+            // The preconditioner: the diagonal counts the weight per pin.
+            let lambda = 0.75;
+            let direction = model.direction(&weighted, lambda);
+            assert_eq!(direction.len(), at.len());
+            for (index, d) in direction.iter().enumerate() {
+                let degree = model.degrees.get(index).copied().unwrap_or(0.0);
+                let scale = (degree + lambda).max(1.0);
+                let w = weighted.wire_gradient[index];
+                let g = weighted.density_gradient[index];
+                assert_eq!(
+                    *d,
+                    ((w.0 + lambda * g.0) / scale, (w.1 + lambda * g.1) / scale),
+                    "cell {index}, weight {weight}"
+                );
+            }
+        }
+        // A weight of one is the unweighted model, bit for bit.
+        let mut one = populated(0.0, 0.0);
+        one.nets[0].weight = 1.0;
+        let same = one.evaluate(&at, 2.0).unwrap();
+        assert_eq!(same.wirelength, plain.wirelength);
+        assert_eq!(same.wire_gradient, plain.wire_gradient);
+        assert_eq!(same.density_gradient, plain.density_gradient);
+        assert_eq!(one.hpwl(&at).1, one.hpwl(&at).0);
+    }
+
+    /// The two half-perimeter wirelengths of [`Model::hpwl`]: the one the
+    /// pins span, which the telemetry reports, and the weighted one the
+    /// `lambda` schedule judges.
+    #[test]
+    fn hpwl_weighs_the_spans_for_the_schedule() {
+        let at = positions();
+        let centre = |cell: usize| Pin::Movable {
+            cell,
+            offset: (0.5, 0.5),
+        };
+        let mut model = populated(0.0, 0.0);
+        model.nets.push(Net {
+            weight: 3.0,
+            pins: vec![centre(2), centre(3)],
+        });
+        model.net_names = vec!["a", "b"];
+        let span = |pins: &[Pin]| {
+            let (mut low, mut high) = (
+                (f64::INFINITY, f64::INFINITY),
+                (f64::NEG_INFINITY, f64::NEG_INFINITY),
+            );
+            for pin in pins {
+                let Pin::Movable { cell, offset } = *pin else {
+                    panic!("movable")
+                };
+                let (x, y) = (at[cell].0 + offset.0, at[cell].1 + offset.1);
+                low = (low.0.min(x), low.1.min(y));
+                high = (high.0.max(x), high.1.max(y));
+            }
+            high.0 - low.0 + high.1 - low.1
+        };
+        let (plain, weighted) = model.hpwl(&at);
+        assert_eq!(
+            plain,
+            (span(&model.nets[0].pins) + span(&model.nets[1].pins)) * model.unit
+        );
+        assert_eq!(
+            weighted,
+            (span(&model.nets[0].pins) + 3.0 * span(&model.nets[1].pins)) * model.unit
+        );
+        // Without weights the two are one sum.
+        let unit = populated(0.0, 0.0);
+        assert_eq!(unit.hpwl(&at).0, unit.hpwl(&at).1);
+        assert_eq!(
+            model.hpwl(&at).0,
+            unit.hpwl(&at).0 + span(&model.nets[1].pins)
+        );
     }
 
     #[test]

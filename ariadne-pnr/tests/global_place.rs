@@ -782,3 +782,46 @@ fn a_design_without_keep_outs_places_as_before() {
         .sum();
     assert_eq!(checksum, 5_368_600_000);
 }
+
+/// The outputs of the two entry points on `small()` at commit `0559d10`,
+/// before net criticality was read, written there with [`options`]: the
+/// telemetry JSON of each entry point, the targets of `global_place`
+/// serialized in name order as `name x y` lines, and the legalized DEF of
+/// `place`. A placement without guidance repeats them byte for byte.
+const BASELINE_GLOBAL: &str =
+    include_str!("fixtures/place_baseline/grid_hundreds.global_place.json");
+const BASELINE_PLACE: &str = include_str!("fixtures/place_baseline/grid_hundreds.place.json");
+const BASELINE_TARGETS: &str = include_str!("fixtures/place_baseline/grid_hundreds.targets");
+const BASELINE_DEF: &str = include_str!("fixtures/place_baseline/grid_hundreds.place.def");
+
+/// The global targets in name order, one `name x y` line per cell, the
+/// coordinates in DEF DBU as Rust prints them.
+fn targets_in_name_order(targets: &HashMap<String, (f64, f64)>) -> String {
+    let mut lines: Vec<String> = targets
+        .iter()
+        .map(|(name, (x, y))| format!("{name} {x} {y}\n"))
+        .collect();
+    lines.sort();
+    lines.concat()
+}
+
+#[test]
+fn without_guidance_both_entry_points_place_as_at_0559d10() {
+    let design = small();
+    let global = global_place(&design, &library(), &options()).unwrap();
+    let placed = place(&design, &library(), &options()).unwrap();
+    assert_eq!(global.telemetry.to_json(), BASELINE_GLOBAL);
+    assert_eq!(placed.global.telemetry.to_json(), BASELINE_PLACE);
+    assert_eq!(targets_in_name_order(&global.targets), BASELINE_TARGETS);
+    assert_eq!(
+        def::write(&placed.legalized.design).unwrap(),
+        BASELINE_DEF,
+        "the legalized DEF"
+    );
+    // The two entry points share the placement, and without guidance every
+    // net weighs one.
+    assert_eq!(placed.global.targets, global.targets);
+    assert_eq!(placed.global.net_weights.len(), 440);
+    assert!(global.net_weights.iter().all(|(_, w)| *w == 1.0));
+    assert!(placed.global.net_weights.iter().all(|(_, w)| *w == 1.0));
+}

@@ -102,6 +102,38 @@ as a knob to tune per floorplan rather than as a default. The metrics of
 each run come from `ariadne_pnr::metrics`, whose `tightness`, `empty_sites`
 and `groups` objects report those quantities on any placed design.
 
+### Timing guidance
+
+`GlobalPlaceOptions::guidance` takes the net criticality a timing analysis
+exports for placement, read by
+`ariadne_pnr::place::guidance::Guidance::parse` under the compatibility
+contract `ariadne-pnr/chronos-guidance/1`: the unversioned guidance export
+of Chronos (2AMLogic/chronos, commit `984e507`), whose `nets[]` records
+state a `net_name` and a `criticality` in `[0, 1]` or `null`. A record is
+matched to a net of the design by name before the placer keeps or drops a
+net, a net it does not name weighs one, and a net of criticality `c` weighs
+`1 + (critical_net_weight - 1) c`, 2 by default at criticality one. The
+weight scales the net's smoothed wirelength and its gradient, the `lambda`
+update judges the weighted wirelength, and the preconditioner counts the
+weights in a cell's degree; the telemetry's `hpwl` stays the wirelength as
+the pins span it. Without guidance every net weighs one and nothing
+changes: `without_guidance_both_entry_points_place_as_at_0559d10` in
+`tests/global_place.rs` holds both entry points, byte for byte, to the
+telemetry, the targets and the legalized DEF written at commit `0559d10`.
+`tests/timing_guidance.rs` reads an independently authored export for a
+register-to-register path, and
+`guidance_shortens_the_tight_path_of_the_multipath_fixture` places the
+400-cell mesh around a tight path of five nets with three slack
+alternatives, uniformly and with the tight path at criticality 1 and every
+other net at 0.2, with the same options and seed. The Steiner sums of the
+five nets, in half DBU from `ariadne_pnr::metrics`, were 116,200 uniform
+and 79,000 guided at the default weight, on an 8-vCPU AWS dispatch worker
+in a debug build; both placements are legal. Run it with:
+
+```
+cargo test -p ariadne-pnr --test timing_guidance -- --nocapture
+```
+
 ### Placement keep-outs
 
 A `PLACEMENT` blockage and the `HALO` of a `FIXED` or `COVER` component
