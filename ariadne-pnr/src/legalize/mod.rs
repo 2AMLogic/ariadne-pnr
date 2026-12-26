@@ -621,19 +621,19 @@ impl From<RegionError> for LegalizeError {
 }
 
 /// A LEF site in DEF database units.
-struct Site {
-    width: Dbu,
-    height: Dbu,
-    symmetric_y: bool,
+pub(crate) struct Site {
+    pub(crate) width: Dbu,
+    pub(crate) height: Dbu,
+    pub(crate) symmetric_y: bool,
 }
 
 /// A supported `ROW`: `count` abutting sites from `(x, y)` along x.
-struct RowSites {
-    site: usize,
-    x: Dbu,
-    y: Dbu,
-    count: i64,
-    orientation: Orientation,
+pub(crate) struct RowSites {
+    pub(crate) site: usize,
+    pub(crate) x: Dbu,
+    pub(crate) y: Dbu,
+    pub(crate) count: i64,
+    pub(crate) orientation: Orientation,
 }
 
 /// What placement uses of a macro, in DEF database units.
@@ -667,6 +667,28 @@ pub(crate) fn orientation_allowed([x, y, r90]: [bool; 3], orientation: Orientati
     }
 }
 
+/// The orientation a cell of `SYMMETRY` flags `symmetry` takes in a row of
+/// orientation `row`: the row's own, or its mirror image about the y axis
+/// where the site is symmetric.
+pub(crate) fn orientation_in_row(
+    row: Orientation,
+    symmetry: [bool; 3],
+    site_symmetric_y: bool,
+) -> Option<Orientation> {
+    let mirrored = match row {
+        Orientation::N => Orientation::FN,
+        Orientation::FN => Orientation::N,
+        Orientation::S => Orientation::FS,
+        Orientation::FS => Orientation::S,
+        quarter_turn => quarter_turn,
+    };
+    if orientation_allowed(symmetry, row) {
+        Some(row)
+    } else {
+        (site_symmetric_y && orientation_allowed(symmetry, mirrored)).then_some(mirrored)
+    }
+}
+
 /// Whether the orientation turns a cell upside down, which swaps its power
 /// rails. `None` for a quarter turn.
 fn flipped(orientation: Orientation) -> Option<bool> {
@@ -696,6 +718,37 @@ impl Scale {
             subject: subject.to_owned(),
         })
     }
+}
+
+/// The sites and rows of `design` as the legalizer reads them, in DEF
+/// database units, or the first row it refuses.
+pub(crate) fn placement_rows(
+    design: &Design,
+    technology: &Technology,
+) -> Result<(Vec<Site>, Vec<RowSites>), LegalizeError> {
+    let scale = Scale {
+        def: design.scale.ok_or(LegalizeError::MissingUnits)?,
+        lef: technology.scale,
+    };
+    let mut model = Model {
+        design,
+        // Rows are not checked against the die here.
+        die: Rect {
+            x0: 0,
+            y0: 0,
+            x1: 0,
+            y1: 0,
+        },
+        sites: Vec::new(),
+        site_names: Vec::new(),
+        rows: Vec::with_capacity(design.rows.len()),
+        cells: Vec::new(),
+        keep_outs: Vec::new(),
+        keep_out_order: Vec::new(),
+        tallest_keep_out: 0,
+    };
+    model.read_rows(technology, scale)?;
+    Ok((model.sites, model.rows))
 }
 
 /// The inputs as both the legalizer and the verifier read them.
@@ -741,19 +794,7 @@ impl<'a> Model<'a> {
             keep_out_order: Vec::new(),
             tallest_keep_out: 0,
         };
-        for row in &design.rows {
-            let sites = model.row(row, technology, scale)?;
-            model.rows.push(sites);
-        }
-        let rows: Vec<Rect> = (0..model.rows.len())
-            .map(|row| model.row_rect(row))
-            .collect();
-        if let Some(&(_, later)) = overlap_witnesses(&rows, &mut 0).first() {
-            return Err(LegalizeError::UnsupportedRow {
-                row: design.rows[later].name.clone(),
-                defect: RowDefect::Overlapping,
-            });
-        }
+        model.read_rows(technology, scale)?;
 
         let macros = technology.macro_index();
         let mut names = HashSet::with_capacity(design.components.len());
@@ -801,6 +842,23 @@ impl<'a> Model<'a> {
             .max()
             .unwrap_or(0);
         Ok(model)
+    }
+
+    /// Reads and checks every row; rows that share area are refused.
+    fn read_rows(&mut self, technology: &'a Technology, scale: Scale) -> Result<(), LegalizeError> {
+        let design = self.design;
+        for row in &design.rows {
+            let sites = self.row(row, technology, scale)?;
+            self.rows.push(sites);
+        }
+        let rows: Vec<Rect> = (0..self.rows.len()).map(|row| self.row_rect(row)).collect();
+        if let Some(&(_, later)) = overlap_witnesses(&rows, &mut 0).first() {
+            return Err(LegalizeError::UnsupportedRow {
+                row: design.rows[later].name.clone(),
+                defect: RowDefect::Overlapping,
+            });
+        }
+        Ok(())
     }
 
     /// The keep-outs of the design, in the order [`KeepOuts::items`]

@@ -4,7 +4,7 @@
 //! [`super`] states both and the order they visit candidates in.
 
 use super::model::{Choice, Cost, Model, Placed};
-use super::{FloorplanError, Weights};
+use super::{FloorplanError, Infeasible, Weights};
 use std::cmp::Ordering;
 
 /// What the search found.
@@ -51,7 +51,13 @@ fn exhaustive(model: &Model<'_>, budget: u64) -> Result<Solution, FloorplanError
     let mut used = 0_u64;
     let completed = descend(model, &mut state, 0, &mut best, &mut used, budget);
     let Some((_, state)) = best else {
-        return Err(FloorplanError::BudgetExhausted { budget, used });
+        // With no incumbent nothing was pruned by cost, so a completed
+        // search proves that there is no placement.
+        return Err(if completed {
+            no_placement(model).into()
+        } else {
+            FloorplanError::BudgetExhausted { budget, used }
+        });
     };
     Ok(Solution {
         cost: model.cost(&state, blocks),
@@ -70,8 +76,8 @@ fn descend(
     budget: u64,
 ) -> bool {
     for (choice, candidate) in model.blocks[depth].choices.iter().enumerate() {
-        for &sx in &candidate.xs {
-            for &sy in &candidate.ys {
+        for sx in candidate.xs.iter() {
+            for sy in candidate.ys.iter() {
                 *used += 1;
                 if *used > budget {
                     return false;
@@ -100,6 +106,35 @@ fn descend(
     true
 }
 
+/// The blocks at fault when no placement exists: those with no feasible
+/// cell even alone, or else all of them together.
+fn no_placement(model: &Model<'_>) -> Infeasible {
+    let alone = |block: usize| {
+        model.blocks[block]
+            .choices
+            .iter()
+            .enumerate()
+            .any(|(choice, candidate)| {
+                candidate.xs.iter().any(|sx| {
+                    candidate
+                        .ys
+                        .iter()
+                        .any(|sy| model.alone(block, Placed { choice, sx, sy }))
+                })
+            })
+    };
+    let mut blocks: Vec<usize> = (0..model.blocks.len()).filter(|&b| !alone(b)).collect();
+    if blocks.is_empty() {
+        blocks = (0..model.blocks.len()).collect();
+    }
+    Infeasible::NoPlacement {
+        blocks: blocks
+            .into_iter()
+            .map(|block| model.blocks[block].name.clone())
+            .collect(),
+    }
+}
+
 /// The first cell of the first choice that has one.
 fn fallback(model: &Model<'_>, block: usize) -> Placed {
     let choice = model.blocks[block]
@@ -109,8 +144,8 @@ fn fallback(model: &Model<'_>, block: usize) -> Placed {
         .expect("every block has a cell");
     Placed {
         choice,
-        sx: model.blocks[block].choices[choice].xs[0],
-        sy: model.blocks[block].choices[choice].ys[0],
+        sx: model.blocks[block].choices[choice].xs.get(0),
+        sy: model.blocks[block].choices[choice].ys.get(0),
     }
 }
 
@@ -136,13 +171,15 @@ fn construct(model: &Model<'_>, budget: u64, used: &mut u64) -> (Vec<Placed>, Ve
     let blocks = model.blocks.len();
     let mut state: Vec<Placed> = (0..blocks).map(|block| fallback(model, block)).collect();
     let mut placed = vec![false; blocks];
-    'blocks: for block in construction_order(model) {
+    for block in construction_order(model) {
         let mut best: Option<(i128, Placed)> = None;
-        for (choice, candidate) in model.blocks[block].choices.iter().enumerate() {
-            for &sx in &candidate.xs {
-                for &sy in &candidate.ys {
+        let mut spent = false;
+        'trials: for (choice, candidate) in model.blocks[block].choices.iter().enumerate() {
+            for sx in candidate.xs.iter() {
+                for sy in candidate.ys.iter() {
                     if *used >= budget {
-                        break 'blocks;
+                        spent = true;
+                        break 'trials;
                     }
                     *used += 1;
                     let trial = Placed { choice, sx, sy };
@@ -167,6 +204,9 @@ fn construct(model: &Model<'_>, budget: u64, used: &mut u64) -> (Vec<Placed>, Ve
         if let Some((_, trial)) = best {
             state[block] = trial;
             placed[block] = true;
+        }
+        if spent {
+            break;
         }
     }
     (state, placed)
@@ -197,10 +237,6 @@ impl Random {
     }
 }
 
-fn contains(sorted: &[i64], value: i64) -> bool {
-    sorted.binary_search(&value).is_ok()
-}
-
 /// A random change of `current`: a shift, a relocation, a swap of two
 /// blocks' cells, or a change of choice in place. `None` when the change
 /// lands off the straps or outside a choice's cells.
@@ -216,8 +252,8 @@ fn propose(model: &Model<'_>, current: &[Placed], random: &mut Random) -> Option
         }
         Some(Placed {
             choice: index,
-            sx: choice.xs[random.below(choice.xs.len() as u64) as usize],
-            sy: choice.ys[random.below(choice.ys.len() as u64) as usize],
+            sx: choice.xs.get(random.below(choice.xs.len())),
+            sy: choice.ys.get(random.below(choice.ys.len())),
         })
     };
     match random.below(4) {
@@ -227,7 +263,7 @@ fn propose(model: &Model<'_>, current: &[Placed], random: &mut Random) -> Option
                 current[block].sx + i64::try_from(random.below(9)).unwrap() - 4,
                 current[block].sy + i64::try_from(random.below(9)).unwrap() - 4,
             );
-            if !contains(&choice.xs, sx) || !contains(&choice.ys, sy) {
+            if !choice.xs.contains(sx) || !choice.ys.contains(sy) {
                 return None;
             }
             trial[block].sx = sx;
@@ -241,10 +277,10 @@ fn propose(model: &Model<'_>, current: &[Placed], random: &mut Random) -> Option
                 &model.blocks[block].choices[current[block].choice],
                 &model.blocks[other].choices[current[other].choice],
             );
-            if !contains(&a.xs, current[other].sx)
-                || !contains(&a.ys, current[other].sy)
-                || !contains(&b.xs, current[block].sx)
-                || !contains(&b.ys, current[block].sy)
+            if !a.xs.contains(current[other].sx)
+                || !a.ys.contains(current[other].sy)
+                || !b.xs.contains(current[block].sx)
+                || !b.ys.contains(current[block].sy)
             {
                 return None;
             }
@@ -257,8 +293,8 @@ fn propose(model: &Model<'_>, current: &[Placed], random: &mut Random) -> Option
                 return None;
             }
             let candidate = &choices[choice];
-            if !contains(&candidate.xs, current[block].sx)
-                || !contains(&candidate.ys, current[block].sy)
+            if !candidate.xs.contains(current[block].sx)
+                || !candidate.ys.contains(current[block].sy)
             {
                 return None;
             }
@@ -283,8 +319,8 @@ fn relocate(model: &Model<'_>, current: &[Placed], random: &mut Random) -> Vec<P
         let candidate = &model.blocks[block].choices[choice];
         trial[block] = Placed {
             choice,
-            sx: candidate.xs[random.below(candidate.xs.len() as u64) as usize],
-            sy: candidate.ys[random.below(candidate.ys.len() as u64) as usize],
+            sx: candidate.xs.get(random.below(candidate.xs.len())),
+            sy: candidate.ys.get(random.below(candidate.ys.len())),
         };
         return trial;
     }

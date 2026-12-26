@@ -122,7 +122,9 @@
 //! placement satisfies is [`FloorplanError::Infeasible`], which names the
 //! blocks and the limiting axis, and a search that spends its budget
 //! without a feasible placement, where infeasibility was not established,
-//! is [`FloorplanError::BudgetExhausted`]. A failure returns no design.
+//! is [`FloorplanError::BudgetExhausted`]. An exhaustive search that
+//! completes without a placement establishes it
+//! ([`Infeasible::NoPlacement`]). A failure returns no design.
 //! [`FloorplanError::to_json`] writes the error in the report's schema.
 
 //! # Errors
@@ -132,7 +134,9 @@
 //! placement satisfies is [`FloorplanError::Infeasible`], which names the
 //! blocks and the limiting axis, and a search that spends its budget
 //! without a feasible placement, where infeasibility was not established,
-//! is [`FloorplanError::BudgetExhausted`]. A failure returns no design.
+//! is [`FloorplanError::BudgetExhausted`]. An exhaustive search that
+//! completes without a placement establishes it
+//! ([`Infeasible::NoPlacement`]). A failure returns no design.
 
 mod model;
 mod report;
@@ -350,6 +354,12 @@ pub enum InputError {
     MemberSite { module: String, component: String },
     /// A member is taller than its site.
     MemberTooTall { component: String, model: String },
+    /// A member is shorter than its site, or not a whole number of sites
+    /// wide.
+    MemberSize { component: String, model: String },
+    /// A member's name holds `*` or `%`, so the `GROUPS` entry would read it
+    /// as a pattern that also binds `also`, which the module does not name.
+    MemberPattern { component: String, also: String },
     /// The density is not a finite number in `(0, 1]`.
     Density { module: String },
     /// A module offers no shape.
@@ -399,6 +409,9 @@ pub enum Infeasible {
     /// No grid cell of the core keeps the block, halo and straps honoured,
     /// on `axis`.
     NoGridPosition { block: String, axis: Axis },
+    /// The search visited every placement and none is feasible: the blocks
+    /// have no feasible cell even alone, or conflict together.
+    NoPlacement { blocks: Vec<String> },
     /// Every shape of the module is narrower than its widest member.
     RegionTooNarrow {
         module: String,
@@ -517,6 +530,14 @@ impl fmt::Display for InputError {
                 f,
                 "member {component} of {module} names no site or another site than the rows"
             ),
+            Self::MemberSize { component, model } => write!(
+                f,
+                "member {component} of macro {model} does not fill whole sites of one row"
+            ),
+            Self::MemberPattern { component, also } => write!(
+                f,
+                "member {component} reads as a GROUPS pattern that also binds {also}"
+            ),
             Self::MemberTooTall { component, model } => write!(
                 f,
                 "member {component} of macro {model} is taller than its site"
@@ -595,6 +616,8 @@ impl InputError {
             Self::NoMembers { .. } => "no_members",
             Self::MemberSite { .. } => "member_site",
             Self::MemberTooTall { .. } => "member_too_tall",
+            Self::MemberSize { .. } => "member_size",
+            Self::MemberPattern { .. } => "member_pattern",
             Self::Density { .. } => "density",
             Self::NoShapes { .. } => "no_shapes",
             Self::ShapeNotPositive { .. } => "shape_not_positive",
@@ -638,6 +661,9 @@ impl fmt::Display for Infeasible {
                 "no grid cell of the core holds {block} on {} with its halo and straps",
                 axis.as_str()
             ),
+            Self::NoPlacement { blocks } => {
+                write!(f, "no placement holds {}", blocks.join(", "))
+            }
             Self::RegionTooNarrow {
                 module,
                 required_sites,

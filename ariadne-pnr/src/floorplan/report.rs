@@ -218,7 +218,8 @@ impl Report {
                 ))
             })
             .collect();
-        nets.sort_by(|(a, _), (b, _)| b.cmp(a));
+        // Heaviest first, in DEF order among equals, before truncation.
+        nets.sort_by(|(a, x), (b, y)| y.weighted.cmp(&x.weighted).then(a.cmp(b)));
         let hpwl = HpwlReport {
             inter_block: cost.inter,
             io: cost.io,
@@ -592,6 +593,17 @@ pub(crate) fn error_json(error: &super::FloorplanError) -> String {
                     w.key("axis");
                     w.string(axis.as_str());
                 }
+                super::Infeasible::NoPlacement { blocks } => {
+                    let listed = blocks.len().min(MAX_LISTED_BLOCKS);
+                    w.key("blocks");
+                    w.begin_array();
+                    for block in &blocks[..listed] {
+                        w.string(block);
+                    }
+                    w.end_array();
+                    w.key("omitted_blocks");
+                    w.int((blocks.len() - listed) as i128);
+                }
                 super::Infeasible::RegionTooNarrow {
                     module,
                     required_sites,
@@ -612,7 +624,7 @@ pub(crate) fn error_json(error: &super::FloorplanError) -> String {
                     w.key("block");
                     w.string(module);
                     w.key("required_sites");
-                    w.int(*required_sites as i128);
+                    w.int(i128::try_from(*required_sites).unwrap_or(i128::MAX));
                     w.key("largest_shape_sites");
                     w.int(i128::from(*largest_shape_sites));
                 }
@@ -641,6 +653,7 @@ fn infeasible_code(infeasible: &super::Infeasible) -> &'static str {
         super::Infeasible::StrapPhase { .. } => "strap_phase",
         super::Infeasible::SpanExceedsCore { .. } => "span_exceeds_core",
         super::Infeasible::NoGridPosition { .. } => "no_grid_position",
+        super::Infeasible::NoPlacement { .. } => "no_placement",
         super::Infeasible::RegionTooNarrow { .. } => "region_too_narrow",
         super::Infeasible::InsufficientCapacity { .. } => "insufficient_capacity",
     }

@@ -10,12 +10,13 @@ use crate::def::{
     self, Blockage, Connection, Design, DieArea, Group, Halo, Orientation, Placement,
     PlacementLimit, Position, Region, RegionKind,
 };
+use crate::def::{is_pattern, matches};
 use crate::geometry::DbuScale;
 use crate::lef::{Symmetry, Technology};
-use crate::legalize::{self, orientation_allowed, LegalizeError};
+use crate::legalize::{self, LegalizeError, Site};
 use crate::metrics::geometry::{footprint, MacroGeometry, Scale};
 use crate::metrics::{is_rectangle, pin_bounds, Code, Envelope};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A half-open rectangle in DEF database units, computed in 128 bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,8 +116,8 @@ pub(crate) struct Choice {
     pub height: i64,
     /// The growth of the halo on `[x0, y0, x1, y1]` in this orientation.
     pub halo: Option<[i64; 4]>,
-    pub xs: Vec<i64>,
-    pub ys: Vec<i64>,
+    pub xs: Positions,
+    pub ys: Positions,
 }
 
 impl Choice {
@@ -199,6 +200,7 @@ pub(crate) struct Model<'a> {
     pub request: &'a Request,
     pub core: Rect,
     pub site: &'a str,
+    pub site_symmetric_y: bool,
     pub site_width: i64,
     pub row_height: i64,
     pub grid_x: i64,
@@ -238,19 +240,31 @@ fn required_sites(area: i128, site_area: i128, density: f64) -> u128 {
         0 => (fraction, -1074),
         _ => (fraction | (1i128 << 52), biased - 1075),
     };
+    if area <= 0 {
+        return 0;
+    }
+    if mantissa == 0 {
+        return u128::MAX;
+    }
+    // Without its trailing zeros the mantissa needs the least shift.
+    let zeros = mantissa.trailing_zeros();
+    let (mantissa, exponent) = (mantissa >> zeros, exponent + zeros as i32);
     // n * site_area * mantissa >= area * 2^-exponent.
     let shift = exponent.unsigned_abs();
+    // `checked_shl` only checks the shift, not the bits shifted out.
+    let shifted =
+        |value: i128| (shift < 127 && value <= i128::MAX >> shift).then(|| value << shift);
     let (numerator, denominator) = if exponent >= 0 {
         (
             Some(area),
-            site_area
-                .checked_mul(mantissa)
-                .and_then(|value| value.checked_shl(shift)),
+            site_area.checked_mul(mantissa).and_then(shifted),
         )
     } else {
-        (area.checked_shl(shift), site_area.checked_mul(mantissa))
+        (shifted(area), site_area.checked_mul(mantissa))
     };
     match (numerator, denominator) {
+        // A denominator above `i128::MAX` is above the area.
+        (Some(_), None) => 1,
         (Some(numerator), Some(denominator)) if denominator > 0 => {
             let quotient = numerator.div_euclid(denominator);
             let round = i128::from(numerator.rem_euclid(denominator) != 0);
@@ -267,6 +281,58 @@ fn gcd(mut a: i64, mut b: i64) -> i64 {
     a.abs()
 }
 
+/// An arithmetic progression of site or row indices, never materialized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Positions {
+    first: i64,
+    step: i64,
+    count: u64,
+}
+
+impl Positions {
+    const NONE: Self = Self {
+        first: 0,
+        step: 1,
+        count: 0,
+    };
+
+    pub fn len(&self) -> u64 {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The index at `rank`, which is below [`Self::len`].
+    pub fn get(&self, rank: u64) -> i64 {
+        dbu(i128::from(self.first) + i128::from(rank) * i128::from(self.step))
+    }
+
+    pub fn contains(&self, value: i64) -> bool {
+        let offset = i128::from(value) - i128::from(self.first);
+        offset >= 0
+            && offset % i128::from(self.step) == 0
+            && offset / i128::from(self.step) < i128::from(self.count)
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = i64> {
+        (0..self.count).map(move |rank| self.get(rank))
+    }
+}
+
+/// The inverse of `value` modulo `modulus`, for coprime arguments.
+fn inverse(value: i128, modulus: i128) -> i128 {
+    let (mut r0, mut r1) = (modulus, value.rem_euclid(modulus));
+    let (mut t0, mut t1) = (0_i128, 1_i128);
+    while r1 != 0 {
+        let quotient = r0 / r1;
+        (r0, r1) = (r1, r0 - quotient * r1);
+        (t0, t1) = (t1, t0 - quotient * t1);
+    }
+    t0.rem_euclid(modulus)
+}
+
 /// The site or row indices from `lo` to `hi` whose grid coordinate lies on
 /// `strap`; `Err` when no grid coordinate does.
 fn positions(
@@ -275,20 +341,32 @@ fn positions(
     origin: i64,
     pitch: i64,
     strap: Option<Strap>,
-) -> std::result::Result<Vec<i64>, Strap> {
-    let Some(strap) = strap else {
-        return Ok((lo..=hi).collect());
+) -> std::result::Result<Positions, Strap> {
+    let (step, residue) = match strap {
+        None => (1, 0),
+        Some(strap) => {
+            let common = gcd(pitch, strap.pitch);
+            let offset = i128::from(strap.phase) - i128::from(origin);
+            if offset.rem_euclid(i128::from(common)) != 0 {
+                return Err(strap);
+            }
+            // index * pitch = offset (mod strap.pitch), divided by `common`.
+            let step = i128::from(strap.pitch / common);
+            let reduced = (offset / i128::from(common)).rem_euclid(step);
+            let residue = reduced * inverse(i128::from(pitch / common), step) % step;
+            (step, residue)
+        }
     };
-    let common = gcd(pitch, strap.pitch);
-    if (strap.phase - origin).rem_euclid(common) != 0 {
-        return Err(strap);
+    let start = i128::from(lo) + (residue - i128::from(lo)).rem_euclid(step);
+    if start > i128::from(hi) {
+        return Ok(Positions::NONE);
     }
-    let step = strap.pitch / common;
-    let first = (0..step)
-        .find(|&r| (origin + r * pitch - strap.phase).rem_euclid(strap.pitch) == 0)
-        .expect("a residue exists once the phases agree");
-    let start = lo + (first - lo).rem_euclid(step);
-    Ok((start..=hi).step_by(step as usize).collect())
+    let count = (i128::from(hi) - start) / step + 1;
+    Ok(Positions {
+        first: dbu(start),
+        step: dbu(step),
+        count: u64::try_from(count).unwrap_or(u64::MAX),
+    })
 }
 
 /// The least index whose grid coordinate `origin + index * pitch` is at
@@ -389,8 +467,8 @@ impl<'a> Model<'a> {
         if !design.regions.is_empty() || design.groups.iter().any(|g| g.region.is_some()) {
             return Err(InputError::ExistingRegions.into());
         }
-        let (site, site_width, row_height) = grid_site(design, technology, scale)?;
-        let grid_rows = read_rows(design, site_width, row_height)?;
+        let (site, found, grid_rows) = read_rows(design, technology)?;
+        let (site_width, row_height) = (found.width, found.height);
         let (grid_x, grid_y) = design.rows[0].origin;
         for (axis, coordinate) in [
             (Axis::X, request.core.x0),
@@ -415,6 +493,7 @@ impl<'a> Model<'a> {
             request,
             core,
             site,
+            site_symmetric_y: found.symmetric_y,
             site_width,
             row_height,
             grid_x,
@@ -637,8 +716,8 @@ impl<'a> Model<'a> {
                     width,
                     height,
                     halo,
-                    xs: Vec::new(),
-                    ys: Vec::new(),
+                    xs: Positions::NONE,
+                    ys: Positions::NONE,
                 });
             }
             halos.push(block.halo);
@@ -682,6 +761,12 @@ impl<'a> Model<'a> {
                     }
                     .into());
                 }
+                if shape.sites.checked_mul(self.site_width).is_none()
+                    || shape.rows.checked_mul(self.row_height).is_none()
+                    || shape.sites.checked_mul(shape.rows).is_none()
+                {
+                    return Err(overflow(&module.name).into());
+                }
                 if shape.sites < module.min_sites || shape.rows < module.min_rows {
                     return Err(InputError::ShapeBelowMinimum {
                         module: module.name.clone(),
@@ -723,8 +808,18 @@ impl<'a> Model<'a> {
                     }
                     .into());
                 }
-                if pins.size.1 != i128::from(self.row_height) {
+                if pins.size.1 > i128::from(self.row_height) {
                     return Err(InputError::MemberTooTall {
+                        component: member.clone(),
+                        model: entry.model.clone(),
+                    }
+                    .into());
+                }
+                if pins.size.1 != i128::from(self.row_height)
+                    || pins.size.0 <= 0
+                    || pins.size.0 % i128::from(self.site_width) != 0
+                {
+                    return Err(InputError::MemberSize {
                         component: member.clone(),
                         model: entry.model.clone(),
                     }
@@ -733,10 +828,24 @@ impl<'a> Model<'a> {
                 let flags =
                     [Symmetry::X, Symmetry::Y, Symmetry::R90].map(|s| macro_.symmetry.contains(&s));
                 for (index, &orientation) in HORIZONTAL.iter().enumerate() {
-                    row_mask[index] &= orientation_allowed(flags, orientation);
+                    row_mask[index] &=
+                        legalize::orientation_in_row(orientation, flags, self.site_symmetric_y)
+                            .is_some();
                 }
                 area += pins.size.0 * pins.size.1;
                 widest = widest.max(ceil_index(pins.size.0, 0, i128::from(self.site_width)));
+            }
+            let requested: HashSet<&str> = module.members.iter().map(String::as_str).collect();
+            for member in module.members.iter().filter(|member| is_pattern(member)) {
+                if let Some(other) = design.components.iter().find(|component| {
+                    matches(member, &component.name) && !requested.contains(component.name.as_str())
+                }) {
+                    return Err(InputError::MemberPattern {
+                        component: member.clone(),
+                        also: other.name.clone(),
+                    }
+                    .into());
+                }
             }
             if module.area.is_some_and(|declared| declared != area) {
                 return Err(InputError::AreaMismatch {
@@ -782,8 +891,8 @@ impl<'a> Model<'a> {
                     width: shape.sites * self.site_width,
                     height: shape.rows * self.row_height,
                     halo: None,
-                    xs: Vec::new(),
-                    ys: Vec::new(),
+                    xs: Positions::NONE,
+                    ys: Positions::NONE,
                 })
                 .collect();
             halos.push(None);
@@ -831,13 +940,16 @@ impl<'a> Model<'a> {
                     .map(|choice| {
                         let growth = choice.growth();
                         match axis {
-                            Axis::X => choice.width + growth[0] + growth[2],
-                            Axis::Y => choice.height + growth[1] + growth[3],
+                            Axis::X => [choice.width, growth[0], growth[2]],
+                            Axis::Y => [choice.height, growth[1], growth[3]],
                         }
+                        .into_iter()
+                        .map(i128::from)
+                        .sum::<i128>()
                     })
                     .min()
                     .unwrap_or(0);
-                if i128::from(span)
+                if span
                     > match axis {
                         Axis::X => core.x1 - core.x0,
                         Axis::Y => core.y1 - core.y0,
@@ -846,7 +958,7 @@ impl<'a> Model<'a> {
                     return Err(Infeasible::SpanExceedsCore {
                         block: name,
                         axis,
-                        span,
+                        span: i64::try_from(span).unwrap_or(i64::MAX),
                         core_span: core_span(axis)?,
                     }
                     .into());
@@ -861,7 +973,7 @@ impl<'a> Model<'a> {
                     site_pitch,
                 );
                 let hi_x = floor_index(
-                    core.x1 - i128::from(growth[2] + choice.width),
+                    core.x1 - i128::from(growth[2]) - i128::from(choice.width),
                     i128::from(origin_x),
                     site_pitch,
                 );
@@ -871,7 +983,7 @@ impl<'a> Model<'a> {
                     row_pitch,
                 );
                 let hi_y = floor_index(
-                    core.y1 - i128::from(growth[3] + choice.height),
+                    core.y1 - i128::from(growth[3]) - i128::from(choice.height),
                     i128::from(origin_y),
                     row_pitch,
                 );
@@ -902,6 +1014,18 @@ impl<'a> Model<'a> {
                 if empty {
                     return Err(Infeasible::NoGridPosition { block: name, axis }.into());
                 }
+            }
+            // The two axes may each fit only in a different choice.
+            let choices = &self.blocks[index].choices;
+            if choices
+                .iter()
+                .all(|choice| choice.xs.is_empty() || choice.ys.is_empty())
+            {
+                let axis = match choices.first() {
+                    Some(choice) if choice.xs.is_empty() => Axis::X,
+                    _ => Axis::Y,
+                };
+                return Err(Infeasible::NoGridPosition { block: name, axis }.into());
             }
         }
         Ok(())
@@ -1035,23 +1159,21 @@ impl<'a> Model<'a> {
     }
 
     /// Whether block `block` placed at `placed` is fine on its own: away
-    /// from the fixed footprints, and a fence away from the keep-outs with
-    /// room for its members.
+    /// from the fixed footprints and the keep-outs, and a fence with room
+    /// for its members.
     pub fn alone(&self, block: usize, placed: Placed) -> bool {
         let rect = self.block_rect(block, placed);
-        if self.fixed.iter().any(|fixed| fixed.overlaps(&rect)) {
+        if self
+            .fixed
+            .iter()
+            .chain(&self.keep_outs)
+            .any(|taken| taken.overlaps(&rect))
+        {
             return false;
         }
         match &self.blocks[block].kind {
             Kind::Hard { .. } => true,
             Kind::Soft { need, .. } => {
-                if self
-                    .keep_outs
-                    .iter()
-                    .any(|keep_out| keep_out.overlaps(&rect))
-                {
-                    return false;
-                }
                 u128::try_from(self.available_sites(block, rect)).unwrap_or(u128::MAX) >= *need
             }
         }
@@ -1159,8 +1281,8 @@ impl<'a> Model<'a> {
     }
 
     /// What the placement violates, as an area in squared DBU: the area the
-    /// blocks share, with each other, with a fixed footprint or with
-    /// another block's halo; a fence in a keep-out; and the site area a
+    /// blocks share, with each other, with a fixed footprint, a keep-out or
+    /// another block's halo; and the site area a
     /// fence lacks for its members. Zero exactly when the placement is
     /// feasible.
     pub fn penalty(&self, state: &[Placed]) -> i128 {
@@ -1179,7 +1301,8 @@ impl<'a> Model<'a> {
             penalty += self
                 .fixed
                 .iter()
-                .map(|fixed| rect.shared(fixed))
+                .chain(&self.keep_outs)
+                .map(|taken| rect.shared(taken))
                 .sum::<i128>();
             penalty += rects[..i]
                 .iter()
@@ -1192,11 +1315,6 @@ impl<'a> Model<'a> {
                 .map(|(_, halo)| halo.map_or(0, |halo| halo.shared(rect)))
                 .sum::<i128>();
             if let Kind::Soft { need, .. } = &self.blocks[i].kind {
-                penalty += self
-                    .keep_outs
-                    .iter()
-                    .map(|keep_out| rect.shared(keep_out))
-                    .sum::<i128>();
                 let available = u128::try_from(self.available_sites(i, *rect)).unwrap_or(u128::MAX);
                 let shortfall = need.saturating_sub(available).min(i128::MAX as u128);
                 penalty += i128::try_from(shortfall)
@@ -1249,7 +1367,7 @@ impl<'a> Model<'a> {
         self.blocks[block]
             .choices
             .iter()
-            .map(|choice| choice.xs.len() as u128 * choice.ys.len() as u128)
+            .map(|choice| u128::from(choice.xs.len()) * u128::from(choice.ys.len()))
             .sum()
     }
 
@@ -1295,12 +1413,13 @@ fn envelope_of(die: &DieArea) -> Option<Envelope> {
     Some(Envelope::new(x0, y0, x1, y1))
 }
 
-/// The one site the rows name, in DEF database units.
-fn grid_site<'a>(
+/// The one site the rows name, in DEF database units, and the rows on the
+/// grid in order of row index then x, read and checked as the legalizer
+/// reads them.
+fn read_rows<'a>(
     design: &'a Design,
     technology: &'a Technology,
-    scale: DbuScale,
-) -> Result<(&'a str, i64, i64)> {
+) -> Result<(&'a str, Site, Vec<GridRow>)> {
     let site = design
         .rows
         .first()
@@ -1309,71 +1428,53 @@ fn grid_site<'a>(
     if design.rows.iter().any(|row| row.site != site) {
         return Err(InputError::MixedRowSites.into());
     }
-    let mut declared = technology.sites.iter().filter(|s| s.name == site);
-    let found = declared.next().ok_or_else(|| InputError::UnknownSite {
-        site: site.to_owned(),
-    })?;
-    if declared.next().is_some() {
-        return Err(InputError::DuplicateSite {
-            site: site.to_owned(),
-        }
-        .into());
-    }
-    let convert = |value: i64| -> Result<i64> {
-        let wide = scale
-            .convert_to(technology.scale, i128::from(value))
-            .ok_or_else(|| InputError::InexactScale {
-                subject: site.to_owned(),
-            })?;
-        Ok(i64::try_from(wide).map_err(|_| overflow(site))?)
-    };
-    let (width, height) = (convert(found.size.0)?, convert(found.size.1)?);
-    if width <= 0 || height <= 0 {
-        return Err(InputError::EmptySite {
-            site: site.to_owned(),
-        }
-        .into());
-    }
-    Ok((site, width, height))
-}
-
-/// The horizontal rows on the grid, in order of row index then x.
-fn read_rows(design: &Design, site_width: i64, row_height: i64) -> Result<Vec<GridRow>> {
+    let (mut sites, placed) =
+        legalize::placement_rows(design, technology).map_err(|error| row_error(error, site))?;
+    let found = sites.pop().ok_or(InputError::MixedRowSites)?;
+    let (site_width, row_height) = (found.width, found.height);
     let (grid_x, grid_y) = design.rows[0].origin;
-    let mut rows = Vec::with_capacity(design.rows.len());
-    for row in &design.rows {
-        let unsupported = || InputError::RowUnsupported {
-            row: row.name.clone(),
+    let mut rows = Vec::with_capacity(placed.len());
+    for (row, read) in design.rows.iter().zip(placed) {
+        debug_assert_eq!(read.site, 0);
+        let Some(orientation) = HORIZONTAL.iter().position(|&o| o == read.orientation) else {
+            return Err(InputError::RowUnsupported {
+                row: row.name.clone(),
+            }
+            .into());
         };
-        let (count, stacked) = row.repeat.map_or((1, 1), |repeat| repeat.count);
-        if count < 1 || stacked != 1 {
-            return Err(unsupported().into());
-        }
-        let step = row.repeat.and_then(|repeat| repeat.step);
-        if count > 1 && step.is_some_and(|(step, _)| step != site_width) {
-            return Err(unsupported().into());
-        }
-        let Some(orientation) = HORIZONTAL.iter().position(|&o| o == row.orientation) else {
-            return Err(unsupported().into());
-        };
-        let (x, y) = row.origin;
-        if (x - grid_x).rem_euclid(site_width) != 0 || (y - grid_y).rem_euclid(row_height) != 0 {
+        let dx = i128::from(read.x) - i128::from(grid_x);
+        let dy = i128::from(read.y) - i128::from(grid_y);
+        if dx % i128::from(site_width) != 0 || dy % i128::from(row_height) != 0 {
             return Err(InputError::RowOffGrid {
                 row: row.name.clone(),
             }
             .into());
         }
         rows.push(GridRow {
-            sy: (y - grid_y) / row_height,
-            y,
-            x,
-            sites: count,
+            sy: i64::try_from(dy / i128::from(row_height)).map_err(|_| overflow(&row.name))?,
+            y: read.y,
+            x: read.x,
+            sites: read.count,
             orientation,
             blocked: Vec::new(),
         });
     }
     rows.sort_unstable_by_key(|row| (row.sy, row.x));
-    Ok(rows)
+    Ok((site, found, rows))
+}
+
+/// The legalizer's refusal of a row or of the rows' `site`.
+fn row_error(error: LegalizeError, site: &str) -> FloorplanError {
+    match error {
+        LegalizeError::MissingUnits => InputError::MissingUnits,
+        LegalizeError::UnsupportedRow { row, .. } => InputError::RowUnsupported { row },
+        LegalizeError::UnknownSite { site, .. } => InputError::UnknownSite { site },
+        LegalizeError::DuplicateSite { site } => InputError::DuplicateSite { site },
+        LegalizeError::EmptySite { site } => InputError::EmptySite { site },
+        LegalizeError::InexactScale { subject } => InputError::InexactScale { subject },
+        _ => overflow(site),
+    }
+    .into()
 }
 
 fn footprint_rect(position: Position, size: (i128, i128)) -> Result<Rect> {
@@ -1493,6 +1594,10 @@ mod tests {
         assert_eq!(required_sites(600_001, site, 0.75), 3);
         assert_eq!(required_sites(1, site, 1e-300), u128::MAX);
         assert_eq!(required_sites(0, site, 0.5), 0);
+        // The shift must not drop the numerator's high bits.
+        let tiny = 2.0_f64.powi(-70);
+        assert_eq!(required_sites(800_000, site, tiny), 1 << 71);
+        assert_eq!(required_sites(800_000, site, tiny * tiny), u128::MAX);
     }
 
     #[test]
@@ -1503,6 +1608,10 @@ mod tests {
             pitch: 1000,
             phase: 200,
         });
+        let positions = |lo, hi, origin, pitch, strap| {
+            super::positions(lo, hi, origin, pitch, strap)
+                .map(|found| found.iter().collect::<Vec<_>>())
+        };
         assert_eq!(positions(0, 6, 0, 200, strap), Ok(vec![1, 6]));
         assert_eq!(positions(0, 20, 0, 200, strap), Ok(vec![1, 6, 11, 16]));
         // Straps 600 apart from 200 share 200 and -400 with the grid.

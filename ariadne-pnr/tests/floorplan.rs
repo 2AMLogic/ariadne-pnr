@@ -1013,7 +1013,7 @@ fn fence_capacity_counts_the_rows_that_exist() {
     assert_eq!(module.location, (core.0 + 2 * SITE, GRID.1));
     assert_eq!(module.available_sites, Some(8));
     // A fence across the missing rows has raw room and no actual room:
-    // infeasible, which the model does not prove, so the budget goes.
+    // infeasible, which the completed search proves.
     let members8: Vec<String> = (0..8).map(|i| format!("c{i}")).collect();
     let input8 = design(
         core,
@@ -1040,10 +1040,9 @@ fn fence_capacity_counts_the_rows_that_exist() {
     let error = floorplan(&input8, &technology, &request8).unwrap_err();
     assert_eq!(
         error,
-        FloorplanError::BudgetExhausted {
-            budget: 10_000,
-            used: 5
-        }
+        FloorplanError::Infeasible(Infeasible::NoPlacement {
+            blocks: vec!["mod_8".into()]
+        })
     );
 }
 
@@ -1387,4 +1386,154 @@ fn cli_output_is_deterministic_and_matches_the_expected_bytes() {
     assert_eq!(output.status.code(), Some(1));
     assert!(!def_out.exists());
     assert!(String::from_utf8_lossy(&output.stderr).contains("\"class\":\"budget_exhausted\""));
+}
+
+#[test]
+fn a_blockage_holds_a_hard_block_in_both_searches() {
+    let technology = library();
+    let core = core(16, 2);
+    let mut input = design(
+        core,
+        &full_rows(2, 16),
+        vec![unplaced("u_ram", "RAM")],
+        vec![],
+        vec![],
+    );
+    input.blockages = vec![def::Blockage::Placement(def::PlacementBlockage {
+        limit: None,
+        pushdown: false,
+        component: None,
+        rects: vec![[(core.0, core.1), (core.2, core.3)]],
+    })];
+    for budget in [1, 10_000] {
+        let req = request(
+            core,
+            &blocks(&[hard("u_ram", &["N"], "")], &[]),
+            "{\"area\":1,\"inter_block\":1,\"io\":1}",
+            budget,
+        );
+        let error = floorplan(&input, &technology, &req).unwrap_err();
+        let expected = if budget == 1 {
+            FloorplanError::BudgetExhausted { budget, used: 1 }
+        } else {
+            FloorplanError::Infeasible(Infeasible::NoPlacement {
+                blocks: vec!["u_ram".into()],
+            })
+        };
+        assert_eq!(error, expected);
+    }
+}
+
+#[test]
+fn a_member_name_read_as_a_pattern_must_bind_only_members() {
+    let technology = library();
+    let core = core(16, 2);
+    let input = design(
+        core,
+        &full_rows(2, 16),
+        vec![unplaced("a%0", "G2"), unplaced("ab0", "G2")],
+        vec![],
+        vec![],
+    );
+    let req = request(
+        core,
+        &blocks(&[], &[soft("m", &["a%0"], "1.0", &[(4, 1)], "")]),
+        "{\"area\":1,\"inter_block\":1,\"io\":1}",
+        100,
+    );
+    assert_eq!(
+        floorplan(&input, &technology, &req).unwrap_err(),
+        FloorplanError::Input(InputError::MemberPattern {
+            component: "a%0".into(),
+            also: "ab0".into(),
+        })
+    );
+}
+
+#[test]
+fn rows_and_shapes_the_fence_cannot_use_are_typed_errors() {
+    let technology = library();
+    let core = core(8, 1);
+    let members = || vec![unplaced("m0", "G2")];
+    let run = |rows: &[(i64, i64, i64)], sites: i64| {
+        let input = design(core, rows, members(), vec![], vec![]);
+        let req = request(
+            core,
+            &blocks(&[], &[soft("m", &["m0"], "1.0", &[(sites, 1)], "")]),
+            "{\"area\":1,\"inter_block\":1,\"io\":1}",
+            100,
+        );
+        floorplan(&input, &technology, &req).map(|_| ())
+    };
+    assert!(matches!(
+        run(&[(0, 0, 3), (0, 0, 3)], 4),
+        Err(FloorplanError::Input(InputError::RowUnsupported { .. }))
+    ));
+    assert!(matches!(
+        run(&[(0, 0, 8)], (1 << 61) + 2),
+        Err(FloorplanError::Input(InputError::Overflow { .. }))
+    ));
+}
+
+#[test]
+fn a_hard_block_without_a_cell_on_both_axes_is_infeasible() {
+    let technology = library();
+    // 4000 by 4000 DBU: SOC fits each axis in a different orientation.
+    let core = core(20, 2);
+    let input = design(
+        core,
+        &full_rows(2, 20),
+        vec![unplaced("u_soc", "SOC")],
+        vec![],
+        vec![],
+    );
+    let req = request(
+        core,
+        &blocks(&[hard("u_soc", &["N", "W"], "")], &[]),
+        "{\"area\":1,\"inter_block\":1,\"io\":1}",
+        1,
+    );
+    assert!(matches!(
+        floorplan(&input, &technology, &req),
+        Err(FloorplanError::Infeasible(_))
+    ));
+}
+
+#[test]
+fn a_budget_ending_mid_block_keeps_the_best_placement() {
+    let technology = library();
+    let core = core(60, 6);
+    let input = design(
+        core,
+        &full_rows(6, 60),
+        vec![unplaced("u_ram2", "RAM")],
+        vec![("clk", "n0", 6800, 0)],
+        vec![("n0", vec![pin("u_ram2", "Q")])],
+    );
+    let objective = |budget| {
+        let req = request(
+            core,
+            &blocks(&[hard("u_ram2", &["N"], "")], &[]),
+            "{\"area\":0,\"inter_block\":0,\"io\":1}",
+            budget,
+        );
+        floorplan(&input, &technology, &req)
+            .unwrap()
+            .report
+            .objective
+    };
+    let costs: Vec<i128> = (1..40).map(objective).collect();
+    assert!(costs.windows(2).all(|w| w[1] <= w[0]), "{costs:?}");
+}
+
+#[test]
+fn the_library_scale_does_not_change_the_floorplan() {
+    let (design, technology, request) = fixture();
+    let fine =
+        lef::parse(&LIBRARY.replace("DATABASE MICRONS 1000", "DATABASE MICRONS 2000")).unwrap();
+    assert_ne!(technology.scale, fine.scale);
+    assert_eq!(
+        floorplan(&design, &fine, &request).unwrap().design,
+        floorplan(&design, &technology, &request).unwrap().design
+    );
 }

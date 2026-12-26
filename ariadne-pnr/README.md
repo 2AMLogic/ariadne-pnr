@@ -149,8 +149,10 @@ what `place` and `legalize` take. `ariadne-floorplan` is the command:
 
 ```
 cargo run -p ariadne-pnr --bin ariadne-floorplan -- \
-    tests/fixtures/floorplan/technology.lef tests/fixtures/floorplan/design.def \
-    tests/fixtures/floorplan/request.json --def-out floorplan.def --output floorplan.json
+    --lef tests/fixtures/floorplan/technology.lef \
+    --def tests/fixtures/floorplan/design.def \
+    --request tests/fixtures/floorplan/request.json \
+    --def-out floorplan.def --output floorplan.json
 ```
 
 The request names the core, a rectangle of the site/row grid of the
