@@ -28,9 +28,9 @@
 //!
 //! # GCell grid and cells
 //!
-//! Every `GCELLGRID` of an axis contributes the lines `start + k * step`
-//! for `k` from 0 to its `DO` count; the lines of an axis are sorted and
-//! deduplicated into [`Supply::x_lines`] and [`Supply::y_lines`]. Column
+//! Every `GCELLGRID` of an axis contributes exactly `DO` lines at
+//! `start + k * step` for `0 <= k < DO`. The lines of an axis are sorted
+//! and deduplicated into [`Supply::x_lines`] and [`Supply::y_lines`]. Column
 //! `c` is `[x_lines[c], x_lines[c + 1])` and row `r` is `[y_lines[r],
 //! y_lines[r + 1])`: a point on a shared line lies in the cell above it or
 //! to its right, and one on the last line lies in no cell. The cell `(c, r)`
@@ -44,12 +44,11 @@
 //!
 //! # Tracks and capacity
 //!
-//! A `TRACKS` statement names routing layers and an axis: `Y` for a
-//! `HORIZONTAL` layer, whose tracks run along `x`, and `X` for a
-//! `VERTICAL` one; a statement on another layer or axis is an error. Its
-//! `DO` count coordinates are `start + k * step`, and a coordinate that
-//! several statements define is one track. Every track spans the whole
-//! grid.
+//! Supply requires an explicit `LAYER` list on each `TRACKS` statement.
+//! The axis is `Y` for a `HORIZONTAL` layer, whose tracks run along `x`,
+//! and `X` for a `VERTICAL` one. Its `DO` count coordinates are
+//! `start + k * step`, and a coordinate that several statements define is
+//! one track. Every track spans the whole grid.
 //!
 //! A wire edge joins two neighbouring cells along its layer's direction.
 //! Its capacity is the number of the layer's tracks that cross it and that
@@ -97,9 +96,9 @@
 //!   `p + o` is in LEF units, the rest in DEF units. A rectangle stays a
 //!   rectangle and a polygon turns vertex by vertex. A `PLACED` component
 //!   can move, so its `OBS` contributes nothing.
-//! - A record or an `OBS` on a layer outside the stack, such as a cut
-//!   layer, contributes nothing; [`crate::def::validate`] checks layer
-//!   names.
+//! - A wire blockage or an `OBS` on a declared nonrouting layer, such as
+//!   a cut layer, contributes nothing. An undeclared obstacle layer
+//!   causes [`SupplyError::UnknownObstacleLayer`].
 //! - Polygon edges are horizontal, vertical or at 45 degrees, as both
 //!   readers require, and a polygon is taken as simple.
 //!
@@ -107,14 +106,16 @@
 //!
 //! Input that would make the supply wrong is refused before any capacity
 //! is set: a design without `UNITS`, a `GCELLGRID` missing along an axis
-//! or with a nonpositive step, a `TRACKS` statement on a layer outside the
-//! stack or on the wrong axis, with a nonpositive step or with more than
-//! [`MAX_TRACKS`] coordinates in all, a diagonal routing layer, an
-//! unsupported blockage option, a fixed component whose macro is unknown
-//! or declares no `SIZE`, a LEF value with no exact DEF value, a polygon
-//! with another edge, a grid line beyond the signed 64-bit range, and
-//! whatever the kernel refuses, as [`SupplyError::Route`]. Records that
-//! cannot change any wire capacity are skipped, as listed above.
+//! or with a nonpositive count or step, a `TRACKS` statement without
+//! explicit layers, on a layer outside the stack or on the wrong axis,
+//! with a nonpositive count or step or with more than [`MAX_TRACKS`]
+//! coordinates in all, a diagonal routing layer, an undeclared obstacle
+//! layer, an unsupported blockage option, a fixed component whose macro
+//! is unknown or declares no `SIZE`, a LEF value with no exact DEF value,
+//! a polygon with another edge, a grid line beyond the signed 64-bit
+//! range, and whatever the kernel refuses, as [`SupplyError::Route`].
+//! Records that cannot change any wire capacity are skipped, as listed
+//! above.
 //!
 //! # Determinism and complexity
 //!
@@ -181,15 +182,25 @@ pub enum SupplyError {
         /// The axis.
         axis: Axis,
     },
-    /// A `GCELLGRID` of the axis has a nonpositive step, or the lines of
-    /// the axis bound no cell.
+    /// A `GCELLGRID` of the axis has a nonpositive count or step, or the
+    /// lines of the axis bound no cell.
     InvalidGcellGrid {
         /// The axis.
         axis: Axis,
     },
+    /// A `TRACKS` statement has a nonpositive `DO` count.
+    TrackCount {
+        /// Index of the statement.
+        statement: usize,
+    },
     /// The `TRACKS` statement at `statement`, zero-based, has a nonpositive
     /// step.
     TrackStep {
+        /// Index of the statement.
+        statement: usize,
+    },
+    /// A `TRACKS` statement omits the layer list required by supply.
+    MissingTrackLayers {
         /// Index of the statement.
         statement: usize,
     },
@@ -225,6 +236,13 @@ pub enum SupplyError {
         blockage: usize,
         /// The option.
         option: BlockageOption,
+    },
+    /// A blockage or fixed component obstruction names an undeclared layer.
+    UnknownObstacleLayer {
+        /// The blockage index or component name, with its kind.
+        subject: String,
+        /// The layer as written.
+        layer: String,
     },
     /// A fixed component names a macro the library does not declare.
     UnknownMacro {
@@ -266,12 +284,19 @@ impl fmt::Display for SupplyError {
             }
             Self::InvalidGcellGrid { axis } => write!(
                 f,
-                "a GCELLGRID along {} has a nonpositive step or bounds no cell",
+                "a GCELLGRID along {} has a nonpositive count or step, or bounds no cell",
                 axis_name(*axis)
             ),
+            Self::TrackCount { statement } => {
+                write!(f, "TRACKS statement {statement} has a nonpositive DO count")
+            }
             Self::TrackStep { statement } => {
                 write!(f, "TRACKS statement {statement} has a nonpositive step")
             }
+            Self::MissingTrackLayers { statement } => write!(
+                f,
+                "TRACKS statement {statement} requires an explicit LAYER list"
+            ),
             Self::TrackLayer { statement, layer } => write!(
                 f,
                 "TRACKS statement {statement} names layer {layer}, which is not a routing layer of the stack"
@@ -293,6 +318,9 @@ impl fmt::Display for SupplyError {
                 "layer blockage {blockage} has + {}, which is not supported",
                 option.as_str()
             ),
+            Self::UnknownObstacleLayer { subject, layer } => {
+                write!(f, "{subject} names unknown obstacle layer {layer}")
+            }
             Self::UnknownMacro { component, model } => {
                 write!(f, "component {component} uses unknown macro {model}")
             }
@@ -475,10 +503,10 @@ fn lines(grids: &[GcellGrid], axis: Axis) -> Result<Vec<i128>, SupplyError> {
     let mut found = false;
     for grid in grids.iter().filter(|grid| grid.axis == axis) {
         found = true;
-        if grid.step <= 0 {
+        if grid.count <= 0 || grid.step <= 0 {
             return Err(SupplyError::InvalidGcellGrid { axis });
         }
-        for k in 0..=grid.count {
+        for k in 0..grid.count {
             lines.push(i128::from(grid.start) + i128::from(k) * i128::from(grid.step));
             if lines.len() > MAX_CELLS {
                 return Err(SupplyError::Route(RouteError::GridTooLarge));
@@ -500,8 +528,14 @@ fn lines(grids: &[GcellGrid], axis: Axis) -> Result<Vec<i128>, SupplyError> {
 fn read_tracks(design: &Design, stack: &mut [StackLayer]) -> Result<(), SupplyError> {
     let mut total: i64 = 0;
     for (statement, tracks) in design.tracks.iter().enumerate() {
+        if tracks.count <= 0 {
+            return Err(SupplyError::TrackCount { statement });
+        }
         if tracks.step <= 0 {
             return Err(SupplyError::TrackStep { statement });
+        }
+        if tracks.layers.is_empty() {
+            return Err(SupplyError::MissingTrackLayers { statement });
         }
         total = total.saturating_add(tracks.count.saturating_mul(tracks.layers.len() as i64));
         if total > MAX_TRACKS as i64 {
@@ -536,6 +570,23 @@ fn read_tracks(design: &Design, stack: &mut [StackLayer]) -> Result<(), SupplyEr
     Ok(())
 }
 
+/// Resolve a declared obstacle layer to its routing stack index, if any.
+fn obstacle_layer(
+    technology: &Technology,
+    stack: &[StackLayer],
+    layer: &str,
+    subject: &str,
+) -> Result<Option<usize>, SupplyError> {
+    if technology.layers.iter().any(|known| known.name == layer) {
+        Ok(index_of(stack, layer))
+    } else {
+        Err(SupplyError::UnknownObstacleLayer {
+            subject: subject.to_owned(),
+            layer: layer.to_owned(),
+        })
+    }
+}
+
 /// Read the layer blockages and the obstructions of fixed components into
 /// the obstacles of their layers.
 fn read_obstacles(
@@ -551,8 +602,9 @@ fn read_obstacles(
         if blockage.purpose.is_some() {
             continue; // Slots and fill keep no signal wire out.
         }
-        let Some(layer) = index_of(stack, &blockage.layer) else {
-            continue; // Outside the stack, such as a cut layer.
+        let subject = format!("blockage {index}");
+        let Some(layer) = obstacle_layer(technology, stack, &blockage.layer, &subject)? else {
+            continue;
         };
         if let Some(option) = unmodelled(blockage) {
             return Err(SupplyError::UnsupportedBlockageOption {
@@ -560,7 +612,6 @@ fn read_obstacles(
                 option,
             });
         }
-        let subject = format!("blockage {index}");
         for shape in &blockage.shapes {
             let polygon = match shape {
                 ViaGeometry::Rect(corners) => Polygon::of_rect(corners.map(widen)),
@@ -596,7 +647,7 @@ fn read_obstacles(
         let origin = widen(macro_.origin);
         let subject = format!("component {}", component.name);
         for geometry in &macro_.obstructions {
-            let Some(layer) = index_of(stack, &geometry.layer) else {
+            let Some(layer) = obstacle_layer(technology, stack, &geometry.layer, &subject)? else {
                 continue;
             };
             for shape in &geometry.shapes {
@@ -841,12 +892,13 @@ fn meets(points: &[(i128, i128)], t: i128, a: i128, b: i128, vertical: bool) -> 
                 along.push((ax.min(bx), ax.max(bx)));
             }
         } else if ay.min(by) <= t && t < ay.max(by) {
-            // Exact: the edge is vertical, or at 45 degrees, so the quotient
-            // is a whole number.
+            // A diagonal moves one DBU along the track per DBU across it.
             let x = if ax == bx {
                 ax
+            } else if (ax < bx) == (ay < by) {
+                ax + (t - ay)
             } else {
-                ax + (t - ay) * (bx - ax) / (by - ay)
+                ax - (t - ay)
             };
             crossings.push(x);
         }

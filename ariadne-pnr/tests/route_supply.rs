@@ -59,8 +59,8 @@ VERSION 5.8 ;
 DESIGN s ;
 UNITS DISTANCE MICRONS 1000 ;
 DIEAREA ( 0 0 ) ( 4000 2000 ) ;
-GCELLGRID X 0 DO 4 STEP 1000 ;
-GCELLGRID Y 0 DO 2 STEP 1000 ;
+GCELLGRID X 0 DO 5 STEP 1000 ;
+GCELLGRID Y 0 DO 3 STEP 1000 ;
 TRACKS Y 100 DO 5 STEP 400 LAYER M1 ;
 TRACKS X 200 DO 4 STEP 1000 LAYER M2 ;
 ";
@@ -193,6 +193,18 @@ fn tracks_supply_their_cells() {
     assert_eq!(supply.into_grid().capacity(wire(1, 1, 0)), Some(2));
 }
 
+#[test]
+fn gcell_patterns_merge_only_their_declared_lines() {
+    let header = HEADER.replace(
+        "GCELLGRID X 0 DO 5 STEP 1000 ;",
+        "GCELLGRID X 1000 DO 3 STEP 1500 ; GCELLGRID X 0 DO 2 STEP 1000 ;",
+    );
+    let supply = derive(&designed(&header, ""), &library()).unwrap();
+    assert_eq!(supply.x_lines(), [0, 1000, 2500, 4000]);
+    assert_eq!(supply.cell(2000, 500), Some((1, 0)));
+    assert_eq!(supply.cell(4000, 500), None);
+}
+
 /// A track on a shared g-cell line belongs to the cell above it, a vertical
 /// one to the cell to its right; one on the last line supplies nothing; and
 /// a coordinate two statements define is one track.
@@ -238,6 +250,32 @@ fn def_polygon_removes_only_inside_the_polygon() {
     // edge (2, 1) loses them; edge (1, 1) keeps both although the box
     // [2000, 4000] x [0, 2000] holds their spans' ends.
     assert_capacities(&supply, &[3, 0, 0, 2, 2, 0], BASELINE[1]);
+}
+
+#[test]
+fn large_diagonal_crossings_remove_tracks_on_both_slopes() {
+    let header = "\
+        VERSION 5.8 ; DESIGN s ; UNITS DISTANCE MICRONS 1000 ;
+        GCELLGRID X -9000000000000000000 DO 5 STEP 4500000000000000000 ;
+        GCELLGRID Y 0 DO 3 STEP 4500000000000000000 ;
+        TRACKS Y 8000000000000000000 DO 1 STEP 1000 LAYER M1 ;
+    ";
+    let library = library();
+    let bound = 9_000_000_000_000_000_000_i64;
+    for (bottom_x, top_x, expected) in [
+        (-bound, bound, [0, 0, 0, 1, 1, 0]),
+        (bound, -bound, [0, 0, 0, 0, 1, 1]),
+    ] {
+        // At y = 8e18 the two diagonals cross at x = 8e18 and x = -8e18.
+        // Each triangle therefore blocks the track on one outer edge.
+        let body = format!(
+            "BLOCKAGES 1 ; - LAYER M1 \
+             POLYGON ( {bottom_x} -{bound} ) ( {top_x} {bound} ) ( {top_x} -{bound} ) ; \
+             END BLOCKAGES "
+        );
+        let supply = derive(&designed(header, &body), &library).unwrap();
+        assert_capacities(&supply, &expected, &[0; 4]);
+    }
 }
 
 /// The oriented `OBS` of a fixed macro with a nonzero `ORIGIN`, placed with
@@ -348,6 +386,38 @@ fn unmodelled_blockage_options_are_refused() {
     assert_capacities(&supply, BASELINE[0], BASELINE[1]);
 }
 
+#[test]
+fn unknown_def_blockage_layers_are_reported() {
+    let body = "BLOCKAGES 2 ; \
+        - LAYER V1 RECT ( 0 0 ) ( 4000 2000 ) ; \
+        - LAYER MISSING RECT ( 0 0 ) ( 4000 2000 ) ; \
+        END BLOCKAGES ";
+    assert_eq!(
+        derive(&design(body), &library()),
+        Err(SupplyError::UnknownObstacleLayer {
+            subject: "blockage 1".into(),
+            layer: "MISSING".into(),
+        })
+    );
+}
+
+#[test]
+fn macro_obstructions_distinguish_cut_layers_from_unknown_layers() {
+    let fixed = design("COMPONENTS 1 ; - u_block BLOCK + FIXED ( 3000 0 ) W ; END COMPONENTS ");
+    let on_cut = lef::parse(&LIBRARY.replace("    LAYER M1 ;", "    LAYER V1 ;")).unwrap();
+    let supply = derive(&fixed, &on_cut).unwrap();
+    assert_capacities(&supply, BASELINE[0], &[1, 1, 1, 0]);
+
+    let unknown = lef::parse(&LIBRARY.replace("    LAYER M1 ;", "    LAYER MISSING ;")).unwrap();
+    assert_eq!(
+        derive(&fixed, &unknown),
+        Err(SupplyError::UnknownObstacleLayer {
+            subject: "component u_block".into(),
+            layer: "MISSING".into(),
+        })
+    );
+}
+
 /// A two-pin net detours around an edge whose capacity a blockage zeroes,
 /// with no use of that edge; a cut through every layer is unreachable.
 #[test]
@@ -381,23 +451,31 @@ fn routes_avoid_physically_blocked_edges() {
 #[test]
 fn invalid_grids_are_refused() {
     let library = library();
-    let without_y = HEADER.replace("GCELLGRID Y 0 DO 2 STEP 1000 ;\n", "");
+    let without_y = HEADER.replace("GCELLGRID Y 0 DO 3 STEP 1000 ;\n", "");
     assert_eq!(
         derive(&designed(&without_y, ""), &library),
         Err(SupplyError::MissingGcellGrid { axis: Axis::Y })
     );
-    let zero_step = HEADER.replace("GCELLGRID Y 0 DO 2 STEP 1000", "GCELLGRID Y 0 DO 2 STEP 0");
+    let zero_step = HEADER.replace("GCELLGRID Y 0 DO 3 STEP 1000", "GCELLGRID Y 0 DO 3 STEP 0");
     assert_eq!(
         derive(&designed(&zero_step, ""), &library),
         Err(SupplyError::InvalidGcellGrid { axis: Axis::Y })
     );
+    let one_line = HEADER.replace(
+        "GCELLGRID Y 0 DO 3 STEP 1000",
+        "GCELLGRID Y 0 DO 1 STEP 1000",
+    );
+    assert_eq!(
+        derive(&designed(&one_line, ""), &library),
+        Err(SupplyError::InvalidGcellGrid { axis: Axis::Y })
+    );
     let huge = HEADER
         .replace(
-            "GCELLGRID X 0 DO 4 STEP 1000",
+            "GCELLGRID X 0 DO 5 STEP 1000",
             "GCELLGRID X 0 DO 2000 STEP 1",
         )
         .replace(
-            "GCELLGRID Y 0 DO 2 STEP 1000",
+            "GCELLGRID Y 0 DO 3 STEP 1000",
             "GCELLGRID Y 0 DO 2000 STEP 1",
         );
     assert_eq!(
@@ -405,8 +483,8 @@ fn invalid_grids_are_refused() {
         Err(SupplyError::Route(RouteError::GridTooLarge))
     );
     let far = HEADER.replace(
-        "GCELLGRID X 0 DO 4 STEP 1000",
-        "GCELLGRID X 9223372036854775700 DO 4 STEP 1000",
+        "GCELLGRID X 0 DO 5 STEP 1000",
+        "GCELLGRID X 9223372036854775700 DO 5 STEP 1000",
     );
     assert_eq!(
         derive(&designed(&far, ""), &library),
@@ -424,7 +502,11 @@ fn invalid_grids_are_refused() {
 #[test]
 fn invalid_tracks_are_refused() {
     let library = library();
-    let cases: [(String, SupplyError); 5] = [
+    let cases = [
+        (
+            "TRACKS Y 500 DO 1 STEP 1000 ; ".to_owned(),
+            SupplyError::MissingTrackLayers { statement: 0 },
+        ),
         (
             "TRACKS X 100 DO 5 STEP 400 LAYER M1 ; ".to_owned(),
             SupplyError::TrackAxis {
@@ -467,6 +549,26 @@ fn invalid_tracks_are_refused() {
             derive(&designed(&header, &statement), &library),
             Err(error),
             "{statement}"
+        );
+    }
+}
+
+#[test]
+fn supply_rejects_nonpositive_counts_in_the_design_model() {
+    let library = library();
+    for count in [0, -1] {
+        let mut invalid_tracks = design("");
+        invalid_tracks.tracks[1].count = count;
+        assert_eq!(
+            derive(&invalid_tracks, &library),
+            Err(SupplyError::TrackCount { statement: 1 })
+        );
+
+        let mut invalid_grid = design("GCELLGRID X 0 DO 1 STEP 1000 ; ");
+        invalid_grid.gcell_grids[2].count = count;
+        assert_eq!(
+            derive(&invalid_grid, &library),
+            Err(SupplyError::InvalidGcellGrid { axis: Axis::X })
         );
     }
 }
