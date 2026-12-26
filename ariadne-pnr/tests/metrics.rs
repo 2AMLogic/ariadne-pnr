@@ -2921,3 +2921,28 @@ fn keep_outs_are_hand_computable_stable_and_bounded() {
     )));
     check_json(&json);
 }
+
+#[test]
+fn an_empty_footprint_overlaps_no_keep_out() {
+    for (size, hits) in [("0 BY 1", 0), ("1 BY 0", 0), ("1 BY 1", 1)] {
+        let library = technology(
+            1000,
+            &format!(
+                "SITE core SIZE 1 BY 1 ; CLASS CORE ; END core\n\
+                 MACRO cell CLASS CORE ; ORIGIN 0 0 ; SIZE {size} ; SITE core ; END cell"
+            ),
+        );
+        let design = parse_design(
+            1000,
+            &format!(
+                "{}\nROW r core 0 0 N DO 10 BY 1 STEP 1000 0 ;\n{}\n\
+                 BLOCKAGES 1 ; - PLACEMENT RECT ( 1000 0 ) ( 3000 1000 ) ; END BLOCKAGES",
+                die(10_000, 1000),
+                components_section(1, "- c cell + PLACED ( 2000 500 ) N ;")
+            ),
+        );
+        let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
+        let keep_outs = report.keep_outs.unwrap();
+        assert_eq!(keep_outs.overlapping_cells, hits, "SIZE {size}");
+    }
+}

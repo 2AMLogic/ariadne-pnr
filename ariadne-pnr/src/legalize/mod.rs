@@ -800,9 +800,12 @@ impl<'a> Model<'a> {
     }
 
     /// Leaves in `hits` the indices in `keep_outs` of the keep-outs that
-    /// share area with `rect`, in that order.
+    /// share area with `rect`, in that order: none if `rect` has no area.
     fn keep_out_hits(&self, rect: Rect, hits: &mut Vec<usize>) {
         hits.clear();
+        if rect.is_empty() {
+            return;
+        }
         // A keep-out that starts the tallest height or more below the
         // footprint ends at or below it.
         let lowest = i128::from(rect.y0) - self.tallest_keep_out;
