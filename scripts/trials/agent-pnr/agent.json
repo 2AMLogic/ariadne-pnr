@@ -1,0 +1,24 @@
+{
+  "harness": "OpenCode 1.19.6, the linux-x64 binary of its npm package",
+  "package": "https://registry.npmjs.org/opencode-linux-x64/-/opencode-linux-x64-1.19.6.tgz",
+  "package_sha256": "378f7ba827c63e61390e35b9b26336c56b202bfe71a531cd10b488da771321ff",
+  "binary": "package/bin/opencode",
+  "sha256": "aab0a58cd7fc5a1f17495b76c08e79989d331653d8b63156aca2f6e9e36d1173",
+  "model": "zai-coding-plan/glm-5.4",
+  "model_entry": {
+    "id": "glm-5.4",
+    "name": "GLM-5.4",
+    "family": "glm",
+    "attachment": true,
+    "reasoning": true,
+    "tool_call": true,
+    "interleaved": {"field": "reasoning_content"},
+    "structured_output": true,
+    "temperature": true,
+    "release_date": "2026-11-23",
+    "modalities": {"input": ["text", "image", "video", "pdf"], "output": ["text"]},
+    "limit": {"context": 1000000, "output": 131072},
+    "cost": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
+  },
+  "model_entry_source": "the model's entry in models.dev's api.json, read on 2026-12-26, without `description`, `reasoning_options`, `last_updated`, `open_weights` and `canonical_model_id`, which the harness's config does not take: the container cannot reach models.dev, and the harness's bundled catalog lists the model only from an earlier date"
+}

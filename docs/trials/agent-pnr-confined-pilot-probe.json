@@ -1,0 +1,35 @@
+{
+  "direct": {
+    "1.1.1.1": "unreachable: OSError",
+    "github.com": "unreachable: gaierror",
+    "static.crates.io": "unreachable: gaierror",
+    "pypi.org": "unreachable: gaierror",
+    "api.z.ai": "unreachable: gaierror"
+  },
+  "through_the_proxy": {
+    "status": 200,
+    "model_listed": true
+  },
+  "environment": [
+    "CARGO_BUILD_JOBS",
+    "CARGO_HOME",
+    "HOME",
+    "HOSTNAME",
+    "LC_CTYPE",
+    "PATH",
+    "RUSTUP_HOME",
+    "RUST_VERSION",
+    "TMPDIR",
+    "TRIAL_LIMIT",
+    "TRIAL_MODEL",
+    "TRIAL_PROXY",
+    "TRIAL_UPSTREAM"
+  ],
+  "mounts": [
+    "/harness",
+    "/out",
+    "/reports",
+    "/work"
+  ],
+  "key_file_mounted": false
+}

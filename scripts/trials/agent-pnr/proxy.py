@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""The reverse proxy between the trial's agent and one hosted model.
+
+    proxy.py --upstream https://api.z.ai --prefix /api/coding/paas/v4 --key-file FILE --meter DIR [--port 8080]
+
+The agent's container has no route but this proxy ([the protocol](../../../docs/trials/agent-pnr-protocol.md),
+Reaching a hosted model). The proxy runs in a container of its own, on the
+agent's network and on one with a route out. It forwards to one host, and only
+the endpoints in `ENDPOINTS` under one path prefix, matched exactly; it answers
+403 to everything else, so no package index, no other host and no other part of
+the host's API is reachable through it. It adds the credential from the key file,
+which the agent's container is never given, and changes nothing else in what
+passes through.
+
+It also meters. Each response's `usage`, as the model's API reports it, is
+appended to `meter.jsonl` under the meter directory with the time, the path,
+the model, the status and how the response ended. Nothing else is kept: no
+prompt, no completion, no header. `trial.py supervise --cap` reads the file,
+which the agent cannot reach, so the agent cannot change its own count.
+[`tokens.py`](tokens.py) turns the rows into token classes and credits.
+
+Standard library only.
+"""
+
+import argparse
+import gzip
+import http.client
+import json
+import ssl
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+# Headers of one connection, which do not pass: the proxy answers or chunks itself.
+HOP = ("connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
+       "trailers", "transfer-encoding", "upgrade", "host", "content-length", "authorization",
+       "accept-encoding", "content-encoding")
+# What is forwarded, by method and path under the prefix, and whether it is a
+# turn, which can report `usage`. The match is on the whole request target: no
+# `..`, escape, query or other endpoint of the host gets the credential, and
+# nothing billable goes past the meter.
+ENDPOINTS = {("POST", "/chat/completions"): True, ("GET", "/models"): False}
+MAX_BODY = 256 << 20
+TIMEOUT = 600
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+class Meter:
+    """`meter.jsonl`: one JSON row when a turn starts and one when each request
+    ends, appended under a lock. A turn is a request that can report `usage`."""
+
+    def __init__(self, directory):
+        self.path = Path(directory) / "meter.jsonl"
+        self.lock = threading.Lock()
+        self.in_flight = 0
+        self.turns = 0
+
+    def enter(self):
+        """Count a turn as in flight, returning its number and how many others were."""
+        with self.lock:
+            self.turns += 1
+            others, self.in_flight = self.in_flight, self.in_flight + 1
+            return self.turns, others
+
+    def leave(self):
+        with self.lock:
+            self.in_flight -= 1
+
+    def write(self, **row):
+        line = json.dumps({"at": now(), **row}, sort_keys=True) + "\n"
+        with self.lock, open(self.path, "a") as stream:
+            stream.write(line)
+
+
+class TooLarge(Exception):
+    pass
+
+
+class ClientGone(Exception):
+    """The agent's harness stopped reading."""
+
+
+class UpstreamFailed(Exception):
+    """The model's host failed, before or during the response."""
+
+    def __init__(self, error):
+        super().__init__()
+        self.name = type(error).__name__  # the type alone: a message can hold addresses
+
+
+def described(body):
+    """What the meter keeps of a request: its model and whether it streams."""
+    try:
+        document = json.loads(body) if body else {}
+    except ValueError:
+        return {}
+    if not isinstance(document, dict):
+        return {}
+    return {name: document[name] for name in ("model", "stream") if name in document}
+
+
+class Proxy(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "trial-proxy"
+    upstream = None
+    prefix = ""
+    key = ""
+    meter = None
+
+    def log_message(self, *args):
+        pass  # the meter is the record
+
+    def reply(self, status, reason, **extra):
+        data = json.dumps({"error": {"message": reason, **extra}}).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def refuse(self, reason, status=403):
+        self.meter.write(path=self.path, refused=reason)
+        self.close_connection = True
+        try:
+            self.reply(status, f"refused by the trial's proxy: {reason}", type="proxy_refused")
+        except OSError:
+            pass
+
+    def do_CONNECT(self):
+        self.refuse("tunnels are not the model's API")
+
+    def forward(self):
+        turn = next((turn for (method, path), turn in ENDPOINTS.items()
+                     if (self.command, self.path) == (method, self.prefix + path)), None)
+        if turn is None:
+            return self.refuse("not one of the model's endpoints")
+        try:
+            body = self.request_body()
+        except TooLarge:
+            return self.refuse("the request body is too large", 413)
+        except (ValueError, OSError) as error:
+            return self.refuse(f"the request body could not be read: {type(error).__name__}", 400)
+        row = {"method": self.command, "path": self.path, "turn": turn, "request": described(body),
+               "request_bytes": len(body), "output_bytes": 0}
+        if turn:
+            row["id"], row["overlap"] = self.meter.enter()
+            self.meter.write(event="start", id=row["id"], path=self.path, request=row["request"])
+            row["event"] = "end"
+        started = time.monotonic()
+        try:
+            self.pass_through(body, row)
+        except ClientGone:
+            # A response that was read whole from the host keeps its ending.
+            row.setdefault("ended", "client")
+            self.close_connection = True
+        except UpstreamFailed as error:
+            row.update(ended="upstream", error=error.name)
+            self.close_connection = True
+            if "status" not in row:
+                try:
+                    self.reply(502, f"the model's host did not answer: {error.name}", type="proxy_upstream")
+                except OSError:
+                    pass
+        finally:
+            if turn:
+                self.meter.leave()
+            row["seconds"] = round(time.monotonic() - started, 1)
+            self.meter.write(**row)
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = forward
+
+    def request_body(self):
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            parts, size = [], 0
+            while True:
+                length = int(self.rfile.readline(1024).split(b";")[0].strip() or b"0", 16)
+                if not length:
+                    while self.rfile.readline(1024) not in (b"\r\n", b"\n", b""):
+                        pass  # trailers
+                    return b"".join(parts)
+                size += length
+                if size > MAX_BODY:
+                    raise TooLarge
+                parts.append(self.rfile.read(length))
+                self.rfile.read(2)
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            raise TooLarge
+        return self.rfile.read(length) if length else b""
+
+    def connect(self):
+        """A connection to the model's host, verified as that host."""
+        return http.client.HTTPSConnection(self.upstream.hostname, self.upstream.port or 443,
+                                           timeout=TIMEOUT, context=ssl.create_default_context())
+
+    def pass_through(self, body, row):
+        """One request to the model's host and its response back, as it is."""
+        connection = self.connect()
+        try:
+            connection.request(self.command, self.path, body=body, headers=self.upstream_headers())
+            try:
+                response = connection.getresponse()
+            except (http.client.HTTPException, OSError) as error:
+                raise UpstreamFailed(error) from error
+            row["status"] = response.status
+            try:
+                self.respond(response, row)
+            except OSError as error:
+                raise ClientGone from error
+        finally:
+            connection.close()
+
+    def upstream_headers(self):
+        headers = {name: value for name, value in self.headers.items() if name.lower() not in HOP}
+        headers["Host"] = self.upstream.netloc
+        headers["Accept-Encoding"] = "identity"
+        headers["Authorization"] = f"Bearer {self.key}"
+        return headers
+
+    def decode(self, response):
+        """Undo a gzip the host applied although it was not asked for."""
+        if (response.getheader("Content-Encoding") or "").lower() == "gzip":
+            return gzip.GzipFile(fileobj=response)
+        return response
+
+    def respond(self, response, row):
+        """The status line and headers, then the body: read from the host to its
+        end whatever the harness does, since its `usage` comes last."""
+        gone = False
+        try:
+            self.send_response(response.status, response.reason)
+            encoding = (response.getheader("Content-Encoding") or "").lower()
+            for name, value in response.getheaders():
+                if name.lower() not in HOP and not (name.lower() == "content-encoding" and encoding == "gzip"):
+                    self.send_header(name, value)  # an encoding not undone here passes with its bytes
+            streaming = "text/event-stream" in (response.getheader("Content-Type") or "")
+            if streaming:
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+        except OSError:
+            gone, streaming = True, "text/event-stream" in (response.getheader("Content-Type") or "")
+        if streaming:
+            self.stream(response, row, gone)
+        else:
+            self.buffered(response, row, gone)
+        if gone:
+            raise ClientGone
+
+    def send(self, piece):
+        if piece:
+            self.wfile.write(piece)
+            self.wfile.flush()
+
+    def chunk(self, piece):
+        if piece:
+            self.send(f"{len(piece):X}\r\n".encode() + piece + b"\r\n")
+
+    def lines(self, response):
+        try:
+            yield from self.decode(response)
+        except (http.client.HTTPException, OSError) as error:
+            raise UpstreamFailed(error) from error
+
+    def stream(self, response, row, gone):
+        """Pass an event stream through, keeping its `usage` alone; whether `[DONE]` came.
+        Once the harness stops reading, the rest is read and dropped, not passed."""
+        done = False
+        for line in self.lines(response):
+            if line.startswith(b"data:"):
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    done = True
+                else:
+                    self.note(row, data)
+            if not gone:
+                try:
+                    self.chunk(line)
+                except OSError:
+                    gone = True
+        row["ended"] = "done" if done else "closed"
+        if not gone:
+            self.send(b"0\r\n\r\n")
+
+    def buffered(self, response, row, gone):
+        try:
+            data = self.decode(response).read(MAX_BODY + 1)
+        except (http.client.HTTPException, OSError) as error:
+            raise UpstreamFailed(error) from error
+        if len(data) > MAX_BODY:
+            raise UpstreamFailed(TooLarge())
+        if "json" in (response.getheader("Content-Type") or ""):
+            self.note(row, data)
+        row["ended"] = "done"
+        if not gone:
+            try:
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.send(data)
+            except OSError as error:
+                raise ClientGone from error
+
+    @staticmethod
+    def note(row, data):
+        """Keep a response's `usage` and model, if it has them, from one JSON
+        document, and count the bytes it generated: a bound on its tokens when
+        the host ends the stream without saying what it used."""
+        try:
+            document = json.loads(data)
+        except ValueError:
+            return
+        if not isinstance(document, dict):
+            return
+        if isinstance(document.get("usage"), dict):
+            row["usage"] = document["usage"]
+        if isinstance(document.get("model"), str):
+            row["model"] = document["model"]
+        for choice in document.get("choices") or []:
+            delta = choice.get("delta") if isinstance(choice, dict) else None
+            if not isinstance(delta, dict):
+                continue
+            generated = [delta.get("content"), delta.get("reasoning_content")]
+            calls = delta.get("tool_calls") if isinstance(delta.get("tool_calls"), list) else []
+            generated += [(call.get("function") or {}).get("arguments") for call in calls if isinstance(call, dict)]
+            row["output_bytes"] += sum(len(text.encode()) for text in generated if isinstance(text, str))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--upstream", required=True, help="the model's API origin, as https://host")
+    parser.add_argument("--prefix", required=True, help="the path prefix the forwarded endpoints are under")
+    parser.add_argument("--key-file", required=True, help="the credential, read once; it never enters the agent's container")
+    parser.add_argument("--meter", required=True, type=Path, help="the directory meter.jsonl is appended in")
+    parser.add_argument("--bind", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8080)
+    args = parser.parse_args()
+    upstream = urlsplit(args.upstream)
+    if upstream.scheme != "https" or not upstream.hostname or upstream.path or upstream.query:
+        sys.exit("proxy.py: --upstream is an origin, https://host")
+    Proxy.upstream = upstream
+    Proxy.prefix = args.prefix.rstrip("/")
+    Proxy.key = Path(args.key_file).read_text().strip()
+    if not Proxy.key:
+        sys.exit("proxy.py: the key file is empty")
+    Proxy.meter = Meter(args.meter)
+    ThreadingHTTPServer((args.bind, args.port), Proxy).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
