@@ -75,14 +75,13 @@
 //! - `empty_sites`: the legal row sites (inside the die, under no `FIXED`
 //!   or `COVER` footprint) that no `PLACED` footprint meets, as
 //!   `vacant_area` and `largest_area`, the area of the largest connected
-//!   set of them. Two vacant sites connect through a shared edge of positive
-//!   length: neighbours in a row, and sites of rows that abut vertically
-//!   wherever their x spans overlap. Sites under a `PLACED` footprint, under
-//!   an immutable one or outside the die separate. The object is `null`
-//!   when the legalizer cannot read the rows, the die or the components: no
-//!   rectangular `DIEAREA`, an unsupported or overlapping row, an unknown
-//!   macro or a `SIZE` without an exact DEF value. With no vacant site the
-//!   areas are 0.
+//!   set of them. Two vacant sites connect through a shared horizontal or
+//!   vertical edge of positive length, within or across rows. Sites under
+//!   a `PLACED` footprint, under an immutable one or outside the die
+//!   separate. The object is `null` for designs with placement blockages
+//!   or when the legalizer cannot read the rows, the die or the components
+//!   (for example, an unsupported or overlapping row). With no vacant site
+//!   the areas are 0.
 //! - `displacement`: `null` without a reference; otherwise the `count` of
 //!   movable components, their `l1_sum`, and `mean`, `p95` (nearest rank) and
 //!   `max`, each `null` when the count is zero.

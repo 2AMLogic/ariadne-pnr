@@ -6,7 +6,8 @@ use super::{EmptySites, GroupMetrics, Groups, HalfDbu, MetricsError, NetClass, T
 use crate::def::{Component, Design, Placement};
 use crate::lef::Technology;
 use crate::legalize::{empty_site_intervals, SiteInterval};
-use std::collections::{BTreeMap, HashMap};
+use dashu_ratio::RBig;
+use std::collections::HashMap;
 
 /// The eligible groups of each component, by name: its indices into the
 /// design's groups without a `REGION`, in `GROUPS` order. The placer's
@@ -89,7 +90,7 @@ impl Enclosure {
                 MetricsError::single(
                     super::Code::Overflow,
                     &component.name,
-                    "the footprint area or the enclosing rectangle exceeds the signed 128-bit range",
+                    "the footprint area or its sum exceeds the signed 128-bit range",
                 )
             };
             let area = (high.0 - low.0)
@@ -120,7 +121,11 @@ impl Enclosure {
                 HalfDbu::from(self.high.0),
                 HalfDbu::from(self.high.1),
             ]),
-            fill: (width > 0 && height > 0).then(|| self.area as f64 / (width * height) as f64),
+            fill: (width > 0 && height > 0).then(|| {
+                // The bounding area can exceed i128 even when the footprints fit.
+                let bbox_area = RBig::from(width) * RBig::from(height);
+                (RBig::from(self.area) / bbox_area).to_f64().value()
+            }),
         }
     }
 }
@@ -134,9 +139,8 @@ pub(crate) fn tightness(design: &Design, library: &Library<'_>) -> Result<Tightn
 }
 
 /// The empty legal sites of `design`, connected through shared edges;
-/// `None` when the legalizer cannot read the rows, the die or the
-/// components, so the sites are undefined. See the module documentation of
-/// [`super`] for the connectivity.
+/// `None` when the legalizer cannot determine the sites. See the module
+/// documentation of [`super`] for the connectivity.
 pub(crate) fn empty_sites(
     design: &Design,
     technology: &Technology,
@@ -144,7 +148,6 @@ pub(crate) fn empty_sites(
     let Ok(intervals) = empty_site_intervals(design, technology) else {
         return Ok(None);
     };
-    let areas: Vec<i128> = intervals.iter().map(site_area).collect::<Result<_, _>>()?;
     let count = intervals.len();
     // Union-find over the runs, by size with path halving.
     let mut parent: Vec<usize> = (0..count).collect();
@@ -156,57 +159,66 @@ pub(crate) fn empty_sites(
         }
         at
     };
-    // The runs of each band, by the band's lower y and then its height;
-    // within a band they follow each other along x.
-    let mut bands: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
-    for (index, interval) in intervals.iter().enumerate() {
-        bands
-            .entry((interval.y, interval.site_height))
-            .or_default()
-            .push(index);
-    }
-    for (&(y, height), below) in &bands {
-        // Each band that starts directly above, whatever its height; a
-        // band's runs are disjoint and sorted along x.
-        for (_, above) in bands.range((y + height, i64::MIN)..=(y + height, i64::MAX)) {
-            let (mut a, mut b) = (0, 0);
-            while a < below.len() && b < above.len() {
-                let (low, high) = (below[a], above[b]);
-                let ((x0, x1), (x0_above, x1_above)) =
-                    (span(&intervals[low]), span(&intervals[high]));
-                if x0 < x1_above && x0_above < x1 {
-                    let (root_low, root_high) = (find(&mut parent, low), find(&mut parent, high));
-                    if root_low != root_high {
-                        let (keep, moved) = if size[root_low] >= size[root_high] {
-                            (root_low, root_high)
-                        } else {
-                            (root_high, root_low)
-                        };
-                        parent[moved] = keep;
-                        size[keep] += size[moved];
-                    }
-                }
-                // A run that ends first meets no later run of the other band.
-                if x1 <= x1_above {
-                    a += 1;
-                } else {
-                    b += 1;
-                }
-            }
+    for_each_edge_contact(&intervals, |a, b| {
+        let (root_a, root_b) = (find(&mut parent, a), find(&mut parent, b));
+        if root_a != root_b {
+            let (keep, moved) = if size[root_a] >= size[root_b] {
+                (root_a, root_b)
+            } else {
+                (root_b, root_a)
+            };
+            parent[moved] = keep;
+            size[keep] += size[moved];
         }
-    }
-    let mut component: HashMap<usize, i128> = HashMap::new();
+    });
+    let mut component_areas = vec![0_i128; count];
     let mut vacant = 0_i128;
-    for (index, &area) in areas.iter().enumerate() {
-        let root = find(&mut parent, index);
-        let total = component.entry(root).or_insert(0);
+    for (index, interval) in intervals.iter().enumerate() {
+        let area = site_area(interval)?;
+        let total = &mut component_areas[find(&mut parent, index)];
         *total = total.checked_add(area).ok_or_else(overflow)?;
         vacant = vacant.checked_add(area).ok_or_else(overflow)?;
     }
     Ok(Some(EmptySites {
         vacant_area: vacant,
-        largest_area: component.values().copied().max().unwrap_or(0),
+        largest_area: component_areas.into_iter().max().unwrap_or(0),
     }))
+}
+
+/// Visit runs that share a positive-length edge in either direction.
+fn for_each_edge_contact(intervals: &[SiteInterval], mut visit: impl FnMut(usize, usize)) {
+    let mut low_edges = Vec::with_capacity(intervals.len());
+    let mut high_edges = Vec::with_capacity(intervals.len());
+    for swap_axes in [false, true] {
+        low_edges.clear();
+        high_edges.clear();
+        for (index, run) in intervals.iter().enumerate() {
+            // The legalizer checked that the ends of the containing row fit.
+            let x = (run.x, run.x + run.sites * run.site_width);
+            let y = (run.y, run.y + run.site_height);
+            let ((low, high), (start, end)) = if swap_axes { (y, x) } else { (x, y) };
+            low_edges.push((low, start, end, index));
+            high_edges.push((high, start, end, index));
+        }
+        low_edges.sort_unstable();
+        high_edges.sort_unstable();
+
+        // At a shared line, spans on each side are disjoint because the
+        // rows have disjoint interiors. Advance past the edge that ends first.
+        let (mut low, mut high) = (0, 0);
+        while let (Some(&(a_line, a_start, a_end, a)), Some(&(b_line, b_start, b_end, b))) =
+            (low_edges.get(low), high_edges.get(high))
+        {
+            if a_line == b_line && a_start < b_end && b_start < a_end {
+                visit(a, b);
+            }
+            if (a_line, a_end) <= (b_line, b_end) {
+                low += 1;
+            } else {
+                high += 1;
+            }
+        }
+    }
 }
 
 fn overflow() -> MetricsError {
@@ -214,13 +226,6 @@ fn overflow() -> MetricsError {
         super::Code::Overflow,
         "empty sites",
         "an empty site area exceeds the signed 128-bit range",
-    )
-}
-
-fn span(interval: &SiteInterval) -> (i64, i64) {
-    (
-        interval.x,
-        interval.x + interval.sites * interval.site_width,
     )
 }
 

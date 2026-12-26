@@ -166,12 +166,12 @@ pub fn matches(pattern: &str, name: &str) -> bool {
     let (mut p, mut n) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while n < name.len() {
-        if p < pattern.len() && (pattern[p] == '%' || pattern[p] == name[n]) {
-            p += 1;
-            n += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
+        if p < pattern.len() && pattern[p] == '*' {
             star = Some((p + 1, n));
             p += 1;
+        } else if p < pattern.len() && (pattern[p] == '%' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
         } else if let Some((resume, from)) = star {
             star = Some((resume, from + 1));
             p = resume;

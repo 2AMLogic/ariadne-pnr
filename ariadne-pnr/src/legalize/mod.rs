@@ -209,6 +209,8 @@ pub enum LegalizeError {
     MissingDieArea,
     /// The die outline is not a rectangle.
     UnsupportedDieArea,
+    /// Empty site intervals are undefined with placement blockages.
+    UnsupportedPlacementBlockage,
     /// A LEF dimension of `subject` has no exact value in DEF database units.
     InexactScale {
         subject: String,
@@ -314,6 +316,9 @@ impl fmt::Display for LegalizeError {
             Self::MissingUnits => f.write_str("the design has no UNITS statement"),
             Self::MissingDieArea => f.write_str("the design has no DIEAREA statement"),
             Self::UnsupportedDieArea => f.write_str("the die outline is not a rectangle"),
+            Self::UnsupportedPlacementBlockage => {
+                f.write_str("empty site intervals do not support placement blockages")
+            }
             Self::InexactScale { subject } => write!(
                 f,
                 "a LEF dimension of {subject} has no exact value in DEF database units"

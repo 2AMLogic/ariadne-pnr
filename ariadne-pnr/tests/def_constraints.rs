@@ -380,6 +380,8 @@ fn group_members_resolve_patterns_and_deduplicate() {
     for (pattern, name) in [
         ("u*", "u12"),
         ("u*", "u"),
+        ("u*", "u*buf"),
+        ("u*buf", "u**buf"),
         ("*1", "u1"),
         ("u%", "u3"),
         ("%%", "u7"),
@@ -432,7 +434,9 @@ fn group_members_resolve_patterns_and_deduplicate() {
         ]
     );
     // A component named more than once, outright and through a pattern, is
-    // one member at its first mention; a member naming nothing is none.
+    // one member at its first mention. The wildcard also matches a name
+    // containing a literal asterisk.
+    design.components[0].name = "u*buf".into();
     design.groups = vec![Group {
         name: "twice".into(),
         members: vec![
@@ -449,7 +453,7 @@ fn group_members_resolve_patterns_and_deduplicate() {
         listed(&design),
         [(
             "twice".into(),
-            vec!["u3".into(), "u0".into(), "u1".into(), "u2".into()]
+            vec!["u3".into(), "u*buf".into(), "u1".into(), "u2".into()]
         )]
     );
 }

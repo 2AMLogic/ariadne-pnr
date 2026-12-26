@@ -2537,6 +2537,108 @@ fn tightness_empty_sites_and_groups_are_hand_computable() {
 }
 
 #[test]
+fn splitting_a_row_preserves_vacant_site_connectivity() {
+    let library = site_library();
+    let die = "DIEAREA ( 0 0 ) ( 4000 1000 ) ;";
+    for rows in [
+        "ROW full s 0 0 N DO 4 BY 1 STEP 1000 0 ;",
+        "ROW left s 0 0 N DO 2 BY 1 STEP 1000 0 ;
+         ROW right s 2000 0 N DO 2 BY 1 STEP 1000 0 ;",
+    ] {
+        let design = parse_design(1000, &format!("{die}\n{rows}"));
+        let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
+        assert_eq!(
+            report.empty_sites,
+            Some(EmptySites {
+                vacant_area: 4_000_000,
+                largest_area: 4_000_000,
+            }),
+            "{rows}"
+        );
+    }
+}
+
+#[test]
+fn vacant_sites_join_along_staggered_edges_and_stay_separate_at_corners() {
+    let mut library = site_library();
+    let mut tall = library.sites[0].clone();
+    tall.name = "tall".into();
+    tall.size = (1000, 2000);
+    library.sites.push(tall);
+    let design = parse_design(
+        1000,
+        "DIEAREA ( 0 0 ) ( 5000 4000 ) ;
+         ROW tall_row tall 0 500 N DO 2 BY 1 STEP 1000 0 ;
+         ROW lower s 2000 0 N DO 2 BY 1 STEP 1000 0 ;
+         ROW upper s 2000 2000 N DO 2 BY 1 STEP 1000 0 ;
+         ROW cap s 500 2500 N ;
+         ROW corner s 4000 3000 N ;",
+    );
+    let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
+    // Both short runs and the cap meet the tall run along edges. The corner
+    // site meets the upper run only at (4000, 3000).
+    assert_eq!(
+        report.empty_sites,
+        Some(EmptySites {
+            vacant_area: 10_000_000,
+            largest_area: 9_000_000,
+        })
+    );
+}
+
+#[test]
+fn placement_blockages_leave_only_empty_sites_undefined() {
+    let library = site_library();
+    let mut design = grouped_design("GROUPS 1 ; - ga a b ; END GROUPS");
+    let options = grid(1, 1);
+    let baseline = evaluate(&library, &design, &options, None).unwrap();
+    for blockage in ["PLACEMENT", "PLACEMENT + SOFT", "PLACEMENT + PARTIAL 50"] {
+        design.blockages = parse_design(
+            1000,
+            &format!("BLOCKAGES 1 ; - {blockage} RECT ( 0 0 ) ( 6000 2000 ) ; END BLOCKAGES"),
+        )
+        .blockages;
+        let report = evaluate(&library, &design, &options, None).unwrap();
+        assert_eq!(report.empty_sites, None, "{blockage}");
+        assert_eq!(report.tightness, baseline.tightness);
+        assert_eq!(report.wirelength, baseline.wirelength);
+        assert_eq!(report.groups, baseline.groups);
+        assert!(report.to_json().contains("\"empty_sites\":null"));
+    }
+
+    design.blockages = parse_design(
+        1000,
+        "BLOCKAGES 1 ; - LAYER m1 RECT ( 0 0 ) ( 6000 2000 ) ; END BLOCKAGES",
+    )
+    .blockages;
+    let report = evaluate(&library, &design, &options, None).unwrap();
+    assert_eq!(report.empty_sites, baseline.empty_sites);
+}
+
+#[test]
+fn fill_is_finite_when_the_enclosing_area_exceeds_i128() {
+    let library = site_library();
+    let design = parse_design(
+        1000,
+        "DIEAREA ( -9000000000000000000 -9000000000000000000 )
+                  (  9000000000000001000  9000000000000001000 ) ;
+         COMPONENTS 2 ;
+         - a cell + PLACED ( -9000000000000000000 -9000000000000000000 ) N ;
+         - b cell + PLACED (  9000000000000000000  9000000000000000000 ) N ;
+         END COMPONENTS
+         GROUPS 1 ; - wide a b ; END GROUPS",
+    );
+    let report = evaluate(&library, &design, &grid(2, 2), None).unwrap();
+    // Two 1000-by-1000 footprints in a square of side 18e18 + 1000 DBU.
+    let fill = Some(6.172_839_506_172_839e-33);
+    assert_eq!(report.tightness.footprint_area, 2_000_000);
+    assert_eq!(report.tightness.fill, fill);
+    assert_eq!(report.groups.items[0].fill, fill);
+    assert_eq!(report.groups.mean_fill, fill);
+    check_json(&report.to_json());
+}
+
+#[test]
 fn empty_group_and_site_inputs_stay_defined() {
     let library = site_library();
     // Without groups every net is ungrouped and there is no mean fill.

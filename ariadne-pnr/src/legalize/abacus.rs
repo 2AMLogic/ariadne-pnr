@@ -1,7 +1,7 @@
 //! Free site intervals and the Abacus assignment. The documentation of
 //! [`super`] states the method and its sources.
 use super::{overlap_witnesses, Cell, LegalizeError, Model, Rect, Site};
-use crate::def::{Design, Orientation, Placement, Position};
+use crate::def::{Blockage, Design, Orientation, Placement, Position};
 use crate::geometry::Dbu;
 use crate::lef::Technology;
 use dashu_base::Abs;
@@ -65,11 +65,19 @@ pub fn site_intervals(
 
 /// The empty site intervals of a placed design, in increasing `(y, x)`:
 /// the free sites of [`site_intervals`] that no `PLACED` footprint meets
-/// either, so the sites a legalization could still fill.
+/// either. Returns [`LegalizeError::UnsupportedPlacementBlockage`] when
+/// the design includes a placement blockage.
 pub fn empty_site_intervals(
     design: &Design,
     technology: &Technology,
 ) -> Result<Vec<SiteInterval>, LegalizeError> {
+    if design
+        .blockages
+        .iter()
+        .any(|blockage| matches!(blockage, Blockage::Placement(_)))
+    {
+        return Err(LegalizeError::UnsupportedPlacementBlockage);
+    }
     intervals(design, technology, true)
 }
 
