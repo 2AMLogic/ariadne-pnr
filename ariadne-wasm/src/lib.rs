@@ -2,7 +2,7 @@
 //!
 //! Reads a delimited text request (`===GRID_BINS===`, `===WA_GAMMA===`,
 //! `===LEF===`, `===DEF===`), parses and cross-checks LEF/DEF 5.8 inputs,
-//! evaluates exact physical metrics (`ariadne-pnr/metrics/3`) and
+//! evaluates exact physical metrics (`ariadne-pnr/metrics/4`) and
 //! weighted-average analytical wirelength gradients (`ariadne_pnr::place`),
 //! and emits one bounded JSON document for the interactive die workbench.
 
@@ -1537,7 +1537,7 @@ END DESIGN
         assert!(json.contains("\"schema\":\"ariadne-pnr/workbench/1\""));
         assert!(json.contains("\"ok\":true"));
         assert!(json.contains("\"stage\":\"complete\""));
-        assert!(json.contains("\"metrics_report\":{\"schema\":\"ariadne-pnr/metrics/3\""));
+        assert!(json.contains("\"metrics_report\":{\"schema\":\"ariadne-pnr/metrics/4\""));
         assert!(json.contains("\"total_hpwl\":"));
         assert!(json.contains("\"total_steiner\":"));
         assert!(json.contains("\"wa_grad\":["));

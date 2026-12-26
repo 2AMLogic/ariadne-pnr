@@ -1,7 +1,7 @@
 //! Free site intervals and the Abacus assignment. The documentation of
 //! [`super`] states the method and its sources.
 use super::{overlap_witnesses, Cell, LegalizeError, Model, Rect, Site};
-use crate::def::{Blockage, Design, Orientation, Placement, Position};
+use crate::def::{Design, Orientation, Placement, Position};
 use crate::geometry::Dbu;
 use crate::lef::Technology;
 use dashu_base::Abs;
@@ -55,7 +55,8 @@ pub struct Stats {
 }
 
 /// The free site intervals of the design's rows, in increasing `(y, x)`:
-/// the sites inside the die that no `FIXED` or `COVER` footprint meets.
+/// the sites inside the die that no `FIXED` or `COVER` footprint and no
+/// keep-out meets.
 pub fn site_intervals(
     design: &Design,
     technology: &Technology,
@@ -65,19 +66,11 @@ pub fn site_intervals(
 
 /// The empty site intervals of a placed design, in increasing `(y, x)`:
 /// the free sites of [`site_intervals`] that no `PLACED` footprint meets
-/// either. Returns [`LegalizeError::UnsupportedPlacementBlockage`] when
-/// the design includes a placement blockage.
+/// either.
 pub fn empty_site_intervals(
     design: &Design,
     technology: &Technology,
 ) -> Result<Vec<SiteInterval>, LegalizeError> {
-    if design
-        .blockages
-        .iter()
-        .any(|blockage| matches!(blockage, Blockage::Placement(_)))
-    {
-        return Err(LegalizeError::UnsupportedPlacementBlockage);
-    }
     intervals(design, technology, true)
 }
 
@@ -87,18 +80,8 @@ fn intervals(
     placed_too: bool,
 ) -> Result<Vec<SiteInterval>, LegalizeError> {
     let model = Model::build(design, technology)?;
-    let mut obstacles = Vec::new();
-    for (index, component) in design.components.iter().enumerate() {
-        let obstacle = match component.placement {
-            Placement::Fixed(position) | Placement::Cover(position) => Some(position),
-            Placement::Placed(position) if placed_too => Some(position),
-            Placement::Placed(_) | Placement::Unplaced => None,
-        };
-        if let Some(position) = obstacle {
-            obstacles.push(model.footprint(index, position)?);
-        }
-    }
-    Ok(free_intervals(&model, &obstacles))
+    let (obstacles, _) = model.placed_footprints(placed_too)?;
+    Ok(free_intervals(&model, model.takes_sites(&obstacles)))
 }
 
 /// Places every movable component of `design` on a legal site near its
@@ -207,7 +190,7 @@ pub fn legalize(
             second: name(obstacle_owners[second]),
         });
     }
-    let intervals = free_intervals(&model, &obstacles);
+    let intervals = free_intervals(&model, model.takes_sites(&obstacles));
     let mut required = vec![0_i64; model.sites.len()];
     for cell in &movables {
         required[cell.site] = required[cell.site].saturating_add(cell.sites);
@@ -534,8 +517,12 @@ impl Segment {
 }
 
 /// The runs of sites of each row that lie inside the die and meet no
-/// obstacle, in increasing `(y, x)`.
-fn free_intervals(model: &Model<'_>, obstacles: &[Rect]) -> Vec<SiteInterval> {
+/// rectangle of `taken`, an immutable footprint or a keep-out, in
+/// increasing `(y, x)`.
+pub(super) fn free_intervals(
+    model: &Model<'_>,
+    taken: impl Iterator<Item = Rect>,
+) -> Vec<SiteInterval> {
     let rects: Vec<Rect> = (0..model.rows.len())
         .map(|row| model.row_rect(row))
         .collect();
@@ -571,7 +558,7 @@ fn free_intervals(model: &Model<'_>, obstacles: &[Rect]) -> Vec<SiteInterval> {
             ]
         })
         .collect();
-    for obstacle in obstacles.iter().filter(|obstacle| !obstacle.is_empty()) {
+    for obstacle in taken.filter(|obstacle| !obstacle.is_empty()) {
         // A row that starts the tallest site height or more below the
         // obstacle ends at or below it.
         let lowest = i128::from(obstacle.y0) - tallest;

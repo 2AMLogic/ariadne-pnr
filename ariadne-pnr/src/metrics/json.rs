@@ -8,6 +8,7 @@ use super::{
     BinDensity, Displacement, GroupMetrics, NetClass, NetMetrics, Tightness, UnsupportedTracks,
     SCHEMA,
 };
+use crate::legalize::KeepOut;
 use std::fmt::Write as _;
 
 /// Writes one JSON value, keeping one comma state per open container.
@@ -263,6 +264,39 @@ impl super::Report {
                 w.int(empty.vacant_area);
                 w.key("largest_area");
                 w.int(empty.largest_area);
+                w.end_object();
+            }
+        }
+        w.key("keep_outs");
+        match &self.keep_outs {
+            None => w.null(),
+            Some(keep_outs) => {
+                w.begin_object();
+                for (name, value) in [
+                    ("removed_area", keep_outs.removed_area),
+                    ("blockage_area", keep_outs.blockage_area),
+                    ("halo_area", keep_outs.halo_area),
+                ] {
+                    w.key(name);
+                    w.int(value);
+                }
+                w.key("overlapping_cells");
+                w.usize(keep_outs.overlapping_cells);
+                w.key("detail");
+                w.begin_object();
+                w.key("total");
+                w.usize(keep_outs.total);
+                w.key("returned");
+                w.usize(keep_outs.items.len());
+                w.key("omitted");
+                w.usize(keep_outs.total - keep_outs.items.len());
+                w.key("items");
+                w.begin_array();
+                for item in &keep_outs.items {
+                    write_keep_out(&mut w, item);
+                }
+                w.end_array();
+                w.end_object();
                 w.end_object();
             }
         }
@@ -650,4 +684,16 @@ impl super::MetricsError {
         w.end_object();
         out
     }
+}
+
+fn write_keep_out(w: &mut Writer<'_>, keep_out: &KeepOut) {
+    w.begin_object();
+    w.key("soft");
+    w.boolean(keep_out.soft);
+    w.key("component");
+    w.optional_string(keep_out.halo.as_deref());
+    w.key("rect");
+    let rect = keep_out.rect;
+    w.int_array([rect.x0, rect.y0, rect.x1, rect.y1].map(i128::from));
+    w.end_object();
 }

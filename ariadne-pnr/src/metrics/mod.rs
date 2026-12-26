@@ -2,8 +2,8 @@
 //! and rectilinear Steiner wirelength, bin density, how tightly the movable
 //! cells sit together, the empty legal sites of the rows, the groups without
 //! a `REGION` (their fill and the classes of the nets against them),
-//! displacement from a reference placement and directional RUDY congestion,
-//! reported as bounded JSON.
+//! displacement from a reference placement, directional RUDY congestion and
+//! what the placement keep-outs remove, reported as bounded JSON.
 //!
 //! [`evaluate`] reads a [`Design`], its LEF [`Technology`] and
 //! [`MetricsOptions`], and returns a [`Report`] whose integers are exact.
@@ -15,15 +15,16 @@
 //! operation order, never NaN or infinite. [`Report::total_hpwl`] needs no
 //! serialization.
 //!
-//! # Report schema, version `ariadne-pnr/metrics/3`
+//! # Report schema, version `ariadne-pnr/metrics/4`
 //!
 //! Every object lists its keys in the order below. Version 2 adds the keys
 //! `total_steiner`, `steiner_methods`, `steiner`, `steiner_method` and
 //! `steiner_steps` to version 1; version 3 adds `top_groups` to `limits`,
 //! the `class` of a listed net, and the `tightness`, `empty_sites` and
-//! `groups` objects. Neither changes another key or value.
+//! `groups` objects; version 4 adds the `keep_outs` object. None changes
+//! another key.
 //!
-//! - `schema`: `"ariadne-pnr/metrics/3"`.
+//! - `schema`: `"ariadne-pnr/metrics/4"`.
 //! - `design`: the `DESIGN` name.
 //! - `units`: `distance` `"DEF DBU"`, `area` `"DEF DBU^2"`, and the DEF and
 //!   LEF `*_dbu_per_micron`. LEF geometry is converted to DEF DBU first.
@@ -73,15 +74,34 @@
 //!   without area has a `null` fill. Each fill is the ratio of two exact
 //!   integers as the nearest double.
 //! - `empty_sites`: the legal row sites (inside the die, under no `FIXED`
-//!   or `COVER` footprint) that no `PLACED` footprint meets, as
-//!   `vacant_area` and `largest_area`, the area of the largest connected
-//!   set of them. Two vacant sites connect through a shared horizontal or
-//!   vertical edge of positive length, within or across rows. Sites under
-//!   a `PLACED` footprint, under an immutable one or outside the die
-//!   separate. The object is `null` for designs with placement blockages
-//!   or when the legalizer cannot read the rows, the die or the components
-//!   (for example, an unsupported or overlapping row). With no vacant site
-//!   the areas are 0.
+//!   or `COVER` footprint and under no keep-out) that no `PLACED`
+//!   footprint meets, as `vacant_area` and `largest_area`, the area of the
+//!   largest connected set of them. Two vacant sites connect through a
+//!   shared horizontal or vertical edge of positive length, within or
+//!   across rows. Sites under a `PLACED` footprint, under an immutable
+//!   one, under a keep-out or outside the die separate. The object is
+//!   `null` when the legalizer cannot read the rows, the die, the
+//!   components or a keep-out (for example, an unsupported or overlapping
+//!   row, or a `PARTIAL` placement blockage). With no vacant site the
+//!   areas are 0.
+//! - `keep_outs`: what the placement keep-outs of the design, its
+//!   `PLACEMENT` blockages and the halos of its `FIXED` and `COVER`
+//!   components, remove from the rows and which placed cells they hit, in
+//!   `DEF DBU^2`. `removed_area` is the area of the row sites that are
+//!   free without the keep-outs and not free with them; `blockage_area`
+//!   and `halo_area` measure each kind alone against the same rows without
+//!   any keep-out, so a site under a blockage and a halo is in both and
+//!   once in `removed_area`. A keep-out takes every site it shares area
+//!   with, and removes nothing where the sites were already taken by an
+//!   immutable footprint or lie outside the die. `overlapping_cells`
+//!   counts the `PLACED` components whose footprint, in the placement the
+//!   design holds, shares area with a keep-out; it is 0 after
+//!   legalization. `detail` holds every keep-out within
+//!   [`MAX_KEEP_OUTS`], with `total`, `returned` and `omitted` counts: the
+//!   blockage rectangles in `BLOCKAGES` order, then the halos in
+//!   `COMPONENTS` order, each with `soft`, `component` (the halo's
+//!   component, `null` for a blockage) and `rect`
+//!   `[x0, y0, x1, y1]`. The object is `null` whenever `empty_sites` is.
 //! - `displacement`: `null` without a reference; otherwise the `count` of
 //!   movable components, their `l1_sum`, and `mean`, `p95` (nearest rank) and
 //!   `max`, each `null` when the count is zero.
@@ -148,6 +168,7 @@
 use crate::def::{self, Design};
 use crate::geometry::DbuScale;
 use crate::lef::Technology;
+pub use crate::legalize::KeepOut;
 use std::fmt;
 
 mod density;
@@ -172,7 +193,10 @@ pub use grid::{Envelope, Grid};
 use geometry::{by_name, Library, Scale};
 
 /// The schema spelling of every report.
-pub const SCHEMA: &str = "ariadne-pnr/metrics/3";
+pub const SCHEMA: &str = "ariadne-pnr/metrics/4";
+
+/// The most keep-outs a report lists; the counts stay exact.
+pub const MAX_KEEP_OUTS: usize = 256;
 
 /// The default `top_hotspots`, `top_nets` and `top_groups`.
 pub const DEFAULT_DETAIL_LIMIT: usize = 100;
@@ -618,6 +642,25 @@ pub struct EmptySites {
     pub largest_area: i128,
 }
 
+/// What the placement keep-outs of the design remove and hit; see the
+/// schema in the module documentation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepOuts {
+    /// The area of the row sites free without the keep-outs and not with
+    /// them.
+    pub removed_area: i128,
+    /// The same for the placement blockages alone.
+    pub blockage_area: i128,
+    /// The same for the halos alone.
+    pub halo_area: i128,
+    /// The `PLACED` components whose footprint shares area with a keep-out.
+    pub overlapping_cells: usize,
+    /// Every keep-out of the design.
+    pub total: usize,
+    /// The first [`MAX_KEEP_OUTS`] of them.
+    pub items: Vec<KeepOut>,
+}
+
 /// One group's compactness.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupMetrics {
@@ -796,6 +839,7 @@ pub struct Report {
     pub density: Density,
     pub tightness: Tightness,
     pub empty_sites: Option<EmptySites>,
+    pub keep_outs: Option<KeepOuts>,
     pub displacement: Option<Displacement>,
     pub rudy: Rudy,
     pub groups: Groups,
@@ -884,6 +928,7 @@ pub fn evaluate(
     let density = density::density(design, &index, &grid, &mut operations);
     let tightness = groups::tightness(design, &index);
     let empty_sites = groups::empty_sites(design, library);
+    let keep_outs = groups::keep_outs(design, library);
     let groups = groups::groups(design, &index);
     let displacement = reference.map(|r| density::displacement(design, r, &mut collector));
     let rudy = rudy::rudy(
@@ -922,6 +967,7 @@ pub fn evaluate(
         density,
         tightness,
         empty_sites,
+        keep_outs,
         displacement,
         rudy,
         groups,

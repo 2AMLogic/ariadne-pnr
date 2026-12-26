@@ -26,8 +26,11 @@
 //! - Movable components are those `PLACED` or unplaced, as for the
 //!   legalizer. `FIXED` and `COVER` components never move.
 //! - The density region is the bounding box of the free site intervals of
-//!   the rows. Every part of it outside those intervals, such as a macro or a
-//!   gap between rows, is a fixed charge.
+//!   the rows, as [`site_intervals`] lists them: the sites inside the die
+//!   that no `FIXED` or `COVER` footprint, no placement blockage and no
+//!   halo of an immutable component meets. Every part of the region outside
+//!   those intervals, such as a macro, a keep-out or a gap between rows, is
+//!   a fixed charge, and the fillers fill the free area that is left.
 //! - A movable pin sits at the centre of its LEF port shapes with the cell
 //!   oriented `N`. The legalizer may mirror the cell afterwards.
 //! - Fillers of the mean cell width take up `target * free - movable` area.
@@ -79,11 +82,17 @@
 //!
 //! # Unsupported input
 //!
-//! Placement blockages, component halos and `REGION` constraints, a
-//! component's or a group's, are not honoured by the legalizer, so a design
-//! that has one is refused with [`GlobalPlaceError::Unsupported`] instead of
-//! being placed as if it had none. Movable cells must satisfy the legalizer's
-//! limits (one row high).
+//! Placement blockages and the halos of `FIXED` and `COVER` components are
+//! keep-outs, honoured as the legalizer does: they take their sites before
+//! the density is built, and the legalizer never places a cell in one. A
+//! keep-out the legalizer cannot honour, such as a `PARTIAL` blockage, a
+//! blockage with `+ PUSHDOWN` or `+ COMPONENT`, or a `HALO` on a movable
+//! component, is refused with the legalizer's error in
+//! [`GlobalPlaceError::Legalize`]. `REGION` constraints, a component's or a
+//! group's, are not honoured by the legalizer, so a design that has one is
+//! refused with [`GlobalPlaceError::Unsupported`] instead of being placed
+//! as if it had none. Movable cells must satisfy the legalizer's limits
+//! (one row high).
 //!
 //! # Telemetry schema `ariadne-pnr/global-place/1`
 //!
@@ -503,19 +512,8 @@ fn check_options(options: &GlobalPlaceOptions) -> Result<(), GlobalPlaceError> {
 }
 
 fn check_constraints(design: &Design) -> Result<(), GlobalPlaceError> {
-    use crate::def::Blockage;
     let unsupported = |what: String| Err(GlobalPlaceError::Unsupported(what));
-    if design
-        .blockages
-        .iter()
-        .any(|blockage| matches!(blockage, Blockage::Placement(_)))
-    {
-        return unsupported("a placement blockage".into());
-    }
     for component in &design.components {
-        if component.options.halo.is_some() {
-            return unsupported(format!("the HALO of component {}", component.name));
-        }
         if component.options.region.is_some() {
             return unsupported(format!("the REGION of component {}", component.name));
         }

@@ -2,10 +2,13 @@
 //! rows, and the groups: their fill factors and the split of the regular
 //! nets over their membership.
 use super::geometry::{footprint, Library};
-use super::{EmptySites, GroupMetrics, Groups, HalfDbu, MetricsError, NetClass, Tightness};
+use super::{
+    EmptySites, GroupMetrics, Groups, HalfDbu, KeepOuts, MetricsError, NetClass, Tightness,
+    MAX_KEEP_OUTS,
+};
 use crate::def::{Component, Design, Placement};
 use crate::lef::Technology;
-use crate::legalize::{empty_site_intervals, SiteInterval};
+use crate::legalize::{empty_site_intervals, keep_outs as read_keep_outs, SiteInterval};
 use dashu_ratio::RBig;
 use std::collections::HashMap;
 
@@ -183,6 +186,24 @@ pub(crate) fn empty_sites(
         vacant_area: vacant,
         largest_area: component_areas.into_iter().max().unwrap_or(0),
     }))
+}
+
+/// What the placement keep-outs of `design` remove and hit; `None` when
+/// the legalizer cannot determine them, as for [`empty_sites`]. The detail
+/// keeps the first [`MAX_KEEP_OUTS`] keep-outs; `total` counts them all.
+pub(crate) fn keep_outs(design: &Design, technology: &Technology) -> Option<KeepOuts> {
+    let found = read_keep_outs(design, technology).ok()?;
+    let total = found.items.len();
+    let mut items = found.items;
+    items.truncate(MAX_KEEP_OUTS);
+    Some(KeepOuts {
+        removed_area: found.removed_area,
+        blockage_area: found.blockage_area,
+        halo_area: found.halo_area,
+        overlapping_cells: found.overlapping,
+        total,
+        items,
+    })
 }
 
 /// Visit runs that share a positive-length edge in either direction.
