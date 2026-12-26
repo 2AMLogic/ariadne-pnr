@@ -77,6 +77,7 @@ pub use constraints::{
 };
 pub use parser::parse;
 pub use validate::validate;
+pub(crate) use writer::{checked_group_member, checked_identifier};
 pub use writer::{write, WriteError};
 
 /// One DEF file: its header, floorplan records, component placements, pins,

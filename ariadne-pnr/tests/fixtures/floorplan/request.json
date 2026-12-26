@@ -1,0 +1,40 @@
+{
+  "schema": "ariadne-pnr/floorplan-request/1",
+  "core": { "x0": 1600, "y0": 4000, "x1": 13600, "y1": 28000 },
+  "hard": [
+    {
+      "component": "u_ram",
+      "orientations": ["N", "FN"],
+      "halo": { "left": 400, "bottom": 800, "right": 200, "top": 0 },
+      "strap": { "x": { "pitch": 1600, "phase": 1600 } }
+    },
+    { "component": "u_soc", "orientations": ["N", "FS", "W"] },
+    {
+      "component": "u_ram2",
+      "orientations": ["N", "S", "FN", "FS"],
+      "strap": { "y": { "pitch": 4000, "phase": 4000 } }
+    }
+  ],
+  "soft": [
+    {
+      "name": "mod_a",
+      "members": ["a0", "a1", "a2", "a3", "a4", "a5"],
+      "density": 0.8,
+      "shapes": [ { "sites": 8, "rows": 3 }, { "sites": 4, "rows": 6 }, { "sites": 6, "rows": 4 } ],
+      "min_sites": 4,
+      "min_rows": 3
+    },
+    {
+      "name": "mod_b",
+      "members": ["b0", "b1", "b2"],
+      "density": 0.7,
+      "shapes": [ { "sites": 5, "rows": 2 }, { "sites": 4, "rows": 3 }, { "sites": 2, "rows": 6 } ],
+      "min_sites": 2,
+      "min_rows": 2,
+      "area": 2800000
+    }
+  ],
+  "weights": { "area": 1, "inter_block": 2000, "io": 1000 },
+  "budget": 200000,
+  "seed": 7
+}

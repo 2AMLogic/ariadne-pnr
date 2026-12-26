@@ -416,11 +416,8 @@ fn write_groups(lines: &mut Vec<String>, groups: &[Group]) -> Result<(), WriteEr
     for group in groups {
         let mut line = format!("    - {}", checked_identifier(&group.name)?);
         for member in &group.members {
-            if member == "+" {
-                return Err(WriteError::InvalidName(member.clone()));
-            }
             line.push(' ');
-            line.push_str(checked_identifier(member)?);
+            line.push_str(checked_group_member(member)?);
         }
         if let Some(region) = &group.region {
             line.push_str(&format!(" + REGION {}", checked_identifier(region)?));
@@ -680,11 +677,18 @@ fn checked_name(name: &str) -> Result<&str, WriteError> {
     Ok(name)
 }
 
-fn checked_identifier(name: &str) -> Result<&str, WriteError> {
+pub(crate) fn checked_identifier(name: &str) -> Result<&str, WriteError> {
     if matches!(name, "(" | ")") {
         return Err(WriteError::InvalidName(name.to_owned()));
     }
     checked_name(name)
+}
+
+pub(crate) fn checked_group_member(name: &str) -> Result<&str, WriteError> {
+    if name == "+" {
+        return Err(WriteError::InvalidName(name.to_owned()));
+    }
+    checked_identifier(name)
 }
 
 fn placement(placement: Placement) -> String {

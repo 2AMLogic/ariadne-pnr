@@ -2,7 +2,6 @@
 //! fences and inclusive regions of the design, the capacity of a region for
 //! its members, and how a placement complies with the regions. The
 //! documentation of [`super`] states the model and its sources.
-use super::abacus::orientation_in;
 use super::{LegalizeError, Model, Rect, SiteInterval};
 use crate::def::{Design, Placement, Region, RegionType};
 use crate::geometry::{Dbu, Orientation};
@@ -323,6 +322,79 @@ pub(super) struct Demand {
     pub sites: i64,
 }
 
+pub(crate) const HORIZONTAL: [Orientation; 4] = [
+    Orientation::N,
+    Orientation::FN,
+    Orientation::S,
+    Orientation::FS,
+];
+
+pub(crate) const ORIENTATION_MASKS: usize = 1 << HORIZONTAL.len();
+
+/// Counts and longest contiguous runs of free sites, by row orientation.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RowCapacity {
+    sites: [i64; 4],
+    widest: [i64; 4],
+}
+
+impl RowCapacity {
+    pub(crate) fn add_run(&mut self, orientation: usize, width: i64) {
+        self.sites[orientation] = self.sites[orientation].saturating_add(width);
+        self.widest[orientation] = self.widest[orientation].max(width);
+    }
+
+    pub(crate) fn available(&self, mask: usize) -> i64 {
+        self.sites
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| mask & (1 << index) != 0)
+            .fold(0_i64, |sum, (_, sites)| sum.saturating_add(*sites))
+    }
+
+    /// The allowed orientations with a run wide enough for this cell.
+    pub(crate) fn fitting(&self, allowed: usize, width: i64) -> usize {
+        let mut mask = 0;
+        for (index, &widest) in self.widest.iter().enumerate() {
+            if widest >= width {
+                mask |= 1 << index;
+            }
+        }
+        mask & allowed
+    }
+
+    /// For each subset of orientations, the members that can *only* use
+    /// that subset must fit in its combined capacity.
+    pub(crate) fn shortfall(&self, demand: &[i64; ORIENTATION_MASKS]) -> Option<(i64, i64)> {
+        for mask in 1..ORIENTATION_MASKS {
+            let required = demand
+                .iter()
+                .enumerate()
+                .filter(|(feasible, _)| feasible & mask == *feasible)
+                .fold(0_i64, |total, (_, &count)| total.saturating_add(count));
+            let available = self.available(mask);
+            if required > available {
+                return Some((required, available));
+            }
+        }
+        None
+    }
+}
+
+/// The orientations in which the site and the cell's symmetries permit placement.
+pub(crate) fn allowed_rows(symmetry: [bool; 3], site_symmetric_y: bool) -> usize {
+    HORIZONTAL
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (index, &row)| {
+            if super::orientation_in_row(row, symmetry, site_symmetric_y).is_some() {
+                mask | (1 << index)
+            } else {
+                mask
+            }
+        })
+}
+
 /// Whether the rows have room for the movable cells, by class and site.
 /// For confined members, both the capacity and widest run must also
 /// accommodate the member's allowed row orientations.
@@ -333,17 +405,11 @@ pub(super) fn check_capacity(
     demands: &[Demand],
     owned: &[OwnedInterval],
 ) -> Result<(), LegalizeError> {
-    const ORIENTATIONS: [Orientation; 4] = [
-        Orientation::N,
-        Orientation::FN,
-        Orientation::S,
-        Orientation::FS,
-    ];
     let classes = 1 + design.regions.len();
     let class = |region: Option<usize>| region.map_or(0, |region| region + 1);
     let mut required = vec![vec![0_i64; model.sites.len()]; classes];
     // Per class, site and row orientation: total sites and widest run.
-    let mut capacity = vec![vec![[(0_i64, 0_i64); 4]; model.sites.len()]; classes];
+    let mut capacity = vec![vec![RowCapacity::default(); model.sites.len()]; classes];
     for demand in demands {
         let total = &mut required[class(regions.confined[demand.component])][demand.site];
         *total = total.saturating_add(demand.sites);
@@ -354,18 +420,14 @@ pub(super) fn check_capacity(
         }
         for run in regions.runs(owned, index.checked_sub(1)) {
             let site = model.rows[run.row].site;
-            let orientation = ORIENTATIONS
+            let orientation = HORIZONTAL
                 .iter()
                 .position(|&o| o == run.orientation)
                 .expect("the row model accepts only horizontal orientations");
-            let (available, widest) = &mut capacity[index][site][orientation];
-            *available = available.saturating_add(run.sites);
-            *widest = (*widest).max(run.sites);
+            capacity[index][site].add_run(orientation, run.sites);
         }
         for (site, &required) in needed.iter().enumerate() {
-            let available = capacity[index][site]
-                .iter()
-                .fold(0_i64, |total, &(sites, _)| total.saturating_add(sites));
+            let available = capacity[index][site].available(ORIENTATION_MASKS - 1);
             if required > available {
                 let site = model.site_names[site].to_owned();
                 return Err(match index.checked_sub(1) {
@@ -388,32 +450,23 @@ pub(super) fn check_capacity(
     if !regions.constrains() {
         return Ok(());
     }
-    const MASKS: usize = 1 << ORIENTATIONS.len();
-    let mut constrained_demand = BTreeMap::<_, [i64; MASKS]>::new();
+    let mut constrained_demand = BTreeMap::<_, [i64; ORIENTATION_MASKS]>::new();
     for demand in demands {
         let region = regions.confined[demand.component];
         let cell = &model.cells[demand.component];
         let site = &model.sites[demand.site];
-        let mut available = 0_i64;
-        let mut widest = 0_i64;
-        let mut feasible = 0;
+        let allowed = if region.is_some() {
+            allowed_rows(cell.symmetry, site.symmetric_y)
+        } else {
+            ORIENTATION_MASKS - 1
+        };
         let capacities = &capacity[class(region)][demand.site];
-        for (index, (&orientation, &(count, width))) in
-            ORIENTATIONS.iter().zip(capacities).enumerate()
-        {
-            if region.is_none() || orientation_in(orientation, cell, site).is_some() {
-                available = available.saturating_add(count);
-                widest = widest.max(width);
-                if width >= demand.sites {
-                    feasible |= 1 << index;
-                }
-            }
-        }
+        let feasible = capacities.fitting(allowed, demand.sites);
         if feasible != 0 {
             if let Some(region) = region {
                 let count = &mut constrained_demand
                     .entry((region, demand.site))
-                    .or_insert([0; MASKS])[feasible];
+                    .or_insert([0; ORIENTATION_MASKS])[feasible];
                 *count = count.saturating_add(demand.sites);
             }
             continue;
@@ -423,6 +476,15 @@ pub(super) fn check_capacity(
             let region = design.regions[region].name.clone();
             let site = model.site_names[demand.site].to_owned();
             let required = demand.sites;
+            let available = capacities.available(allowed);
+            let widest = capacities
+                .widest
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| allowed & (1 << index) != 0)
+                .map(|(_, &width)| width)
+                .max()
+                .unwrap_or(0);
             return Err(if required > available {
                 LegalizeError::InsufficientRegionCapacity {
                     region,
@@ -446,25 +508,13 @@ pub(super) fn check_capacity(
     // capacity. There are only four row orientations to consider.
     for ((region, site), counts) in constrained_demand {
         let capacities = &capacity[class(Some(region))][site];
-        for mask in 1..MASKS {
-            let required = counts
-                .iter()
-                .enumerate()
-                .filter(|(feasible, _)| feasible & mask == *feasible)
-                .fold(0_i64, |total, (_, &count)| total.saturating_add(count));
-            let available = capacities
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| mask & (1 << index) != 0)
-                .fold(0_i64, |total, (_, &(count, _))| total.saturating_add(count));
-            if required > available {
-                return Err(LegalizeError::InsufficientRegionCapacity {
-                    region: design.regions[region].name.clone(),
-                    site: model.site_names[site].to_owned(),
-                    required,
-                    available,
-                });
-            }
+        if let Some((required, available)) = capacities.shortfall(&counts) {
+            return Err(LegalizeError::InsufficientRegionCapacity {
+                region: design.regions[region].name.clone(),
+                site: model.site_names[site].to_owned(),
+                required,
+                available,
+            });
         }
     }
     Ok(())

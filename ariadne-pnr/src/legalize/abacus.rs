@@ -2,7 +2,8 @@
 //! [`super`] states the method and its sources.
 use super::regions::{carve, check_capacity, Confinement, Demand};
 use super::{
-    check_partial_capacity, overlap_witnesses, Cell, LegalizeError, Model, Partial, Rect, Site,
+    check_partial_capacity, orientation_in_row, overlap_witnesses, Cell, LegalizeError, Model,
+    Partial, Rect, Site,
 };
 use crate::def::{Design, Orientation, Placement, Position};
 use crate::geometry::Dbu;
@@ -488,18 +489,7 @@ struct Movable {
 /// The orientation a cell takes in a row of orientation `row`: the row's
 /// own, or its mirror image about the y axis where the site is symmetric.
 pub(super) fn orientation_in(row: Orientation, cell: &Cell, site: &Site) -> Option<Orientation> {
-    let mirrored = match row {
-        Orientation::N => Orientation::FN,
-        Orientation::FN => Orientation::N,
-        Orientation::S => Orientation::FS,
-        Orientation::FS => Orientation::S,
-        quarter_turn => quarter_turn,
-    };
-    if cell.allows(row) {
-        Some(row)
-    } else {
-        (site.symmetric_y && cell.allows(mirrored)).then_some(mirrored)
-    }
+    orientation_in_row(row, cell.symmetry, site.symmetric_y)
 }
 
 /// Visits the indices of `range` from `middle` outward in nondecreasing
