@@ -94,21 +94,18 @@
 //! component that shares area with a rectangle whose capacity the cells
 //! exceed.
 //!
-//! The legalizer keeps a cell from straddling the boundary of a capped
-//! rectangle. The free sites that share area with the rectangle, its
-//! zone, are cut off the intervals where the zone begins and ends, and
-//! again where the rectangle starts and stops covering whole sites, so
-//! that every site of a piece shares the same area with it; a cell of a
-//! piece is charged the shared area of its sites, which is the area of
-//! its footprint inside the rectangle. The cells take from the budget of
-//! every rectangle they lie in as they are assigned, in target order, and
-//! a trial that would exceed a budget is skipped. A rectangle of 100
-//! percent caps nothing and cuts nothing. Before any assignment the whole
-//! movable area is checked against the free sites no cap holds plus every
-//! cap, and when a cell then finds no interval because of a budget, the
-//! result is [`LegalizeError::PartialCapacity`] with the blockage, the
-//! area the cells need inside it and the capacity; a placement that cannot
-//! meet a cap is never returned as legal.
+//! The legalizer keeps free runs contiguous through cap boundaries. Each
+//! trial charges the overlap of the final on-site footprints, including the
+//! cells moved by a cluster merge. If its preferred start exceeds a cap,
+//! it tries the nearest permitted start or a gap between existing clusters.
+//! A rectangle of 100 percent leaves the assignment unchanged. Before
+//! assignment, filling all free area outside each rectangle gives a lower
+//! bound on the area needed inside it. If a bound or an assignment exceeds
+//! the cap, the error is [`LegalizeError::PartialCapacity`] with the
+//! blockage, the required area inside it and its capacity.
+//!
+//! The percentage uses its exact decimal spelling for the capacity. An
+//! invalid in-memory value is [`LegalizeError::InvalidPartialDensity`].
 //!
 //! A component names its macro, and a row or a macro names its site. The
 //! LEF reader refuses a second declaration of either name, but a library
@@ -142,10 +139,11 @@
 //! committed to the cheapest. The cost of a trial is the squared y distance
 //! to the row plus the increase in the interval's optimal squared x
 //! displacement, which counts the cells that the new one pushes aside. That
-//! increase is at least the squared distance from the target to the
-//! interval, so a row is not tried once its y distance alone reaches the
-//! best cost, and within a row an interval is not tried once its distance in
-//! x does. Equal costs keep the candidate tried first: the nearer row, the
+//! increase without caps is at least the squared distance from the target
+//! to the interval, so farther rows and intervals can be skipped once that
+//! lower bound reaches the best cost. With caps, moving an earlier cluster
+//! may lower its displacement and trials compare the full cost. Equal
+//! costs keep the candidate tried first: the nearer row, the
 //! lower row at equal distance, then the nearer interval, the left one at
 //! equal distance.
 //!
@@ -165,8 +163,8 @@
 //! representations. Trial costs, cluster sums and bounded starts use these
 //! rationals through the final rounding to the nearest site, half a site
 //! rounding up. Rounding is monotone, so clusters stay in order and apart,
-//! and the result minimises squared displacement over on-site placements of
-//! that interval in that order: the optimum of this ordered problem is a
+//! and in an uncapped interval the result minimises squared displacement
+//! over on-site placements in that order: the optimum of this ordered problem is a
 //! maximum over minima of block means, and a monotone rounding commutes with
 //! both. Displacement statistics are reported in floating point.
 //!
@@ -195,11 +193,9 @@
 //!
 //! # Limitations
 //!
-//! - The row assignment is greedy. A cell is appended after the cells
-//!   already in an interval and is never revisited, so the result is optimal
-//!   for the chosen assignment and order, not across rows. A feasible design
-//!   can fail with [`LegalizeError::Unassigned`] when free sites are too
-//!   fragmented for a wide cell that comes late.
+//! - The row assignment is greedy. Cluster trials keep previously assigned
+//!   cells in their intervals. A feasible design can fail when a late cell
+//!   needs a wider free run or more of a rectangle's budget than remains.
 //! - Movable cells are one row high, a whole number of sites wide, and their
 //!   macro names its `SITE`. Taller movable cells are
 //!   [`LegalizeError::UnsupportedMultiHeight`]. Tall `FIXED` and `COVER`
@@ -211,9 +207,6 @@
 //!   `HALO` like them.
 //! - A soft blockage or halo is enforced like a hard one; the flag is kept
 //!   for the reports.
-//! - A cell lies either wholly outside a capped rectangle or inside it:
-//!   the legalizer never straddles the boundary, where the exact area
-//!   would admit a footprint that partly crosses it.
 //!
 //! # Complexity
 //!
@@ -237,7 +230,10 @@
 //! `O(n i)` in the worst case, which a design with many full intervals near
 //! the targets approaches. A trial walks back only through the clusters it
 //! merges, and a trial that is not committed leaves them in place, so `C`
-//! is `O(T n)` in the worst case. No step enumerates sites or DBUs.
+//! is `O(T n)` in the worst case. Capped trials also check the rectangles
+//! touching their runs and may inspect the gaps between clusters. They
+//! find permitted starts from rectangle edges and site pitch without
+//! enumerating sites or DBUs.
 //!
 //! After reading the inputs, [`verify`] sorts the rows in `O(r log r)` time,
 //! looks up rows in `O(n log(r + 1))` time and runs the overlap check on all
@@ -269,7 +265,7 @@ pub(crate) use abacus::legalize_with;
 pub use abacus::{empty_site_intervals, legalize, site_intervals, Legalized, SiteInterval, Stats};
 pub use regions::{
     check_region_capacity, confinement, owned_site_intervals, region_compliance, Confinement,
-    OwnedInterval, RegionCompliance, Regions, Zone, MAX_REGIONS,
+    OwnedInterval, RegionCompliance, Regions, MAX_REGIONS,
 };
 pub(crate) use regions::{region_compliance_with, RegionSites};
 pub(crate) use verify::verify_with;
@@ -394,7 +390,7 @@ pub struct PartialOccupancy {
 impl PartialOccupancy {
     /// The occupied area over the capacity; zero within the cap.
     pub fn excess(&self) -> i128 {
-        self.occupied_area.saturating_sub(self.capacity)
+        self.occupied_area.saturating_sub(self.capacity).max(0)
     }
 
     /// Whether the placed cells fill more than the capacity.
@@ -452,14 +448,18 @@ pub enum LegalizeError {
         blockage: usize,
         option: BlockageOption,
     },
-    /// A movable cell fits nowhere without exceeding the capacity of a
-    /// `PARTIAL` blockage. `required` is the area the cells already inside
-    /// its rectangles and this one need, `available` their capacity, both
-    /// in squared DEF database units.
+    /// The placement demand exceeds the capacity of a `PARTIAL` rectangle.
+    /// `required` is the area needed inside it and `available` its capacity,
+    /// both in squared DEF database units.
     PartialCapacity {
         blockage: usize,
         required: i128,
         available: i128,
+    },
+    /// A `PARTIAL` blockage has an invalid decimal percentage.
+    InvalidPartialDensity {
+        blockage: usize,
+        density: String,
     },
     /// A movable component carries a `HALO`, which only `FIXED` and `COVER`
     /// components may keep out.
@@ -614,6 +614,10 @@ impl fmt::Display for LegalizeError {
             } => write!(
                 f,
                 "movable cells need {required} square DBU inside partial blockage {blockage}, whose capacity is {available}"
+            ),
+            Self::InvalidPartialDensity { blockage, density } => write!(
+                f,
+                "partial blockage {blockage} has invalid density {density:?}; expected a decimal percentage from 0 to 100"
             ),
             Self::UnsupportedHalo { component } => write!(
                 f,
@@ -868,7 +872,7 @@ impl<'a> Model<'a> {
             keep_outs: Vec::new(),
             keep_out_order: Vec::new(),
             tallest_keep_out: 0,
-            partials: partial_rects(design),
+            partials: partial_rects(design)?,
             partial_order: Vec::new(),
             tallest_partial: 0,
         };
@@ -1312,7 +1316,7 @@ fn hits_in(
 /// The rectangles of the `PARTIAL` placement blockages of `design`, in
 /// `BLOCKAGES` then `RECT` order, each with `maxDensity` as a fraction
 /// of one.
-fn partial_rects(design: &Design) -> Vec<Partial> {
+fn partial_rects(design: &Design) -> Result<Vec<Partial>, LegalizeError> {
     let mut partials = Vec::new();
     for (blockage, entry) in design.blockages.iter().enumerate() {
         let Blockage::Placement(entry) = entry else {
@@ -1321,126 +1325,59 @@ fn partial_rects(design: &Design) -> Vec<Partial> {
         let Some(PlacementLimit::Partial(text)) = &entry.limit else {
             continue;
         };
+        let fraction = crate::def::density_fraction(text).ok_or_else(|| {
+            LegalizeError::InvalidPartialDensity {
+                blockage,
+                density: text.clone(),
+            }
+        })?;
         for (nth, &corners) in entry.rects.iter().enumerate() {
             partials.push(Partial {
                 blockage,
                 nth,
                 rect: Rect::of_corners(corners),
                 text: text.clone(),
-                fraction: fraction(text),
+                fraction: fraction.clone(),
                 usable: 0,
                 capacity: 0,
             });
         }
     }
-    partials
+    Ok(partials)
 }
 
-/// `maxDensity` as a fraction of one. A plain decimal, with an optional
-/// exponent, is exact; any other spelling the DEF reader accepts is the
-/// exact value of the double it parses to.
-fn fraction(text: &str) -> RBig {
-    let text = text.trim();
-    let (negative, rest) = match text.as_bytes().first() {
-        Some(b'-') => (true, &text[1..]),
-        Some(b'+') => (false, &text[1..]),
-        _ => (false, text),
-    };
-    let decimal = || -> Option<(i128, i128)> {
-        let (mantissa, exponent) = match rest.find(['e', 'E']) {
-            Some(at) => (&rest[..at], rest[at + 1..].parse::<i32>().ok()?),
-            None => (rest, 0),
-        };
-        let (whole, fractional) = match mantissa.find('.') {
-            Some(at) => (&mantissa[..at], &mantissa[at + 1..]),
-            None => (mantissa, ""),
-        };
-        if whole.is_empty() && fractional.is_empty() {
-            return None;
-        }
-        let digits = format!("{whole}{fractional}");
-        if !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let mut numerator: i128 = digits.parse().ok()?;
-        let mut denominator = 10_i128.checked_pow(fractional.len() as u32)?;
-        if exponent >= 0 {
-            numerator = numerator.checked_mul(10_i128.checked_pow(exponent.unsigned_abs())?)?;
-        } else {
-            denominator = denominator.checked_mul(10_i128.checked_pow(exponent.unsigned_abs())?)?;
-        }
-        Some((if negative { -numerator } else { numerator }, denominator))
-    };
-    let exact = decimal()
-        .map(|(numerator, denominator)| RBig::from(numerator) / RBig::from(denominator))
-        .or_else(|| crate::def::density(text).and_then(|value| RBig::try_from(value).ok()))
-        .expect("the DEF reader validated the density");
-    exact / RBig::from(100)
-}
-
-/// Whether the movable cells of `design` fit under the caps of its
-/// `PARTIAL` blockages: their whole area against the free sites no cap
-/// holds plus every cap. A shortfall is
-/// [`LegalizeError::PartialCapacity`] for the first capped blockage; a
-/// design whose caps are looser than the cells need still may fail the
-/// assignment, which names the blockage the same way.
-pub(crate) fn check_partial_capacity(
-    design: &Design,
-    technology: &Technology,
-) -> Result<(), LegalizeError> {
-    check_with(&Model::build(design, technology)?)
-}
-
-pub(super) fn check_with(model: &Model<'_>) -> Result<(), LegalizeError> {
-    let capped = |partial: &Partial| partial.fraction < RBig::from(1);
-    let Some(first) = model
-        .partials
-        .iter()
-        .position(|partial| capped(partial) && partial.usable > 0)
-    else {
+/// Proves a shortfall when even filling all free area outside a rectangle
+/// leaves more demand inside it than its cap allows.
+fn check_partial_capacity(model: &Model<'_>, free: &[SiteInterval]) -> Result<(), LegalizeError> {
+    let capped = |partial: &&Partial| partial.capacity < partial.usable;
+    let mut caps = model.partials.iter().filter(capped);
+    let Some(first) = caps.next() else {
         return Ok(());
     };
     let overflow = || LegalizeError::Overflow {
-        subject: format!("partial blockage {}", model.partials[first].blockage),
+        subject: format!("partial blockage {}", first.blockage),
     };
-    let (obstacles, _) = model.placed_footprints(false)?;
-    let free = free_intervals(model, model.takes_sites(&obstacles));
-    let mut available = 0_i128;
-    // The free sites outside every zone, in the pieces the carving leaves.
-    for piece in regions::carve(&free, model.design) {
-        if piece.capped.is_empty() {
-            let interval = piece.interval;
-            available = available
-                .checked_add(
-                    i128::from(interval.sites)
-                        * i128::from(interval.site_width)
-                        * i128::from(interval.site_height),
-                )
-                .ok_or_else(overflow)?;
-        }
-    }
-    for partial in model.partials.iter().filter(|p| capped(p)) {
-        available = available
-            .checked_add(partial.capacity)
-            .ok_or_else(overflow)?;
-    }
-    let mut required = 0_i128;
+    let free_area = model.die.usable_area(free).ok_or_else(overflow)?;
+    let mut movable_area = 0_i128;
     for (component, cell) in model.design.components.iter().zip(&model.cells) {
         if matches!(
             component.placement,
             Placement::Placed(_) | Placement::Unplaced
         ) {
-            required = required
+            movable_area = movable_area
                 .checked_add(i128::from(cell.size.0) * i128::from(cell.size.1))
                 .ok_or_else(overflow)?;
         }
     }
-    if required > available {
-        return Err(LegalizeError::PartialCapacity {
-            blockage: model.partials[first].blockage,
-            required,
-            available,
-        });
+    for partial in std::iter::once(first).chain(caps) {
+        let required = movable_area - (free_area - partial.usable);
+        if required > partial.capacity {
+            return Err(LegalizeError::PartialCapacity {
+                blockage: partial.blockage,
+                required,
+                available: partial.capacity,
+            });
+        }
     }
     Ok(())
 }

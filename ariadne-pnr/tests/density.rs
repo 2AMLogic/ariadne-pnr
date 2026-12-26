@@ -1,4 +1,4 @@
-use ariadne_pnr::place::density::{evaluate, Rect};
+use ariadne_pnr::place::density::{evaluate, evaluate_capped, Capped, Rect};
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
     Rect {
@@ -299,7 +299,7 @@ fn invalid_inputs_have_typed_errors() {
 /// excess.
 #[test]
 fn capped_rectangles_lower_capacity_once_and_only_where_they_reach() {
-    use ariadne_pnr::place::density::{evaluate_capped, reduction, Capped, DensityError, RectKind};
+    use ariadne_pnr::place::density::{reduction, DensityError, RectKind};
 
     let region = rect(0.0, 0.0, 8.0, 1.0);
     let cap = |x: f64, width: f64, density: f64| Capped {
@@ -407,4 +407,65 @@ fn capped_rectangles_lower_capacity_once_and_only_where_they_reach() {
             index: 0
         })
     );
+}
+
+#[test]
+fn cap_charge_excludes_fixed_coverage_and_counts_overlaps_once() {
+    let region = rect(0.0, 0.0, 2.0, 1.0);
+    let left = rect(0.0, 0.0, 1.0, 1.0);
+    let cap = Capped {
+        rect: left,
+        density: 0.5,
+    };
+    let single = evaluate_capped(region, (2, 1), &[], &[], &[], &[cap], 1.0).unwrap();
+    let repeated = evaluate_capped(region, (2, 1), &[], &[], &[], &[cap, cap], 1.0).unwrap();
+    assert_eq!(single.density, [0.5, 0.0]);
+    assert_eq!(single, repeated);
+    let stricter = Capped {
+        rect: left,
+        density: 0.25,
+    };
+    let overlap = evaluate_capped(region, (2, 1), &[], &[], &[], &[cap, stricter], 1.0).unwrap();
+    assert_eq!(overlap.density, [0.75, 0.0]);
+    let fixed = evaluate_capped(region, (2, 1), &[], &[left], &[], &[cap], 1.0).unwrap();
+    assert_eq!(
+        fixed,
+        evaluate(region, (2, 1), &[], &[left], &[], 1.0).unwrap()
+    );
+}
+
+#[test]
+fn an_empty_bin_contributes_no_overflow_with_overlapping_fixed_shapes() {
+    let region = rect(0.0, 0.0, 2.0, 1.0);
+    let fixed = rect(0.0, 0.0, 0.5, 1.0);
+    let movable = rect(1.0, 0.0, 1.0, 1.0);
+    let cap = Capped {
+        rect: rect(0.5, 0.0, 0.5, 1.0),
+        density: 0.0,
+    };
+    let result = evaluate_capped(
+        region,
+        (2, 1),
+        &[movable],
+        &[fixed, fixed],
+        &[],
+        &[cap],
+        1.0,
+    )
+    .unwrap();
+    assert_eq!(result.overflow, 0.0);
+}
+
+#[test]
+fn cap_charge_is_stable_at_large_origins_and_tiny_targets() {
+    let target = f64::from_bits(1);
+    for x in [0.0, 1e16] {
+        let region = rect(x, 0.0, 4.0, 1.0);
+        let cap = Capped {
+            rect: rect(x, 0.0, 1.5, 1.0),
+            density: 0.0,
+        };
+        let result = evaluate_capped(region, (4, 1), &[], &[], &[], &[cap], target).unwrap();
+        assert_eq!(result.density, [1.0, 0.5, 0.0, 0.0]);
+    }
 }

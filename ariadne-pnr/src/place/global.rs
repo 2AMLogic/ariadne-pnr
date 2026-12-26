@@ -138,12 +138,12 @@
 //! 100)` per unit of its area, the strictest where rectangles overlap and
 //! nothing over a keep-out, so a rectangle across a bin edge lowers only
 //! the part of each bin it covers; the overflow measures the movable area
-//! against what is left. The share this takes from the target leaves the
-//! free area the fillers fill and the target is raised against, and
-//! carries a fixed charge in the field, so that the cells and fillers
-//! spread as if it were blocked. A cap the cells cannot fit under is
-//! refused with [`LegalizeError::PartialCapacity`] before any iteration,
-//! and the legalizer enforces every cap exactly.
+//! against what is left. The same share carries fixed charge in the
+//! field. Filler area comes from the remaining capacity at the selected
+//! target. The placer raises the requested target only if that capacity
+//! falls short. Feasibility uses each rectangle's independent exact
+//! budget. A proven shortfall gives [`LegalizeError::PartialCapacity`]
+//! before any iteration, and the legalizer enforces every cap exactly.
 //!
 //! # Telemetry schema `ariadne-pnr/global-place/2`
 //!
@@ -574,8 +574,6 @@ fn place_globally(
 ) -> Result<GlobalPlacement, GlobalPlaceError> {
     // Rejects multi-row movable cells and every other unreadable input.
     legalize::verify_with(design, technology, membership)?;
-    // A cap the cells cannot fit under is named before anything is built.
-    legalize::check_partial_capacity(design, technology)?;
 
     let mut telemetry = Telemetry {
         design: design.name.clone(),
@@ -609,6 +607,7 @@ fn place_globally(
     // The rows carved by the regions, and the capacity of each region for
     // its members, checked before any iteration.
     let rows = RegionSites::build(design, technology)?;
+    rows.check_partial_capacity()?;
     // Where regions constrain the rows, a shortfall is named before the
     // model is built over them.
     let constrained = design
@@ -618,7 +617,7 @@ fn place_globally(
     if constrained {
         rows.check_capacity(membership)?;
     }
-    let model = Model::build(design, technology, &rows.intervals, membership, options)?;
+    let model = Model::build(design, technology, &rows, membership, options)?;
     if !constrained {
         rows.check_capacity(membership)?;
     }
@@ -832,10 +831,11 @@ impl<'a> Model<'a> {
     fn build(
         design: &'a Design,
         technology: &'a Technology,
-        owned: &[OwnedInterval],
+        rows: &RegionSites<'_>,
         membership: &RegionMembership,
         options: &GlobalPlaceOptions,
     ) -> Result<Self, GlobalPlaceError> {
+        let owned = &rows.intervals;
         if owned.is_empty() {
             return Err(GlobalPlaceError::InsufficientArea);
         }
@@ -867,7 +867,7 @@ impl<'a> Model<'a> {
             height: scaled(y1, y0),
         };
         // Each carved piece as a rectangle of the scaled frame.
-        let pieces: Vec<(Rect, &[usize], &[legalize::Zone])> = owned
+        let pieces: Vec<(Rect, &[usize])> = owned
             .iter()
             .map(|piece| {
                 let interval = &piece.interval;
@@ -879,7 +879,6 @@ impl<'a> Model<'a> {
                         height: interval.site_height as f64 / unit,
                     },
                     piece.owners.as_slice(),
-                    piece.capped.as_slice(),
                 )
             })
             .collect();
@@ -915,7 +914,7 @@ impl<'a> Model<'a> {
         let movable_area: f64 = sizes.iter().map(|s| s.0 * s.1).sum();
         let free_area: f64 = pieces
             .iter()
-            .map(|(rect, _, _)| rect.width * rect.height)
+            .map(|(rect, _)| rect.width * rect.height)
             .sum();
         if movable_area > free_area {
             return Err(GlobalPlaceError::InsufficientArea);
@@ -1006,24 +1005,14 @@ impl<'a> Model<'a> {
             let confinement = &confinement;
             pieces
                 .iter()
-                .filter(move |(_, owners, _)| confinement.admits_class(class, owners))
+                .filter(move |(_, owners)| confinement.admits_class(class, owners))
         };
-        // The capped rectangles, in the order the zones name them.
-        let capped_rects = legalize::partial_occupancy(design, technology)?;
-        let capped_frame: Vec<(Rect, f64)> = capped_rects
-            .iter()
-            .map(|occupancy| {
-                let r = occupancy.rect;
-                (
-                    Rect {
-                        x: scaled(r.x0, x0),
-                        y: scaled(r.y0, y0),
-                        width: scaled(r.x1, r.x0),
-                        height: scaled(r.y1, r.y0),
-                    },
-                    crate::def::density(&occupancy.max_density).expect("a validated density")
-                        / 100.0,
-                )
+        let caps: Vec<_> = rows
+            .caps()
+            .map(|(r, density)| {
+                let low = (scaled(r.x0.max(x0), x0), scaled(r.y0.max(y0), y0));
+                let high = (scaled(r.x1.min(x1), x0), scaled(r.y1.min(y1), y0));
+                (low, high, density)
             })
             .collect();
         let mut limits = vec![None; design.regions.len()];
@@ -1032,7 +1021,7 @@ impl<'a> Model<'a> {
             let envelope = if let Some(region) = region {
                 if limits[region].is_none() {
                     limits[region] = Some(
-                        bounds(admitted(Some(region)).map(|(rect, _, _)| *rect))
+                        bounds(admitted(Some(region)).map(|(rect, _)| *rect))
                             .ok_or(GlobalPlaceError::InsufficientArea)?,
                     );
                 }
@@ -1058,31 +1047,31 @@ impl<'a> Model<'a> {
             if cells.is_empty() {
                 continue;
             }
-            let free: Vec<(Rect, &[legalize::Zone])> = if class == 0 && !has_unconfined {
+            let free: Vec<Rect> = if class == 0 && !has_unconfined {
                 // With no unconfined cells, only sites that an inclusive
                 // member can reach contribute to this shared field.
                 pieces
                     .iter()
-                    .filter(|(_, owners, _)| {
+                    .filter(|(_, owners)| {
                         confinement.admits_class(None, owners)
                             && owners.iter().any(|&owner| limits[owner].is_some())
                     })
-                    .map(|(rect, _, zones)| (*rect, *zones))
+                    .map(|(rect, _)| *rect)
                     .collect()
             } else {
                 admitted(class.checked_sub(1))
-                    .map(|(rect, _, zones)| (*rect, *zones))
+                    .map(|(rect, _)| *rect)
                     .collect()
             };
-            let envelope = bounds(free.iter().map(|(rect, _)| *rect))
-                .ok_or(GlobalPlaceError::InsufficientArea)?;
+            let envelope =
+                bounds(free.iter().copied()).ok_or(GlobalPlaceError::InsufficientArea)?;
             let at = (envelope.x, envelope.y);
             let region = Rect {
                 x: 0.0,
                 y: 0.0,
                 ..envelope
             };
-            let free_area: f64 = free.iter().map(|(r, _)| r.width * r.height).sum();
+            let free_area: f64 = free.iter().map(|r| r.width * r.height).sum();
             let area: f64 = cells.iter().map(|&c| sizes[c].0 * sizes[c].1).sum();
             if area > free_area {
                 return Err(GlobalPlaceError::InsufficientArea);
@@ -1098,24 +1087,23 @@ impl<'a> Model<'a> {
                 .next_power_of_two()
                 .min(rows.max(1).next_power_of_two())
                 .clamp(16, 256);
-            // Each free piece inside a capped rectangle, in the frame.
-            let frame = &capped_frame;
-            let capped: Vec<Capped> = free
+            // The field sees each cap clipped to the partition, with the
+            // fixed complement of its free sites handled by the kernel.
+            let capped: Vec<Capped> = caps
                 .iter()
-                .flat_map(|(piece, zones)| {
-                    zones.iter().map(move |zone| {
-                        let (r, density) = frame[zone.region];
-                        Capped {
-                            rect: Rect {
-                                x: piece.x.max(r.x) - at.0,
-                                y: piece.y.max(r.y) - at.1,
-                                width: (piece.x + piece.width).min(r.x + r.width)
-                                    - piece.x.max(r.x),
-                                height: (piece.y + piece.height).min(r.y + r.height)
-                                    - piece.y.max(r.y),
-                            },
-                            density,
-                        }
+                .filter_map(|&(low, high, density)| {
+                    let x = low.0.max(at.0);
+                    let y = low.1.max(at.1);
+                    let width = (high.0 - x).min(region.width - (x - at.0));
+                    let height = (high.1 - y).min(region.height - (y - at.1));
+                    (width > 0.0 && height > 0.0).then_some(Capped {
+                        rect: Rect {
+                            x: x - at.0,
+                            y: y - at.1,
+                            width,
+                            height,
+                        },
+                        density,
                     })
                 })
                 .collect();
@@ -1124,25 +1112,34 @@ impl<'a> Model<'a> {
                 region.height,
                 &free
                     .iter()
-                    .map(|(r, _)| Rect {
+                    .map(|r| Rect {
                         x: r.x - at.0,
                         y: r.y - at.1,
                         ..*r
                     })
                     .collect::<Vec<_>>(),
             );
-            // A capped rectangle lowers the free area by the share it takes
-            // at a target of one, so the utilization is judged against what
-            // the caps leave; the target is raised to that.
-            let lost_one = density::reduction(region, &fixed, &capped, 1.0);
-            let placeable = free_area - lost_one;
-            if area > placeable {
-                return Err(GlobalPlaceError::InsufficientArea);
+            let capacity =
+                |target| target * free_area - density::reduction(region, &fixed, &capped, target);
+            let mut target = options.target_density.max(area / free_area);
+            if !capped.is_empty() && capacity(target) < area {
+                // This pointwise model steers the solver. Overlapping exact
+                // budgets can admit placements even when it cannot fit them.
+                let mut upper = 1.0;
+                if capacity(upper) >= area {
+                    for _ in 0..f64::MANTISSA_DIGITS {
+                        let middle = (target + upper) / 2.0;
+                        if capacity(middle) < area {
+                            target = middle;
+                        } else {
+                            upper = middle;
+                        }
+                    }
+                }
+                target = upper;
             }
-            let target = options.target_density.max(area / placeable).min(1.0);
             let width = width.min(region.width);
-            let filler_area =
-                target * free_area - area - density::reduction(region, &fixed, &capped, target);
+            let filler_area = capacity(target) - area;
             let count = (filler_area / (width * height)).floor().max(0.0);
             // Judged before the conversion and the allocation.
             if count > (MAX_FILLERS - (fillers - movable)) as f64 {

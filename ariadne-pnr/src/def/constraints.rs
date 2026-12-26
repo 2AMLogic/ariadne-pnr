@@ -114,11 +114,62 @@ pub enum PlacementLimit {
     Partial(String),
 }
 
-/// The value of a `PARTIAL` density, when it is a percentage.
-pub(crate) fn density(text: &str) -> Option<f64> {
-    text.parse()
-        .ok()
-        .filter(|value| (0.0..=100.0).contains(value))
+/// A DEF percentage as a fraction of one, for exact square-DBU budgets.
+pub(crate) fn density_fraction(text: &str) -> Option<dashu_ratio::RBig> {
+    use dashu_ratio::RBig;
+
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => {
+            let digits = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
+            if digits.is_empty() || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+                return None;
+            }
+            let exponent = exponent.parse::<i128>().unwrap_or_else(|_| {
+                if exponent.starts_with('-') {
+                    i128::MIN
+                } else {
+                    i128::MAX
+                }
+            });
+            (mantissa, exponent)
+        }
+        None => (unsigned, 0),
+    };
+    let (whole, fractional) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty() && fractional.is_empty() {
+        return None;
+    }
+    if !whole
+        .bytes()
+        .chain(fractional.bytes())
+        .all(|digit| digit.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits = format!("{whole}{fractional}");
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(RBig::ZERO);
+    }
+    let order = exponent
+        .saturating_sub(fractional.len() as i128)
+        .saturating_add(digits.len() as i128);
+    if negative || order > 3 {
+        return None;
+    }
+    // Smaller values round to zero both in binary64 and in any signed
+    // 128-bit area budget, even before division by 100.
+    if order <= -324 {
+        return Some(RBig::ZERO);
+    }
+    let digits = digits.trim_end_matches('0');
+    let scale = order - digits.len() as i128 - 2;
+    let fraction = RBig::from_str_decimal(&format!("{digits}e{scale}")).ok()?;
+    (fraction <= RBig::from(1)).then_some(fraction)
 }
 
 /// A `REGIONS` entry (“Regions”).
@@ -423,7 +474,7 @@ impl Blockage {
                     return Err(WriteError::EmptyBlockage);
                 }
                 if let Some(PlacementLimit::Partial(text)) = &blockage.limit {
-                    density(text).ok_or(WriteError::InvalidDensity)?;
+                    density_fraction(text).ok_or(WriteError::InvalidDensity)?;
                 }
                 Ok(())
             }

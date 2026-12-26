@@ -136,17 +136,18 @@ each charged the same cell and checked one against the other.
 `legalize::partial_occupancy` lists every rectangle with its usable
 area, its capacity and the area the placed cells fill, and
 `legalize::verify` reports a `PartialDensity` violation for every placed
-cell inside a rectangle over its cap. The legalizer never straddles the
-boundary of a capped rectangle: it cuts the free sites there, charges a
-cell the area of its sites inside, and skips a trial that would exceed a
-cap; a cell that fits nowhere because of a cap is
-`LegalizeError::PartialCapacity`, naming the blockage, the area the cells
-need inside it and its capacity, never a placement reported as legal. A
-rectangle of 100 percent changes nothing and one of 0 percent admits no
-cell. `place` lowers each density bin's capacity by what the capped
-rectangles over it take, once where they overlap and nothing over a
-keep-out, carries the same share as a fixed charge in the field, and
-counts it against the filler area and the density target.
+cell inside a rectangle over its cap. The legalizer charges each trial's
+final on-site footprint intersections, including those of cells shifted
+by a cluster merge. If assignment exceeds a cap, it reports
+`LegalizeError::PartialCapacity` with the blockage, the required area
+inside it and its capacity. A rectangle of 100 percent leaves placement
+unchanged, and one of 0 percent permits zero overlap. Each density bin
+loses capacity over the portions covered by caps, using the strictest
+cap where rectangles overlap and excluding fixed coverage. The solver
+uses the same reduction to compute fixed charge and filler area. It
+raises the requested target only when the modeled capacity at that
+target falls short. Feasibility uses the independent, exact rectangle
+budgets.
 `tests/legalize.rs` hand-counts a four-site rectangle at 50 percent on a
 row, with a straddling footprint, a rectangle off the site grid,
 overlapping and repeated rectangles beside a hard exclusion and a cap

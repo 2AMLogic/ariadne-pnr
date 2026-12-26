@@ -891,6 +891,95 @@ fn partial_blockages_are_honoured_by_place() {
     );
 }
 
+fn partial_row(sites: u32, cells: u32) -> (Design, Technology) {
+    let (mut design, technology) = narrow("0.001", 2, sites);
+    let template = design.components.pop().unwrap();
+    design.components = (0..cells)
+        .map(|i| Component {
+            name: format!("c{i}"),
+            ..template.clone()
+        })
+        .collect();
+    (design, technology)
+}
+
+fn row_cap(density: &str, from: i64, until: i64, top: i64) -> Blockage {
+    Blockage::Placement(placement_blockage(
+        Some(PlacementLimit::Partial(density.into())),
+        [(from, 0), (until, top)],
+    ))
+}
+
+#[test]
+fn global_placement_uses_independent_exact_partial_budgets() {
+    let (mut design, technology) = partial_row(2, 1);
+    design.blockages = vec![row_cap("50", 0, 2, 1000)];
+    let options = GlobalPlaceOptions {
+        max_iterations: 20,
+        ..options()
+    };
+    assert!(global_place(&design, &technology, &options).is_ok());
+    let placed = place(&design, &technology, &options).unwrap();
+    let occupied = partial_occupancy(&placed.legalized.design, &technology).unwrap();
+    assert_eq!(
+        (occupied[0].occupied_area, occupied[0].capacity),
+        (1000, 1000)
+    );
+    assert!(verify(&placed.legalized.design, &technology)
+        .unwrap()
+        .is_legal());
+
+    let (mut design, technology) = partial_row(3, 2);
+    design.blockages = vec![row_cap("50", 0, 2, ROW), row_cap("50", 1, 3, ROW)];
+    assert!(global_place(&design, &technology, &options).is_ok());
+    let placed = place(&design, &technology, &options).unwrap();
+    let occupied = partial_occupancy(&placed.legalized.design, &technology).unwrap();
+    for cap in occupied {
+        assert_eq!((cap.occupied_area, cap.capacity), (2000, 2000));
+    }
+    assert!(verify(&placed.legalized.design, &technology)
+        .unwrap()
+        .is_legal());
+
+    let (mut design, technology) = partial_row(2, 2);
+    let duplicate = row_cap("50", 0, 2, ROW);
+    design.blockages = vec![duplicate.clone(), duplicate];
+    let error = GlobalPlaceError::Legalize(LegalizeError::PartialCapacity {
+        blockage: 0,
+        required: 4000,
+        available: 2000,
+    });
+    assert_eq!(
+        global_place(&design, &technology, &options),
+        Err(error.clone())
+    );
+    assert_eq!(place(&design, &technology, &options), Err(error));
+}
+
+#[test]
+fn global_target_and_filler_budget_come_from_capacity_at_the_requested_target() {
+    let (mut design, technology) = partial_row(8, 4);
+    let options = GlobalPlaceOptions {
+        target_density: 0.5,
+        max_iterations: 20,
+        ..options()
+    };
+    let no_cap = global_place(&design, &technology, &options)
+        .unwrap()
+        .telemetry;
+    design.blockages = vec![row_cap("75", 0, 8, ROW)];
+    let nonbinding = global_place(&design, &technology, &options)
+        .unwrap()
+        .telemetry;
+    assert_eq!((nonbinding.target_density, nonbinding.fillers), (0.5, 0));
+    assert_eq!(nonbinding, no_cap);
+    design.blockages = vec![row_cap("25", 0, 4, ROW)];
+    let binding = global_place(&design, &technology, &options)
+        .unwrap()
+        .telemetry;
+    assert_eq!((binding.target_density, binding.fillers), (0.75, 0));
+}
+
 /// The placement of the smallest benchmark before keep-outs were honoured:
 /// the HPWL and overflow, six positions and a checksum over every position.
 ///

@@ -2082,27 +2082,10 @@ fn partial_blockages_cap_the_area_inside_them() {
         [(0, 0, 10)],
         "the capped sites stay free"
     );
-    // The zone is cut off the runs: no cell straddles its edge.
-    let carved: Vec<(i64, i64, Vec<usize>, Vec<i128>)> = owned_site_intervals(&half, &library)
-        .unwrap()
-        .iter()
-        .map(|piece| {
-            (
-                piece.interval.x / SITE,
-                piece.interval.sites,
-                piece.capped.iter().map(|z| z.region).collect(),
-                piece.capped.iter().map(|z| z.site_area).collect(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        carved,
-        [
-            (0, 2, vec![], vec![]),
-            (2, 4, vec![0], vec![site_area(1)]),
-            (6, 4, vec![], vec![]),
-        ]
-    );
+    assert_eq!(partial_occupancy(&half, &library).unwrap()[0].excess(), 0);
+    let owned = owned_site_intervals(&half, &library).unwrap();
+    assert_eq!(owned.len(), 1);
+    assert_eq!((owned[0].interval.x, owned[0].interval.sites), (0, 10));
 
     // Four cells wanted on the four sites: two stay, on the cheapest sites
     // for their targets, and two move to the right of the rectangle, which
@@ -2165,6 +2148,8 @@ fn partial_blockages_cap_the_area_inside_them() {
     let found = partial_occupancy(&straddle, &library).unwrap();
     assert_eq!(found[0].occupied_area, site_area(2));
     assert!(verify(&straddle, &library).unwrap().is_legal());
+    let legal = legalize(&straddle, &library, &Targets::new()).unwrap();
+    assert_eq!(legal.design.components, straddle.components);
     let mut nudge = straddle.clone();
     nudge.components[1].placement = Placement::Placed(at(999, 0, N));
     assert_eq!(
@@ -2245,27 +2230,6 @@ fn partial_blockages_cap_the_area_inside_them() {
             [(500, 0), (1300, ROW)],
         )],
         Vec::new(),
-    );
-    let carved: Vec<(i64, i64, Vec<i128>)> = owned_site_intervals(&skewed, &library)
-        .unwrap()
-        .iter()
-        .map(|piece| {
-            (
-                piece.interval.x / SITE,
-                piece.interval.sites,
-                piece.capped.iter().map(|z| z.site_area).collect(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        carved,
-        [
-            (0, 2, vec![]),
-            (2, 1, vec![200_000]),
-            (3, 3, vec![400_000]),
-            (6, 1, vec![200_000]),
-            (7, 3, vec![]),
-        ]
     );
     assert_eq!(
         partial_occupancy(&skewed, &library).unwrap()[0],
@@ -2472,4 +2436,139 @@ fn partial_blockages_cap_the_area_inside_them() {
     let written = def::write(&four).unwrap();
     assert!(written.contains("+ PARTIAL 50"), "{written}");
     assert_eq!(&def::parse(&written).unwrap(), &four);
+}
+
+#[test]
+fn partial_blockages_admit_cells_crossing_their_boundaries() {
+    let library = library();
+    let partial = |left, bottom, right, top| {
+        blockage(
+            Some(PlacementLimit::Partial("50".into())),
+            [(left, bottom), (right, top)],
+        )
+    };
+    for (sites, block, cell, occupied) in [
+        (
+            2,
+            partial(0, 0, 2 * SITE, ROW / 2),
+            placed("a", "W1", 0, 0, N),
+            200_000,
+        ),
+        (
+            3,
+            partial(SITE, 0, 3 * SITE, ROW),
+            placed("a", "W2", 0, 0, N),
+            400_000,
+        ),
+    ] {
+        let mut design = design((sites * SITE, ROW), rows(1, sites), vec![cell]);
+        design.blockages = vec![block];
+        let original = verify(&design, &library).unwrap();
+        assert!(original.is_legal(), "{original:?}");
+        let result = legalize(&design, &library, &Targets::new()).unwrap();
+        let cap = &partial_occupancy(&result.design, &library).unwrap()[0];
+        assert_eq!(area_inside(&result.design, cap.rect), occupied);
+        assert_eq!((cap.occupied_area, cap.capacity), (occupied, occupied));
+        assert!(verify(&result.design, &library).unwrap().is_legal());
+    }
+}
+
+#[test]
+fn partial_density_spelling_is_exact_and_invalid_values_are_typed() {
+    let library = library();
+    let mut layout = design(
+        (2 * SITE, ROW),
+        rows(1, 2),
+        vec![placed("a", "W1", 0, 0, N)],
+    );
+    let block = |spelling: &str| {
+        blockage(
+            Some(PlacementLimit::Partial(spelling.into())),
+            [(0, 0), (2 * SITE, ROW)],
+        )
+    };
+    let below_half = format!("49.{}", "9".repeat(40));
+    layout.blockages = vec![block(&below_half)];
+    let written = def::write(&layout).unwrap();
+    assert_eq!(def::parse(&written).unwrap(), layout);
+    let cap = &partial_occupancy(&layout, &library).unwrap()[0];
+    assert_eq!(
+        (cap.capacity, cap.occupied_area, cap.excess()),
+        (399_999, 400_000, 1)
+    );
+    assert_eq!(
+        verify(&layout, &library).unwrap().violations[0].kind,
+        ViolationKind::PartialDensity
+    );
+    for invalid in [
+        "abc",
+        "100.000000000000000000000000000000000000001",
+        "-1e-999999999999999999999",
+    ] {
+        layout.blockages = vec![block(invalid)];
+        assert_eq!(
+            partial_occupancy(&layout, &library),
+            Err(LegalizeError::InvalidPartialDensity {
+                blockage: 0,
+                density: invalid.into(),
+            })
+        );
+        assert!(def::write(&layout).is_err());
+        let invalid_def = written.replace(&below_half, invalid);
+        assert!(def::parse(&invalid_def).is_err());
+    }
+    for (spelling, expected) in [
+        ("5e1", 400_000),
+        ("+5.0E-1", 4_000),
+        ("1e-999999999999999999999", 0),
+    ] {
+        layout.blockages = vec![block(spelling)];
+        assert_eq!(
+            partial_occupancy(&layout, &library).unwrap()[0].capacity,
+            expected
+        );
+    }
+}
+
+#[test]
+fn partial_budget_tracks_clusters_that_move_and_gaps_they_leave() {
+    let library = library();
+    let cap = |density: &str| {
+        blockage(
+            Some(PlacementLimit::Partial(density.into())),
+            [(SITE, 0), (3 * SITE, ROW)],
+        )
+    };
+    let mut merged = design(
+        (3 * SITE, ROW),
+        rows(1, 3),
+        vec![placed("a", "W1", SITE, 0, N), placed("b", "W1", SITE, 0, N)],
+    );
+    merged.blockages = vec![cap("50")];
+    let legal = legalize(&merged, &library, &Targets::new()).unwrap();
+    assert!(legal.stats.merges > 0);
+    // The first cell leaves the cap as the new cell enters it. The total is
+    // one site, even though the original cluster and its replacement overlap.
+    assert_eq!(location(&legal.design, "a").location.0, 0);
+    assert_eq!(location(&legal.design, "b").location.0, SITE);
+    let cap_before = &partial_occupancy(&legal.design, &library).unwrap()[0];
+    assert_eq!(
+        area_inside(&legal.design, cap_before.rect),
+        cap_before.capacity
+    );
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
+
+    let mut gap = design(
+        (4 * SITE, ROW),
+        rows(1, 4),
+        vec![
+            placed("a", "W1", 3 * SITE, 0, N),
+            placed("b", "W1", 3 * SITE, 0, N),
+        ],
+    );
+    gap.blockages = vec![cap("0")];
+    let legal = legalize(&gap, &library, &Targets::new()).unwrap();
+    assert_eq!(location(&legal.design, "a").location.0, 3 * SITE);
+    assert_eq!(location(&legal.design, "b").location.0, 0);
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
 }

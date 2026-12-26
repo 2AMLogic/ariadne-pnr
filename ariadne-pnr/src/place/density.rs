@@ -27,13 +27,14 @@
 //!
 //! Overflow measures physical movable area over capacity. In each bin, let M
 //! and F be the sums of the unsmoothed movable and fixed overlap areas. The
-//! capacity is `target * max(0, A - F) - L`, where L is what the capped
+//! capacity is `max(0, target * max(0, A - F) - L)`, where L is what the capped
 //! rectangles take from the bin ([`reduction`]) and zero without any, and
 //! the excess is `max(0, M - capacity)`.
 //! Divide total excess by total movable area, returning zero for an empty
 //! movable slice. Overlapping fixed rectangles contribute additively, with
 //! blocked capacity capped at A. Fillers affect the solve only. The target
-//! is in (0, 1] and affects only overflow.
+//! is in (0, 1] and sets both the overflow capacity and the scale of the
+//! fixed charge from caps.
 //!
 //! A [`Capped`] rectangle, one of a `PARTIAL` placement blockage, limits the
 //! movable area inside it to its `density`: over the points it covers and no
@@ -47,8 +48,10 @@
 //! rectangle every number is that of the plain kernel.
 //!
 //! Accumulation follows slice order and row-major bin order. For B bins and R
-//! rectangles the time is O(B log B + B + R + K), where K counts rectangle/bin
-//! intersections (O(R B) in the worst case). Storage including outputs is O(B + R).
+//! rectangles the uncapped time is O(B log B + B + R + K), where K counts
+//! rectangle/bin intersections (O(R B) in the worst case). For a capped
+//! bin, the capacity calculation also sweeps the edges of the local
+//! cap and fixed rectangles. Storage including outputs is O(B + R).
 //!
 //! # Periphery potential
 //!
@@ -247,12 +250,12 @@ impl Grid {
         Ok(())
     }
 
-    /// The rectangle of the bin at `index`, in the region's coordinates.
+    /// The rectangle of the bin at `index`, relative to the region origin.
     fn bin(&self, index: usize) -> Rect {
         let (x, y) = (index % self.nx, index / self.nx);
         Rect {
-            x: self.region.x + x as f64 * self.dx,
-            y: self.region.y + y as f64 * self.dy,
+            x: x as f64 * self.dx,
+            y: y as f64 * self.dy,
             width: self.dx,
             height: self.dy,
         }
@@ -360,12 +363,7 @@ struct Footprint {
 
 impl Footprint {
     fn deposit(&self, nx: usize, density: &mut [f64]) {
-        self.deposit_weighted(nx, density, 1.0);
-    }
-
-    /// Deposits the overlaps times `weight`: a fixed charge of that share.
-    fn deposit_weighted(&self, nx: usize, density: &mut [f64], weight: f64) {
-        let scale = self.x.scale * self.y.scale * weight;
+        let scale = self.x.scale * self.y.scale;
         for j in self.y.bins.clone() {
             let row_weight = self.y.overlap(j) * scale;
             for i in self.x.bins.clone() {
@@ -459,11 +457,6 @@ pub fn evaluate_capped(
             return Err(DensityError::InvalidCap { index });
         }
         grid.validate(cap.rect, RectKind::Capped, index)?;
-        // The share of the target the cap takes from the cells and the
-        // fillers, as a fixed charge.
-        let charge = (target - target.min(cap.density)) / target;
-        grid.footprint(cap.rect, false)
-            .deposit_weighted(grid.nx, &mut density, charge);
     }
     let mut movable_area = 0.0;
     for (index, &r) in movable.iter().enumerate() {
@@ -476,42 +469,42 @@ pub fn evaluate_capped(
         grid.validate(r, RectKind::Filler, index)?;
         grid.footprint(r, true).deposit(grid.nx, &mut density);
     }
-    let area = grid.dx * grid.dy;
-    let excess: f64 = if capped.is_empty() {
-        physical
-            .into_iter()
-            .zip(fixed_density)
-            .map(|(m, f)| (m - target * (1.0 - f).max(0.0)).max(0.0))
-            .sum()
-    } else {
-        // Only a bin that a capped rectangle reaches loses capacity.
-        let (mut x0, mut y0, mut x1, mut y1) = (
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        );
-        for cap in capped {
-            let r = cap.rect;
-            x0 = x0.min(r.x);
-            y0 = y0.min(r.y);
-            x1 = x1.max(r.x + r.width);
-            y1 = y1.max(r.y + r.height);
-        }
-        let mut excess = 0.0;
-        for (bin, (&m, &f)) in physical.iter().zip(&fixed_density).enumerate() {
-            let cell = grid.bin(bin);
-            let reached =
-                cell.x < x1 && x0 < cell.x + cell.width && cell.y < y1 && y0 < cell.y + cell.height;
-            let lost = if reached {
-                reduction(cell, fixed, capped, target) / area
-            } else {
-                0.0
-            };
-            excess += (m - (target * (1.0 - f).max(0.0) - lost)).max(0.0);
-        }
-        excess
+    let relative = |rect: Rect| Rect {
+        x: rect.x - region.x,
+        y: rect.y - region.y,
+        ..rect
     };
+    let capped: Vec<_> = capped
+        .iter()
+        .filter(|cap| cap.density < target)
+        .map(|cap| Capped {
+            rect: relative(cap.rect),
+            density: cap.density,
+        })
+        .collect();
+    let blockers: Vec<_> = if capped.is_empty() {
+        Vec::new()
+    } else {
+        fixed.iter().copied().map(relative).collect()
+    };
+    let area = grid.dx * grid.dy;
+    let mut excess = 0.0;
+    for (bin, (&movable, &fixed_share)) in physical.iter().zip(&fixed_density).enumerate() {
+        let charge = if capped.is_empty() {
+            0.0
+        } else {
+            integrate_loss(
+                grid.bin(bin),
+                &blockers,
+                &capped,
+                target,
+                |loss, width, height| (loss / target) * (width / grid.dx) * (height / grid.dy),
+            )
+        };
+        density[bin] += charge;
+        let capacity = target * ((1.0 - fixed_share).max(0.0) - charge).max(0.0);
+        excess += (movable - capacity).max(0.0);
+    }
     let overflow = if movable.is_empty() {
         0.0
     } else {
@@ -556,9 +549,33 @@ pub fn evaluate_capped(
 /// The rectangles are taken as [`evaluate_capped`] validates them; none is
 /// checked here.
 pub fn reduction(region: Rect, fixed: &[Rect], capped: &[Capped], target: f64) -> f64 {
+    integrate_loss(region, fixed, capped, target, |loss, width, height| {
+        loss * width * height
+    })
+}
+
+/// The same overlap sweep yields area loss for a partition and normalized
+/// charge for a bin. Normalize each contribution before multiplying the
+/// bin area by a potentially tiny target.
+fn integrate_loss(
+    region: Rect,
+    fixed: &[Rect],
+    capped: &[Capped],
+    target: f64,
+    contribution: impl Fn(f64, f64, f64) -> f64,
+) -> f64 {
     let (right, top) = (region.x + region.width, region.y + region.height);
     let reaches =
         |r: Rect| r.y < top && region.y < r.y + r.height && r.x < right && region.x < r.x + r.width;
+    let capped: Vec<Capped> = capped
+        .iter()
+        .copied()
+        .filter(|cap| cap.density < target && reaches(cap.rect))
+        .collect();
+    if capped.is_empty() {
+        return 0.0;
+    }
+    let fixed: Vec<Rect> = fixed.iter().copied().filter(|&r| reaches(r)).collect();
     // Slabs between the y edges the rectangles cut into the region.
     let mut edges = vec![region.y, top];
     for r in fixed
@@ -566,10 +583,8 @@ pub fn reduction(region: Rect, fixed: &[Rect], capped: &[Capped], target: f64) -
         .copied()
         .chain(capped.iter().map(|cap| cap.rect))
     {
-        if reaches(r) {
-            edges.push(r.y.max(region.y));
-            edges.push((r.y + r.height).min(top));
-        }
+        edges.push(r.y.max(region.y));
+        edges.push((r.y + r.height).min(top));
     }
     edges.sort_by(f64::total_cmp);
     edges.dedup();
@@ -600,7 +615,7 @@ pub fn reduction(region: Rect, fixed: &[Rect], capped: &[Capped], target: f64) -
         if caps.is_empty() {
             continue;
         }
-        let blocked = spans(fixed);
+        let blocked = spans(&fixed);
         let mut points: Vec<f64> = blocked
             .iter()
             .copied()
@@ -623,7 +638,7 @@ pub fn reduction(region: Rect, fixed: &[Rect], capped: &[Capped], target: f64) -
                 .filter(|&&(x0, x1, _)| x0 <= a && b <= x1)
                 .map(|&(_, _, density)| density)
                 .fold(f64::INFINITY, f64::min);
-            total += (target - target.min(least)).max(0.0) * (b - a) * (high - low);
+            total += contribution(target - target.min(least), b - a, high - low);
         }
     }
     total

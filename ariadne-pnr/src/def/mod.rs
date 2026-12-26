@@ -69,7 +69,7 @@ mod parser;
 mod validate;
 mod writer;
 pub use crate::geometry::Orientation;
-pub(crate) use constraints::{density, is_pattern};
+pub(crate) use constraints::{density_fraction, is_pattern};
 pub use constraints::{
     matches, Blockage, BlockagePurpose, BlockageShape, ComponentOptions, ComponentSource, Group,
     Halo, LayerBlockage, Members, PlacementBlockage, PlacementLimit, Region, RegionError,

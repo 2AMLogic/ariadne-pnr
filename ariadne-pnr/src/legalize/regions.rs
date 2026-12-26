@@ -7,7 +7,6 @@ use super::{LegalizeError, Model, Rect, SiteInterval};
 use crate::def::{Design, Placement, Region, RegionType};
 use crate::geometry::{Dbu, Orientation};
 use crate::metrics::json::Writer;
-use dashu_ratio::RBig;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -20,19 +19,6 @@ pub const MAX_REGIONS: usize = 256;
 pub struct OwnedInterval {
     pub interval: SiteInterval,
     pub owners: Vec<usize>,
-    /// The rectangles of `PARTIAL` blockages whose zone, the sites that
-    /// share area with them, holds every site of the interval, as indices
-    /// into [`partial_occupancy`](super::partial_occupancy) in increasing
-    /// order. Every site of the interval shares the same area with each.
-    pub capped: Vec<Zone>,
-}
-
-/// A capped rectangle whose zone holds an interval, and the area one site
-/// of the interval has inside it, in squared DEF database units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Zone {
-    pub region: usize,
-    pub site_area: i128,
 }
 
 /// Which regions confine which movable cells.
@@ -98,27 +84,21 @@ impl Confinement {
     }
 
     /// The maximal runs of abutting sites that admit the cells of `class`.
-    /// A footprint may span pieces of different owners, but never two
-    /// pieces whose capped rectangles differ, so that one charge applies
-    /// to every site a cell of the run takes. Each run keeps the owners of
-    /// its first piece.
-    pub(super) fn runs(&self, owned: &[OwnedInterval], class: Option<usize>) -> Vec<OwnedInterval> {
-        let mut runs: Vec<OwnedInterval> = Vec::new();
+    /// A footprint may span pieces of different owners.
+    pub(super) fn runs(&self, owned: &[OwnedInterval], class: Option<usize>) -> Vec<SiteInterval> {
+        let mut runs: Vec<SiteInterval> = Vec::new();
         for piece in owned {
             if !self.admits_class(class, &piece.owners) {
                 continue;
             }
-            let next = &piece.interval;
+            let next = piece.interval;
             match runs.last_mut() {
                 Some(last)
-                    if last.interval.row == next.row
-                        && last.capped == piece.capped
-                        && last.interval.x + last.interval.sites * last.interval.site_width
-                            == next.x =>
+                    if last.row == next.row && last.x + last.sites * last.site_width == next.x =>
                 {
-                    last.interval.sites += next.sites;
+                    last.sites += next.sites;
                 }
-                _ => runs.push(piece.clone()),
+                _ => runs.push(next),
             }
         }
         runs
@@ -226,94 +206,26 @@ fn coverage(rects: &[Rect], interval: &SiteInterval) -> (Ranges, Ranges) {
     (whole, meets)
 }
 
-/// The sites of `interval` that share area with `rect`, as up to three
-/// ranges of site offsets with the area one site of each has inside
-/// `rect`: the site the rectangle partly covers from the left, those it
-/// covers whole and the site it partly covers on the right, each present
-/// when not empty. `None` for a rectangle without area or that meets no
-/// site. Within a range every site shares the same area with `rect`.
-fn zone(rect: &Rect, interval: &SiteInterval) -> Option<Vec<((i64, i64), i128)>> {
-    let SiteInterval {
-        x,
-        y,
-        sites,
-        site_width,
-        site_height,
-        ..
-    } = *interval;
-    if rect.is_empty() {
-        return None;
-    }
-    let (low, top) = (i128::from(y), i128::from(y) + i128::from(site_height));
-    let (rect_x0, rect_x1) = (i128::from(rect.x0), i128::from(rect.x1));
-    let (rect_y0, rect_y1) = (i128::from(rect.y0), i128::from(rect.y1));
-    if !(low < rect_y1 && rect_y0 < top) {
-        return None;
-    }
-    let height = rect_y1.min(top) - rect_y0.max(low);
-    let width = i128::from(site_width);
-    let offset = |at: Dbu| i128::from(at) - i128::from(x);
-    // A region can extend beyond either end of the DBU range relative to
-    // the row's origin. Clip the quotient to the interval before narrowing.
-    let clip = |site: i128| site.clamp(0, i128::from(sites)) as i64;
-    let floor_site = |at: Dbu| clip(offset(at).div_euclid(width));
-    let ceil_site = |at: Dbu| clip(-(-offset(at)).div_euclid(width));
-    // The sites that meet the rectangle, and the first and the last of
-    // them that it covers whole.
-    let (first, until) = (floor_site(rect.x0), ceil_site(rect.x1));
-    let (whole_first, whole_until) = (ceil_site(rect.x0), floor_site(rect.x1));
-    if first >= until {
-        return None;
-    }
-    if whole_first > whole_until {
-        // Narrower than a site: the one site it meets is clipped on both sides.
-        return Some(vec![((first, until), (rect_x1 - rect_x0) * height)]);
-    }
-    let mut ranges = Vec::new();
-    if first < whole_first {
-        let shared = i128::from(x) + i128::from(whole_first) * width - rect_x0;
-        ranges.push(((first, whole_first), shared * height));
-    }
-    if whole_first < whole_until {
-        ranges.push(((whole_first, whole_until), width * height));
-    }
-    if whole_until < until {
-        let shared = rect_x1 - (i128::from(x) + i128::from(whole_until) * width);
-        ranges.push(((whole_until, until), shared * height));
-    }
-    Some(ranges)
-}
-
 /// Splits the free site intervals of the rows where the ownership of the
-/// sites changes and where the zone of a capped rectangle begins, ends or
-/// starts or stops covering whole sites, and drops the sites that a fence
-/// partly covers, which no cell can occupy: a member would not lie inside
-/// it and any other cell would overlap it. A site lies in a region when
-/// the union of the region's rectangles contains it; the interval that
-/// holds it is cut where that changes, and each piece is owned by the
-/// regions that contain all of it. A region that cuts a row across its
-/// height, or a site across its width, owns no site there. Every site of
-/// a piece shares the same area with each of its capped rectangles, so a
-/// cell of the piece is charged exactly.
+/// sites changes, and drops the sites that a fence partly covers, which no
+/// cell can occupy: a member would not lie inside it and any other cell
+/// would overlap it. A site lies in a region when the union of the region's
+/// rectangles contains it; the interval that holds it is cut where that
+/// changes, and each piece is owned by the regions that contain all of it. A
+/// region that cuts a row across its height, or a site across its width,
+/// owns no site there.
 ///
-/// With no `FENCE` or inclusive region and no capped rectangle, every
-/// interval is returned unsplit and unowned.
+/// With no `FENCE` or inclusive region, every interval is returned unsplit
+/// and unowned.
 pub fn carve(intervals: &[SiteInterval], design: &Design) -> Vec<OwnedInterval> {
-    let unowned = |&interval: &SiteInterval| OwnedInterval {
-        interval,
-        owners: Vec::new(),
-        capped: Vec::new(),
-    };
-    let one = RBig::from(1);
-    // A rectangle of 100 percent caps nothing and cuts nothing.
-    let capped: Vec<(usize, Rect)> = super::partial_rects(design)
-        .into_iter()
-        .enumerate()
-        .filter(|(_, partial)| !partial.rect.is_empty() && partial.fraction < one)
-        .map(|(index, partial)| (index, partial.rect))
-        .collect();
-    if design.regions.is_empty() && capped.is_empty() {
-        return intervals.iter().map(unowned).collect();
+    if design.regions.is_empty() {
+        return intervals
+            .iter()
+            .map(|&interval| OwnedInterval {
+                interval,
+                owners: Vec::new(),
+            })
+            .collect();
     }
     // A `GUIDE` confines nobody and carves nothing.
     let regions: Vec<(usize, Vec<Rect>, bool)> = design
@@ -342,7 +254,6 @@ pub fn carve(intervals: &[SiteInterval], design: &Design) -> Vec<OwnedInterval> 
         let mut cuts = vec![0_i64, sites];
         let mut inside: Vec<(i64, i64, usize)> = Vec::new();
         let mut blocked: Vec<(i64, i64)> = Vec::new();
-        let mut zones: Vec<((i64, i64), Zone)> = Vec::new();
         for &(index, ref rects, fence) in regions.iter() {
             let (whole, meets) = coverage(rects, interval);
             for &(from, until) in &whole {
@@ -363,18 +274,6 @@ pub fn carve(intervals: &[SiteInterval], design: &Design) -> Vec<OwnedInterval> 
                 }
             }
         }
-        for &(index, rect) in &capped {
-            for &((from, until), site_area) in zone(&rect, interval).as_deref().unwrap_or(&[]) {
-                zones.push((
-                    (from, until),
-                    Zone {
-                        region: index,
-                        site_area,
-                    },
-                ));
-                cuts.extend([from, until]);
-            }
-        }
         cuts.sort_unstable();
         cuts.dedup();
         for pair in cuts.windows(2) {
@@ -388,12 +287,6 @@ pub fn carve(intervals: &[SiteInterval], design: &Design) -> Vec<OwnedInterval> 
                     owners.push(region);
                 }
             }
-            // In order of the rectangles, which `zones` follows.
-            let capped = zones
-                .iter()
-                .filter(|((a, b), _)| a <= &from && until <= *b)
-                .map(|(_, zone)| *zone)
-                .collect();
             owned.push(OwnedInterval {
                 interval: SiteInterval {
                     x: Dbu::try_from(i128::from(x) + i128::from(from) * width)
@@ -402,18 +295,16 @@ pub fn carve(intervals: &[SiteInterval], design: &Design) -> Vec<OwnedInterval> 
                     ..*interval
                 },
                 owners,
-                capped,
             });
         }
     }
-    // Pieces that abut and share their owners and their zones are one interval.
+    // Pieces that abut and share their owners are one interval.
     let mut merged: Vec<OwnedInterval> = Vec::with_capacity(owned.len());
     for piece in owned {
         match merged.last_mut() {
             Some(last)
                 if last.interval.row == piece.interval.row
                     && last.owners == piece.owners
-                    && last.capped == piece.capped
                     && last.interval.x + last.interval.sites * last.interval.site_width
                         == piece.interval.x =>
             {
@@ -462,7 +353,6 @@ pub(super) fn check_capacity(
             continue;
         }
         for run in regions.runs(owned, index.checked_sub(1)) {
-            let run = &run.interval;
             let site = model.rows[run.row].site;
             let orientation = ORIENTATIONS
                 .iter()
@@ -896,6 +786,28 @@ impl<'a> RegionSites<'a> {
         let model = Model::build(design, technology)?;
         let intervals = owned_intervals(design, &model)?;
         Ok(Self { model, intervals })
+    }
+
+    pub(crate) fn check_partial_capacity(&self) -> Result<(), LegalizeError> {
+        let model = &self.model;
+        if model
+            .partials
+            .iter()
+            .any(|partial| partial.capacity < partial.usable)
+        {
+            let (obstacles, _) = model.placed_footprints(false)?;
+            let free = super::free_intervals(model, model.takes_sites(&obstacles));
+            super::check_partial_capacity(model, &free)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn caps(&self) -> impl Iterator<Item = (Rect, f64)> + '_ {
+        self.model
+            .partials
+            .iter()
+            .filter(|partial| partial.capacity < partial.usable)
+            .map(|partial| (partial.rect, partial.fraction.to_f64().value()))
     }
 
     pub(crate) fn check_capacity(

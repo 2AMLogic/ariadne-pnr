@@ -1,7 +1,9 @@
 //! Free site intervals and the Abacus assignment. The documentation of
 //! [`super`] states the method and its sources.
 use super::regions::{carve, check_capacity, Confinement, Demand};
-use super::{check_with, overlap_witnesses, Cell, LegalizeError, Model, Rect, Site};
+use super::{
+    check_partial_capacity, overlap_witnesses, Cell, LegalizeError, Model, Partial, Rect, Site,
+};
 use crate::def::{Design, Orientation, Placement, Position};
 use crate::geometry::Dbu;
 use crate::lef::Technology;
@@ -205,10 +207,8 @@ pub(crate) fn legalize_with(
         });
     }
     // The free sites, split where the regions' ownership changes.
-    let owned = carve(
-        &free_intervals(&model, model.takes_sites(&obstacles)),
-        design,
-    );
+    let free = free_intervals(&model, model.takes_sites(&obstacles));
+    let owned = carve(&free, design);
     check_capacity(
         design,
         &model,
@@ -223,7 +223,7 @@ pub(crate) fn legalize_with(
             .collect::<Vec<_>>(),
         &owned,
     )?;
-    check_with(&model)?;
+    check_partial_capacity(&model, &free)?;
     let key = |cell: &Movable| design.components[cell.component].name.as_str();
     movables.sort_by(|a, b| {
         a.x.cmp(&b.x)
@@ -254,25 +254,29 @@ pub(crate) fn legalize_with(
     };
     // The immovable footprints, then those of the cells already assigned.
     let mut taken = obstacles;
-    // What each capped rectangle still admits, over every phase.
-    let mut budget: Vec<i128> = model
+    let mut budgets = CapBudgets {
+        partials: &model.partials,
+        occupied: vec![0; model.partials.len()],
+    };
+    let has_caps = budgets
         .partials
         .iter()
-        .map(|partial| partial.capacity)
-        .collect();
+        .any(|partial| partial.capacity < partial.usable);
     for phase in phases {
         let free = free_intervals(&model, model.takes_sites(&taken));
-        let runs = confinement.runs(&carve(&free, design), phase);
-        let intervals: Vec<SiteInterval> = runs.iter().map(|run| run.interval).collect();
-        // Per interval, the area one site of it charges each capped
-        // rectangle it lies in.
-        let charges: Vec<Vec<(usize, i128)>> = runs
+        let intervals = confinement.runs(&carve(&free, design), phase);
+        let caps: Vec<Vec<usize>> = intervals
             .iter()
-            .map(|run| {
-                run.capped
-                    .iter()
-                    .map(|zone| (zone.region, zone.site_area))
-                    .collect()
+            .map(|interval| {
+                let mut hits = Vec::new();
+                if has_caps {
+                    model.partial_hits(interval.footprint(0, interval.sites), &mut hits);
+                    hits.retain(|&index| {
+                        let partial = &model.partials[index];
+                        partial.capacity < partial.usable
+                    });
+                }
+                hits
             })
             .collect();
         stats.intervals += intervals.len();
@@ -292,9 +296,9 @@ pub(crate) fn legalize_with(
                 continue;
             }
             let info = &model.cells[cell.component];
-            let mut best: Option<(RBig, usize, Appended)> = None;
+            let mut best: Option<Trial> = None;
             // A capped rectangle whose budget a trial with room would exceed.
-            let mut blocked: Option<(usize, i128)> = None;
+            let mut blocked = None;
             let above = bands.partition_point(|band| cell.y > RBig::from(intervals[band.start].y));
             outward(
                 0..bands.len(),
@@ -302,7 +306,7 @@ pub(crate) fn legalize_with(
                 |band| (&cell.y - RBig::from(band_y(band))).abs(),
                 |band, dy| {
                     let vertical = &dy * &dy;
-                    if best.as_ref().is_some_and(|(cost, ..)| vertical >= *cost) {
+                    if !has_caps && best.as_ref().is_some_and(|trial| vertical >= trial.cost) {
                         return false;
                     }
                     stats.row_trials += 1;
@@ -323,9 +327,10 @@ pub(crate) fn legalize_with(
                         }
                     };
                     outward(band, right, reach, |segment, dx| {
-                        if best
-                            .as_ref()
-                            .is_some_and(|(cost, ..)| &vertical + &dx * &dx >= *cost)
+                        if !has_caps
+                            && best
+                                .as_ref()
+                                .is_some_and(|trial| &vertical + &dx * &dx >= trial.cost)
                         {
                             return false;
                         }
@@ -340,34 +345,51 @@ pub(crate) fn legalize_with(
                         {
                             return true;
                         }
-                        if let Some(over) =
-                            charges[segment]
-                                .iter()
-                                .copied()
-                                .find(|&(region, site_area)| {
-                                    i128::from(cell.sites) * site_area > budget[region]
-                                })
-                        {
-                            blocked = blocked.or(Some(over));
-                            return true;
-                        }
                         let target = &cell.x - RBig::from(interval.x);
-                        let appended = state.append(target, cell.sites, &mut stats.merges);
+                        let appended = state.append(target.clone(), cell.sites, &mut stats.merges);
+                        let fitted = budgets.fit(interval, state, &caps[segment], appended);
+                        let Fitted {
+                            appended,
+                            occupancy,
+                        } = match fitted {
+                            Ok(trial) => trial,
+                            Err(error) => {
+                                blocked = blocked.take().or(error);
+                                let gap = (0..=state.clusters.len())
+                                    .filter_map(|at| {
+                                        let trial = state.singleton(target.clone(), cell.sites, at);
+                                        budgets.fit(interval, state, &caps[segment], trial).ok()
+                                    })
+                                    .min_by(|a, b| a.appended.increase.cmp(&b.appended.increase));
+                                let Some(gap) = gap else { return true };
+                                gap
+                            }
+                        };
                         let cost = &vertical + &appended.increase;
-                        if best.as_ref().is_none_or(|(least, ..)| cost < *least) {
-                            best = Some((cost, segment, appended));
+                        if best.as_ref().is_none_or(|trial| cost < trial.cost) {
+                            best = Some(Trial {
+                                cost,
+                                segment,
+                                appended,
+                                occupancy,
+                            });
                         }
                         true
                     });
                     true
                 },
             );
-            let Some((_, segment, appended)) = best else {
+            let Some(Trial {
+                segment,
+                appended,
+                occupancy,
+                ..
+            }) = best
+            else {
                 return Err(match blocked {
-                    Some((region, site_area)) => LegalizeError::PartialCapacity {
+                    Some(Shortfall { region, required }) => LegalizeError::PartialCapacity {
                         blockage: model.partials[region].blockage,
-                        required: model.partials[region].capacity - budget[region]
-                            + i128::from(cell.sites) * site_area,
+                        required,
                         available: model.partials[region].capacity,
                     },
                     None => match confinement.confined[cell.component] {
@@ -381,13 +403,9 @@ pub(crate) fn legalize_with(
                     },
                 });
             };
-            let state = &mut segments[segment];
-            state.clusters.truncate(appended.keep);
-            state.clusters.push(appended.cluster);
-            state.cells.push(index);
-            state.used += cell.sites;
-            for &(region, site_area) in &charges[segment] {
-                budget[region] -= i128::from(cell.sites) * site_area;
+            segments[segment].commit(appended, index, cell.sites);
+            for (region, occupied) in occupancy {
+                budgets.occupied[region] = occupied;
             }
         }
 
@@ -496,7 +514,7 @@ struct Cluster {
     e: i64,
     /// Sum of target DBUs relative to the interval, less in-cluster offsets.
     sum: RBig,
-    /// The optimal continuous start, clamped inside the interval.
+    /// The continuous start, or a site chosen to satisfy a cap.
     start: RBig,
     /// The width in sites.
     w: i64,
@@ -517,11 +535,11 @@ impl Cluster {
     }
 }
 
-/// The outcome of appending a cell to an interval.
+/// The outcome of adding a cell to an interval.
 struct Appended {
-    /// How many clusters stay as they are.
-    keep: usize,
-    /// The cluster that replaces the rest and holds the new cell.
+    /// The suffix replaced by an append, or the empty range at an open gap.
+    replace: Range<usize>,
+    /// The cluster that holds the new cell.
     cluster: Cluster,
     /// The increase of the interval's cost, in squared DBUs.
     increase: RBig,
@@ -548,28 +566,42 @@ impl Segment {
         }
     }
 
+    fn bounded(&self, start: RBig, width: i64) -> RBig {
+        start.clamp(
+            RBig::ZERO,
+            RBig::from((self.sites - width) * self.site_width),
+        )
+    }
+
+    fn singleton(&self, target: RBig, width: i64, at: usize) -> Appended {
+        let start = self.bounded(target.clone(), width);
+        let displacement = &start - &target;
+        Appended {
+            replace: at..at,
+            cluster: Cluster {
+                e: 1,
+                sum: target,
+                start,
+                w: width,
+                first: self
+                    .clusters
+                    .get(at)
+                    .map_or(self.cells.len(), |cluster| cluster.first),
+            },
+            increase: &displacement * &displacement,
+        }
+    }
+
     /// Appends a cell of `width` sites wanted at `target`, merging backwards
     /// while the last cluster overlaps the one before it. The caller checks
     /// that the cell fits. Nothing is stored.
     fn append(&self, target: RBig, width: i64, merges: &mut u64) -> Appended {
-        let bounded = |start: RBig, width| {
-            start.clamp(
-                RBig::ZERO,
-                RBig::from((self.sites - width) * self.site_width),
-            )
-        };
-        let start = bounded(target.clone(), width);
-        let displacement = &start - &target;
-        let mut increase = &displacement * &displacement;
-        let mut cluster = Cluster {
-            e: 1,
-            sum: target,
-            start,
-            w: width,
-            first: self.cells.len(),
-        };
-        let mut keep = self.clusters.len();
-        while let Some(before) = keep.checked_sub(1).map(|last| &self.clusters[last]) {
+        let Appended {
+            mut replace,
+            mut cluster,
+            mut increase,
+        } = self.singleton(target, width, self.clusters.len());
+        while let Some(before) = self.clusters[..replace.start].last() {
             let width_dbu = RBig::from(before.w * self.site_width);
             if &before.start + &width_dbu <= cluster.start {
                 break;
@@ -577,7 +609,7 @@ impl Segment {
             let e = before.e + cluster.e;
             let w = before.w + cluster.w;
             let sum = &before.sum + &cluster.sum - &width_dbu * RBig::from(cluster.e);
-            let start = bounded(&sum / RBig::from(e), w);
+            let start = self.bounded(&sum / RBig::from(e), w);
             increase += before.movement_cost(&start) + cluster.movement_cost(&(&start + width_dbu));
             cluster = Cluster {
                 e,
@@ -586,25 +618,221 @@ impl Segment {
                 w,
                 first: before.first,
             };
-            keep -= 1;
+            replace.start -= 1;
             *merges += 1;
         }
         Appended {
-            keep,
+            replace,
             increase,
             cluster,
         }
     }
 
+    fn commit(&mut self, trial: Appended, index: usize, width: i64) {
+        if trial.replace.end == self.clusters.len() {
+            self.clusters.truncate(trial.replace.start);
+            self.clusters.push(trial.cluster);
+            self.cells.push(index);
+        } else {
+            self.cells.insert(trial.cluster.first, index);
+            for cluster in &mut self.clusters[trial.replace.start..] {
+                cluster.first += 1;
+            }
+            self.clusters.insert(trial.replace.start, trial.cluster);
+        }
+        self.used += width;
+    }
+
     /// Bounded starts are nonnegative. Rounding them to sites preserves
     /// their order and their separation by whole cell widths.
     fn starts(&self) -> impl Iterator<Item = i64> + '_ {
-        self.clusters.iter().map(|cluster| {
-            (&cluster.start / RBig::from(self.site_width))
-                .round()
-                .try_into()
-                .expect("a bounded cluster start fits within the interval")
+        self.clusters
+            .iter()
+            .map(|cluster| self.snap(&cluster.start))
+    }
+
+    fn snap(&self, start: &RBig) -> i64 {
+        (start / RBig::from(self.site_width))
+            .round()
+            .try_into()
+            .expect("a bounded cluster start fits within the interval")
+    }
+}
+
+impl SiteInterval {
+    fn footprint(&self, start: i64, width: i64) -> Rect {
+        Rect {
+            x0: self.x + start * self.site_width,
+            y0: self.y,
+            x1: self.x + (start + width) * self.site_width,
+            y1: self.y + self.site_height,
+        }
+    }
+}
+
+struct Trial {
+    cost: RBig,
+    segment: usize,
+    appended: Appended,
+    occupancy: Vec<(usize, i128)>,
+}
+
+struct Fitted {
+    appended: Appended,
+    occupancy: Vec<(usize, i128)>,
+}
+
+struct Shortfall {
+    region: usize,
+    required: i128,
+}
+
+struct CapBudgets<'a> {
+    partials: &'a [Partial],
+    occupied: Vec<i128>,
+}
+
+impl CapBudgets<'_> {
+    /// Every cluster is contiguous. Its intersection with each cap equals
+    /// the sum of the intersections of its cells, including those moved by
+    /// a merge. Trial occupancy starts by refunding the replaced clusters.
+    fn fit(
+        &self,
+        interval: &SiteInterval,
+        segment: &Segment,
+        caps: &[usize],
+        mut appended: Appended,
+    ) -> Result<Fitted, Option<Shortfall>> {
+        if caps.is_empty() {
+            return Ok(Fitted {
+                appended,
+                occupancy: Vec::new(),
+            });
+        }
+        let cluster = &mut appended.cluster;
+        let low = segment.clusters[..appended.replace.start]
+            .last()
+            .map_or(0, |old| segment.snap(&old.start) + old.w);
+        let high = segment
+            .clusters
+            .get(appended.replace.end)
+            .map_or(interval.sites, |next| segment.snap(&next.start))
+            - cluster.w;
+        if low > high {
+            return Err(None);
+        }
+        let remaining: Vec<(usize, i128)> = caps
+            .iter()
+            .map(|&index| {
+                let rect = &self.partials[index].rect;
+                let refund: i128 = segment.clusters[appended.replace.clone()]
+                    .iter()
+                    .map(|old| {
+                        interval
+                            .footprint(segment.snap(&old.start), old.w)
+                            .shared_area(rect)
+                    })
+                    .sum();
+                (index, self.occupied[index] - refund)
+            })
+            .collect();
+        let occupancy = |start| {
+            let footprint = interval.footprint(start, cluster.w);
+            remaining.iter().map(move |&(index, already)| {
+                (
+                    index,
+                    already + footprint.shared_area(&self.partials[index].rect),
+                )
+            })
+        };
+
+        let original = segment.snap(&cluster.start);
+        let nearest = original.clamp(low, high);
+        let over = occupancy(nearest).find(|&(index, area)| area > self.partials[index].capacity);
+        if original == nearest && over.is_none() && appended.replace.end == segment.clusters.len() {
+            let occupancy = occupancy(original).collect();
+            return Ok(Fitted {
+                appended,
+                occupancy,
+            });
+        }
+        let mut forbidden: Vec<_> = remaining
+            .iter()
+            .filter_map(|&(index, already)| {
+                let cap = &self.partials[index];
+                let room = cap.capacity - already;
+                forbidden_starts(interval, cluster.w, cap.rect, room)
+            })
+            .collect();
+        let ideal = &cluster.start / RBig::from(interval.site_width);
+        let Some(start) = nearest_start(low, high, original, &ideal, &mut forbidden) else {
+            return Err(over.map(|(region, required)| Shortfall { region, required }));
+        };
+        let occupancy = occupancy(start).collect();
+        let snapped = RBig::from(start * interval.site_width);
+        appended.increase += cluster.movement_cost(&snapped);
+        cluster.start = snapped;
+        Ok(Fitted {
+            appended,
+            occupancy,
         })
+    }
+}
+
+/// Overlap exceeds the allowed width exactly when both ends of the cluster
+/// cross the cap's endpoints moved inwards by that width. Translate that
+/// open DBU range to an inclusive range of integer site starts.
+fn forbidden_starts(
+    interval: &SiteInterval,
+    sites: i64,
+    cap: Rect,
+    room: i128,
+) -> Option<(i128, i128)> {
+    let height = i128::from(cap.y1.min(interval.y + interval.site_height))
+        - i128::from(cap.y0.max(interval.y));
+    let pitch = i128::from(interval.site_width);
+    let width = i128::from(sites) * pitch;
+    let allowed = room / height;
+    if allowed >= width.min(i128::from(cap.x1) - i128::from(cap.x0)) {
+        return None;
+    }
+    let left = i128::from(cap.x0) + allowed - width - i128::from(interval.x);
+    let right = i128::from(cap.x1) - allowed - i128::from(interval.x);
+    Some((left.div_euclid(pitch) + 1, (right - 1).div_euclid(pitch)))
+}
+
+fn nearest_start(
+    low: i64,
+    high: i64,
+    want: i64,
+    ideal: &RBig,
+    forbidden: &mut [(i128, i128)],
+) -> Option<i64> {
+    let want = i128::from(want.clamp(low, high));
+    let (mut left, mut right) = (want, want);
+    forbidden.sort_unstable();
+    for &(first, last) in forbidden.iter().rev() {
+        if first <= left && left <= last {
+            left = first - 1;
+        }
+    }
+    for &(first, last) in forbidden.iter() {
+        if first <= right && right <= last {
+            right = last + 1;
+        }
+    }
+    match (left >= i128::from(low), right <= i128::from(high)) {
+        (false, false) => None,
+        (true, false) => Some(left as i64),
+        (false, true) => Some(right as i64),
+        (true, true) => {
+            let (left, right) = (left as i64, right as i64);
+            Some(if ideal - RBig::from(left) <= RBig::from(right) - ideal {
+                left
+            } else {
+                right
+            })
+        }
     }
 }
 
