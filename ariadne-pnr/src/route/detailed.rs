@@ -40,7 +40,12 @@
 //! also supplies physical [`Move::Access`] entries. Each occupies its node,
 //! takes part in negotiation, and appears in the routed tree for every
 //! attachment used at either end of a branch. A branch between coincident
-//! candidates can therefore consist entirely of access moves.
+//! candidates can therefore consist entirely of access moves. When a pad ends
+//! at a corner, the search remembers which quadrant contains its metal. A
+//! branch can join an incident move only through shared area or an edge of
+//! positive length. This applies at via transitions and when starting a branch
+//! from a previously routed tree. Each node needs at most four additional
+//! search states for corner arrivals.
 //!
 //! A net routes only inside its guide: the [`Rect`]s of [`Net::guide`] or,
 //! when there are none, the bounding box of its candidates, each grown by
@@ -172,11 +177,23 @@ pub struct AccessId {
     pub candidate: usize,
 }
 
+/// A pad that occupies just one quadrant beside the track crossing. Two
+/// opposite corners meet at a point. All other pairs share an edge or area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Corner(u8);
+
+impl Corner {
+    pub(super) fn new(east: bool, north: bool) -> Self {
+        Self(2 * u8::from(east) + u8::from(north))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Landing {
     pub id: AccessId,
     pub node: Node,
     pub length: u64,
+    pub corner: Option<Corner>,
 }
 
 /// A wire segment, via stack or physical terminal attachment.
@@ -531,6 +548,7 @@ pub struct Graph {
     coords: Vec<(i64, i64)>,
     move_count: usize,
     landings: Vec<Landing>,
+    contacts: ContactStates,
     /// Owner-only moves overlapping pre-existing terminal metal.
     owners: HashMap<usize, usize>,
     /// The nodes of each move: `move_at[m]..move_at[m + 1]` of `move_nodes`.
@@ -546,6 +564,55 @@ pub struct Graph {
     node_moves: Adjacency,
     /// The moves each move conflicts with, ascending and without repeats.
     conflicts: Adjacency,
+}
+
+/// A physical node is still one resource for different nets. Within one
+/// net, remember the quadrant of an arriving pad so the next move must
+/// actually conduct. Ordinary wire ends and pads spanning an axis join any
+/// incident shape. They need only the original node index as search state.
+#[derive(Debug, Clone, Default)]
+struct ContactStates {
+    nodes: usize,
+    by_move: HashMap<(usize, usize), usize>,
+    by_node: HashMap<usize, [Option<usize>; 4]>,
+    extra: Vec<(usize, Corner)>,
+}
+
+impl ContactStates {
+    fn len(&self) -> usize {
+        self.nodes + self.extra.len()
+    }
+
+    fn physical_node(&self, state: usize) -> usize {
+        self.corner(state).map_or(state, |(node, _)| node)
+    }
+
+    fn insert(&mut self, m: usize, node: usize, corner: Corner) {
+        let slot = &mut self.by_node.entry(node).or_default()[usize::from(corner.0)];
+        let state = *slot.get_or_insert_with(|| {
+            let state = self.nodes + self.extra.len();
+            self.extra.push((node, corner));
+            state
+        });
+        self.by_move.insert((m, node), state);
+    }
+
+    fn at(&self, m: usize, node: usize) -> usize {
+        self.by_move.get(&(m, node)).copied().unwrap_or(node)
+    }
+
+    fn corner(&self, state: usize) -> Option<(usize, Corner)> {
+        state.checked_sub(self.nodes).map(|i| self.extra[i])
+    }
+
+    /// Both states are at the same physical node.
+    fn join(&self, a: usize, b: usize) -> bool {
+        match (self.corner(a), self.corner(b)) {
+            // The two bits encode the east/west and north/south half-planes.
+            (Some((_, a)), Some((_, b))) => a.0 ^ b.0 != 0b11,
+            _ => true,
+        }
+    }
 }
 
 fn find(sorted: &[i64], value: i64) -> Option<usize> {
@@ -602,7 +669,7 @@ impl Graph {
         blocked: &[Move],
         conflicts: &[[Move; 2]],
     ) -> Result<Self, DetailedError> {
-        Self::with_access(layers, vias, blocked, conflicts, &[], &[])
+        Self::with_access(layers, vias, blocked, conflicts, &[], &[], &[])
     }
 
     pub(super) fn with_access(
@@ -612,6 +679,7 @@ impl Graph {
         conflicts: &[[Move; 2]],
         landings: &[Landing],
         reserved: &[(Move, usize)],
+        via_corners: &[[Option<Corner>; 2]],
     ) -> Result<Self, DetailedError> {
         use DetailedError::*;
         if layers.is_empty() {
@@ -722,6 +790,10 @@ impl Graph {
                 }
             }
         }
+        let mut contacts = ContactStates {
+            nodes,
+            ..ContactStates::default()
+        };
         for (v, via) in vias.iter().enumerate() {
             let range = via_base[v]..via_base[v + 1];
             for &(x, y) in &via_positions[range.clone()] {
@@ -735,6 +807,13 @@ impl Graph {
                 let [bottom, .., top] = stack[..] else {
                     unreachable!("a via stack has a bottom and a top layer")
                 };
+                if let Some(corners) = via_corners.get(v) {
+                    for (node, corner) in [bottom, top].into_iter().zip(corners) {
+                        if let Some(corner) = corner {
+                            contacts.insert(ends.len(), node, *corner);
+                        }
+                    }
+                }
                 ends.push([bottom, top]);
                 move_at.push(move_nodes.len());
                 cost.push(u64::from(via.cost));
@@ -745,6 +824,9 @@ impl Graph {
                 net: landing.id.net,
                 terminal: landing.id.terminal,
             })?;
+            if let Some(corner) = landing.corner {
+                contacts.insert(ends.len(), at, corner);
+            }
             ends.push([at, at]);
             move_nodes.push(at);
             move_at.push(move_nodes.len());
@@ -773,6 +855,7 @@ impl Graph {
             coords,
             move_count,
             landings: landings.to_vec(),
+            contacts,
             owners: Default::default(),
             move_nodes,
             move_at,
@@ -1096,6 +1179,7 @@ struct NetData {
 #[derive(Clone, Copy)]
 struct Tip {
     node: usize,
+    state: usize,
     cost: u32,
     /// Index of the physical access move, when the builder supplied one.
     attachment: Option<usize>,
@@ -1120,7 +1204,7 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
     let mut history = vec![0u128; moves];
     let mut routes: Vec<Vec<usize>> = vec![Vec::new(); nets.len()];
     let mut failures: Vec<Finding> = Vec::new();
-    let mut search = Search::new(graph.node_count());
+    let mut search = Search::new(graph.contacts.len());
     let min_wire = graph
         .layers
         .iter()
@@ -1239,6 +1323,7 @@ fn prepare(graph: &Graph, nets: &[Net], expansion: i64) -> Result<Vec<NetData>, 
                     };
                     Ok(Tip {
                         node,
+                        state: attachment.map_or(node, |m| graph.contacts.at(m, node)),
                         cost: candidate.cost,
                         attachment,
                     })
@@ -1453,7 +1538,7 @@ impl Ctx<'_> {
 
 /// The tree of a net while its terminals are joined.
 struct Tree {
-    /// The ends of the moves of the route, where a branch may leave at no
+    /// The contact states at the ends of routed moves, where a branch may leave at no
     /// cost.
     nodes: Vec<usize>,
     /// Whether each terminal is joined.
@@ -1475,9 +1560,8 @@ enum Previous {
     Step(usize, Option<usize>),
 }
 
-/// Scratch space for the searches, reused between them. A per-node entry is
-/// current only if its stamp matches, so that nothing is cleared per search.
-/// Index `nodes` is the sink: reaching it means reaching a wanted node.
+/// Scratch space per contact state, reused between searches using stamps.
+/// The final index is the sink; reaching it means reaching a wanted contact.
 struct Search {
     cost: Vec<u128>,
     from: Vec<Previous>,
@@ -1493,8 +1577,8 @@ struct Search {
 }
 
 impl Search {
-    fn new(nodes: usize) -> Self {
-        let size = nodes + 1;
+    fn new(states: usize) -> Self {
+        let size = states + 1;
         Self {
             cost: vec![0; size],
             from: vec![Previous::Source(None); size],
@@ -1538,8 +1622,10 @@ impl Search {
                         if path.is_empty() {
                             tree.nodes.push(start);
                         }
-                        tree.nodes
-                            .extend(path.iter().flat_map(|&m| graph.ends_of(m)));
+                        tree.nodes.extend(
+                            path.iter()
+                                .flat_map(|&m| graph.ends_of(m).map(|n| graph.contacts.at(m, n))),
+                        );
                         route.extend_from_slice(&path);
                         tree.joined[terminal] = true;
                         progress = true;
@@ -1583,7 +1669,7 @@ impl Search {
     ) -> Outcome {
         self.stamp += 1;
         let stamp = self.stamp;
-        let sink = graph.node_count();
+        let sink = graph.contacts.len();
         self.queue.clear();
         let targets = &net.terminals[terminal];
         if targets.is_empty() {
@@ -1591,10 +1677,22 @@ impl Search {
         }
         for &tip in targets {
             let access = ctx.attachment_cost(graph, tip);
-            if self.wanted[tip.node] != stamp || access < self.access[tip.node] {
-                self.wanted[tip.node] = stamp;
-                self.access[tip.node] = access;
-                self.attachment[tip.node] = tip.attachment;
+            let corners = graph
+                .contacts
+                .by_node
+                .get(&tip.node)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .copied();
+            for state in std::iter::once(tip.node).chain(corners) {
+                if graph.contacts.join(state, tip.state)
+                    && (self.wanted[state] != stamp || access < self.access[state])
+                {
+                    self.wanted[state] = stamp;
+                    self.access[state] = access;
+                    self.attachment[state] = tip.attachment;
+                }
             }
         }
         for &node in &tree.nodes {
@@ -1605,7 +1703,7 @@ impl Search {
                 for &tip in list {
                     self.enter(
                         graph,
-                        tip.node,
+                        tip.state,
                         ctx.attachment_cost(graph, tip),
                         Previous::Source(tip.attachment),
                         targets,
@@ -1642,18 +1740,20 @@ impl Search {
                     ctx,
                 );
             }
-            for &m in graph.moves_at(at) {
+            let node = graph.contacts.physical_node(at);
+            for &m in graph.moves_at(node) {
                 if graph.is_blocked_for(m, ctx.net) {
                     continue;
                 }
-                let Some(next) = graph.across(m, at) else {
+                let Some(next) = graph.across(m, node) else {
                     continue;
                 };
-                if ctx.in_guide(graph, next) {
+                if ctx.in_guide(graph, next) && graph.contacts.join(at, graph.contacts.at(m, node))
+                {
                     let through = ctx.move_cost(graph, m, u128::from(graph.cost[m]));
                     self.enter(
                         graph,
-                        next,
+                        graph.contacts.at(m, next),
                         from + through,
                         Previous::Step(at, Some(m)),
                         targets,
@@ -1681,10 +1781,11 @@ impl Search {
             self.seen[node] = stamp;
             self.cost[node] = cost;
             self.from[node] = from;
-            let h = if node == graph.node_count() {
+            let h = if node == graph.contacts.len() {
                 0
             } else {
-                heuristic(graph, node, targets, ctx.min_wire)
+                let physical = graph.contacts.physical_node(node);
+                heuristic(graph, physical, targets, ctx.min_wire)
             };
             self.queue.push(Reverse((cost + h, node)));
         }

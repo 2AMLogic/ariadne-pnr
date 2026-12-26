@@ -7,7 +7,7 @@
 //! # Sources
 //!
 //! Clauses cited are of the *LEF/DEF 5.8 Language Reference*: “Units”, “Layer
-//! (Routing)”, “Layer (Cut)”, “Via”, “Macro” (`PIN`, `OBS`) for the LEF
+//! (Routing)”, “Layer (Cut)”, “Via”, “Via Rule Generate”, “Macro” (`PIN`, `OBS`) for the LEF
 //! input; “Units (DEF)”, “Die Area”, “Tracks”, “Components”, “Pins”,
 //! “Blockages”, “Vias”, “Nets” and “Special Nets” for the DEF input. The
 //! placement convention of a macro's geometry is the one the metrics and the
@@ -27,7 +27,8 @@
 //! The graph holds the `TYPE ROUTING` layers whose `DIRECTION` is
 //! `HORIZONTAL` or `VERTICAL` and whose plain `SPACING` the reader kept, in
 //! declaration order. A `DIAG45` or `DIAG135` layer and a layer with no plain
-//! `SPACING` are left out and reported.
+//! `SPACING` are left out and reported. Each kept layer needs a positive
+//! `WIDTH`, or derivation returns [`Error::Grid`].
 //!
 //! A layer's tracks are the `TRACKS` statements that name it and run across
 //! its direction: `TRACKS Y` for a `HORIZONTAL` layer, giving the `y` of its
@@ -43,7 +44,8 @@
 //! the first track at zero. The tracks run over the bounding box of the
 //! `DIEAREA`, from the first grid line at or after its low edge to the last
 //! at or before its high edge. A layer with no `TRACKS` and no `DIEAREA` to
-//! bound it is [`Error::Grid`].
+//! bound it is [`Error::Grid`]. For a nonrectangular die the builder reports
+//! the bounding-box approximation as [`Status::Unverified`].
 //!
 //! The stops of a layer, where its wires may end, are the tracks of every
 //! layer of the other direction, so every crossing of two tracks is a node
@@ -57,7 +59,10 @@
 //! box and is reported; as terminal metal it gives no access. A via is a
 //! fixed LEF `VIA`, a fixed DEF `VIAS` entry or a DEF generated via without
 //! `PATTERN` and with at most 4096 cuts; it joins two routing layers of the
-//! graph, else it is drawn but is not a via of the graph.
+//! graph. Each conductor needs a connected pad containing the grid crossing,
+//! and each cut must overlap metal above and below. A separated pad island
+//! or an off-grid landing yields a finding. Existing metal from a known via
+//! remains an obstacle even if the via is unsuitable for new routing.
 //!
 //! # Rules
 //!
@@ -73,7 +78,11 @@
 //! cut layer's unconditional `ENCLOSURE` entries, on the pad of the side each
 //! names: the pad covers the cut by the first overhang on two opposite sides
 //! and the second on the other two, in either assignment, at exactly the
-//! overhang legal. A via definition that fails is [`Status::Illegal`] and
+//! overhang legal. Coverage uses the union of the pad rectangles. DEF
+//! generated vias are also checked against the named LEF generator's
+//! layers, cut size and spacing, conductor width range and enclosure after
+//! pad offsets. An unavailable generator is reported as unverified.
+//! A via definition that fails is [`Status::Illegal`] and
 //! left out of the graph. Conditional entries, cut layers without an edge
 //! spacing or an unconditional enclosure, and the spacing statements the
 //! reader omits are [`Status::Unverified`].
@@ -83,6 +92,9 @@
 //! Obstacles include macro `OBS`, macro and top-level pin shapes on routing
 //! and cut layers, routing blockages, and existing regular and special wiring.
 //! The latter includes end extensions, via pads and cuts, and `RECT` patches.
+//! An unavailable array pattern still supplies the conductor transition for
+//! the following wire. Orientations N and FW can place macro metal without
+//! a `SIZE`. Missing dimensions needed by other orientations are reported.
 //! `SLOTS` and `FILLS` blockages specify other kinds of geometry.
 //!
 //! Ordinary moves must clear every obstacle, including existing metal of
@@ -94,6 +106,7 @@
 //!
 //! # Access
 //!
+//! Each signal net includes its connections in both `NETS` and `SPECIALNETS`.
 //! Each `PORT` of a macro or DEF pin is a separate terminal. The shapes
 //! within one port conduct together and supply alternative attachment sites.
 //! The selected attachments are [`Move::Access`] entries in the route.
@@ -102,8 +115,8 @@
 //! attachments under the same clearance rules, including on a path made
 //! entirely of access wires.
 //!
-//! - *Via*: a pad covers the node and makes contact with the port on that
-//!   layer. The attachment draws that pad. A layer change also draws and pays
+//! - *Via*: scan the interior stops along each crossing track until a free
+//!   landing pad contacts the port. The attachment draws that pad. A layer change also draws and pays
 //!   for the via move.
 //! - *On track*: the same tracks; the nearest stop beyond either end of the
 //!   shape that keeps a move no obstacle blocks, reached by a wire along the
@@ -145,11 +158,13 @@
 //! and track/stop products are checked before allocation. The geometry build
 //! admits up to 2²² wire/via rectangles, 2²⁴ spatial index entries per
 //! index, and 2²⁵ candidate shape comparisons in conflict collection.
-//! Exceeding a geometry budget returns [`Error::WorkLimit`].
+//! Polygon decomposition has a cumulative budget of 4,000,000 slab-edge
+//! visits. The pad connectivity and enclosure checks have a separate
+//! 4,000,000-comparison budget. Exceeding a budget returns [`Error::WorkLimit`].
 
 use super::detailed::{
-    self, AccessId, Candidate, DetailedError, Direction, Graph, Landing, Layer, Move, Net, Node,
-    Options, Routing, Via, MAX_CANDIDATES, MAX_FACTOR,
+    self, AccessId, Candidate, Corner, DetailedError, Direction, Graph, Landing, Layer, Move, Net,
+    Node, Options, Routing, Via, MAX_CANDIDATES, MAX_FACTOR,
 };
 use crate::def::{
     self, Axis, Blockage, BlockagePurpose, Component, Connection, Design, Net as DefNet, PinRule,
@@ -161,6 +176,7 @@ use crate::lef::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::ops::Range;
 
 /// The most findings in [`Inputs::findings`].
 pub const MAX_FINDINGS: usize = 100;
@@ -177,6 +193,10 @@ const MAX_CONFLICT_PROBES: usize = 8 * detailed::MAX_CONFLICTS;
 
 /// `[x0, y0, x1, y1]` in twice the DEF database units, edges included.
 type Rect = [i128; 4];
+/// Total slab-edge visits allowed when slicing rectilinear polygons in one derivation.
+const MAX_POLYGON_WORK: usize = 4_000_000;
+/// Total rectangle comparisons in via pad connectivity and enclosure checks.
+const MAX_PAD_COMPARISONS: usize = 4_000_000;
 /// The layer and rectangles occupied by one move.
 type MoveShapes = Vec<(usize, Rect)>;
 
@@ -227,7 +247,7 @@ pub enum Error {
         /// The DEF's units per micron, `None` when it states none.
         def: Option<i64>,
     },
-    /// A `TRACKS` statement, or the absence of a grid, gives no track grid.
+    /// A track or layer parameter is invalid, or the design supplies no grid.
     Grid {
         /// The layer.
         layer: String,
@@ -356,6 +376,8 @@ impl NetInput {
 pub struct Inputs {
     pub layers: Vec<Layer>,
     pub vias: Vec<Via>,
+    /// Physical contact at each via endpoint, in via definition order.
+    via_corners: Vec<[Option<Corner>; 2]>,
     /// The moves no net may use, in graph order.
     pub blocked: Vec<Move>,
     /// The pairs of moves too close for two nets, in graph order.
@@ -393,6 +415,7 @@ impl Inputs {
             &self.conflicts,
             &landings(&self.nets, &self.layers)?,
             &self.reserved,
+            &self.via_corners,
         )
     }
 
@@ -438,6 +461,7 @@ fn landings(nets: &[NetInput], layers: &[Layer]) -> Result<Vec<Landing>, Detaile
                     },
                     node: access.node,
                     length,
+                    corner: landing_corner([&access.wire], doubled((access.node.x, access.node.y))),
                 });
             }
         }
@@ -496,12 +520,16 @@ fn bound(points: &[(i128, i128)]) -> Rect {
 
 /// The rectangles of a rectilinear polygon, one per horizontal slab and
 /// interval; `None` when an edge is neither horizontal nor vertical.
-fn slabs(points: &[(i128, i128)]) -> Option<Vec<Rect>> {
+fn slabs(points: &[(i128, i128)], budget: &mut usize) -> Result<Option<Vec<Rect>>, Error> {
     let edges = || points.iter().zip(points.iter().cycle().skip(1));
     if points.len() < 4 || edges().any(|(a, b)| a.0 != b.0 && a.1 != b.1) {
-        return None;
+        return Ok(None);
     }
     let ys: BTreeSet<i128> = points.iter().map(|point| point.1).collect();
+    let visits = points.len().saturating_mul(ys.len().saturating_sub(1));
+    *budget = budget
+        .checked_sub(visits)
+        .ok_or(Error::WorkLimit("polygon decomposition"))?;
     let ys: Vec<i128> = ys.into_iter().collect();
     let mut found = Vec::new();
     for slab in ys.windows(2) {
@@ -516,7 +544,7 @@ fn slabs(points: &[(i128, i128)]) -> Option<Vec<Rect>> {
             }
         }
     }
-    Some(found)
+    Ok(Some(found))
 }
 
 /// A shape as the slice draws it: exactly, or by the bounding box of a
@@ -527,11 +555,11 @@ enum Drawn {
 }
 
 /// A placed polygon.
-fn polygon(points: &[(i128, i128)]) -> Drawn {
-    match slabs(points) {
+fn polygon(points: &[(i128, i128)], budget: &mut usize) -> Result<Drawn, Error> {
+    Ok(match slabs(points, budget)? {
         Some(parts) => Drawn::Exact(parts),
         None => Drawn::Boxed(vec![bound(points)]),
-    }
+    })
 }
 
 /// Geometry on routing and cut layers, drawn exactly or through
@@ -540,12 +568,6 @@ fn polygon(points: &[(i128, i128)]) -> Drawn {
 struct Geometry {
     exact: Vec<(usize, Rect)>,
     boxed: Vec<(usize, Rect)>,
-}
-
-impl Geometry {
-    fn all(&self) -> impl Iterator<Item = (usize, Rect)> + '_ {
-        self.exact.iter().chain(&self.boxed).copied()
-    }
 }
 
 /// A uniform grid of cells over every layer, for the shapes that meet a
@@ -675,7 +697,9 @@ impl Info {
 #[derive(Default)]
 struct ViaDrawing {
     shapes: MoveShapes,
-    approximate: bool,
+    /// Declared conductors of a generated via, including arrays we cannot draw.
+    conductors: Vec<usize>,
+    obstacle_only: bool,
 }
 
 /// One via definition with its shapes about the origin, and the routing
@@ -683,12 +707,12 @@ struct ViaDrawing {
 struct ViaDef {
     name: String,
     stack: Option<(usize, usize)>,
+    conductors: Vec<usize>,
     shapes: Vec<(usize, Rect)>,
 }
 
-/// A via placed at a point: its shapes, and the conductors among their
-/// layers.
-type PlacedVia = (Vec<(usize, Rect)>, Vec<usize>);
+/// A placed via and the layer of the wire following it.
+type PlacedVia = (MoveShapes, usize);
 
 struct Shape2<'a> {
     layer: usize,
@@ -706,7 +730,25 @@ struct Grid {
     step: i64,
 }
 
-/// Why a terminal's pin has no shapes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PinName<'a> {
+    Top(&'a str),
+    Component(&'a str, &'a str),
+}
+
+impl PinName<'_> {
+    fn label(self) -> String {
+        match self {
+            Self::Top(pin) => format!("PIN {pin}"),
+            Self::Component(component, pin) => format!("{component}/{pin}"),
+        }
+    }
+}
+
+/// Exact metal per port as ranges in the obstacle list. A top pin with
+/// any unplaced port is inaccessible, even if its other ports are drawn.
+type PlacedPins<'a> = BTreeMap<PinName<'a>, Option<Vec<Range<usize>>>>;
+
 struct PinProblem {
     code: &'static str,
     message: String,
@@ -729,14 +771,17 @@ struct Derive<'a> {
     by_name: HashMap<&'a str, usize>,
     macros: HashMap<&'a str, &'a lef::Macro>,
     components: HashMap<&'a str, &'a Component>,
-    /// The regular nets, by first declaration.
-    nets: Vec<&'a DefNet>,
+    /// Signal net names in first NETS declaration order, and all their records.
+    net_order: Vec<&'a str>,
+    records: BTreeMap<&'a str, Vec<&'a DefNet>>,
     /// The net each component pin belongs to: `None` for a special net.
     pin_nets: BTreeMap<(&'a str, &'a str), Option<&'a str>>,
     /// Every via a route may name: DEF entries, then the library's.
-    vias: Vec<(String, Option<ViaDef>)>,
+    vias: Vec<ViaDef>,
     shapes: Vec<Shape2<'a>>,
     findings: Findings,
+    polygon_budget: usize,
+    pad_budget: usize,
     /// The regular nets under a `+ NONDEFAULTRULE`, which are not routed.
     unrouted: BTreeSet<&'a str>,
 }
@@ -757,16 +802,28 @@ impl Findings {
     }
 }
 
-fn wildcard_components<'a>(
+fn pin_names<'a>(
     design: &'a Design,
     macros: &HashMap<&str, &lef::Macro>,
-    pin: &str,
-) -> Option<Vec<&'a Component>> {
-    design.wildcard_components(pin, |component, pin| {
-        macros
-            .get(component.model.as_str())
-            .is_some_and(|m| m.pins.iter().any(|p| p.name == pin))
-    })
+    connection: &'a Connection,
+) -> Option<Vec<PinName<'a>>> {
+    match connection {
+        Connection::Pin(pin) => Some(vec![PinName::Top(pin)]),
+        Connection::Component { component, pin } if connection.wildcard_pin().is_none() => {
+            Some(vec![PinName::Component(component, pin)])
+        }
+        Connection::Component { pin, .. } => design
+            .wildcard_components(pin, |component, pin| {
+                macros
+                    .get(component.model.as_str())
+                    .is_some_and(|m| m.pins.iter().any(|p| p.name == pin))
+            })
+            .map(|list| {
+                list.into_iter()
+                    .map(|c| PinName::Component(&c.name, pin))
+                    .collect()
+            }),
+    }
 }
 
 /// Derive the kernel's inputs from `design` placed under `technology`.
@@ -785,30 +842,29 @@ pub fn derive(design: &Design, technology: &Technology) -> Result<Inputs, Error>
         .iter()
         .map(|m| (m.name.as_str(), m))
         .collect();
-    let mut nets: Vec<&DefNet> = Vec::new();
+    let mut records = BTreeMap::<&str, Vec<&DefNet>>::new();
+    let mut net_order = Vec::new();
+    for record in &design.nets {
+        let group = records.entry(&record.name).or_default();
+        if group.is_empty() {
+            net_order.push(record.name.as_str());
+        }
+        group.push(record);
+    }
+    for record in &design.special_nets {
+        if let Some(group) = records.get_mut(record.name.as_str()) {
+            group.push(record);
+        }
+    }
     let mut pin_nets = BTreeMap::new();
-    for (special, records) in [(true, &design.special_nets), (false, &design.nets)] {
-        for net in records {
-            if !special && !nets.iter().any(|known| known.name == net.name) {
-                nets.push(net);
-            }
-            for connection in &net.connections {
-                if let Connection::Component { component, pin } = connection {
-                    let owner = (!special).then_some(net.name.as_str());
-                    if connection.wildcard_pin().is_some() {
-                        for c in wildcard_components(design, &macros, pin)
-                            .into_iter()
-                            .flatten()
-                        {
-                            pin_nets
-                                .entry((c.name.as_str(), pin.as_str()))
-                                .or_insert(owner);
-                        }
-                    } else {
-                        pin_nets
-                            .entry((component.as_str(), pin.as_str()))
-                            .or_insert(owner);
-                    }
+    for net in design.special_nets.iter().chain(&design.nets) {
+        let owner = records
+            .contains_key(net.name.as_str())
+            .then_some(net.name.as_str());
+        for connection in &net.connections {
+            for pin in pin_names(design, &macros, connection).into_iter().flatten() {
+                if let PinName::Component(c, p) = pin {
+                    pin_nets.entry((c, p)).or_insert(owner);
                 }
             }
         }
@@ -829,11 +885,14 @@ pub fn derive(design: &Design, technology: &Technology) -> Result<Inputs, Error>
             .iter()
             .map(|c| (c.name.as_str(), c))
             .collect(),
-        nets,
+        net_order,
+        records,
         pin_nets,
         vias: Vec::new(),
         shapes: Vec::new(),
         findings,
+        polygon_budget: MAX_POLYGON_WORK,
+        pad_budget: MAX_PAD_COMPARISONS,
         unrouted: BTreeSet::new(),
     }
     .run()
@@ -983,13 +1042,130 @@ fn on_component(
     )
 }
 
-/// The pad `pad` covers the cut `cut` by `first` on two opposite sides and
-/// `second` on the other two, in either assignment, in doubled units.
-fn enclosure_ok(pad: &Rect, cut: &Rect, first: i128, second: i128) -> bool {
-    let sides = |a: i128, b: i128| {
-        cut[0] - pad[0] >= a && pad[2] - cut[2] >= a && cut[1] - pad[1] >= b && pad[3] - cut[3] >= b
+/// Positive area or a shared edge conducts on the same metal layer.
+fn conducts(a: &Rect, b: &Rect) -> bool {
+    let (dx, dy) = gap(a, b);
+    dx <= 0 && dy <= 0 && (dx < 0 || dy < 0)
+}
+
+fn contains_point(r: &Rect, (x, y): (i128, i128)) -> bool {
+    has_area(r) && r[0] <= x && x <= r[2] && r[1] <= y && y <= r[3]
+}
+
+/// Only a single occupied quadrant can be incompatible with another
+/// landing at the node. A pad extending across either axis meets every
+/// incident pad along at least an edge.
+fn landing_corner<'a>(
+    pads: impl IntoIterator<Item = &'a Rect>,
+    point: (i128, i128),
+) -> Option<Corner> {
+    let (x, y) = point;
+    let mut found = None;
+    for r in pads.into_iter().filter(|r| contains_point(r, point)) {
+        if (r[0] < x && x < r[2]) || (r[1] < y && y < r[3]) {
+            return None;
+        }
+        let corner = Corner::new(x == r[0], y == r[1]);
+        if found.is_some_and(|other| other != corner) {
+            return None;
+        }
+        found = Some(corner);
+    }
+    found
+}
+
+/// An admitted conductor has a single connected pad reaching the track crossing.
+/// Checking the pieces avoids attaching a wire to an isolated island at the origin.
+fn connected_landing(pads: &[Rect], budget: &mut usize) -> Result<bool, Error> {
+    let Some(start) = pads.iter().position(|r| contains_point(r, (0, 0))) else {
+        return Ok(false);
     };
-    sides(first, second) || sides(second, first)
+    if pads.len() == 1 {
+        return Ok(true);
+    }
+    let mut seen = vec![false; pads.len()];
+    seen[start] = true;
+    let mut pending = vec![start];
+    while let Some(i) = pending.pop() {
+        *budget = budget
+            .checked_sub(pads.len())
+            .ok_or(Error::WorkLimit("via pad comparisons"))?;
+        for (j, p) in pads.iter().enumerate() {
+            if !seen[j] && conducts(&pads[i], p) {
+                seen[j] = true;
+                pending.push(j);
+            }
+        }
+    }
+    Ok(seen.iter().all(|&reached| reached))
+}
+
+/// Cover the required enclosure box with the union of the pad rectangles.
+/// Between consecutive pad edges in Y the covered X intervals are constant.
+fn covered(pads: &[Rect], target: Rect, budget: &mut usize) -> Result<bool, Error> {
+    *budget = budget
+        .checked_sub(pads.len())
+        .ok_or(Error::WorkLimit("via pad comparisons"))?;
+    if pads
+        .iter()
+        .any(|p| p[0] <= target[0] && p[1] <= target[1] && p[2] >= target[2] && p[3] >= target[3])
+    {
+        return Ok(true);
+    }
+    let mut ys = vec![target[1], target[3]];
+    let mut pieces: Vec<_> = pads.iter().filter(|p| overlaps(p, &target)).collect();
+    for p in &pieces {
+        ys.extend([p[1].max(target[1]), p[3].min(target[3])]);
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    *budget = budget
+        .checked_sub(pieces.len().saturating_mul(ys.len() - 1))
+        .ok_or(Error::WorkLimit("via pad comparisons"))?;
+    pieces.sort_unstable_by_key(|p| p[0]);
+    Ok(ys.windows(2).all(|strip| {
+        let mut end = target[0];
+        for p in &pieces {
+            if p[0] > end {
+                break;
+            }
+            if p[1] <= strip[0] && p[3] >= strip[1] {
+                end = end.max(p[2]);
+                if end >= target[2] {
+                    return true;
+                }
+            }
+        }
+        false
+    }))
+}
+
+fn enclosure_ok(
+    pads: &[Rect],
+    cut: &Rect,
+    first: i64,
+    second: i64,
+    budget: &mut usize,
+) -> Result<bool, Error> {
+    let box_for = |a, b| {
+        let (x, y) = doubled((a, b));
+        [cut[0] - x, cut[1] - y, cut[2] + x, cut[3] + y]
+    };
+    if covered(pads, box_for(first, second), budget)? {
+        return Ok(true);
+    }
+    Ok(first != second && covered(pads, box_for(second, first), budget)?)
+}
+
+/// N and FW anchor at (0, 0) independently of the macro dimensions.
+fn placement_size(macro_: &lef::Macro, position: Position) -> Option<(i64, i64)> {
+    macro_.size.or_else(|| {
+        matches!(
+            position.orientation,
+            def::Orientation::N | def::Orientation::FW
+        )
+        .then_some((0, 0))
+    })
 }
 
 fn placed(position: Placement) -> Option<Position> {
@@ -1046,10 +1222,23 @@ impl<'a> Derive<'a> {
         }
     }
 
-    fn push_all(&mut self, geometry: &Geometry, source: Source, net: Option<&'a str>) {
-        for (layer, rect) in geometry.all() {
-            self.push(layer, rect, source, net);
+    /// Store metal once for both obstacles and access. A conservative box is
+    /// an obstacle only, so the returned range ends before the boxed shapes.
+    fn push_geometry(
+        &mut self,
+        geometry: Geometry,
+        source: Source,
+        net: Option<&'a str>,
+    ) -> Range<usize> {
+        let start = self.shapes.len();
+        for (layer, r) in geometry.exact {
+            self.push(layer, r, source, net);
         }
+        let end = self.shapes.len();
+        for (layer, r) in geometry.boxed {
+            self.push(layer, r, source, net);
+        }
+        start..end
     }
 
     /// Report a polygon that stood in by its bounding box.
@@ -1072,7 +1261,7 @@ impl<'a> Derive<'a> {
         label: &str,
         geometry: &[LayerGeometry],
         place: impl Fn((i128, i128)) -> (i128, i128),
-    ) -> Geometry {
+    ) -> Result<Geometry, Error> {
         let mut out = Geometry::default();
         for entry in geometry {
             let Some(layer) = self.layer(&entry.layer) else {
@@ -1088,7 +1277,7 @@ impl<'a> Derive<'a> {
                         .push((layer, rect(place(doubled(*a)), place(doubled(*b))))),
                     Shape::Polygon(points) => {
                         let placed: Vec<_> = points.iter().map(|p| place(doubled(*p))).collect();
-                        match polygon(&placed) {
+                        match polygon(&placed, &mut self.polygon_budget)? {
                             Drawn::Exact(parts) => {
                                 out.exact.extend(parts.into_iter().map(|p| (layer, p)))
                             }
@@ -1101,7 +1290,7 @@ impl<'a> Derive<'a> {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Placed DEF port geometry on routing and cut layers.
@@ -1110,7 +1299,7 @@ impl<'a> Derive<'a> {
         label: &str,
         shapes: &[PinShape],
         place: impl Fn((i128, i128)) -> (i128, i128),
-    ) -> Geometry {
+    ) -> Result<Geometry, Error> {
         let entries: Vec<LayerGeometry> = shapes
             .iter()
             .map(|shape| LayerGeometry {
@@ -1130,9 +1319,9 @@ impl<'a> Derive<'a> {
         self.omitted_rules();
         let grids = self.grids()?;
         let layers = track_layers(&grids)?;
-        self.via_defs();
-        self.pins();
-        self.blockages();
+        self.via_defs()?;
+        let pins = self.pins()?;
+        self.blockages()?;
         self.wiring();
         let least = grids
             .iter()
@@ -1145,10 +1334,20 @@ impl<'a> Derive<'a> {
             .map(|shape| (shape.layer, shape.rect))
             .collect();
         let bins = Bins::new(items, least)?;
-        let defs: Vec<&ViaDef> = self
-            .vias
+        let defs: Vec<&ViaDef> = self.vias.iter().filter(|def| def.stack.is_some()).collect();
+        let via_corners: Vec<_> = defs
             .iter()
-            .filter_map(|(_, def)| def.as_ref().filter(|def| def.stack.is_some()))
+            .map(|def| {
+                [def.conductors[0], def.conductors[1]].map(|layer| {
+                    landing_corner(
+                        def.shapes
+                            .iter()
+                            .filter(|(l, _)| *l == layer)
+                            .map(|(_, r)| r),
+                        (0, 0),
+                    )
+                })
+            })
             .collect();
         let vias: Vec<Via> = defs
             .iter()
@@ -1168,7 +1367,7 @@ impl<'a> Derive<'a> {
             bins: &bins,
             shapes: &move_shapes,
         };
-        let (nets, opened) = self.terminals(&ctx);
+        let (nets, opened) = self.terminals(&ctx, &pins);
         let blocked: Vec<Move> = (0..graph.move_count())
             .filter(|&m| flags[m] && !opened.contains_key(&m))
             .map(|m| graph.get(m).expect("a move of the graph"))
@@ -1179,8 +1378,16 @@ impl<'a> Derive<'a> {
             .collect();
         let landings = landings(&nets, &layers).map_err(Error::Kernel)?;
         drop(graph);
-        let graph = Graph::with_access(&layers, &vias, &blocked, &[], &landings, &reserved)
-            .map_err(Error::Kernel)?;
+        let graph = Graph::with_access(
+            &layers,
+            &vias,
+            &blocked,
+            &[],
+            &landings,
+            &reserved,
+            &via_corners,
+        )
+        .map_err(Error::Kernel)?;
         for landing in &landings {
             let AccessId {
                 net,
@@ -1211,6 +1418,7 @@ impl<'a> Derive<'a> {
                 .collect(),
             layers,
             vias,
+            via_corners,
             blocked,
             conflicts,
             reserved,
@@ -1295,7 +1503,7 @@ impl<'a> Derive<'a> {
         }
     }
 
-    fn die_box(&self) -> Option<((i64, i64), (i64, i64))> {
+    fn die_box(&mut self) -> Option<((i64, i64), (i64, i64))> {
         let points = &self.design.die_area.as_ref()?.points;
         let first = *points.first()?;
         let mut lo = first;
@@ -1303,6 +1511,15 @@ impl<'a> Derive<'a> {
         for &p in points {
             lo = (lo.0.min(p.0), lo.1.min(p.1));
             hi = (hi.0.max(p.0), hi.1.max(p.1));
+        }
+        if points.len() > 2
+            && !crate::metrics::is_rectangle(
+                points,
+                crate::metrics::Envelope::new(lo.0, lo.1, hi.0, hi.1),
+            )
+        {
+            self.add(Status::Unverified, "die_outline_unverified", "DIEAREA",
+                "the grid uses the die bounding box and does not clip moves to its polygonal outline");
         }
         Some((lo, hi))
     }
@@ -1327,6 +1544,12 @@ impl<'a> Derive<'a> {
         let mut remaining = detailed::MAX_NODES;
         for (at, direction, width) in kept {
             let name = self.tech.layers[at].name.clone();
+            if width <= 0 {
+                return Err(Error::Grid {
+                    layer: name,
+                    reason: "routing WIDTH must be positive",
+                });
+            }
             let wants = match direction {
                 Direction::Horizontal => Axis::Y,
                 Direction::Vertical => Axis::X,
@@ -1439,27 +1662,28 @@ impl<'a> Derive<'a> {
         name: &str,
         layer: usize,
         points: &[(i64, i64)],
-    ) {
+    ) -> Result<(), Error> {
         let points: Vec<_> = points.iter().copied().map(doubled).collect();
-        let parts = match polygon(&points) {
+        let parts = match polygon(&points, &mut self.polygon_budget)? {
             Drawn::Exact(parts) => parts,
             Drawn::Boxed(parts) => {
                 self.boxed(name, layer);
-                drawing.approximate = true;
+                drawing.obstacle_only = true;
                 parts
             }
         };
         drawing.shapes.extend(parts.into_iter().map(|r| (layer, r)));
+        Ok(())
     }
 
     /// The shapes of a DEF via, about its origin.
-    fn def_via(&mut self, via: &def::Via) -> Option<ViaDrawing> {
+    fn def_via(&mut self, via: &def::Via) -> Result<ViaDrawing, Error> {
         let mut drawing = ViaDrawing::default();
         match &via.definition {
             ViaDefinition::Fixed(list) => {
                 for shape in list {
                     let Some(layer) = self.via_layer(&via.name, &shape.layer) else {
-                        drawing.approximate = true;
+                        drawing.obstacle_only = true;
                         continue;
                     };
                     match &shape.geometry {
@@ -1467,12 +1691,26 @@ impl<'a> Derive<'a> {
                             drawing.shapes.push((layer, rect(doubled(*a), doubled(*b))))
                         }
                         ViaGeometry::Polygon(points) => {
-                            self.via_polygon(&mut drawing, &via.name, layer, points);
+                            self.via_polygon(&mut drawing, &via.name, layer, points)?;
                         }
                     }
                 }
             }
             ViaDefinition::Generated(rule) => {
+                let mut layers = [None; 3];
+                for (slot, name) in layers.iter_mut().zip(&rule.layers) {
+                    *slot = self.via_layer(&via.name, name);
+                }
+                drawing.conductors.extend(
+                    [layers[0], layers[2]]
+                        .into_iter()
+                        .flatten()
+                        .filter(|&layer| self.is_conductor(layer)),
+                );
+                let [Some(bottom), Some(cut), Some(top)] = layers else {
+                    drawing.obstacle_only = true;
+                    return Ok(drawing);
+                };
                 let (rows, columns) = rule.row_col.unwrap_or((1, 1));
                 if rule.pattern.is_some()
                     || rows < 1
@@ -1489,15 +1727,10 @@ impl<'a> Derive<'a> {
                             via.name
                         ),
                     );
-                    return None;
+                    drawing.obstacle_only = true;
+                    return Ok(drawing);
                 }
-                let mut layers = [None; 3];
-                for (slot, name) in layers.iter_mut().zip(&rule.layers) {
-                    *slot = self.via_layer(&via.name, name);
-                }
-                let [Some(bottom), Some(cut), Some(top)] = layers else {
-                    return None;
-                };
+                drawing.obstacle_only = !self.generator_allows(&via.name, rule);
                 let (cx, cy) = doubled(rule.cut_size);
                 let (sx, sy) = doubled(rule.cut_spacing);
                 let (ox, oy) = doubled(rule.origin.unwrap_or((0, 0)));
@@ -1526,38 +1759,90 @@ impl<'a> Derive<'a> {
                 }
             }
         }
-        Some(drawing)
+        Ok(drawing)
+    }
+
+    /// Compare the DEF array parameters with the named LEF generator. Offsets
+    /// reduce the available enclosure on the nearer of each pair of sides.
+    fn generator_allows(&mut self, name: &str, via: &def::GeneratedVia) -> bool {
+        let Some(rule) = self.tech.via_rules.iter().find(|r| r.name == via.rule) else {
+            self.add(
+                Status::Unverified,
+                "via_rule_unverified",
+                name,
+                format!("the LEF generator {} is unavailable", via.rule),
+            );
+            return true;
+        };
+        let [bottom, cut, top] = &via.layers;
+        let (rows, columns) = via.row_col.unwrap_or((1, 1));
+        let [lo, hi] = rule.cut.rect;
+        let sizes = (hi.0.abs_diff(lo.0), hi.1.abs_diff(lo.1));
+        let (cx, cy) = via.cut_size;
+        let (sx, sy) = via.cut_spacing;
+        let mut fits = rule.cut.name == *cut
+            && cx > 0
+            && cy > 0
+            && sizes == (cx as u64, cy as u64)
+            && (columns == 1 || i128::from(cx) + i128::from(sx) >= i128::from(rule.cut.spacing.0))
+            && (rows == 1 || i128::from(cy) + i128::from(sy) >= i128::from(rule.cut.spacing.1));
+        for (side, layer) in [bottom, top].into_iter().enumerate() {
+            let Some(pad) = rule.routing.iter().find(|r| r.name == *layer) else {
+                fits = false;
+                break;
+            };
+            let (x, y) = via.enclosure[side];
+            let (dx, dy) = via.offset.unwrap_or_default()[side];
+            let (x, y) = (
+                i128::from(x) - i128::from(dx).abs(),
+                i128::from(y) - i128::from(dy).abs(),
+            );
+            let (a, b) = (i128::from(pad.enclosure.0), i128::from(pad.enclosure.1));
+            fits &= (x >= a && y >= b) || (x >= b && y >= a);
+            if let Some((min, max)) = pad.width {
+                if let Some(Info::Routing { width, .. }) = self.layer(layer).map(|i| &self.info[i])
+                {
+                    fits &= (min..=max).contains(width);
+                }
+            }
+        }
+        if !fits {
+            self.add(Status::Illegal, "via_generator_mismatch", name,
+                format!("via {name} does not satisfy the layers, cut geometry, width or enclosure of generator {}", via.rule));
+        }
+        fits
     }
 
     /// Every via a route may name, and the via definitions of the graph.
-    fn via_defs(&mut self) {
+    fn via_defs(&mut self) -> Result<(), Error> {
         let mut reported = BTreeSet::new();
         let mut names = BTreeSet::new();
         for via in &self.design.vias {
             if !names.insert(via.name.as_str()) {
                 continue;
             }
-            let shapes = self.def_via(via);
-            let def = shapes.map(|shapes| self.finish_via(&via.name, shapes, &mut reported));
-            self.vias.push((via.name.clone(), def));
+            let drawing = self.def_via(via)?;
+            let def = self.finish_via(&via.name, drawing, &mut reported)?;
+            self.vias.push(def);
         }
         let tech = self.tech;
         for via in &tech.vias {
             if !names.insert(via.name.as_str()) {
                 continue;
             }
-            let drawing = self.lef_via(via);
-            let def = self.finish_via(&via.name, drawing, &mut reported);
-            self.vias.push((via.name.clone(), Some(def)));
+            let drawing = self.lef_via(via)?;
+            let def = self.finish_via(&via.name, drawing, &mut reported)?;
+            self.vias.push(def);
         }
+        Ok(())
     }
 
     /// The shapes of a fixed LEF via, about its origin.
-    fn lef_via(&mut self, via: &lef::Via) -> ViaDrawing {
+    fn lef_via(&mut self, via: &lef::Via) -> Result<ViaDrawing, Error> {
         let mut drawing = ViaDrawing::default();
         for entry in &via.layers {
             let Some(layer) = self.via_layer(&via.name, &entry.name) else {
-                drawing.approximate = true;
+                drawing.obstacle_only = true;
                 continue;
             };
             for shape in &entry.shapes {
@@ -1566,12 +1851,12 @@ impl<'a> Derive<'a> {
                         .shapes
                         .push((layer, rect(doubled(corners[0]), doubled(corners[1])))),
                     lef::ViaShape::Polygon { points, .. } => {
-                        self.via_polygon(&mut drawing, &via.name, layer, points);
+                        self.via_polygon(&mut drawing, &via.name, layer, points)?;
                     }
                 }
             }
         }
-        drawing
+        Ok(drawing)
     }
 
     /// The routing layers a via joins, once its enclosure is checked.
@@ -1580,20 +1865,22 @@ impl<'a> Derive<'a> {
         name: &str,
         drawing: ViaDrawing,
         reported: &mut BTreeSet<usize>,
-    ) -> ViaDef {
+    ) -> Result<ViaDef, Error> {
         let ViaDrawing {
             shapes,
-            approximate,
+            obstacle_only,
+            mut conductors,
         } = drawing;
-        let mut conductors: Vec<usize> = shapes
-            .iter()
-            .filter(|(layer, _)| self.is_conductor(*layer))
-            .map(|(layer, _)| *layer)
-            .collect();
+        conductors.extend(
+            shapes
+                .iter()
+                .filter(|(layer, _)| self.is_conductor(*layer))
+                .map(|(layer, _)| *layer),
+        );
         conductors.sort_unstable();
         conductors.dedup();
         let stack = match conductors.as_slice() {
-            [a, b] if !approximate => self.routing(*a).zip(self.routing(*b)),
+            [a, b] if !obstacle_only => self.routing(*a).zip(self.routing(*b)),
             [_, _] => None,
             _ => {
                 self.add(
@@ -1608,9 +1895,17 @@ impl<'a> Derive<'a> {
         let mut def = ViaDef {
             name: name.to_owned(),
             stack,
+            conductors,
             shapes,
         };
         if def.stack.is_some() {
+            let pads = [def.conductors[0], def.conductors[1]].map(|layer| {
+                def.shapes
+                    .iter()
+                    .filter(|(l, r)| *l == layer && has_area(r))
+                    .map(|(_, r)| *r)
+                    .collect::<Vec<_>>()
+            });
             if !def
                 .shapes
                 .iter()
@@ -1623,31 +1918,40 @@ impl<'a> Derive<'a> {
                     format!("via {name} has no cut with positive area"),
                 );
                 def.stack = None;
-            } else if let Some(problem) = self.check_enclosure(&def, reported) {
+            } else if let Some(problem) = self.check_enclosure(&def, &pads, reported)? {
                 self.add(Status::Illegal, "via_enclosure", name, problem);
                 def.stack = None;
+            } else {
+                for (&layer, pad) in def.conductors.iter().zip(&pads) {
+                    if !connected_landing(pad, &mut self.pad_budget)? {
+                        self.add(
+                            Status::Unsupported,
+                            "via_landing_unsupported",
+                            name,
+                            format!(
+                                "on {} the pad must be connected and reach the track crossing",
+                                self.tech.layers[layer].name
+                            ),
+                        );
+                        def.stack = None;
+                        break;
+                    }
+                }
             }
         }
-        def
+        Ok(def)
     }
 
     /// Whether the metal of `def` encloses each of its cuts as its cut
     /// layer requires; the first failure, as a message.
-    fn check_enclosure(&mut self, def: &ViaDef, reported: &mut BTreeSet<usize>) -> Option<String> {
-        let cuts: Vec<(usize, Rect)> = def
-            .shapes
-            .iter()
-            .filter(|(layer, _)| matches!(self.info[*layer], Info::Cut { .. }))
-            .copied()
-            .collect();
-        let pads: Vec<(usize, Rect)> = def
-            .shapes
-            .iter()
-            .filter(|(layer, _)| self.is_conductor(*layer))
-            .copied()
-            .collect();
-        for (cut_layer, cut) in &cuts {
-            let name = self.tech.layers[*cut_layer].name.clone();
+    fn check_enclosure(
+        &mut self,
+        def: &ViaDef,
+        pads: &[Vec<Rect>; 2],
+        reported: &mut BTreeSet<usize>,
+    ) -> Result<Option<String>, Error> {
+        let [below, above] = pads;
+        for (cut_layer, cut) in &def.shapes {
             let Info::Cut {
                 edge,
                 enclosures,
@@ -1655,8 +1959,15 @@ impl<'a> Derive<'a> {
                 ..
             } = &self.info[*cut_layer]
             else {
-                unreachable!("a cut layer")
+                continue;
             };
+            let name = self.tech.layers[*cut_layer].name.clone();
+            if !(def.conductors[0] < *cut_layer && *cut_layer < def.conductors[1]) {
+                return Ok(Some(format!(
+                    "a cut of via {} on {name} is outside its conductor stack",
+                    def.name
+                )));
+            }
             let (missing_spacing, conditional) = (edge.is_none(), *conditional);
             let enclosures: Vec<(Option<Side>, i64, i64)> = enclosures.clone();
             if reported.insert(*cut_layer) {
@@ -1685,140 +1996,121 @@ impl<'a> Derive<'a> {
                     );
                 }
             }
-            let side = |above: bool| -> Vec<Rect> {
-                pads.iter()
-                    .filter(|(layer, _)| (*layer > *cut_layer) == above)
-                    .map(|(_, pad)| *pad)
-                    .collect()
-            };
-            let (below, above) = (side(false), side(true));
-            for (pads, which) in [(&below, "below"), (&above, "above")] {
+            for (pads, which) in [(below, "below"), (above, "above")] {
+                self.pad_budget = self
+                    .pad_budget
+                    .checked_sub(pads.len())
+                    .ok_or(Error::WorkLimit("via pad comparisons"))?;
                 if !pads.iter().any(|pad| overlaps(pad, cut)) {
-                    return Some(format!(
+                    return Ok(Some(format!(
                         "a cut of via {} on {} touches no metal {which} it",
                         def.name, self.tech.layers[*cut_layer].name
-                    ));
+                    )));
                 }
             }
             for (named, first, second) in enclosures {
-                let check = |pads: &[Rect]| {
-                    pads.iter().any(|pad| {
-                        overlaps(pad, cut)
-                            && enclosure_ok(pad, cut, 2 * i128::from(first), 2 * i128::from(second))
-                    })
-                };
+                let mut check =
+                    |pads: &[Rect]| enclosure_ok(pads, cut, first, second, &mut self.pad_budget);
                 let (ok, sides) = match named {
-                    None => (check(&below) && check(&above), "on either side of"),
-                    Some(Side::Below) => (check(&below), "below"),
-                    Some(Side::Above) => (check(&above), "above"),
+                    None => (check(below)? && check(above)?, "on either side of"),
+                    Some(Side::Below) => (check(below)?, "below"),
+                    Some(Side::Above) => (check(above)?, "above"),
                 };
                 if !ok {
-                    return Some(format!(
+                    return Ok(Some(format!(
                         "the metal {sides} a cut of via {} on {} covers it by less than {first} \
                          and {second} database units",
                         def.name, self.tech.layers[*cut_layer].name
-                    ));
+                    )));
                 }
             }
         }
-        None
+        Ok(None)
     }
 
-    /// The shapes of a placed component's pin on routing layers.
-    fn component_pin(&mut self, component: &str, pin: &str) -> Result<Vec<Geometry>, PinProblem> {
-        let problem = |code: &'static str, message: String| PinProblem { code, message };
-        let Some(known) = self.components.get(component) else {
+    /// Resolve a terminal to the port shapes already drawn during placement.
+    fn ports<'p>(
+        &self,
+        pins: &'p PlacedPins<'a>,
+        name: PinName<'a>,
+    ) -> Result<&'p [Range<usize>], PinProblem> {
+        let problem = |code, message| PinProblem { code, message };
+        match pins.get(&name) {
+            Some(Some(ports)) if !ports.is_empty() => return Ok(ports),
+            Some(Some(_)) => {
+                return Err(problem(
+                    "pin_off_stack",
+                    format!("{} has no ports", name.label()),
+                ))
+            }
+            Some(None) => {
+                return Err(problem(
+                    "pin_unplaced",
+                    format!("a port of {} is not placed", name.label()),
+                ))
+            }
+            None => {}
+        }
+        let PinName::Component(component, pin) = name else {
+            return Err(problem(
+                "pin_unknown",
+                format!("the DEF has no {}", name.label()),
+            ));
+        };
+        let Some(c) = self.components.get(component) else {
             return Err(problem(
                 "component_unknown",
                 format!("the DEF has no component {component}"),
             ));
         };
-        let Some(macro_) = self.macros.get(known.model.as_str()).copied() else {
+        let Some(m) = self.macros.get(c.model.as_str()) else {
             return Err(problem(
                 "cell_unknown",
-                format!("the LEF files do not describe {}", known.model),
+                format!("the LEF files do not describe {}", c.model),
             ));
         };
-        let Some(declared) = macro_.pins.iter().find(|known| known.name == pin) else {
+        if !m.pins.iter().any(|p| p.name == pin) {
             return Err(problem(
                 "pin_unknown",
-                format!("the LEF cell {} has no pin {pin}", macro_.name),
+                format!("the LEF cell {} has no pin {pin}", m.name),
             ));
-        };
-        let Some(position) = placed(known.placement) else {
+        }
+        if placed(c.placement).is_none() {
             return Err(problem(
                 "pin_unplaced",
                 format!("{component} is not placed"),
             ));
-        };
-        let Some(size) = macro_.size else {
-            return Err(problem(
-                "macro_without_size",
-                format!("the LEF cell {} declares no SIZE", macro_.name),
-            ));
-        };
-        let label = format!("{component}/{pin}");
-        let shapes: Vec<_> = declared
-            .ports
-            .iter()
-            .map(|port| {
-                self.macro_geometry(&label, &port.geometry, |point| {
-                    on_component(position, size, macro_.origin, point)
-                })
-            })
-            .collect();
-        if shapes.is_empty() {
-            return Err(problem("pin_off_stack", format!("{label} has no ports")));
         }
-        Ok(shapes)
+        Err(problem(
+            "macro_without_size",
+            format!(
+                "the LEF cell {} declares no SIZE for this orientation",
+                m.name
+            ),
+        ))
     }
 
-    /// The shapes of a top-level pin on routing layers.
-    fn top_pin(&mut self, name: &str) -> Result<Vec<Geometry>, PinProblem> {
-        let problem = |code: &'static str, message: String| PinProblem { code, message };
-        let Some(pin) = self.design.pins.iter().find(|pin| pin.name == name) else {
-            return Err(problem(
-                "pin_unknown",
-                format!("the DEF has no top-level pin {name}"),
-            ));
+    fn top_port(&mut self, name: &str, port: &def::Port) -> Result<Option<Geometry>, Error> {
+        let Some(position) = placed(port.placement) else {
+            return Ok(None);
         };
-        let shapes = pin
-            .ports
-            .iter()
-            .map(|port| {
-                self.top_port(name, port).ok_or_else(|| {
-                    problem(
-                        "pin_unplaced",
-                        format!("a port of PIN {name} is not placed"),
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if shapes.is_empty() {
-            return Err(problem(
-                "pin_off_stack",
-                format!("PIN {name} has no shape on a routing layer of the graph"),
-            ));
-        }
-        Ok(shapes)
-    }
-
-    fn top_port(&mut self, name: &str, port: &def::Port) -> Option<Geometry> {
-        let position = placed(port.placement)?;
-        Some(
-            self.def_geometry(&format!("PIN {name}"), &port.shapes, |(x, y)| {
+        Ok(Some(self.def_geometry(
+            &format!("PIN {name}"),
+            &port.shapes,
+            |(x, y)| {
                 let (x, y) = position.orientation.rotate(x, y);
                 (
                     x + 2 * i128::from(position.location.0),
                     y + 2 * i128::from(position.location.1),
                 )
-            }),
-        )
+            },
+        )?))
     }
 
     /// The pin metal and the observations of every component, and the
     /// top-level pins.
-    fn pins(&mut self) {
+    fn pins(&mut self) -> Result<PlacedPins<'a>, Error> {
+        let mut pins = BTreeMap::new();
         let design = self.design;
         for component in &design.components {
             if let Some(halo) = &component.options.route_halo {
@@ -1841,34 +2133,45 @@ impl<'a> Derive<'a> {
                 continue;
             };
             let position = placed(component.placement).expect("a placed component");
-            let Some(size) = macro_.size else {
+            let Some(size) = placement_size(macro_, position) else {
+                self.add(
+                    Status::Unverified,
+                    "macro_geometry_unplaced",
+                    &component.name,
+                    format!(
+                        "macro {} has no SIZE to locate its pin metal and OBS in this orientation",
+                        macro_.name
+                    ),
+                );
                 continue;
             };
+            let place = |point| on_component(position, size, macro_.origin, point);
             for pin in &macro_.pins {
-                let Ok(geometry) = self.component_pin(&component.name, &pin.name) else {
-                    continue;
-                };
+                let name = PinName::Component(&component.name, &pin.name);
                 let net = self
                     .pin_nets
                     .get(&(component.name.as_str(), pin.name.as_str()))
                     .copied()
                     .flatten();
-                for port in &geometry {
-                    self.push_all(port, Source::Pin, net);
+                let mut ports = Vec::new();
+                let label = name.label();
+                for port in &pin.ports {
+                    let geometry = self.macro_geometry(&label, &port.geometry, place)?;
+                    ports.push(self.push_geometry(geometry, Source::Pin, net));
                 }
+                pins.insert(name, Some(ports));
             }
-            let observations = self.macro_geometry(
+            let obs = self.macro_geometry(
                 &format!("OBS of {}", component.name),
                 &macro_.obstructions,
-                |point| on_component(position, size, macro_.origin, point),
-            );
-            self.push_all(&observations, Source::Observation, None);
+                place,
+            )?;
+            self.push_geometry(obs, Source::Observation, None);
         }
         for pin in &design.pins {
             let net = self
-                .nets
-                .iter()
-                .any(|n| n.name == pin.net)
+                .records
+                .contains_key(pin.net.as_str())
                 .then_some(pin.net.as_str());
             if pin
                 .ports
@@ -1889,15 +2192,21 @@ impl<'a> Derive<'a> {
                     ),
                 );
             }
+            let mut ports = Vec::new();
             for port in &pin.ports {
-                if let Some(geometry) = self.top_port(&pin.name, port) {
-                    self.push_all(&geometry, Source::Pin, net);
+                if let Some(geometry) = self.top_port(&pin.name, port)? {
+                    ports.push(self.push_geometry(geometry, Source::Pin, net));
                 }
             }
+            pins.insert(
+                PinName::Top(&pin.name),
+                (ports.len() == pin.ports.len()).then_some(ports),
+            );
         }
+        Ok(pins)
     }
 
-    fn blockages(&mut self) {
+    fn blockages(&mut self) -> Result<(), Error> {
         for blockage in &self.design.blockages {
             let Blockage::Layer(layer) = blockage else {
                 continue;
@@ -1938,7 +2247,7 @@ impl<'a> Derive<'a> {
                     ViaGeometry::Rect([a, b]) => Drawn::Exact(vec![rect(doubled(*a), doubled(*b))]),
                     ViaGeometry::Polygon(points) => {
                         let points: Vec<_> = points.iter().map(|p| doubled(*p)).collect();
-                        polygon(&points)
+                        polygon(&points, &mut self.polygon_budget)?
                     }
                 };
                 match drawn {
@@ -1956,6 +2265,7 @@ impl<'a> Derive<'a> {
                 }
             }
         }
+        Ok(())
     }
 
     /// The width of a wire and, on a regular net, the extension of its ends
@@ -2021,10 +2331,9 @@ impl<'a> Derive<'a> {
     }
 
     /// The shapes of a via a route names, at `at` turned by its
-    /// orientation, and the conductors among their layers.
-    fn via_at(&mut self, via: &ViaReference, at: (i128, i128)) -> Option<PlacedVia> {
-        let found = self.vias.iter().find(|(name, _)| name == &via.name);
-        let Some((_, def)) = found else {
+    /// orientation, together with the conductor following the transition.
+    fn via_at(&mut self, via: &ViaReference, at: (i128, i128), from: usize) -> Option<PlacedVia> {
+        let Some(def) = self.vias.iter().find(|def| def.name == via.name) else {
             self.add(
                 Status::Unsupported,
                 "via_unknown",
@@ -2033,7 +2342,6 @@ impl<'a> Derive<'a> {
             );
             return None;
         };
-        let def = def.as_ref()?;
         let turn = |(x, y): (i128, i128)| {
             let (x, y) = via.orientation.map_or((x, y), |o| o.rotate(x, y));
             (x + at.0, y + at.1)
@@ -2043,17 +2351,19 @@ impl<'a> Derive<'a> {
             .iter()
             .map(|(layer, r)| (*layer, rect(turn((r[0], r[1])), turn((r[2], r[3])))))
             .collect();
-        let conductors: Vec<usize> = def
-            .shapes
-            .iter()
-            .map(|(layer, _)| *layer)
-            .filter(|&layer| self.is_conductor(layer))
-            .collect();
-        Some((shapes, conductors))
+        let next = match def.conductors.as_slice() {
+            [a, b] if *a == from => *b,
+            [a, b] if *b == from => *a,
+            _ => from,
+        };
+        Some((shapes, next))
     }
 
     fn segment(&mut self, record: &'a DefNet, special: bool, segment: &RouteSegment) {
-        let net = (!special).then_some(record.name.as_str());
+        let net = self
+            .records
+            .contains_key(record.name.as_str())
+            .then_some(record.name.as_str());
         let Some(mut layer) = self.layer(&segment.layer) else {
             self.add(
                 Status::Unsupported,
@@ -2070,35 +2380,22 @@ impl<'a> Derive<'a> {
         for point in &segment.points {
             let here = doubled(point.location);
             if let Some(from) = previous.filter(|from| from.location != point.location) {
-                let problem = match self.wire_size(record, special, segment, layer) {
-                    Ok(size) => {
-                        self.wire(record, special, from, point, size, layer);
-                        None
-                    }
-                    Err(problem) => Some(problem),
-                };
-                if let Some(problem) = problem {
-                    self.add(
+                match self.wire_size(record, special, segment, layer) {
+                    Ok(size) => self.wire(record, special, from, point, size, layer),
+                    Err(problem) => self.add(
                         Status::Unsupported,
                         problem.code,
-                        record.name.clone(),
+                        &record.name,
                         problem.message,
-                    );
-                    previous = Some(point);
-                    continue;
+                    ),
                 }
             }
             for via in &point.vias {
-                if let Some((shapes, conductors)) = self.via_at(via, here) {
-                    let mut distinct = conductors;
-                    distinct.sort_unstable();
-                    distinct.dedup();
+                if let Some((shapes, next)) = self.via_at(via, here, layer) {
                     for (at, rect) in shapes {
                         self.push(at, rect, Source::Wiring, net);
                     }
-                    if distinct.len() == 2 && distinct.contains(&layer) {
-                        layer ^= distinct[0] ^ distinct[1];
-                    }
+                    layer = next;
                 }
             }
             for [x1, y1, x2, y2] in &point.patches {
@@ -2122,7 +2419,10 @@ impl<'a> Derive<'a> {
         size: (i64, Option<i64>),
         layer: usize,
     ) {
-        let net = (!special).then_some(record.name.as_str());
+        let net = self
+            .records
+            .contains_key(record.name.as_str())
+            .then_some(record.name.as_str());
         let here = doubled(to.location);
         let there = doubled(from.location);
         if here.0 != there.0 && here.1 != there.1 {
@@ -2178,9 +2478,7 @@ impl<'a> Derive<'a> {
                             record.name
                         ),
                     );
-                    if !special {
-                        self.unrouted.insert(record.name.as_str());
-                    }
+                    self.unrouted.insert(record.name.as_str());
                 }
                 for segment in record.routes.iter().flat_map(|route| &route.segments) {
                     self.segment(record, special, segment);
@@ -2284,14 +2582,8 @@ impl<'a> Derive<'a> {
                 }
                 let (_, pad) = ctx.shapes[m].iter().find(|(layer, pad)| {
                     self.routing(*layer) == Some(node.layer)
-                        && pad[0] <= x
-                        && x <= pad[2]
-                        && pad[1] <= y
-                        && y <= pad[3]
-                        && contact.is_none_or(|pin| {
-                            let (dx, dy) = gap(pad, pin);
-                            dx <= 0 && dy <= 0 && (dx < 0 || dy < 0)
-                        })
+                        && contains_point(pad, (x, y))
+                        && contact.is_none_or(|pin| conducts(pad, pin))
                 })?;
                 Some((m, *pad))
             })
@@ -2361,10 +2653,12 @@ impl<'a> Derive<'a> {
         if !crossing.is_empty() {
             for track in crossing {
                 let across = [2 * i128::from(track) - half, 2 * i128::from(track) + half];
-                // A via from the terminal's own metal, at the lowest stop
-                // inside the shape.
+                // Choose the first usable crossing inside the terminal shape.
                 let inside = stops.partition_point(|&s| 2 * i128::from(s) <= a0);
-                if let Some(&stop) = stops.get(inside).filter(|&&s| 2 * i128::from(s) < a1) {
+                for &stop in stops[inside..]
+                    .iter()
+                    .take_while(|&&s| 2 * i128::from(s) < a1)
+                {
                     let node = node(track, stop);
                     if let Some((m, pad)) = self.access_via(ctx, net, node, Some(rect)) {
                         opened.insert(m);
@@ -2374,6 +2668,7 @@ impl<'a> Derive<'a> {
                             kind: AccessKind::Via,
                             wire: pad,
                         });
+                        break;
                     }
                 }
                 let sides = [
@@ -2469,13 +2764,13 @@ impl<'a> Derive<'a> {
         ctx: &Ctx,
         net: Option<&'a str>,
         label: String,
-        geometry: &Geometry,
+        shapes: Range<usize>,
         opened: &mut BTreeSet<usize>,
     ) -> Option<Terminal> {
         let mut access = Vec::new();
-        for (layer, rect) in &geometry.exact {
-            if let Some(routing) = self.routing(*layer) {
-                self.access(ctx, net, routing, rect, &mut access, opened);
+        for shape in &self.shapes[shapes] {
+            if let Some(routing) = self.routing(shape.layer) {
+                self.access(ctx, net, routing, &shape.rect, &mut access, opened);
             }
         }
         access.sort_by_key(|a| (a.cost, a.node.layer, a.node.x, a.node.y, a.kind, a.wire));
@@ -2500,67 +2795,41 @@ impl<'a> Derive<'a> {
     }
 
     /// The nets to route, with their terminals.
-    fn terminals(&mut self, ctx: &Ctx) -> (Vec<NetInput>, BTreeMap<usize, usize>) {
+    fn terminals(
+        &mut self,
+        ctx: &Ctx,
+        pins: &PlacedPins<'a>,
+    ) -> (Vec<NetInput>, BTreeMap<usize, usize>) {
         let design = self.design;
         let mut reserved = BTreeMap::new();
         let mut routed = Vec::new();
-        let nets: Vec<&DefNet> = self.nets.clone();
-        for first in nets {
-            let name = first.name.as_str();
+        for name in self.net_order.clone() {
             if self.unrouted.contains(name) {
                 continue;
             }
             let mut opened = BTreeSet::new();
             let mut terminals = Vec::new();
             let mut ok = true;
-            let mut done: BTreeSet<(&str, &str)> = BTreeSet::new();
-            let records: Vec<&DefNet> = design.nets.iter().filter(|r| r.name == name).collect();
-            for record in &records {
+            let mut done = BTreeSet::new();
+            for record in self.records[name].clone() {
                 for connection in &record.connections {
-                    let mut targets: Vec<(String, Result<Vec<Geometry>, PinProblem>)> = Vec::new();
-                    match connection {
-                        Connection::Pin(pin) => {
-                            if done.insert(("", pin.as_str())) {
-                                targets.push((format!("PIN {pin}"), self.top_pin(pin)));
-                            }
-                        }
-                        Connection::Component { component, pin } => {
-                            let components: Vec<&str> = match connection.wildcard_pin() {
-                                None => vec![component.as_str()],
-                                Some(_) => {
-                                    let found = wildcard_components(design, &self.macros, pin);
-                                    match found {
-                                        Some(found) => {
-                                            found.iter().map(|c| c.name.as_str()).collect()
-                                        }
-                                        _ => {
-                                            self.add(
-                                                Status::Inaccessible,
-                                                "wildcard_matches_nothing",
-                                                format!("( * {pin} )"),
-                                                format!(
-                                                    "no component's cell declares the pin {pin}"
-                                                ),
-                                            );
-                                            ok = false;
-                                            Vec::new()
-                                        }
-                                    }
-                                }
-                            };
-                            for component in components {
-                                if done.insert((component, pin.as_str())) {
-                                    targets.push((
-                                        format!("{component}/{pin}"),
-                                        self.component_pin(component, pin),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    for (label, geometry) in targets {
-                        let geometry = match geometry {
-                            Ok(geometry) => geometry,
+                    let Some(targets) = pin_names(design, &self.macros, connection) else {
+                        let pin = connection
+                            .wildcard_pin()
+                            .expect("only a wildcard can have no matches");
+                        self.add(
+                            Status::Inaccessible,
+                            "wildcard_matches_nothing",
+                            format!("( * {pin} )"),
+                            format!("no component's cell declares the pin {pin}"),
+                        );
+                        ok = false;
+                        continue;
+                    };
+                    for target in targets.into_iter().filter(|target| done.insert(*target)) {
+                        let label = target.label();
+                        let ports = match self.ports(pins, target) {
+                            Ok(ports) => ports,
                             Err(problem) => {
                                 self.add(
                                     Status::Inaccessible,
@@ -2572,13 +2841,13 @@ impl<'a> Derive<'a> {
                                 continue;
                             }
                         };
-                        for (i, port) in geometry.iter().enumerate() {
-                            let label = if geometry.len() == 1 {
+                        for (i, port) in ports.iter().enumerate() {
+                            let label = if ports.len() == 1 {
                                 label.clone()
                             } else {
                                 format!("{label} PORT {}", i + 1)
                             };
-                            match self.terminal(ctx, Some(name), label, port, &mut opened) {
+                            match self.terminal(ctx, Some(name), label, port.clone(), &mut opened) {
                                 Some(terminal) => terminals.push(terminal),
                                 None => ok = false,
                             }
