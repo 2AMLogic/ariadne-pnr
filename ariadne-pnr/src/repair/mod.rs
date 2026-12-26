@@ -86,9 +86,9 @@
 //!   the stronger compatible cells, the weakest of them. A candidate is
 //!   compatible when its `footprint` and the driver cell's are the same
 //!   non-empty string, the LEF library declares its macro once with the
-//!   driver cell's `SIZE`, it declares every pin the instance connects and
-//!   gives each the same direction class, input or output, it has the same
-//!   power and ground pins, and its
+//!   driver cell's `SIZE`, it declares every pin the instance connects with
+//!   the same LEF role, it has the same power and ground pins, the routed
+//!   wiring that touches the instance's supply pins still would, and its
 //!   `drive_ps_per_ff` is below the driver cell's, both stated. A candidate
 //!   that cannot be shown compatible is not used.
 //! - **Repeater insertion**, for a long net, and for an overloaded one that
@@ -149,9 +149,17 @@
 //! - **Supplies.** A replacement has the same power and ground pins. A
 //!   repeater is used only when each of its supply pins is reached by a
 //!   `( * pin )` connection, or the design connects no supply pin of that
-//!   kind; otherwise [`Code::NoRepeater`].
+//!   kind; otherwise [`Code::NoRepeater`]. A pin is connected by name or by a `( * pin )` connection its cell
+//!   declares; the replacement is connected by the same pins, each of the
+//!   same LEF role. An instance legalization would take off routed wiring
+//!   of a supply pin is held where it was.
+//! - **Bidirectional pins.** A net with an `INOUT` or `FEEDTHRU` pin, or a
+//!   port that declares no direction, is not split
+//!   ([`Code::UndirectedPin`]): repeaters drive one way only.
+//! - **Routing rules.** A new segment keeps the net's `NONDEFAULTRULE`.
 //! - **Incomplete nets.** A net with a connection that names no placed pin
-//!   is not edited, and its limits are `unverified`.
+//!   is not edited, and its limits are `unverified`, as they are for a net
+//!   whose `SPECIALNETS` entry of the same name names connections.
 //! - **Drivers.** A net with two or more output pins is never edited
 //!   ([`Code::TwoDrivers`]); one with none cannot be split
 //!   ([`Code::NoDriver`]). A record's `driver_pin` that disagrees with LEF
@@ -176,8 +184,8 @@
 //! net }` or `{ kind: "repeater", component, cell, from_net, net }`. A net
 //! is `{ net, origin, capacitance: { load_ff, limit_ff, status }, wire: {
 //! max_path_dbu, status }, fanout: { sinks, status }, slew: { status } }`,
-//! its origin `untouched`, `resized`, `load_resized`, `split` or
-//! `inserted`, a status `pass`, `fail` or `unverified`, and a value the
+//! its origin `untouched`, `resized`, `load_resized`, `split`, `inserted`
+//! or `displaced` (legalization moved a component of it), a status `pass`, `fail` or `unverified`, and a value the
 //! model does not state `null`. A violation is `{ pin, kind, net, status }`
 //! with status `repaired`, `remaining` or `unverified`. A diagnostic is
 //! `{ code, subject, message }`. Equal inputs give byte-identical JSON.
@@ -346,6 +354,8 @@ pub enum Origin {
     Split,
     /// Created by a split: a repeater drives it.
     Inserted,
+    /// Legalization moved or turned a component of it.
+    Displaced,
 }
 
 impl Origin {
@@ -357,6 +367,7 @@ impl Origin {
             Self::LoadResized => "load_resized",
             Self::Split => "split",
             Self::Inserted => "inserted",
+            Self::Displaced => "displaced",
         }
     }
 }
@@ -455,6 +466,8 @@ pub enum Code {
     TwoDrivers,
     /// The net has no output pin and cannot be split.
     NoDriver,
+    /// A pin of the net may drive or load, so the net cannot be split.
+    UndirectedPin,
     /// A record's `driver_pin` disagrees with the LEF directions.
     DriverMismatch,
     /// No stronger compatible cell can replace the driver.
@@ -493,6 +506,7 @@ impl Code {
             Self::RoutedNet => "routed_net",
             Self::TwoDrivers => "two_drivers",
             Self::NoDriver => "no_driver",
+            Self::UndirectedPin => "undirected_pin",
             Self::DriverMismatch => "driver_mismatch",
             Self::NoCandidate => "no_candidate",
             Self::NoRepeater => "no_repeater",

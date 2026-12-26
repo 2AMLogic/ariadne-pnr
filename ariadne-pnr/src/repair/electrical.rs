@@ -3,9 +3,9 @@
 //! [`super`] gives the units and the load model.
 use super::{RepairError, RepairOptions};
 use crate::def::PinDirection as PortDirection;
-use crate::def::{Connection, Design, Placement};
+use crate::def::{Connection, Design, Net, Placement, Position};
 use crate::geometry::DbuScale;
-use crate::lef::{Macro, PinDirection, PinUse, Shape, Technology};
+use crate::lef::{LayerKind, Macro, PinDirection, PinUse, Shape, Technology};
 use crate::legalize::LegalizeError;
 use crate::metrics::geometry::Library;
 use crate::metrics::steiner::{self, SteinerError};
@@ -35,6 +35,9 @@ pub(super) struct Endpoint {
     pub position: (i128, i128),
     /// Whether the pin drives the net it is on.
     pub output: bool,
+    /// Whether the pin can only drive or only load: false for an `INOUT` or
+    /// `FEEDTHRU` pin, and for a port that declares no direction.
+    pub directed: bool,
     /// The declared capacitance of the pin in fF, when it is a load.
     pub capacitance: Option<f64>,
 }
@@ -52,6 +55,7 @@ pub(super) struct Wire {
 /// the declared capacitances.
 pub(super) struct Geometry<'a> {
     design: &'a Design,
+    technology: &'a Technology,
     library: Library<'a>,
     macros: HashMap<&'a str, Option<&'a Macro>>,
     lef_scale: DbuScale,
@@ -95,6 +99,7 @@ impl<'a> Geometry<'a> {
             .collect();
         Ok(Self {
             design,
+            technology,
             library,
             macros: technology.macro_index(),
             lef_scale: technology.scale,
@@ -155,6 +160,174 @@ impl<'a> Geometry<'a> {
                 _ => None,
             })
             .collect()
+    }
+
+    /// What LEF makes of `pin` of `cell`, a supply pin included, or `None`
+    /// when the cell does not declare it.
+    pub(super) fn role(&self, cell: &str, pin: &str) -> Option<Role> {
+        let macro_ = self.macros.get(cell).copied().flatten()?;
+        let declared = macro_.pins.iter().find(|declared| declared.name == pin)?;
+        Some(match (declared.purpose, declared.direction) {
+            (PinUse::Power, _) => Role::Power,
+            (PinUse::Ground, _) => Role::Ground,
+            (_, PinDirection::OutputTristate) => Role::Signal(PinDirection::Output),
+            (_, direction) => Role::Signal(direction),
+        })
+    }
+
+    /// The pieces of routed wiring that touch the supply pins `instance`
+    /// would have as a `cell` at `position`, on the nets that connect each
+    /// pin. A piece on another layer than the pin does not touch it; after a
+    /// via the layer is not followed, so such a piece counts on any layer.
+    pub(super) fn supply_contacts(
+        &self,
+        instance: &str,
+        cell: &str,
+        position: Position,
+    ) -> BTreeSet<Contact> {
+        let mut found = BTreeSet::new();
+        let Some(macro_) = self.macros.get(cell).copied().flatten() else {
+            return found;
+        };
+        let (Some(size), Some(model)) = (self.size(cell), self.components.get(instance)) else {
+            return found;
+        };
+        let model = &self.design.components[*model].model;
+        let convert = |value: i64| self.lef_scale.convert_to(self.def_scale, i128::from(value));
+        let orientation = position.orientation;
+        let anchor = orientation.anchor(size);
+        // A LEF point of the placed macro, in twice DEF database units.
+        let place = |(x, y): (i64, i64)| {
+            let x = convert(x)? + convert(macro_.origin.0)?;
+            let y = convert(y)? + convert(macro_.origin.1)?;
+            let (x, y) = if orientation.swaps_axes() {
+                (y, x)
+            } else {
+                (x, y)
+            };
+            let (sign_x, sign_y) = orientation.rotate(1, 1);
+            Some((
+                2 * (i128::from(position.location.0) + anchor.0 + i128::from(sign_x) * x),
+                2 * (i128::from(position.location.1) + anchor.1 + i128::from(sign_y) * y),
+            ))
+        };
+        let records = || {
+            let design = self.design;
+            (design.nets.iter().map(|net| (false, net)).enumerate()).chain(
+                design
+                    .special_nets
+                    .iter()
+                    .map(|net| (true, net))
+                    .enumerate(),
+            )
+        };
+        for pin in &macro_.pins {
+            if !matches!(pin.purpose, PinUse::Power | PinUse::Ground) {
+                continue;
+            }
+            let metal: Vec<(&str, [i128; 4])> = pin
+                .ports
+                .iter()
+                .flat_map(|port| &port.geometry)
+                .flat_map(|layer| {
+                    layer.shapes.iter().filter_map(|shape| {
+                        let corners: Vec<(i64, i64)> = match shape {
+                            Shape::Rect(first, second) => vec![*first, *second],
+                            Shape::Polygon(points) => points.clone(),
+                        };
+                        let points: Option<Vec<_>> = corners.into_iter().map(place).collect();
+                        Some((layer.layer.as_str(), bounds(&points?)?))
+                    })
+                })
+                .collect();
+            let names: HashSet<&str> = records()
+                .filter(|(_, (_, net))| {
+                    net.connections.iter().any(|connection| {
+                        connection.wildcard_pin() == Some(pin.name.as_str())
+                            || matches!(connection, Connection::Component { component, pin: named }
+                                if component == instance && *named == pin.name
+                                    && self.role(model, named).is_some())
+                    })
+                })
+                .map(|(_, (_, net))| net.name.as_str())
+                .collect();
+            for (index, (special, net)) in records() {
+                if !names.contains(net.name.as_str()) {
+                    continue;
+                }
+                for (piece, (layer, wire)) in self.pieces(net).into_iter().enumerate() {
+                    let touches = metal.iter().any(|(on, rect)| {
+                        layer.is_none_or(|layer| layer == *on)
+                            && wire[0] <= rect[2]
+                            && rect[0] <= wire[2]
+                            && wire[1] <= rect[3]
+                            && rect[1] <= wire[3]
+                    });
+                    if touches {
+                        found.insert((pin.name.clone(), special, index, piece));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The wire of `net` as rectangles in twice DEF database units, each
+    /// with its layer where the file states it.
+    fn pieces<'n>(&self, net: &'n Net) -> Vec<(Option<&'n str>, [i128; 4])> {
+        let mut pieces = Vec::new();
+        for segment in net.routes.iter().flat_map(|route| &route.segments) {
+            let default = || {
+                self.technology
+                    .layers
+                    .iter()
+                    .find(|layer| layer.name == segment.layer)
+                    .and_then(|layer| match &layer.kind {
+                        LayerKind::Routing(routing) => self
+                            .lef_scale
+                            .convert_to(self.def_scale, i128::from(routing.width)),
+                        _ => None,
+                    })
+            };
+            let width = segment
+                .width
+                .map(i128::from)
+                .or_else(default)
+                .unwrap_or_default();
+            let wire = |a: (i64, i64), b: (i64, i64)| {
+                [
+                    2 * i128::from(a.0.min(b.0)) - width,
+                    2 * i128::from(a.1.min(b.1)) - width,
+                    2 * i128::from(a.0.max(b.0)) + width,
+                    2 * i128::from(a.1.max(b.1)) + width,
+                ]
+            };
+            let mut layer = Some(segment.layer.as_str());
+            for (at, point) in segment.points.iter().enumerate() {
+                let (x, y) = point.location;
+                for patch in &point.patches {
+                    pieces.push((
+                        None,
+                        [
+                            2 * i128::from(x + patch[0]),
+                            2 * i128::from(y + patch[1]),
+                            2 * i128::from(x + patch[2]),
+                            2 * i128::from(y + patch[3]),
+                        ],
+                    ));
+                }
+                if !point.vias.is_empty() {
+                    pieces.push((None, wire(point.location, point.location)));
+                    layer = None;
+                }
+                if let Some(next) = segment.points.get(at + 1) {
+                    pieces.push((layer, wire(point.location, next.location)));
+                } else if segment.points.len() == 1 {
+                    pieces.push((layer, wire(point.location, point.location)));
+                }
+            }
+        }
+        pieces
     }
 
     /// The component pins a connection stands for, as `(instance, cell,
@@ -336,7 +509,7 @@ impl<'a> Geometry<'a> {
     /// location. A pin that drives is no load, so it has no capacitance.
     pub(super) fn endpoint(&self, connection: &Connection) -> Option<Endpoint> {
         let spelling = Self::spelling(connection);
-        let (pin, position, output, capacitance) = match connection {
+        let (pin, position, output, directed, capacitance) = match connection {
             Connection::Component { component, pin } => {
                 let index = *self.components.get(component.as_str())?;
                 let component = &self.design.components[index];
@@ -360,6 +533,10 @@ impl<'a> Geometry<'a> {
                     },
                     centre,
                     output,
+                    !matches!(
+                        Self::direction(&self.macros, &component.model, pin)?,
+                        PinDirection::Inout | PinDirection::Feedthru
+                    ),
                     capacitance,
                 )
             }
@@ -373,6 +550,10 @@ impl<'a> Geometry<'a> {
                     Pin::Port(name.clone()),
                     (x0 + x1, y0 + y1),
                     output,
+                    matches!(
+                        port.direction,
+                        Some(PortDirection::Input | PortDirection::Output)
+                    ),
                     capacitance,
                 )
             }
@@ -382,9 +563,32 @@ impl<'a> Geometry<'a> {
             pin,
             position,
             output,
+            directed,
             capacitance: if output { None } else { capacitance },
         })
     }
+}
+
+/// What a LEF pin is: a supply, or a signal of a direction class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Role {
+    Power,
+    Ground,
+    Signal(PinDirection),
+}
+
+/// A supply pin and the piece of wiring that touches it: the pin, whether
+/// the net is a `SPECIALNETS` entry, the net and the piece.
+pub(super) type Contact = (String, bool, usize, usize);
+
+/// The bounding rectangle of `points`, `None` for none.
+fn bounds(points: &[(i128, i128)]) -> Option<[i128; 4]> {
+    Some([
+        points.iter().map(|point| point.0).min()?,
+        points.iter().map(|point| point.1).min()?,
+        points.iter().map(|point| point.0).max()?,
+        points.iter().map(|point| point.1).max()?,
+    ])
 }
 
 /// The Steiner tree of `points`, rooted at `root`: its length and its

@@ -1529,3 +1529,206 @@ fn inserts_a_repeater_ahead_of_a_single_far_load() {
     }
     assert_eq!(net_report(&repaired, "long").origin, Origin::Split);
 }
+
+/// The library of the fixtures with `edit` applied to the macro `cell`.
+fn library_with(cell: &str, edit: impl Fn(&str) -> String) -> Technology {
+    let text = lef_text();
+    let (before, rest) = text.split_once(&format!("MACRO {cell} ")).unwrap();
+    let (body, after) = rest.split_once(&format!("END {cell}\n")).unwrap();
+    let body = edit(body);
+    ariadne_pnr::lef::parse(&format!("{before}MACRO {cell} {body}END {cell}\n{after}")).unwrap()
+}
+
+/// A straight M2 wire of width 100 from `from` to `to`.
+fn supply_wire(from: (i64, i64), to: (i64, i64)) -> Route {
+    let mut route = wiring();
+    let segment = &mut route.segments[0];
+    segment.layer = "M2".into();
+    segment.width = Some(100);
+    let mut end = segment.points[0].clone();
+    segment.points[0].location = from;
+    end.location = to;
+    segment.points.push(end);
+    route
+}
+
+fn supplied(design: &mut Design, from: (i64, i64), to: (i64, i64)) {
+    let mut vdd = net("vdd", vec![comp("*", "VPWR")]);
+    vdd.routes.push(supply_wire(from, to));
+    design.special_nets.push(vdd);
+}
+
+#[test]
+fn does_not_split_a_net_with_a_bidirectional_port() {
+    let mut design = chain_design();
+    let mut shared = output("io", (35_000, 975));
+    shared.net = "long".into();
+    shared.direction = Some(def::PinDirection::Inout);
+    design.pins.push(shared);
+    long_net(&mut design).connections.push(pin("io"));
+    let repaired = run(&design, CHAIN, &options());
+    assert!(repaired.report.edits.kept.is_empty());
+    assert!(diagnostics(&repaired).contains(&("undirected_pin", "net long")));
+}
+
+#[test]
+fn does_not_lift_a_supply_pin_off_its_routed_wire() {
+    let mut design = upsizing_design();
+    supplied(&mut design, (0, 225), (40_000, 225));
+    let rail = run(&design, UPSIZING, &options());
+    assert_eq!(model(&rail.design, "u1"), "RBUF_2");
+    let technology = library_with("RBUF_2", |body| {
+        body.replace("RECT 0 0.15 1 0.30", "RECT 0 1.15 1 1.30")
+    });
+    let guidance = Guidance::parse(UPSIZING).unwrap();
+    let repaired = repair::repair(&design, &technology, &guidance, &options()).unwrap();
+    assert_eq!(model(&repaired.design, "u1"), "RBUF_4");
+}
+
+#[test]
+fn does_not_move_a_cell_off_a_supply_stub() {
+    let mut design = chain_design();
+    design
+        .components
+        .push(cell("blocker", "RBUF_1", (10_000, 0)));
+    supplied(&mut design, (10_900, 225), (10_900, 600));
+    let repaired = run(&design, CHAIN, &options());
+    assert!(!repaired.report.edits.kept.is_empty());
+    assert_eq!(
+        location(&repaired.design, "blocker"),
+        location(&design, "blocker")
+    );
+}
+
+#[test]
+fn compares_the_connections_of_a_replacement() {
+    // A signal pin the wildcard reaches on the driver's cell alone.
+    let technology = library_with("RBUF_1", |body| {
+        format!("{body}PIN SLEEP DIRECTION INPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.4 0.4 0.5 0.5 ; END END SLEEP\n")
+    });
+    let mut design = upsizing_design();
+    design
+        .special_nets
+        .push(net("sleep", vec![comp("*", "SLEEP")]));
+    let guidance = Guidance::parse(UPSIZING).unwrap();
+    let repaired = repair::repair(&design, &technology, &guidance, &options()).unwrap();
+    assert_eq!(model(&repaired.design, "u1"), "RBUF_1");
+
+    // Supplies listed by instance are the same pins on both cells.
+    let mut design = upsizing_design();
+    for (supply, name) in [("VPWR", "vdd"), ("VGND", "vss")] {
+        let listed = design
+            .components
+            .iter()
+            .map(|component| comp(&component.name, supply))
+            .collect();
+        design.special_nets.push(net(name, listed));
+    }
+    let repaired = run(&design, UPSIZING, &options());
+    assert_eq!(model(&repaired.design, "u1"), "RBUF_2");
+}
+
+#[test]
+fn does_not_judge_a_net_split_over_both_sections() {
+    let mut design = upsizing_design();
+    let moved = design.nets[1].connections.pop().unwrap();
+    design.special_nets.push(net("n1", vec![moved]));
+    let repaired = run(&design, UPSIZING, &options());
+    let n1 = net_report(&repaired, "n1");
+    assert_eq!((n1.load_ff, n1.capacitance), (None, Standing::Unverified));
+    assert!(repaired
+        .report
+        .violations
+        .kept
+        .iter()
+        .all(|violation| violation.outcome != Outcome::Repaired));
+}
+
+#[test]
+fn measures_the_nets_legalization_moves() {
+    let mut design = chain_design();
+    design
+        .components
+        .push(cell("blocker", "RBUF_1", (10_000, 0)));
+    let mut far = output("far", (20_825, 975));
+    far.net = "far".into();
+    design.pins.push(far);
+    design
+        .nets
+        .push(net("far", vec![comp("blocker", "Z"), pin("far")]));
+    let mut options = options();
+    options.port_capacitance_ff.insert("far".into(), 5.0);
+    let repaired = run(&design, CHAIN, &options);
+    assert_ne!(at(&repaired.design, "blocker"), (10_000, 0));
+    let report = net_report(&repaired, "far");
+    assert_eq!(report.origin, Origin::Displaced);
+    assert_eq!(report.capacitance, Standing::Fail);
+}
+
+#[test]
+fn judges_every_output_of_a_replaced_cell_by_the_new_limit() {
+    let mut text = lef_text();
+    for name in ["RBUF_1", "RBUF_2"] {
+        text = text.replacen(
+            &format!("END {name}\n"),
+            &format!("PIN Z2 DIRECTION OUTPUT ; USE SIGNAL ; PORT LAYER M1 ; RECT 0.6 0.4 0.7 0.5 ; END END Z2\nEND {name}\n"),
+            1,
+        );
+    }
+    let technology = ariadne_pnr::lef::parse(&text).unwrap();
+    let mut design = upsizing_design();
+    let mut far = output("aux", (1825, 975));
+    far.net = "aux".into();
+    design.pins.push(far);
+    design
+        .nets
+        .push(net("aux", vec![comp("u1", "Z2"), pin("aux")]));
+    let mut options = options();
+    options.port_capacitance_ff.insert("aux".into(), 12.0);
+    options.max_capacitance_ff.insert("RBUF_1".into(), 20.0);
+    let guidance = Guidance::parse(UPSIZING).unwrap();
+    let repaired = repair::repair(&design, &technology, &guidance, &options).unwrap();
+    assert_eq!(model(&repaired.design, "u1"), "RBUF_2");
+    let aux = net_report(&repaired, "aux");
+    assert_eq!(
+        (aux.limit_ff, aux.capacitance),
+        (Some(10.0), Standing::Fail)
+    );
+}
+
+#[test]
+fn keeps_the_routing_rule_and_names_the_net_of_a_moved_sink() {
+    let mut design = chain_design();
+    long_net(&mut design).non_default_rule = Some("wide".into());
+    let text = CHAIN.replace(
+        r#""violations": []"#,
+        &format!(
+            r#""violations": [{}]"#,
+            violation("s8/A", "max_transition", "150.0", "200.0")
+        ),
+    );
+    let repaired = run(&design, &text, &options());
+    let inserted: Vec<_> = repaired
+        .design
+        .nets
+        .iter()
+        .filter(|net| net.name.starts_with("long_rep"))
+        .collect();
+    assert!(!inserted.is_empty());
+    for net in &inserted {
+        assert_eq!(
+            net.non_default_rule.as_deref(),
+            Some("wide"),
+            "{}",
+            net.name
+        );
+    }
+    let holder = inserted
+        .iter()
+        .find(|net| net.connections.contains(&comp("s8", "A")))
+        .unwrap();
+    assert_eq!(
+        repaired.report.violations.kept[0].net.as_deref(),
+        Some(holder.name.as_str())
+    );
+}

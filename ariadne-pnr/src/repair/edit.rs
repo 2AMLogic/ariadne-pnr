@@ -7,11 +7,11 @@ use super::{
     Code, Diagnostic, Edit, Guidance, Items, NetReport, Origin, Outcome, RepairError,
     RepairOptions, Repaired, Report, Standing, ViolationReport,
 };
-use crate::def::{Component, Connection, Design, Net, NetKind, Placement};
+use crate::def::{Component, Connection, Design, Net, NetKind, Placement, Position};
 use crate::lef::Technology;
 use crate::legalize::{self, Stats};
 use crate::metrics::steiner::SteinerError;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Why a net is judged when its wire is not long.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +149,14 @@ pub(super) struct Plan<'a> {
     resized: HashMap<usize, String>,
 }
 
+/// Where a component sits, when it is placed.
+fn position_of(placement: Placement) -> Option<Position> {
+    match placement {
+        Placement::Placed(at) | Placement::Fixed(at) | Placement::Cover(at) => Some(at),
+        Placement::Unplaced => None,
+    }
+}
+
 /// The load a driver sees and the wire of its net: the sum of the loads'
 /// declared capacitances, `None` where one is not declared, plus the wire
 /// capacitance per DBU times the Steiner tree length.
@@ -237,13 +245,21 @@ fn measure_with(
     }
 }
 
+/// The pins an instance is connected by: those a net names outright, and
+/// those of `( * pin )` connections, which reach it where its cell declares
+/// the pin.
+struct Connected {
+    named: BTreeSet<String>,
+    wildcard: BTreeSet<String>,
+}
+
 /// Whether `candidate` can replace the driver cell: the same footprint,
 /// the same `SIZE`, every pin the instance connects with the same
 /// direction class, and a smaller drive. Otherwise, why not.
 fn compatible(
     driver: &CellDrive,
     candidate: &CellDrive,
-    used: &[(String, Option<bool>)],
+    connected: &Connected,
     geometry: &Geometry<'_>,
 ) -> Result<(), &'static str> {
     let (Some(mine), Some(theirs)) = (driver.footprint.as_deref(), candidate.footprint.as_deref())
@@ -263,11 +279,27 @@ fn compatible(
     if mine != theirs {
         return Err("its SIZE differs");
     }
-    for (pin, output) in used {
-        match geometry.is_output(&candidate.name, pin) {
-            Some(found) if Some(found) == *output => {}
-            Some(_) => return Err("a pin the instance connects has another direction"),
-            None => return Err("a pin the instance connects is missing"),
+    let pins = |cell: &str| -> BTreeSet<&str> {
+        let reached = |pin: &&String| geometry.role(cell, pin).is_some();
+        connected
+            .named
+            .iter()
+            .chain(connected.wildcard.iter().filter(reached))
+            .map(String::as_str)
+            .collect()
+    };
+    let (mine, theirs) = (pins(&driver.name), pins(&candidate.name));
+    for pin in mine.union(&theirs) {
+        match (
+            geometry.role(&driver.name, pin),
+            geometry.role(&candidate.name, pin),
+        ) {
+            (_, None) => return Err("a pin the instance connects is missing"),
+            (None, Some(_)) => return Err("it would gain a connection the driver does not have"),
+            (Some(mine), Some(theirs)) if mine != theirs => {
+                return Err("a pin the instance connects has another direction")
+            }
+            _ => {}
         }
     }
     if geometry.supplies(&driver.name) != geometry.supplies(&candidate.name) {
@@ -322,14 +354,28 @@ pub(super) fn run(
             }
         }
     }
-    let mut legalized = legalize::legalize_with(&edited, technology, &targets, &membership)?;
-    for component in &mut legalized.design.components {
-        if let Placement::Fixed(at) = component.placement {
-            if held.contains(&component.name) {
-                component.placement = Placement::Placed(at);
+    // An instance that legalization would take off its routed supplies is
+    // held where it was and the design legalized again.
+    let legalized = loop {
+        let mut legalized = legalize::legalize_with(&edited, technology, &targets, &membership)?;
+        let stranded = plan.stranded(&geometry, &legalized.design);
+        if stranded.is_empty() {
+            for component in &mut legalized.design.components {
+                if let Placement::Fixed(at) = component.placement {
+                    if held.contains(&component.name) {
+                        component.placement = Placement::Placed(at);
+                    }
+                }
+            }
+            break legalized;
+        }
+        for component in &mut edited.components {
+            if let Some(&at) = stranded.get(component.name.as_str()) {
+                component.placement = Placement::Fixed(at);
+                held.insert(component.name.clone());
             }
         }
-    }
+    };
     let verification = legalize::verify_with(&legalized.design, technology, &membership)?;
     if !verification.is_legal() {
         return Err(RepairError::Verify(verification));
@@ -728,7 +774,23 @@ impl<'a> Plan<'a> {
             let action = match upsize {
                 Some(action) => Some(action),
                 None => {
+                    let undirected = self.nets[index]
+                        .endpoints
+                        .iter()
+                        .find(|endpoint| !endpoint.directed)
+                        .map(|endpoint| endpoint.spelling.clone());
                     let action = match &buffer {
+                        _ if undirected.is_some() => {
+                            self.note(
+                                Code::UndirectedPin,
+                                name.clone(),
+                                format!(
+                                    "{} may drive the net or load it, so no repeater can split it",
+                                    undirected.unwrap_or_default()
+                                ),
+                            );
+                            None
+                        }
                         Ok(buffer) => self.split(index, driver, buffer),
                         Err(defect) => {
                             self.note(
@@ -801,26 +863,34 @@ impl<'a> Plan<'a> {
             .iter()
             .find(|candidate| candidate.name == *cell)
             .expect("the group was chosen for the driver's cell");
-        // The pins the instance connects, and which of them drive.
-        let mut used: Vec<(String, Option<bool>)> = Vec::new();
-        for connection in self
-            .design
-            .nets
-            .iter()
-            .chain(&self.design.special_nets)
-            .flat_map(|net| &net.connections)
-            .filter_map(|connection| match connection {
-                Connection::Component {
-                    component: owner,
-                    pin,
-                } if owner == instance => Some((pin.clone(), geometry.drives(connection))),
-                _ => None,
-            })
-        {
-            if !used.contains(&connection) {
-                used.push(connection);
+        if self.resized.contains_key(&component) {
+            return (
+                None,
+                Some(format!("{instance} is already replaced for another net")),
+            );
+        }
+        let mut connected = Connected {
+            named: BTreeSet::new(),
+            wildcard: BTreeSet::new(),
+        };
+        let records = self.design.nets.iter().chain(&self.design.special_nets);
+        for connection in records.flat_map(|net| &net.connections) {
+            if let Some(pin) = connection.wildcard_pin() {
+                connected.wildcard.insert(pin.to_owned());
+            } else if let Connection::Component {
+                component: owner,
+                pin,
+            } = connection
+            {
+                if owner == instance {
+                    connected.named.insert(pin.clone());
+                }
             }
         }
+        let position = position_of(self.design.components[component].placement);
+        let contacts = position
+            .map(|at| geometry.supply_contacts(instance, cell, at))
+            .unwrap_or_default();
         let load = load(
             &state.endpoints,
             driver,
@@ -834,7 +904,17 @@ impl<'a> Plan<'a> {
             if candidate.name == driver_cell.name {
                 continue;
             }
-            match compatible(driver_cell, candidate, &used, geometry) {
+            let fit = compatible(driver_cell, candidate, &connected, geometry).and_then(|()| {
+                let kept = position.is_none_or(|at| {
+                    contacts.is_subset(&geometry.supply_contacts(instance, &candidate.name, at))
+                });
+                if kept {
+                    Ok(())
+                } else {
+                    Err("its supply pins would lose routed wiring")
+                }
+            });
+            match fit {
                 Ok(()) => stronger.push(candidate),
                 Err(reason) => reasons.push(format!("{} ({reason})", candidate.name)),
             }
@@ -900,10 +980,10 @@ impl<'a> Plan<'a> {
             .or_else(|| cell.and_then(|cell| self.options.max_capacitance_ff.get(&cell).copied()))
     }
 
-    /// The limit a net's driver is judged against after the repair. An
-    /// upsized driver is judged by its new cell's declared limit alone: the
-    /// record's described the cell it replaced. `inserted` names the cell
-    /// of the repeater that drives an inserted net.
+    /// The limit a net's driver is judged against after the repair. A
+    /// replaced instance is judged by its new cell's declared limit alone,
+    /// on every output: the record's described the cell it replaced.
+    /// `inserted` names the cell of the repeater that drives an inserted net.
     fn limit_after(
         &self,
         index: Option<usize>,
@@ -911,12 +991,21 @@ impl<'a> Plan<'a> {
         inserted: Option<&str>,
     ) -> Option<f64> {
         let declared = |cell: &str| self.options.max_capacitance_ff.get(cell).copied();
-        match (index, &driver.pin) {
-            (Some(index), _) if !matches!(self.nets[index].action, Some(Action::Upsize { .. })) => {
-                self.driver_limit(index, driver)
+        let replaced = |instance: &str| {
+            self.resized
+                .iter()
+                .find(|(&component, _)| self.design.components[component].name == instance)
+                .map(|(_, cell)| cell.as_str())
+        };
+        if let Pin::Component { instance, .. } = &driver.pin {
+            if let Some(cell) = replaced(instance) {
+                return declared(cell);
             }
-            (_, Pin::Component { cell, .. }) => declared(cell),
-            (_, Pin::Port(_)) => inserted.and_then(declared),
+        }
+        match (index, &driver.pin) {
+            (Some(index), _) => self.driver_limit(index, driver),
+            (None, Pin::Component { cell, .. }) => declared(cell),
+            (None, Pin::Port(_)) => inserted.and_then(declared),
         }
     }
 
@@ -926,7 +1015,7 @@ impl<'a> Plan<'a> {
     fn split(&mut self, index: usize, driver: usize, buffer: &Buffer) -> Option<Action> {
         let state = &self.nets[index];
         let endpoints = &state.endpoints;
-        let driver_limit = self.driver_limit(index, &endpoints[driver]);
+        let driver_limit = self.limit_after(Some(index), &endpoints[driver], None);
         let threshold = self.options.max_wire_length_dbu;
         let name = format!("net {}", self.design.nets[index].name);
         let mut sinks: Vec<usize> = (0..endpoints.len()).filter(|&at| at != driver).collect();
@@ -1187,7 +1276,7 @@ impl<'a> Plan<'a> {
                     name: repeater.net.clone(),
                     connections: wires,
                     purpose: original.purpose,
-                    non_default_rule: None,
+                    non_default_rule: original.non_default_rule.clone(),
                     routes: Vec::new(),
                 });
                 // The repeater's input lands halfway between the segments.
@@ -1205,6 +1294,32 @@ impl<'a> Plan<'a> {
             }
         }
         (design, targets)
+    }
+
+    /// The instances `legalized` moved off routed wiring of their supply
+    /// pins, and where each was. One already held is where it was.
+    fn stranded(&self, geometry: &Geometry<'_>, legalized: &Design) -> HashMap<&'a str, Position> {
+        let design: &'a Design = self.design;
+        design
+            .components
+            .iter()
+            .enumerate()
+            .zip(&legalized.components)
+            .filter_map(|((index, before), after)| {
+                let (was, now) = (
+                    position_of(before.placement)?,
+                    position_of(after.placement)?,
+                );
+                if was == now {
+                    return None;
+                }
+                let cell = self.resized.get(&index).unwrap_or(&before.model);
+                let lost = !geometry
+                    .supply_contacts(&before.name, &before.model, was)
+                    .is_subset(&geometry.supply_contacts(&before.name, cell, now));
+                lost.then_some((before.name.as_str(), was))
+            })
+            .collect()
     }
 
     /// Whether every load of each split net is still driven by its driver
@@ -1359,6 +1474,24 @@ impl<'a> Plan<'a> {
                 self.origins[index] = Some(Origin::LoadResized);
             }
         }
+        // A net of an instance legalization moved or turned has another wire.
+        let displaced: HashSet<&str> = self
+            .design
+            .components
+            .iter()
+            .zip(&design.components)
+            .filter(|(before, after)| position_of(before.placement) != position_of(after.placement))
+            .map(|(before, _)| before.name.as_str())
+            .collect();
+        for (index, state) in self.nets.iter().enumerate() {
+            let moved = state.endpoints.iter().any(|endpoint| match &endpoint.pin {
+                Pin::Component { instance, .. } => displaced.contains(instance.as_str()),
+                Pin::Port(_) => false,
+            });
+            if self.origins[index].is_none() && moved {
+                self.origins[index] = Some(Origin::Displaced);
+            }
+        }
         let mut outcomes: Vec<Option<Outcome>> = vec![None; self.guidance.violations().len()];
         let judged: Vec<(usize, Origin)> = self
             .origins
@@ -1380,7 +1513,13 @@ impl<'a> Plan<'a> {
             // do not name, and an unresolved connection is a load the model
             // cannot place: nothing of such a net is judged.
             let resolved = endpoints.len() == net.connections.len();
-            let complete = resolved && !net.names_every_component();
+            // A SPECIALNETS entry of the same name may connect further pins.
+            let partial = self
+                .design
+                .special_nets
+                .iter()
+                .any(|special| special.name == net.name && !special.connections.is_empty());
+            let complete = resolved && !net.names_every_component() && !partial;
             let measured = if !complete {
                 measure_with(&endpoints, None, None, limit, self.options, false)
             } else {
@@ -1393,6 +1532,12 @@ impl<'a> Plan<'a> {
             let name = format!("net {}", net.name);
             // Why a load cannot be judged, where the endpoints cannot say.
             let special = match (complete, driver) {
+                (false, _) if partial => Some((
+                    Code::CapacitanceUnverified,
+                    "a SPECIALNETS entry of the net names further connections, so its load is \
+                     incomplete"
+                        .to_owned(),
+                )),
                 (false, _) if !net.names_every_component() => Some((
                     Code::CapacitanceUnverified,
                     "a connection of the net names no placed pin, so its load is incomplete"
@@ -1472,12 +1617,20 @@ impl<'a> Plan<'a> {
                 slew: Standing::Unverified,
             });
         }
+        let mut returned: HashMap<String, &str> = HashMap::new();
+        for net in &design.nets {
+            for connection in &net.connections {
+                returned
+                    .entry(Geometry::spelling(connection))
+                    .or_insert(net.name.as_str());
+            }
+        }
         for (violation, outcome) in self.guidance.violations().iter().zip(outcomes) {
             let net = self
                 .pin_nets
                 .get(&violation.pin)
-                .and_then(|nets| nets.first())
-                .map(|&net| self.design.nets[net].name.clone());
+                .and_then(|_| returned.get(&violation.pin))
+                .map(|&net| net.to_owned());
             self.violation_reports.push(ViolationReport {
                 pin: violation.pin.clone(),
                 kind: violation.kind,
