@@ -151,11 +151,17 @@ pub(super) fn check_partial_capacity(
         )?;
     }
 
+    // What each class must put inside each rectangle. The classes hold
+    // different cells, so these add up.
+    let mut forced = vec![0_i128; caps.len()];
     for ((region, site), counts) in groups {
         let mut runs = confinement.runs(owned, region);
         runs.retain(|run| model.rows[run.row].site == site);
         // As in the regional site-capacity check, members restricted to
         // any subset of the four orientations must fit there together.
+        let present = (0..ORIENTATION_MASKS)
+            .filter(|&mask| counts[mask].area > 0)
+            .fold(0, |union, mask| union | mask);
         for subset in 1..ORIENTATION_MASKS {
             let mut need = Need::default();
             let mut used = 0;
@@ -172,8 +178,18 @@ pub(super) fn check_partial_capacity(
                     .copied()
                     .filter(|run| orientation(run) & subset != 0)
                     .collect();
-                check_runs(model, &caps, admitted, need)?;
+                let least = check_runs(model, &caps, admitted, need)?;
+                if subset == present {
+                    for (sum, least) in forced.iter_mut().zip(least) {
+                        *sum = sum.checked_add(least).ok_or_else(overflow)?;
+                    }
+                }
             }
+        }
+    }
+    for (cap, required) in caps.iter().zip(forced) {
+        if required > cap.capacity {
+            return Err(cap.shortfall(required));
         }
     }
     Ok(())
@@ -182,12 +198,13 @@ pub(super) fn check_partial_capacity(
 /// Filling all accessible sites outside a cap gives a lower bound on the
 /// demand inside it. Removing individually impossible sites first lets
 /// overlapping zero-capacity rectangles exclude their union exactly once.
+/// Returns that bound for each of `caps`.
 fn check_runs(
     model: &Model<'_>,
     caps: &[&Partial],
     mut runs: Vec<SiteInterval>,
     need: Need,
-) -> Result<(), LegalizeError> {
+) -> Result<Vec<i128>, LegalizeError> {
     let area = |rect: &Rect, runs: &[SiteInterval]| {
         rect.usable_area(runs)
             .ok_or_else(|| LegalizeError::Overflow {
@@ -214,6 +231,11 @@ fn check_runs(
         }
     }
 
+    let least = caps
+        .iter()
+        .map(|cap| Ok((need.area - (available - area(&cap.rect, &runs)?)).max(0)))
+        .collect::<Result<Vec<_>, LegalizeError>>()?;
+
     // On the surviving sites, disjoint cap reductions add. Overlapping
     // positive caps keep their independent budgets.
     let mut reductions = Vec::new();
@@ -224,7 +246,7 @@ fn check_runs(
         }
     }
     if reductions.is_empty() {
-        return Ok(());
+        return Ok(least);
     }
     let mut by_edge = reductions.clone();
     reductions.sort_by_key(|&(_, loss)| std::cmp::Reverse(loss));
@@ -246,5 +268,5 @@ fn check_runs(
             return Err(cap.shortfall(cap.capacity + (need.area - remaining)));
         }
     }
-    Ok(())
+    Ok(least)
 }

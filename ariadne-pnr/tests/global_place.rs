@@ -1236,3 +1236,30 @@ fn overlapping_zero_caps_exclude_the_union_of_their_sites() {
     );
     assert_eq!(place(&covered, &tech, &options()), Err(error));
 }
+
+#[test]
+fn what_each_fence_must_put_inside_a_shared_cap_adds_up() {
+    let options = GlobalPlaceOptions {
+        max_iterations: 2,
+        ..options()
+    };
+    let (mut design, tech) = partial_row(4, 3);
+    for (site, cell) in [(0, 0), (1, 1)] {
+        let name = format!("fence{site}");
+        design.regions.push(def::Region {
+            name: name.clone(),
+            rects: vec![[(site, 0), (site + 1, ROW)]],
+            kind: Some(def::RegionKind::Fence),
+        });
+        design.components[cell].options.region = Some(name);
+    }
+    // The third cell is unconfined and has room outside the cap.
+    design.blockages = vec![row_cap("50", 0, 2, ROW)];
+    let error = GlobalPlaceError::Legalize(LegalizeError::PartialCapacity {
+        blockage: 0,
+        required: i128::from(2 * ROW),
+        available: i128::from(ROW),
+    });
+    assert_eq!(global_place(&design, &tech, &options), Err(error.clone()));
+    assert_eq!(place(&design, &tech, &options), Err(error));
+}

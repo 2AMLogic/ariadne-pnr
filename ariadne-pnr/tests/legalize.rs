@@ -2087,13 +2087,13 @@ fn partial_blockages_cap_the_area_inside_them() {
     assert_eq!(owned.len(), 1);
     assert_eq!((owned[0].interval.x, owned[0].interval.sites), (0, 10));
 
-    // Four cells wanted on the four sites: two stay, on the cheapest sites
-    // for their targets, and two move to the right of the rectangle, which
-    // is nearer than its left. Each takes its whole footprint from the
-    // budget, and the placement is legal and exactly at the cap.
+    // Four cells wanted on the four sites: only two sites inside may be
+    // taken, so the first three move left by one, putting one of them
+    // outside, and the last goes past the rectangle. The squared cost is
+    // four sites, against eight for keeping two cells where they are.
     let four = layout(vec![partial("50")], cells(4));
     let legal = legalize(&four, &library, &Targets::new()).unwrap();
-    for (name, x) in [("u0", 400), ("u1", 600), ("u2", 1200), ("u3", 1400)] {
+    for (name, x) in [("u0", 200), ("u1", 400), ("u2", 600), ("u3", 1200)] {
         assert_eq!(location(&legal.design, name).location.0, x, "{name}");
     }
     audit(&legal.design);
@@ -2243,9 +2243,9 @@ fn partial_blockages_cap_the_area_inside_them() {
             occupied_area: 0,
         }
     );
-    // Five cells wanted on sites 2 to 6: the first two fill the cap to
-    // 600,000, which admits the 200,000 of site 6 but not the 400,000 of
-    // site 4; the last cell goes right.
+    // Five cells wanted on sites 2 to 6: the first three move left by
+    // one, leaving sites 2 and 3 charged 600,000, which admits the 200,000
+    // of site 6 but not the 400,000 of site 4; the last two move right.
     let mut five = skewed.clone();
     five.components = (2..7)
         .map(|site| placed(&format!("u{site}"), "W1", site * SITE, 0, N))
@@ -2254,7 +2254,7 @@ fn partial_blockages_cap_the_area_inside_them() {
     let x = |name: &str| location(&legal.design, name).location.0;
     assert_eq!(
         (x("u2"), x("u3"), x("u4"), x("u5"), x("u6")),
-        (400, 600, 1200, 1400, 1600)
+        (200, 400, 600, 1200, 1400)
     );
     audit(&legal.design);
     assert!(verify(&legal.design, &library).unwrap().is_legal());
@@ -2305,18 +2305,16 @@ fn partial_blockages_cap_the_area_inside_them() {
             (1, 0, site_area(2), half_of_two, 0),
         ]
     );
-    // Three cells wanted on sites 2, 3 and 4: the first is charged by both
-    // equal rectangles at once and uses two thirds of each, so the second
-    // does not fit beside it and takes the last site left of the zone. The
-    // third follows it there only by pushing it to the wall, which costs
-    // more than the two sites right of the exclusion.
+    // Three cells wanted on sites 2, 3 and 4: one site of the zone can be
+    // taken, so the first two move left by one together, and the third
+    // goes right of the exclusion.
     let mut three = mixed.clone();
     three.components = (2..5)
         .map(|site| placed(&format!("u{site}"), "W1", site * SITE, 0, N))
         .collect();
     let legal = legalize(&three, &library, &Targets::new()).unwrap();
     let x = |name: &str| location(&legal.design, name).location.0;
-    assert_eq!((x("u2"), x("u3"), x("u4")), (400, 200, 1400));
+    assert_eq!((x("u2"), x("u3"), x("u4")), (200, 400, 1400));
     audit(&legal.design);
     assert!(verify(&legal.design, &library).unwrap().is_legal());
     let found = partial_occupancy(&legal.design, &library).unwrap();
@@ -2770,4 +2768,28 @@ fn only_sites_whose_own_overlap_exceeds_the_budget_separate_runs() {
             available: i128::from(ROW / 2),
         })
     );
+}
+
+#[test]
+fn a_cap_collision_moves_abutting_cells_together() {
+    let library = library();
+    // The targets abut, and only moving both leaves the two-site cell
+    // one site inside the cap.
+    let mut input = design(
+        (4 * SITE, ROW),
+        rows(1, 4),
+        vec![
+            placed("a", "W1", SITE, 0, N),
+            placed("b", "W2", 2 * SITE, 0, N),
+        ],
+    );
+    input.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("50".into())),
+        [(2 * SITE, 0), (4 * SITE, ROW)],
+    )];
+    let legal = legalize(&input, &library, &Targets::new()).unwrap();
+    for (name, x) in [("a", 0), ("b", SITE)] {
+        assert_eq!(location(&legal.design, name).location.0, x, "{name}");
+    }
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
 }

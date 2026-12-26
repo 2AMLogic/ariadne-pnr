@@ -271,6 +271,25 @@ impl Grid {
         }
     }
 
+    /// Adds the share of each bin that `r` covers, from the unrounded bin
+    /// edges. The footprint names the bins near enough to look at.
+    fn intersect(&self, r: Rect, into: &mut [f64]) {
+        let near = self.footprint(r, false);
+        let rect = bounds(r);
+        let overlap = |a: (Edge, Edge), b: (Edge, Edge)| {
+            let (low, high) = (within(a.0, b.0, b.1), within(a.1, b.0, b.1));
+            length(low, high)
+        };
+        for j in near.y.bins.clone() {
+            for i in near.x.bins.clone() {
+                let index = j * self.nx + i;
+                let bin = self.bin(index);
+                into[index] +=
+                    (overlap(rect.x, bin.x) / self.dx) * (overlap(rect.y, bin.y) / self.dy);
+            }
+        }
+    }
+
     fn footprint(&self, r: Rect, smooth: bool) -> Footprint {
         let x = Span::new(
             r.x - self.region.x,
@@ -457,9 +476,18 @@ pub fn evaluate_capped(
     let count = grid.nx * grid.ny;
     let mut physical = vec![0.0; count];
     let mut density = vec![0.0; count];
+    // With a cap, footprints meet the same bin edges as the cap does.
+    let has_caps = capped.iter().any(|cap| cap.density < target);
+    let deposit = |r: Rect, into: &mut [f64]| {
+        if has_caps {
+            grid.intersect(r, into);
+        } else {
+            grid.footprint(r, false).deposit(grid.nx, into);
+        }
+    };
     for (index, &r) in fixed.iter().enumerate() {
         grid.validate(r, RectKind::Fixed, index)?;
-        grid.footprint(r, false).deposit(grid.nx, &mut density);
+        deposit(r, &mut density);
     }
     let fixed_density = density.clone();
     for (index, cap) in capped.iter().enumerate() {
@@ -472,30 +500,35 @@ pub fn evaluate_capped(
     for (index, &r) in movable.iter().enumerate() {
         grid.validate(r, RectKind::Movable, index)?;
         movable_area += r.width * r.height;
-        grid.footprint(r, false).deposit(grid.nx, &mut physical);
+        deposit(r, &mut physical);
         grid.footprint(r, true).deposit(grid.nx, &mut density);
     }
     for (index, &r) in fillers.iter().enumerate() {
         grid.validate(r, RectKind::Filler, index)?;
         grid.footprint(r, true).deposit(grid.nx, &mut density);
     }
-    let has_caps = capped.iter().any(|cap| cap.density < target);
     let area = grid.dx * grid.dy;
     let mut excess = 0.0;
     for (bin, (&movable, &fixed_share)) in physical.iter().zip(&fixed_density).enumerate() {
-        let charge = if !has_caps {
-            0.0
-        } else {
-            integrate_loss(
+        // The shares of the bin that caps cover, keep and take away. What
+        // is kept is summed itself: one less the loss can round to zero.
+        let (mut covered, mut kept, mut charge) = (0.0, 0.0, 0.0);
+        if has_caps {
+            sweep_caps(
                 grid.bin(bin),
                 fixed,
                 capped,
                 target,
-                |loss, width, height| (loss / target) * (width / grid.dx) * (height / grid.dy),
-            )
-        };
+                |least, width, height| {
+                    let share = (width / grid.dx) * (height / grid.dy);
+                    covered += share;
+                    kept += least * share;
+                    charge += ((target - least) / target) * share;
+                },
+            );
+        }
         density[bin] += charge;
-        let capacity = target * ((1.0 - fixed_share).max(0.0) - charge).max(0.0);
+        let capacity = target * (1.0 - fixed_share - covered).max(0.0) + kept;
         excess += (movable - capacity).max(0.0);
     }
     let overflow = if movable.is_empty() {
@@ -542,25 +575,63 @@ pub fn evaluate_capped(
 /// The rectangles are taken as [`evaluate_capped`] validates them; none is
 /// checked here.
 pub fn reduction(region: Rect, fixed: &[Rect], capped: &[Capped], target: f64) -> f64 {
-    let bounds = Bounds {
-        x: ends(region.x, region.width),
-        y: ends(region.y, region.height),
-    };
-    integrate_loss(bounds, fixed, capped, target, |loss, width, height| {
-        loss * width * height
-    })
+    let mut total = 0.0;
+    sweep_caps(
+        bounds(region),
+        fixed,
+        capped,
+        target,
+        |least, width, height| total += product([target - least, width, height]),
+    );
+    total
 }
 
-/// The same overlap sweep yields area loss for a partition and normalized
-/// charge for a bin. Normalize each contribution before multiplying the
-/// bin area by a potentially tiny target.
-fn integrate_loss(
+/// `target * free` less [`reduction`], summing what the caps keep instead
+/// of subtracting what they take, which can round a small remainder away.
+pub(super) fn capacity(
+    region: Rect,
+    fixed: &[Rect],
+    capped: &[Capped],
+    target: f64,
+    free: f64,
+) -> f64 {
+    let (mut covered, mut kept) = (0.0, 0.0);
+    sweep_caps(
+        bounds(region),
+        fixed,
+        capped,
+        target,
+        |least, width, height| {
+            covered += width * height;
+            kept += product([least, width, height]);
+        },
+    );
+    target * (free - covered).max(0.0) + kept
+}
+
+fn bounds(region: Rect) -> Bounds {
+    Bounds {
+        x: ends(region.x, region.width),
+        y: ends(region.y, region.height),
+    }
+}
+
+/// The product of three nonnegative factors, smallest by largest first so
+/// that no intermediate leaves the range before the result does.
+fn product(mut factors: [f64; 3]) -> f64 {
+    factors.sort_by(f64::total_cmp);
+    factors[0] * factors[2] * factors[1]
+}
+
+/// Visits each piece of `region` that a cap below `target` covers and no
+/// fixed rectangle does, with its least density, width and height.
+fn sweep_caps(
     region: Bounds,
     fixed: &[Rect],
     capped: &[Capped],
     target: f64,
-    contribution: impl Fn(f64, f64, f64) -> f64,
-) -> f64 {
+    mut visit: impl FnMut(f64, f64, f64),
+) {
     let (left, right) = region.x;
     let (bottom, top) = region.y;
     let reaches = |r: Rect| {
@@ -573,7 +644,7 @@ fn integrate_loss(
         .filter(|cap| cap.density < target && reaches(cap.rect))
         .collect();
     if capped.is_empty() {
-        return 0.0;
+        return;
     }
     let fixed: Vec<Rect> = fixed.iter().copied().filter(|&r| reaches(r)).collect();
     // Slabs between the y edges the rectangles cut into the region.
@@ -594,7 +665,6 @@ fn integrate_loss(
         let (a, b) = (within(x0, left, right), within(x1, left, right));
         (y0 <= low && high <= y1 && a < b).then_some((a, b))
     };
-    let mut total = 0.0;
     for slab in edges.windows(2) {
         let (low, high) = (slab[0], slab[1]);
         let caps: Vec<(Edge, Edge, f64)> = capped
@@ -624,11 +694,10 @@ fn integrate_loss(
                 .fold(f64::INFINITY, f64::min);
             // A gap no cap covers takes nothing.
             if least.is_finite() {
-                total += contribution(target - target.min(least), length(a, b), length(low, high));
+                visit(least.min(target), length(a, b), length(low, high));
             }
         }
     }
-    total
 }
 
 /// A coordinate as an unevaluated sum: the nearest `f64` and what rounding

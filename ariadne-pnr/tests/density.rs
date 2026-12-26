@@ -1,4 +1,4 @@
-use ariadne_pnr::place::density::{evaluate, evaluate_capped, Capped, Rect};
+use ariadne_pnr::place::density::{evaluate, evaluate_capped, reduction, Capped, Rect};
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
     Rect {
@@ -526,4 +526,42 @@ fn a_cap_crosses_the_unrounded_interior_bin_edge() {
     let field = evaluate_capped(region, (4, 1), &[], &[], &[], &[cap], 1.0).unwrap();
     let quarter = 0.25 / (region.width / 4.0);
     assert_eq!(field.density, [0.0, 0.0, quarter, quarter]);
+}
+
+#[test]
+fn fixed_footprints_and_caps_share_the_bin_edges() {
+    let bin = (1_u64 << 50) as f64;
+    let region = rect(-3.0 * bin, 0.0, 4.0 * bin + 1.0, 1.0);
+    let at = rect(0.5, 0.0, 0.5, 1.0);
+    let cap = Capped {
+        rect: at,
+        density: 0.0,
+    };
+    let fixed = evaluate_capped(region, (4, 1), &[], &[at], &[], &[cap], 1.0).unwrap();
+    let alone = evaluate_capped(region, (4, 1), &[], &[], &[], &[cap], 1.0).unwrap();
+    assert_eq!(fixed.density, alone.density);
+}
+
+#[test]
+fn a_bin_at_exactly_its_cap_does_not_overflow() {
+    let width = (1_u64 << 54) as f64;
+    let region = rect(0.0, 0.0, width, 1.0);
+    let cap = Capped {
+        rect: region,
+        density: 1.0 / width,
+    };
+    let cell = rect(0.0, 0.0, 1.0, 1.0);
+    let field = evaluate_capped(region, (1, 1), &[cell], &[], &[], &[cap], 1.0).unwrap();
+    assert_eq!(field.overflow, 0.0);
+}
+
+#[test]
+fn the_least_target_is_not_lost_to_the_order_of_multiplication() {
+    let region = rect(0.0, 0.0, 0.125, 8.0);
+    let cap = Capped {
+        rect: region,
+        density: 0.0,
+    };
+    let least = f64::from_bits(1);
+    assert_eq!(reduction(region, &[], &[cap], least), least);
 }

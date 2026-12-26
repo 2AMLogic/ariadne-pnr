@@ -1216,8 +1216,7 @@ impl<'a> Model<'a> {
                     })
                     .collect::<Vec<_>>(),
             );
-            let capacity =
-                |target| target * free_area - density::reduction(region, &fixed, &capped, target);
+            let capacity = |target| density::capacity(region, &fixed, &capped, target, free_area);
             let mut target = options.target_density.max(area / free_area);
             if !capped.is_empty() && capacity(target) < area {
                 // This pointwise model steers the solver. Overlapping exact

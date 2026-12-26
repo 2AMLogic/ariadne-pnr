@@ -345,6 +345,19 @@ fn assign(
             .map(|band| caps[band.clone()].iter().any(|hits| !hits.is_empty()))
             .collect();
 
+        // Only these need a look once the displacement bound is reached.
+        let bounded_out: Vec<usize> = (0..bands.len())
+            .filter(|&band| capped_bands[band])
+            .collect();
+        let capped_runs: Vec<Vec<usize>> = bands
+            .iter()
+            .map(|band| {
+                band.clone()
+                    .filter(|&segment| !caps[segment].is_empty())
+                    .collect()
+            })
+            .collect();
+
         for (index, cell) in movables.iter().enumerate() {
             if class(cell) != phase {
                 continue;
@@ -354,18 +367,19 @@ fn assign(
             // A capped rectangle whose budget a trial with room would exceed.
             let mut blocked = None;
             let above = bands.partition_point(|band| cell.y > RBig::from(intervals[band.start].y));
-            outward(
+            outward_past_bound(
                 0..bands.len(),
                 above,
+                &bounded_out,
                 |band| (&cell.y - RBig::from(band_y(band))).abs(),
                 |band, dy| {
                     let vertical = &dy * &dy;
                     let capped = capped_bands[band];
                     if !capped && best.as_ref().is_some_and(|trial| vertical >= trial.cost) {
-                        // A capped band farther out may still be cheaper.
-                        return has_caps;
+                        return false;
                     }
                     stats.row_trials += 1;
+                    let capped_runs = &capped_runs[band];
                     let band = bands[band].clone();
                     let right = band.start
                         + intervals[band.clone()]
@@ -382,13 +396,13 @@ fn assign(
                             (&cell.x - RBig::from(end) + RBig::from(info.size.0)).max(RBig::ZERO)
                         }
                     };
-                    outward(band, right, reach, |segment, dx| {
+                    outward_past_bound(band, right, capped_runs, reach, |segment, dx| {
                         if caps[segment].is_empty()
                             && best
                                 .as_ref()
                                 .is_some_and(|trial| &vertical + &dx * &dx >= trial.cost)
                         {
-                            return capped;
+                            return false;
                         }
                         stats.interval_trials += 1;
                         let interval = &intervals[segment];
@@ -417,17 +431,41 @@ fn assign(
                             }
                         };
                         if gaps {
+                            let mut keep = |fitted: Fitted| {
+                                if chosen.as_ref().is_none_or(|best| {
+                                    fitted.appended.increase < best.appended.increase
+                                }) {
+                                    chosen = Some(fitted);
+                                }
+                            };
+                            // A cap can push a cluster into an abutting
+                            // one, so also move them together, until
+                            // taking more of them only costs more.
+                            let mut joined = state.append(target.clone(), cell.sites, &mut 0);
+                            let mut last: Option<RBig> = None;
+                            while joined.replace.start > 0 {
+                                joined = state.merge_back(joined);
+                                stats.merges += 1;
+                                let trial = joined.clone();
+                                let Ok(fitted) =
+                                    budgets.fit(interval, state, &caps[segment], trial)
+                                else {
+                                    continue;
+                                };
+                                let cost = fitted.appended.increase.clone();
+                                let worse = last.replace(cost.clone()).is_some_and(|l| cost > l);
+                                keep(fitted);
+                                if worse {
+                                    break;
+                                }
+                            }
                             for at in 0..=state.clusters.len() {
                                 let trial = state.singleton(target.clone(), cell.sites, at);
                                 let Ok(gap) = budgets.fit(interval, state, &caps[segment], trial)
                                 else {
                                     continue;
                                 };
-                                if chosen.as_ref().is_none_or(|best| {
-                                    gap.appended.increase < best.appended.increase
-                                }) {
-                                    chosen = Some(gap);
-                                }
+                                keep(gap);
                             }
                         }
                         let Some(Fitted {
@@ -568,6 +606,7 @@ fn outward(
 }
 
 /// Cells that abut, with targets measured from the start of their interval.
+#[derive(Clone)]
 struct Cluster {
     /// The number of cells: the weight of the cluster.
     e: i64,
@@ -595,6 +634,7 @@ impl Cluster {
 }
 
 /// The outcome of adding a cell to an interval.
+#[derive(Clone)]
 struct Appended {
     /// The suffix replaced by an append, or the empty range at an open gap.
     replace: Range<usize>,
@@ -655,35 +695,42 @@ impl Segment {
     /// while the last cluster overlaps the one before it. The caller checks
     /// that the cell fits. Nothing is stored.
     fn append(&self, target: RBig, width: i64, merges: &mut u64) -> Appended {
-        let Appended {
-            mut replace,
-            mut cluster,
-            mut increase,
-        } = self.singleton(target, width, self.clusters.len());
-        while let Some(before) = self.clusters[..replace.start].last() {
-            let width_dbu = RBig::from(before.w * self.site_width);
-            if &before.start + &width_dbu <= cluster.start {
+        let mut appended = self.singleton(target, width, self.clusters.len());
+        while let Some(before) = self.clusters[..appended.replace.start].last() {
+            if &before.start + RBig::from(before.w * self.site_width) <= appended.cluster.start {
                 break;
             }
-            let e = before.e + cluster.e;
-            let w = before.w + cluster.w;
-            let sum = &before.sum + &cluster.sum - &width_dbu * RBig::from(cluster.e);
-            let start = self.bounded(&sum / RBig::from(e), w);
-            increase += before.movement_cost(&start) + cluster.movement_cost(&(&start + width_dbu));
-            cluster = Cluster {
+            appended = self.merge_back(appended);
+            *merges += 1;
+        }
+        appended
+    }
+
+    /// Joins the new cluster to the one before it, which there must be.
+    fn merge_back(&self, appended: Appended) -> Appended {
+        let Appended {
+            mut replace,
+            cluster,
+            mut increase,
+        } = appended;
+        replace.start -= 1;
+        let before = &self.clusters[replace.start];
+        let width_dbu = RBig::from(before.w * self.site_width);
+        let e = before.e + cluster.e;
+        let w = before.w + cluster.w;
+        let sum = &before.sum + &cluster.sum - &width_dbu * RBig::from(cluster.e);
+        let start = self.bounded(&sum / RBig::from(e), w);
+        increase += before.movement_cost(&start) + cluster.movement_cost(&(&start + width_dbu));
+        Appended {
+            replace,
+            increase,
+            cluster: Cluster {
                 e,
                 sum,
                 start,
                 w,
                 first: before.first,
-            };
-            replace.start -= 1;
-            *merges += 1;
-        }
-        Appended {
-            replace,
-            increase,
-            cluster,
+            },
         }
     }
 
@@ -878,6 +925,36 @@ fn nearest_start(
     }
 }
 
+/// [`outward`] until `visit` returns false, then the indices of `always`
+/// that the walk did not reach, in the same order. `visit` must accept
+/// those. No distance is computed for any other index past the stop.
+fn outward_past_bound(
+    range: Range<usize>,
+    middle: usize,
+    always: &[usize],
+    distance: impl Fn(usize) -> RBig,
+    mut visit: impl FnMut(usize, RBig) -> bool,
+) {
+    let (mut low, mut high) = (middle, middle);
+    outward(range, middle, &distance, |index, at| {
+        let more = visit(index, at);
+        if more {
+            low = low.min(index);
+            high = high.max(index + 1);
+        }
+        more
+    });
+    let mut rest: Vec<_> = always
+        .iter()
+        .filter(|&&index| index < low || index >= high)
+        .map(|&index| (distance(index), index))
+        .collect();
+    rest.sort_unstable();
+    for (at, index) in rest {
+        visit(index, at);
+    }
+}
+
 /// The runs of sites of each row that lie inside the die and meet no
 /// rectangle of `taken`, an immutable footprint or a keep-out, in
 /// increasing `(y, x)`.
@@ -964,4 +1041,30 @@ pub(super) fn free_intervals(
         }
     }
     intervals
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bounded_walk_measures_only_what_it_must_still_visit() {
+        let measured = std::cell::Cell::new(0);
+        let mut visited = Vec::new();
+        outward_past_bound(
+            0..1000,
+            0,
+            &[1, 700],
+            |index| {
+                measured.set(measured.get() + 1);
+                RBig::from(index)
+            },
+            |index, _| {
+                visited.push(index);
+                index < 3 || index == 700
+            },
+        );
+        assert_eq!(visited, [0, 1, 2, 3, 700]);
+        assert!(measured.get() <= 6, "{}", measured.get());
+    }
 }
