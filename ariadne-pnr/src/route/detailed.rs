@@ -372,6 +372,8 @@ pub enum DetailedError {
     TooManyConflicts,
     /// The physical endpoints exceeded the contact comparison budget.
     TooManyContactChecks,
+    /// Checking the resulting same-net metal exceeded a geometry budget.
+    TooManySpacingChecks,
     /// A blocked move or a move of a conflict pair is not in the graph.
     NoSuchMove(Move),
     /// A conflict pair names the same move twice.
@@ -463,6 +465,7 @@ impl fmt::Display for DetailedError {
             Self::TooManyContactChecks => {
                 write!(f, "physical endpoint contact comparison limit exceeded")
             }
+            Self::TooManySpacingChecks => f.write_str("same-net spacing comparison limit exceeded"),
             Self::NoSuchMove(m) => write!(f, "the graph has no move {m:?}"),
             Self::SelfConflict(m) => write!(f, "move {m:?} conflicts with itself"),
             Self::TooManyNets => write!(f, "more than {MAX_NETS} nets"),
@@ -1036,6 +1039,16 @@ impl Graph {
                 .is_some_and(|i| self.landings[i].id.net != net)
     }
 
+    /// Charge and emit only new vias. Already drawn vias remain traversable
+    /// by their owner and continue to take part in conflict checks.
+    pub(super) fn reuse_vias(&mut self, vias: &[Move]) -> Result<(), DetailedError> {
+        for &via in vias {
+            let m = self.move_index(via).ok_or(DetailedError::NoSuchMove(via))?;
+            self.cost[m] = 0;
+        }
+        Ok(())
+    }
+
     /// The base wire or via cost, or the drawn length for a physical access.
     pub fn cost(&self, m: usize) -> u64 {
         self.cost[m]
@@ -1137,7 +1150,7 @@ impl Options {
     }
 }
 
-/// Something wrong with a routing, naming the nets it concerns.
+/// A problem or an unverified rule in a routing, naming the nets it concerns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Finding {
     /// No path inside the guide joins the terminal to its net's tree, and
@@ -1172,6 +1185,14 @@ pub enum Finding {
         /// The moves, in graph order.
         moves: [Move; 2],
     },
+    /// Selected metal leaves a potential plain spacing gap in its own net.
+    /// Emitted by the LEF/DEF inputs router after the search.
+    SameNetSpacingUnverified {
+        /// Index of the net.
+        net: usize,
+        /// Index of the routing layer.
+        layer: usize,
+    },
     /// The moves conflict for the nets using them.
     Conflict {
         /// The nets, ascending. When one net uses both moves, its index
@@ -1187,24 +1208,25 @@ pub enum Finding {
 pub struct Routing {
     /// Whether every terminal is joined, no two nets share a node and no
     /// conflicting pair is used. If false, [`Routing::findings`] or
-    /// [`Routing::dropped_findings`] says what is wrong.
+    /// [`Routing::dropped_findings`] says what is wrong. An unverified rule
+    /// does not change the search result.
     pub success: bool,
     /// The iterations run.
     pub iterations: u32,
     /// The nodes settled by all searches, summed: the work of the run.
     pub expansions: u64,
-    /// The moves of each net, in input order. A net whose terminal failed
-    /// keeps the moves that join its other terminals.
+    /// The new moves of each net, in input order. A net whose terminal
+    /// failed keeps the moves that join its other terminals.
     pub routes: Vec<Vec<Move>>,
-    /// What is wrong, at most [`MAX_FINDINGS`]: first every terminal that
-    /// failed, in net and terminal order, then every violation, in move
-    /// order.
+    /// At most [`MAX_FINDINGS`]: first every terminal that failed, in net
+    /// and terminal order, then every conflict, in move order. Physical
+    /// checks by the LEF/DEF inputs router may append unverified rules.
     pub findings: Vec<Finding>,
     /// The findings beyond [`MAX_FINDINGS`].
     pub dropped_findings: usize,
     /// Sum of the wire and selected access-wire lengths, in coordinate units.
     pub wirelength: u64,
-    /// The via moves of all nets.
+    /// The new via moves of all nets.
     pub vias: u64,
 }
 
@@ -1502,17 +1524,18 @@ fn report(
         .map(|route| {
             route
                 .into_iter()
-                .map(|index| {
+                .filter_map(|index| {
                     let m = graph.get(index).expect("a move of the graph");
                     match m {
                         Move::Wire { from, to } => {
                             wirelength +=
                                 (from.x - to.x).unsigned_abs() + (from.y - to.y).unsigned_abs();
                         }
+                        Move::Via { .. } if graph.cost(index) == 0 => return None,
                         Move::Via { .. } => vias += 1,
                         Move::Access(_) => wirelength += graph.cost(index),
                     }
-                    m
+                    Some(m)
                 })
                 .collect()
         })

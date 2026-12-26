@@ -154,6 +154,31 @@ fn access(layer: usize, x: i64, y: i64, cost: u64, kind: AccessKind, wire: [i128
     }
 }
 
+fn with_landing(mut a: Access, landing: [i128; 4]) -> Access {
+    a.shapes.push(landing);
+    a
+}
+
+fn jog(
+    layer: usize,
+    x: i64,
+    y: i64,
+    cost: u64,
+    half: i64,
+    wire: [i128; 4],
+    landing: Option<[i128; 4]>,
+) -> Access {
+    Access {
+        node: node(layer, x, y),
+        cost,
+        kind: AccessKind::Jog,
+        shapes: [wire, r(x - half, y - half, x + half, y + half)]
+            .into_iter()
+            .chain(landing)
+            .collect(),
+    }
+}
+
 fn findings<'a>(inputs: &'a Inputs, status: Status, code: &str) -> Vec<&'a str> {
     inputs
         .findings
@@ -486,7 +511,15 @@ fn oriented_cell_pins_get_access_and_other_pins_limit_it() {
         vec![
             up(140, 170),
             access(0, 420, 170, 210, AccessKind::Track, r(210, 85, 420, 255)),
-            access(0, 140, 510, 255, AccessKind::Jog, r(55, 255, 225, 510))
+            jog(
+                0,
+                140,
+                510,
+                255,
+                85,
+                r(55, 255, 225, 510),
+                Some(r(55, 85, 240, 255))
+            )
         ]
     );
     // Z spans 910..1050. The via at its inner stop 980 meets the M1
@@ -514,48 +547,58 @@ fn oriented_cell_pins_get_access_and_other_pins_limit_it() {
                 AccessKind::Track,
                 r(1330, 425, 1540, 595)
             ),
-            access(0, 1260, 850, 255, AccessKind::Jog, r(1175, 595, 1345, 850)),
+            jog(
+                0,
+                1260,
+                850,
+                255,
+                85,
+                r(1175, 595, 1345, 850),
+                Some(r(1175, 425, 1360, 595))
+            ),
         ]
     );
     // W swaps the axes: the bar stands on x 2325..2495, y 750..890, and the
     // horizontal track 850 crosses it; 2660 is 165 beyond it, inside the
     // keep-out of SPACING 170. A via at 2660 can still be reserved by the
     // owner, and 2940 is the first free stop (2100 on the other side).
+    // The jog's widened pin landing enters u2/Z's keep-out.
     assert_eq!(
         terminal(&inputs, "nw", "u3/A").access,
         vec![
             up(2380, 850),
-            access(
-                0,
-                2660,
-                850,
-                165,
-                AccessKind::Track,
-                r(2495, 765, 2660, 935)
+            with_landing(
+                access(
+                    0,
+                    2660,
+                    850,
+                    165,
+                    AccessKind::Track,
+                    r(2495, 765, 2660, 935)
+                ),
+                r(2325, 750, 2495, 935)
             ),
-            access(
-                0,
-                2100,
-                850,
-                225,
-                AccessKind::Track,
-                r(2100, 765, 2325, 935)
+            with_landing(
+                access(
+                    0,
+                    2100,
+                    850,
+                    225,
+                    AccessKind::Track,
+                    r(2100, 765, 2325, 935)
+                ),
+                r(2325, 750, 2495, 935)
             ),
-            access(
-                0,
-                2380,
-                1190,
-                300,
-                AccessKind::Jog,
-                r(2295, 890, 2465, 1190)
-            ),
-            access(
-                0,
-                2940,
-                850,
-                445,
-                AccessKind::Track,
-                r(2495, 765, 2940, 935)
+            with_landing(
+                access(
+                    0,
+                    2940,
+                    850,
+                    445,
+                    AccessKind::Track,
+                    r(2495, 765, 2940, 935)
+                ),
+                r(2325, 750, 2495, 935)
             ),
         ]
     );
@@ -579,8 +622,24 @@ fn oriented_cell_pins_get_access_and_other_pins_limit_it() {
                 AccessKind::Track,
                 r(1050, 1105, 1260, 1275)
             ),
-            access(0, 980, 850, 255, AccessKind::Jog, r(895, 850, 1065, 1105)),
-            access(0, 980, 1530, 255, AccessKind::Jog, r(895, 1275, 1065, 1530)),
+            jog(
+                0,
+                980,
+                850,
+                255,
+                85,
+                r(895, 850, 1065, 1105),
+                Some(r(895, 1105, 1080, 1275))
+            ),
+            jog(
+                0,
+                980,
+                1530,
+                255,
+                85,
+                r(895, 1275, 1065, 1530),
+                Some(r(895, 1105, 1080, 1275))
+            ),
         ]
     );
     // The access vias are open for their net: the move is not blocked.
@@ -655,14 +714,23 @@ fn a_placed_macro_pin_and_a_top_level_pin_get_candidates() {
         vec![
             up(700, 1190),
             up(980, 1190),
-            access(1, 420, 1190, 170, AccessKind::Jog, r(420, 1120, 590, 1260)),
-            access(
+            jog(
+                1,
+                420,
+                1190,
+                170,
+                70,
+                r(420, 1120, 590, 1260),
+                Some(r(590, 1080, 730, 1260))
+            ),
+            jog(
                 1,
                 1260,
                 1190,
                 270,
-                AccessKind::Jog,
-                r(990, 1120, 1260, 1260)
+                70,
+                r(990, 1120, 1260, 1260),
+                Some(r(850, 1080, 990, 1260))
             ),
             access(
                 1,
@@ -672,13 +740,16 @@ fn a_placed_macro_pin_and_a_top_level_pin_get_candidates() {
                 AccessKind::Track,
                 r(630, 1220, 770, 1530)
             ),
-            access(
-                1,
-                980,
-                1530,
-                310,
-                AccessKind::Track,
-                r(910, 1220, 1050, 1530)
+            with_landing(
+                access(
+                    1,
+                    980,
+                    1530,
+                    310,
+                    AccessKind::Track,
+                    r(910, 1220, 1050, 1530)
+                ),
+                r(850, 1080, 1050, 1220)
             ),
         ]
     );
@@ -691,45 +762,38 @@ fn a_placed_macro_pin_and_a_top_level_pin_get_candidates() {
             access(2, 1820, 340, 0, AccessKind::Via, r(1720, 240, 1920, 440)),
             access(2, 2100, 340, 0, AccessKind::Via, r(2000, 240, 2200, 440)),
             access(2, 2380, 340, 0, AccessKind::Via, r(2280, 240, 2480, 440)),
-            access(
-                2,
-                2660,
-                340,
-                260,
-                AccessKind::Track,
-                r(2400, 200, 2660, 480)
+            with_landing(
+                access(
+                    2,
+                    2660,
+                    340,
+                    260,
+                    AccessKind::Track,
+                    r(2400, 200, 2660, 480)
+                ),
+                r(2120, 200, 2400, 480)
             ),
-            access(
-                2,
-                2940,
-                340,
-                540,
-                AccessKind::Track,
-                r(2400, 200, 2940, 480)
+            with_landing(
+                access(
+                    2,
+                    2940,
+                    340,
+                    540,
+                    AccessKind::Track,
+                    r(2400, 200, 2940, 480)
+                ),
+                r(2120, 200, 2400, 480)
             ),
-            access(
-                2,
-                1820,
-                1020,
-                620,
-                AccessKind::Jog,
-                r(1680, 400, 1960, 1020)
-            ),
-            access(
-                2,
-                2100,
-                1020,
-                620,
-                AccessKind::Jog,
-                r(1960, 400, 2240, 1020)
-            ),
-            access(
+            jog(2, 1820, 1020, 620, 140, r(1680, 400, 1960, 1020), None),
+            jog(2, 2100, 1020, 620, 140, r(1960, 400, 2240, 1020), None),
+            jog(
                 2,
                 2380,
                 1020,
                 620,
-                AccessKind::Jog,
-                r(2240, 400, 2520, 1020)
+                140,
+                r(2240, 400, 2520, 1020),
+                Some(r(2120, 200, 2520, 480))
             ),
         ]
     );
@@ -740,14 +804,14 @@ fn jogs_to_m1_pin() -> Vec<Access> {
     let mut jogs = Vec::new();
     for (x, lo, hi, length) in [(140, 140, 230, 90), (420, 310, 420, 110)] {
         for y in [170, 340, 510] {
-            jogs.push(access(
-                1,
-                x,
-                y,
-                length,
-                AccessKind::Jog,
-                r(lo, y - 70, hi, y + 70),
-            ));
+            let landing = (y == 510).then(|| {
+                if x == 140 {
+                    r(170, 360, 310, 580)
+                } else {
+                    r(230, 360, 370, 580)
+                }
+            });
+            jogs.push(jog(1, x, y, length, 70, r(lo, y - 70, hi, y + 70), landing));
         }
     }
     jogs
@@ -2623,7 +2687,7 @@ fn a_split_pad_draws_the_rectangles_from_pin_to_stop() {
     let design = format!(
         "{HEADER}{ONE_CROSSING}
         PINS 2 ;
-        - a + NET n + LAYER H ( 98 103 ) ( 102 104 ) + FIXED ( 0 0 ) N ;
+        - a + NET n + LAYER H ( 98 110 ) ( 102 111 ) + FIXED ( 0 0 ) N ;
         - b + NET n + LAYER H ( 95 45 ) ( 105 55 ) + FIXED ( 0 0 ) N ; END PINS
         NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN"
     );
@@ -2971,14 +3035,14 @@ fn existing_pin_metal_can_meet_a_stub_at_a_cut_blocked_crossing() {
     let pins = HV_PINS
         .replace("+ LAYER V", "+ LAYER H")
         .replace("( 100 50 )", "( 150 100 )");
-    // The approaching stub can land across its full width, even when the
-    // stop's center falls outside the pin.
-    for center in [
-        "( 100 100 )",
-        "( 95 100 )",
-        "( 95 105 )",
-        "( 100 107 )",
-        "( 100 110 )",
+    // The approaching stub gets a full-width landing even when it
+    // initially meets only a sliver or the edge of the pin at the stop.
+    for (center, landing) in [
+        ("( 100 100 )", r(95, 95, 105, 105)),
+        ("( 95 100 )", r(90, 95, 105, 105)),
+        ("( 95 105 )", r(90, 95, 105, 110)),
+        ("( 100 107 )", r(95, 95, 105, 112)),
+        ("( 100 110 )", r(95, 95, 105, 115)),
     ] {
         let pins = pins.replace("( 50 100 )", center);
         let design = format!(
@@ -2992,6 +3056,12 @@ fn existing_pin_metal_can_meet_a_stub_at_a_cut_blocked_crossing() {
         let routed = inputs.route(&Options::default()).unwrap();
         assert!(routed.success);
         assert_eq!((routed.vias, routed.wirelength), (0, 45));
+        assert!(routed.routes[0].iter().any(|m| match m {
+            Move::Access(id) if id.terminal == 0 => {
+                inputs.access(*id).unwrap().shapes == [landing]
+            }
+            _ => false,
+        }));
         let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
         assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
     }
@@ -3402,14 +3472,7 @@ fn a_jog_outside_the_grid_is_limited_by_its_last_interval() {
         if reachable {
             assert_eq!(
                 terminal(&inputs, "n", "PIN p").access,
-                [access(
-                    0,
-                    100,
-                    3030,
-                    30,
-                    AccessKind::Jog,
-                    r(95, 3030, 105, 3060)
-                )]
+                [jog(0, 100, 3030, 30, 5, r(95, 3030, 105, 3060), None)]
             );
         } else {
             assert_eq!(
@@ -3813,4 +3876,205 @@ fn a_reachable_crossing_reserves_its_owner_only_via() {
     assert_eq!((routed.vias, routed.wirelength), (2, 590));
     let drawn = physical_connectivity(&tech, &design, &["H", "V"], &inputs, &routed.routes);
     assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+}
+
+#[test]
+fn connected_pin_and_obs_cut_pieces_share_one_center() {
+    for gap in [40, 45] {
+        for split in [false, true] {
+            let x = 100 + gap;
+            let (left, right) = (x - 5, x + 5);
+            let pin_shapes = if split {
+                format!(
+                    "+ LAYER C ( {left} 0 ) ( {right} 100 )
+                         + LAYER C ( {left} 100 ) ( {right} 200 )"
+                )
+            } else {
+                format!("+ LAYER C ( {left} 0 ) ( {right} 200 )")
+            };
+            let pins = HV_PINS
+                .replace("PINS 2", "PINS 3")
+                .replace(
+                    "; END PINS",
+                    &format!("; - power + NET pwr {pin_shapes} + FIXED ( 0 0 ) N ; END PINS"),
+                )
+                .replace(
+                    "END DESIGN",
+                    "SPECIALNETS 1 ; - pwr ( PIN power ) + USE POWER ; END SPECIALNETS END DESIGN",
+                );
+            let cut_tech = SPARSE.replace("ENCLOSURE", "SPACING 0.045 CENTERTOCENTER ; ENCLOSURE");
+            let obs_shapes = if split {
+                format!(
+                    "RECT 0.{left:03} 0 0.{right:03} 0.100 ;
+                         RECT 0.{left:03} 0.100 0.{right:03} 0.200 ;"
+                )
+            } else {
+                format!("RECT 0.{left:03} 0 0.{right:03} 0.200 ;")
+            };
+            let obs_tech = cut_tech.replace(
+                "END LIBRARY",
+                &format!(
+                    "MACRO guard CLASS BLOCK ; SIZE 1 BY 1 ;
+                         OBS LAYER C ; {obs_shapes} END END guard END LIBRARY"
+                ),
+            );
+            let obs_design = format!(
+                "{HEADER}{ONE_CROSSING} COMPONENTS 1 ; - guard1 guard + FIXED ( 0 0 ) N ;
+                 END COMPONENTS {HV_PINS}"
+            );
+            for (tech, design) in [
+                (cut_tech, format!("{HEADER}{ONE_CROSSING}{pins}")),
+                (obs_tech, obs_design),
+            ] {
+                let library = lef::parse(&tech).unwrap();
+                let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+                assert_eq!(
+                    blocked(&inputs, via(0, 100, 100)),
+                    gap < 45,
+                    "gap={gap}, split={split}, design={design}"
+                );
+                if gap == 45 {
+                    let routed = inputs.route(&Options::default()).unwrap();
+                    assert!(routed.success && routed.vias == 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_existing_via_can_join_its_owners_stubs_without_drawing_another_cut() {
+    let library = lef::parse(SPARSE).unwrap();
+    for vias in [
+        "( 100 100 ) HV",
+        "( 100 100 ) HV FN",
+        "( 100 100 ) HV NEW H ( 100 100 ) HV",
+    ] {
+        let pins = HV_PINS.replace("( PIN b ) ;", &format!("( PIN b ) + ROUTED H {vias} ;"));
+        let design = format!("{HEADER}{ONE_CROSSING}{pins}");
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        assert_eq!(inputs.nets.len(), 1, "{:?}", inputs.findings);
+        let graph = inputs.graph().unwrap();
+        let crossing = graph.move_index(via(0, 100, 100)).unwrap();
+        assert!(!graph.is_blocked_for(crossing, 0));
+        assert!(graph.is_blocked_for(crossing, 1));
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert!(routed.success, "{:?}", routed.findings);
+        assert_eq!((routed.vias, routed.wirelength), (0, 90));
+        assert!(routed.routes[0]
+            .iter()
+            .all(|m| matches!(m, Move::Access(_))));
+        let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+        assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    }
+
+    // The same transition is an obstacle if it belongs to a different net.
+    let other = format!("{HEADER}{ONE_CROSSING}{HV_PINS}")
+        .replace("NETS 1", "NETS 2")
+        .replace("END NETS", "- other + ROUTED H ( 100 100 ) HV ; END NETS");
+    let inputs = derive(&def::validate(&other, &library).unwrap(), &library).unwrap();
+    assert!(blocked(&inputs, via(0, 100, 100)));
+    assert!(inputs.nets.is_empty());
+}
+
+#[test]
+fn a_right_angle_access_join_needs_clearance_for_its_full_width_corner() {
+    let pins = HV_PINS
+        .replace("+ LAYER V", "+ LAYER H")
+        .replace("( 100 50 )", "( 100 150 )");
+    let library = lef::parse(SPARSE).unwrap();
+    // The obstacle clears both butt-ended arms. Only the square at the
+    // corner meets it at x=114, and x=115 is exactly at SPACING.
+    for (x, legal) in [(114, false), (115, true)] {
+        let design = format!(
+            "{HEADER}{ONE_CROSSING} BLOCKAGES 2 ;
+             - LAYER C RECT ( 95 95 ) ( 105 105 ) ;
+             - LAYER H RECT ( {x} 85 ) ( 120 90 ) ; END BLOCKAGES {pins}"
+        );
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        let routed = inputs.route(&Options::default()).unwrap();
+        let shapes: Vec<_> = routed
+            .routes
+            .iter()
+            .flatten()
+            .filter_map(|m| match m {
+                Move::Access(id) => inputs.access(*id),
+                _ => None,
+            })
+            .flat_map(|a| a.shapes.iter().copied())
+            .collect();
+        if legal {
+            assert_eq!((routed.success, routed.wirelength), (true, 90));
+            assert!(shapes.contains(&r(95, 95, 105, 105)), "{shapes:?}");
+            let drawn =
+                physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+            assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+        } else {
+            assert!(inputs.nets.is_empty() || !routed.success);
+        }
+    }
+}
+
+#[test]
+fn an_offset_pin_gets_a_full_width_landing_at_the_end_of_its_track_stub() {
+    let library = lef::parse(SPARSE).unwrap();
+    for center in [100, 109] {
+        let pins = HV_PINS
+            .replace("+ LAYER V", "+ LAYER H")
+            .replace("( 100 50 )", "( 150 100 )")
+            .replace("( 50 100 )", &format!("( 50 {center} )"));
+        let design = format!(
+            "{HEADER}{ONE_CROSSING} BLOCKAGES 1 ;
+             - LAYER C RECT ( 95 95 ) ( 105 105 ) ; END BLOCKAGES {pins}"
+        );
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert_eq!((routed.success, routed.wirelength), (true, 90));
+        let first = routed.routes[0]
+            .iter()
+            .find_map(|m| match m {
+                Move::Access(id) if id.terminal == 0 => inputs.access(*id),
+                _ => None,
+            })
+            .unwrap();
+        let mut expected = vec![r(55, 95, 100, 105)];
+        if center == 109 {
+            // The stem meets the old pin through 1 DBU. This landing
+            // widens the joining edge to the full 10 DBU of the stem.
+            expected.push(r(45, 95, 55, 114));
+        }
+        assert_eq!(first.shapes, expected);
+        let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+        assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    }
+}
+
+#[test]
+fn a_gap_against_own_wiring_reports_unverified_spacing_at_the_notch() {
+    let tech = SPARSE.replace(
+        "RECT ( -0.030 -0.030 ) ( 0.030 0.030 )",
+        "RECT ( -0.010 -0.010 ) ( 0.010 0.010 )",
+    );
+    let library = lef::parse(&tech).unwrap();
+    for (y, unverified) in [(119, true), (120, false)] {
+        let pins = HV_PINS.replace(
+            "( PIN b ) ;",
+            &format!("( PIN b ) + ROUTED H ( 70 {y} 0 ) ( 90 {y} ) ( 90 100 0 ) ;"),
+        );
+        let design = format!("{HEADER}{ONE_CROSSING}{pins}");
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert!(routed.success, "{:?}", routed.findings);
+        use ariadne_pnr::route::detailed::Finding::SameNetSpacingUnverified;
+        if unverified {
+            assert_eq!(
+                routed.findings,
+                [SameNetSpacingUnverified { net: 0, layer: 0 }]
+            );
+        } else {
+            assert!(routed.findings.is_empty(), "{:?}", routed.findings);
+        }
+        let drawn = physical_connectivity(&tech, &design, &["H", "V"], &inputs, &routed.routes);
+        assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    }
 }

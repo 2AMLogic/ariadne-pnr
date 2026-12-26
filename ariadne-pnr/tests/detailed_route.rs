@@ -647,7 +647,9 @@ fn without_penalties_the_contested_move_is_never_left() {
         m: wire(1, 0, 2),
     }));
     assert!(routing.findings.iter().all(|finding| match finding {
-        Finding::Inaccessible { net, .. } | Finding::SearchExhausted { net, .. } => *net < 2,
+        Finding::Inaccessible { net, .. }
+        | Finding::SearchExhausted { net, .. }
+        | Finding::SameNetSpacingUnverified { net, .. } => *net < 2,
         Finding::Contested { nets, .. }
         | Finding::SharedNode { nets, .. }
         | Finding::Conflict { nets, .. } => *nets == [0, 1],
@@ -1060,7 +1062,9 @@ fn a_crossing_without_an_alternative_ends_at_the_iteration_limit() {
         ]
     );
     let nets_of = |finding: &Finding| match finding {
-        Finding::Inaccessible { net, .. } | Finding::SearchExhausted { net, .. } => vec![*net],
+        Finding::Inaccessible { net, .. }
+        | Finding::SearchExhausted { net, .. }
+        | Finding::SameNetSpacingUnverified { net, .. } => vec![*net],
         Finding::Contested { nets, .. }
         | Finding::SharedNode { nets, .. }
         | Finding::Conflict { nets, .. } => nets.to_vec(),
@@ -1634,6 +1638,7 @@ fn kinds(routing: &Routing) -> Vec<char> {
             Finding::Contested { .. } => 'c',
             Finding::SharedNode { .. } => 's',
             Finding::Conflict { .. } => 'x',
+            Finding::SameNetSpacingUnverified { .. } => 'u',
         })
         .collect()
 }
