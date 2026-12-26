@@ -22,8 +22,10 @@
 //! `PUSHDOWN`, `COMPONENT` and its rectangles. “Regions”: the rectangles and
 //! `TYPE`. “Groups”: the member names or patterns and `REGION`. The writer
 //! emits `REGIONS` before the components, `BLOCKAGES` after the pins and
-//! `GROUPS` last. The placer's metrics, the density surfaces and the legalizer
-//! of this crate do not use blockages, regions, groups or halos.
+//! `GROUPS` last. Groups without a `REGION` carry the placer's cohesion
+//! term and the metrics' group fill and net split ([`Design::unbound_groups`]);
+//! blockages, regions and halos are not used by the placer, the density
+//! surfaces, the metrics or the legalizer.
 //!
 //! A g-cell grid keeps its axis, start, `DO` count and `STEP`. The writer
 //! emits the statements after the tracks, in declaration order.
@@ -64,8 +66,8 @@ mod writer;
 pub use crate::geometry::Orientation;
 pub(crate) use constraints::{density, is_pattern};
 pub use constraints::{
-    Blockage, BlockagePurpose, BlockageShape, ComponentOptions, ComponentSource, Group, Halo,
-    LayerBlockage, PlacementBlockage, PlacementLimit, Region, RegionKind, RouteHalo,
+    matches, Blockage, BlockagePurpose, BlockageShape, ComponentOptions, ComponentSource, Group,
+    Halo, LayerBlockage, Members, PlacementBlockage, PlacementLimit, Region, RegionKind, RouteHalo,
 };
 pub use parser::parse;
 pub use validate::validate;

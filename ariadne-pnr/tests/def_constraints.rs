@@ -371,3 +371,85 @@ fn openroad_reads_a_written_file() {
     assert!(log.contains("ARIADNE-READ"), "{log}");
     assert!(!log.contains("WARNING") && !log.contains("ERROR"), "{log}");
 }
+
+/// “Groups”: the patterns a member may hold, and the components each group
+/// without a `REGION` names.
+#[test]
+fn group_members_resolve_patterns_and_deduplicate() {
+    // `*` stands for any run of characters, `%` for one; the rest is literal.
+    for (pattern, name) in [
+        ("u*", "u12"),
+        ("u*", "u"),
+        ("*1", "u1"),
+        ("u%", "u3"),
+        ("%%", "u7"),
+        ("*u*", "abu"),
+        ("u[1]*", "u[1]"),
+        ("**", "anything"),
+        ("", ""),
+    ] {
+        assert!(matches(pattern, name), "{pattern} should match {name}");
+    }
+    for (pattern, name) in [
+        ("u%", "u12"),
+        ("u%", "u"),
+        ("%%", "u"),
+        ("u1", "u12"),
+        ("*1", "u2"),
+        ("u", ""),
+        ("", "u"),
+    ] {
+        assert!(!matches(pattern, name), "{pattern} should not match {name}");
+    }
+
+    let mut design = def::parse(FIXTURE).expect("the fixture reads");
+    let listed = |design: &Design| -> Vec<(String, Vec<String>)> {
+        design
+            .unbound_groups()
+            .into_iter()
+            .map(|members| {
+                (
+                    members.group.name.clone(),
+                    members
+                        .components
+                        .into_iter()
+                        .map(|component| component.name.clone())
+                        .collect(),
+                )
+            })
+            .collect()
+    };
+    // The region-bound group is not eligible; a pattern takes the components
+    // in `COMPONENTS` order.
+    assert_eq!(
+        listed(&design),
+        [
+            (
+                "globbed".into(),
+                vec!["u0".into(), "u1".into(), "u2".into(), "u3".into()]
+            ),
+            ("loose".into(), vec!["u2".into(), "u3".into()]),
+        ]
+    );
+    // A component named more than once, outright and through a pattern, is
+    // one member at its first mention; a member naming nothing is none.
+    design.groups = vec![Group {
+        name: "twice".into(),
+        members: vec![
+            "u3".into(),
+            "u*".into(),
+            "u3".into(),
+            "u1".into(),
+            "nosuch".into(),
+            "z%".into(),
+        ],
+        region: None,
+    }];
+    assert_eq!(
+        listed(&design),
+        [(
+            "twice".into(),
+            vec!["u3".into(), "u0".into(), "u1".into(), "u2".into()]
+        )]
+    );
+}
