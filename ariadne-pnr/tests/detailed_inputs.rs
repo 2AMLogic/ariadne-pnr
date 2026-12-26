@@ -659,6 +659,9 @@ fn a_placed_macro_pin_and_a_top_level_pin_get_candidates() {
         terminal(&inputs, "np", "PIN pa").access,
         vec![
             access(2, 1540, 340, 0, AccessKind::Via, r(1440, 240, 1640, 440)),
+            access(2, 1820, 340, 0, AccessKind::Via, r(1720, 240, 1920, 440)),
+            access(2, 2100, 340, 0, AccessKind::Via, r(2000, 240, 2200, 440)),
+            access(2, 2380, 340, 0, AccessKind::Via, r(2280, 240, 2480, 440)),
             access(
                 2,
                 2940,
@@ -2278,8 +2281,10 @@ fn a_blocked_first_cut_leaves_the_next_interior_crossing_available() {
     let inputs = derive_from(&design, SPARSE).unwrap();
     assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
     let candidates = &inputs.nets[0].terminals[0].access;
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].node, node(0, 1100, 100));
+    assert_eq!(
+        candidates.iter().map(|a| a.node).collect::<Vec<_>>(),
+        [node(0, 1100, 100), node(0, 2100, 100)]
+    );
     let routed = inputs.route(&Options::default()).unwrap();
     assert!(routed.success);
     let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
@@ -2670,8 +2675,11 @@ fn a_jog_cannot_exit_on_an_intermediate_layer_of_a_via() {
     );
     let technology = lef::parse(&tech).unwrap();
     let inputs = derive(&def::validate(&design, &technology).unwrap(), &technology).unwrap();
-    assert_eq!((inputs.vias[0].bottom, inputs.vias[0].top), (0, 2));
-    assert!(!blocked(&inputs, via(0, 100, 100)));
+    assert!(inputs.vias.is_empty());
+    assert_eq!(
+        findings(&inputs, Status::Unsupported, "via_stack_unsupported"),
+        ["HV"]
+    );
     assert!(inputs.nets.is_empty());
     assert_eq!(
         findings(&inputs, Status::Inaccessible, "pin_inaccessible"),
@@ -2737,5 +2745,201 @@ fn rejected_unused_via_arrays_still_consume_the_definition_budget() {
         } else {
             assert_eq!(result, Err(Error::WorkLimit("via definition shapes")));
         }
+    }
+}
+
+/// The only crossing has two independent cuts on either side of the V landing.
+fn sparse_three_metal() -> String {
+    SPARSE.replace(
+        "VIA HV DEFAULT",
+        "LAYER C2 TYPE CUT ; SPACING 0.010 ; ENCLOSURE 0.005 0.005 ; END C2
+         LAYER H2 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 1 ; WIDTH 0.010 ; SPACING 0.010 ; END H2
+         VIA VH2 DEFAULT
+           LAYER V ; RECT ( -0.010 -0.010 ) ( 0.010 0.010 ) ;
+           LAYER C2 ; RECT ( -0.005 -0.005 ) ( 0.005 0.005 ) ;
+           LAYER H2 ; RECT ( -0.010 -0.010 ) ( 0.010 0.010 ) ;
+         END VH2
+         VIA HV DEFAULT",
+    )
+}
+
+#[test]
+fn a_via_cannot_skip_the_landing_between_two_cut_layers() {
+    let tech = sparse_three_metal();
+    let library = lef::parse(&tech).unwrap();
+    let tracks = ONE_CROSSING.replace("LAYER H ;", "LAYER H H2 ;");
+    let pins = HV_PINS
+        .replace("+ LAYER V", "+ LAYER H2")
+        .replace("( 100 50 )", "( 150 100 )");
+    for extra in ["", "+ RECT C2 ( -5 -5 ) ( 5 5 )"] {
+        let design = format!(
+            "{HEADER}{tracks}VIAS 1 ;
+            - skip + RECT H ( -10 -10 ) ( 10 10 ) + RECT C ( -5 -5 ) ( 5 5 )
+                   {extra} + RECT H2 ( -10 -10 ) ( 10 10 ) ; END VIAS {pins}"
+        );
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        assert_eq!(
+            findings(&inputs, Status::Unsupported, "via_stack_unsupported"),
+            ["skip"]
+        );
+        assert_eq!(inputs.vias.len(), 2);
+        assert!(inputs.vias.iter().all(|v| v.top == v.bottom + 1));
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert!(routed.success);
+        assert_eq!(routed.vias, 2);
+        let drawn =
+            physical_connectivity(&tech, &design, &["H", "V", "H2"], &inputs, &routed.routes);
+        assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    }
+}
+
+#[test]
+fn existing_pin_metal_can_meet_a_stub_at_a_cut_blocked_crossing() {
+    let library = lef::parse(SPARSE).unwrap();
+    let pins = HV_PINS
+        .replace("+ LAYER V", "+ LAYER H")
+        .replace("( 100 50 )", "( 150 100 )");
+    // Interior, edge and corner of the first pin all conduct to the approaching stub.
+    for center in ["( 100 100 )", "( 95 100 )", "( 95 105 )"] {
+        let pins = pins.replace("( 50 100 )", center);
+        let design = format!(
+            "{HEADER}{ONE_CROSSING}BLOCKAGES 1 ;
+            - LAYER C RECT ( 95 95 ) ( 105 105 ) ; END BLOCKAGES {pins}"
+        );
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+        assert!(blocked(&inputs, via(0, 100, 100)));
+        assert_eq!(inputs.nets.len(), 1);
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert!(routed.success);
+        assert_eq!((routed.vias, routed.wirelength), (0, 45));
+        let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+        assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    }
+}
+
+#[test]
+fn point_contact_between_two_pins_at_a_stop_stays_open() {
+    let pins = "PINS 2 ;
+        - a + NET n + LAYER H ( 95 95 ) ( 100 100 ) + FIXED ( 0 0 ) N ;
+        - b + NET n + LAYER H ( 100 100 ) ( 105 105 ) + FIXED ( 0 0 ) N ; END PINS
+        NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN";
+    let design = format!(
+        "{HEADER}{ONE_CROSSING}BLOCKAGES 1 ;
+        - LAYER C RECT ( 95 95 ) ( 105 105 ) ; END BLOCKAGES {pins}"
+    );
+    let inputs = derive_from(&design, SPARSE).unwrap();
+    assert_eq!(inputs.nets.len(), 1);
+    let routed = inputs.route(&Options::default()).unwrap();
+    assert!(!routed.success);
+    let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+    assert!(drawn.findings.iter().any(|f| f.code == "net_open"));
+}
+
+#[test]
+fn a_wide_pin_can_use_a_via_at_a_later_crossing_on_the_same_track() {
+    let tracks = ONE_CROSSING.replace("X 100 DO 1", "X 100 DO 2");
+    let design = format!(
+        "{HEADER}{tracks}PINS 2 ;
+        - a + NET n + LAYER H ( 95 95 ) ( 1105 105 ) + FIXED ( 0 0 ) N ;
+        - b + NET n + LAYER V ( -5 -5 ) ( 5 5 ) + FIXED ( 1100 150 ) N ; END PINS
+        NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN"
+    );
+    let inputs = derive_from(&design, SPARSE).unwrap();
+    assert_eq!(inputs.nets.len(), 1);
+    let routed = inputs.route(&Options::default()).unwrap();
+    assert!(routed.success);
+    assert!(routed.routes[0].contains(&via(0, 1100, 100)));
+    assert_eq!((routed.vias, routed.wirelength), (1, 45));
+    let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+    assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+}
+
+#[test]
+fn the_middle_pin_keeps_both_owner_only_via_exits() {
+    let tech = sparse_three_metal();
+    let library = lef::parse(&tech).unwrap();
+    let tracks = ONE_CROSSING.replace("LAYER H ;", "LAYER H H2 ;");
+    // The unused via must remain owner-only for either destination.
+    for layer in ["H", "H2"] {
+        let pins = format!(
+            "PINS 2 ;
+            - a + NET n + LAYER V ( -5 -5 ) ( 5 5 ) + FIXED ( 100 100 ) N ;
+            - b + NET n + LAYER {layer} ( -5 -5 ) ( 5 5 ) + FIXED ( 150 100 ) N ; END PINS
+            NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN"
+        );
+        let design = format!("{HEADER}{tracks}{pins}");
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+        assert_eq!(inputs.nets.len(), 1);
+        let graph = inputs.graph().unwrap();
+        for v in 0..2 {
+            let m = graph.move_index(via(v, 100, 100)).unwrap();
+            assert!(!graph.is_blocked_for(m, 0));
+            assert!(graph.is_blocked_for(m, 1));
+        }
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert!(routed.success);
+        assert_eq!((routed.vias, routed.wirelength), (1, 45));
+        let drawn =
+            physical_connectivity(&tech, &design, &["H", "V", "H2"], &inputs, &routed.routes);
+        assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    }
+}
+
+#[test]
+fn a_mask_specific_blockage_reports_its_whole_layer_keepout() {
+    for cut in [
+        "RECT MASK 2 ( -0.005 -0.005 ) ( 0.005 0.005 )",
+        "POLYGON MASK 2 ( -0.005 -0.005 ) ( 0.005 -0.005 ) ( 0.005 0.005 ) ( -0.005 0.005 )",
+    ] {
+        let tech = SPARSE.replace("RECT ( -0.005 -0.005 ) ( 0.005 0.005 )", cut);
+        for mask in [1, 2] {
+            let design = format!(
+                "{HEADER}{ONE_CROSSING}BLOCKAGES 1 ;
+                - LAYER C + MASK {mask} RECT ( 95 95 ) ( 105 105 ) ; END BLOCKAGES END DESIGN"
+            );
+            let inputs = derive_from(&design, &tech).unwrap();
+            assert!(blocked(&inputs, via(0, 100, 100)));
+            assert_eq!(
+                findings(&inputs, Status::Unverified, "blockage_mask_unverified"),
+                ["C"]
+            );
+            assert_eq!(
+                findings(&inputs, Status::Unverified, "via_mask_unverified"),
+                ["HV"]
+            );
+        }
+    }
+}
+
+#[test]
+fn unassigned_tracks_are_reported_and_valid_layer_assignments_survive() {
+    for (assignment, expected) in [
+        ("", vec![0, 1000, 2000, 3000]),
+        (" LAYER undeclared", vec![0, 1000, 2000, 3000]),
+        (" LAYER C", vec![0, 1000, 2000, 3000]),
+        (" LAYER H undeclared", vec![100]),
+    ] {
+        let tracks = ONE_CROSSING.replace(" LAYER H ;", &format!("{assignment} ;"));
+        let inputs = derive_from(&format!("{HEADER}{tracks}END DESIGN"), SPARSE).unwrap();
+        assert_eq!(inputs.layers[0].tracks, expected);
+        assert_eq!(inputs.layers[1].tracks, [100]);
+        let reports = findings(&inputs, Status::Unsupported, "track_layer_unsupported");
+        assert_eq!(reports, ["TRACKS 2"]);
+    }
+}
+
+#[test]
+fn invalid_track_runs_are_refused_even_without_an_assignable_layer() {
+    for (statement, reason) in [
+        ("TRACKS Y 0 DO 1 STEP 0 ;", "TRACKS STEP must be positive"),
+        (
+            "TRACKS X 9223372036854775807 DO 2 STEP 1 LAYER C ;",
+            "TRACKS run beyond the coordinate range",
+        ),
+    ] {
+        let result = derive_from(&format!("{HEADER}{statement} END DESIGN"), SPARSE);
+        assert!(matches!(result, Err(Error::Grid {reason: got, ..}) if got == reason));
     }
 }

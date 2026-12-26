@@ -34,9 +34,10 @@
 //! its direction: `TRACKS Y` for a `HORIZONTAL` layer, giving the `y` of its
 //! tracks, `TRACKS X` for a `VERTICAL` one. Positions are exact,
 //! `start + i * step` for `i < DO`, the union of the statements, sorted and
-//! without repeats. A `STEP` that is not positive, or a run beyond the
-//! coordinate range, is [`Error::Grid`]. Statements across the other axis are
-//! not tracks of the preferred direction: they are reported and not used.
+//! without repeats. A nonpositive count or step, or a run beyond the
+//! coordinate range, is [`Error::Grid`]. A missing layer assignment, a layer
+//! unavailable to the graph, and tracks across the other axis are reported.
+//! Other usable assignments in the same statement still supply tracks.
 //!
 //! A layer no statement names takes its grid from the LEF (“Layer
 //! (Routing)”): `PITCH` and `OFFSET` in its across direction, the second
@@ -61,11 +62,13 @@
 //! horizontal slabs. A polygon with any other edge stands in by its bounding
 //! box and is reported; as terminal metal it gives no access. A via is a
 //! fixed LEF `VIA`, a fixed DEF `VIAS` entry or a DEF generated via without
-//! `PATTERN` and with at most 4096 cuts; it joins two routing layers of the
-//! graph. Each conductor needs a connected pad containing the grid crossing,
-//! and each cut must overlap metal above and below. A separated pad island
-//! or an off-grid landing yields a finding. Existing metal from a known via
-//! remains an obstacle even if the via is unsuitable for new routing.
+//! `PATTERN` and with at most 4096 cuts. It joins two neighboring conductors
+//! in LEF declaration order, both routing layers of the graph. An intervening
+//! routing or masterslice layer requires a landing and separate transitions.
+//! Each conductor needs a connected pad containing the grid crossing, and each
+//! cut must lie between the conductors and overlap both pads. A separated pad
+//! island or an off-grid landing yields a finding. Existing metal from a known
+//! via remains an obstacle even if the via is unsuitable for new routing.
 //!
 //! # Rules
 //!
@@ -122,10 +125,14 @@
 //! attachments under the same clearance rules, including on a path made
 //! entirely of access wires.
 //!
-//! - *Via*: on each track within reach of a via pad, keep the first stop
-//!   whose usable, connected pad shares area or an edge with the port.
-//!   The attachment draws all rectangles of the pad. A layer change also
-//!   draws and pays for the via move.
+//! - *Via*: at each crossing within reach, consider every legal via whose
+//!   connected pad shares area or an edge with the port. Retain its pad as an
+//!   attachment and make the transition available to the owning net. The search
+//!   chooses and pays for any via it traverses.
+//! - *Pin*: another terminal on the same net can meet existing pin metal at a
+//!   covered crossing, even when a blockage prevents any via. Its zero-length
+//!   attachment uses the pin metal within half a wire width of the crossing
+//!   on each axis. A shared edge conducts and a point contact does not.
 //! - *On track*: draw a wire from the shape's edge to the first clear
 //!   stop beyond that edge with an unblocked move. The nearest clear stop
 //!   also qualifies when another terminal can attach there on the same net.
@@ -154,7 +161,9 @@
 //! beyond the bound. Omitted routing restrictions such as `MINIMUMCUT`,
 //! minimum area, and qualified spacing are reported at the granularity kept
 //! by the reader. Manufacturing-grid alignment, cut `WIDTH` and `SAMENET`
-//! cut spacing are also reported when present.
+//! cut spacing are also reported when present. Mask assignments on LEF via
+//! shapes and DEF routing blockages are reported as unverified. A mask-specific
+//! blockage conservatively restricts every mask on its layer.
 //!
 //! # Determinism and bounds
 //!
@@ -332,13 +341,15 @@ pub enum AccessKind {
     Track,
     /// Across the direction, from a track beside the metal.
     Jog,
+    /// Existing pin metal at the crossing. Adds no wire length.
+    Pin,
 }
 
 /// A node at which a terminal is reached and the physical shape of its attachment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Access {
     pub node: Node,
-    /// Physical access cost in DBU, equal to the drawn wire length (zero for a pad).
+    /// Physical access cost in DBU, equal to the added wire length (zero for pad or pin contact).
     pub cost: u64,
     pub kind: AccessKind,
     /// Draw every rectangle on the node's layer, in twice the DEF database
@@ -471,7 +482,7 @@ fn landings(nets: &[NetInput], layers: &[Layer]) -> Result<Vec<Landing>, Detaile
                     | (AccessKind::Jog, Direction::Vertical) => 0,
                     _ => 1,
                 };
-                let length = if access.kind == AccessKind::Via {
+                let length = if matches!(access.kind, AccessKind::Via | AccessKind::Pin) {
                     0
                 } else {
                     let [wire] = access.shapes.as_slice() else {
@@ -1076,6 +1087,22 @@ fn across(routing: &lef::RoutingLayer, direction: Direction) -> (i64, i64) {
     }
 }
 
+/// Validate a stated run even if none of its positions can be assigned to a layer.
+fn validate_track_run(first: i128, count: i128, step: i64) -> Result<(), &'static str> {
+    if step <= 0 {
+        return Err("TRACKS STEP must be positive");
+    }
+    if count <= 0 {
+        return Err("TRACKS DO count must be positive");
+    }
+    let last = first + (count - 1) * i128::from(step);
+    let limit = i128::from(detailed::MAX_COORDINATE);
+    if first < -limit || last > limit {
+        return Err("TRACKS run beyond the coordinate range");
+    }
+    Ok(())
+}
+
 /// Append an arithmetic progression only after checking its full extent and work budget.
 fn append_tracks(
     positions: &mut Vec<i64>,
@@ -1088,14 +1115,10 @@ fn append_tracks(
     if count <= 0 {
         return Ok(());
     }
-    let last = first + (count - 1) * i128::from(step);
-    let limit = i128::from(detailed::MAX_COORDINATE);
-    if first < -limit || last > limit {
-        return Err(Error::Grid {
-            layer: layer.to_owned(),
-            reason: "TRACKS run beyond the coordinate range",
-        });
-    }
+    validate_track_run(first, count, step).map_err(|reason| Error::Grid {
+        layer: layer.to_owned(),
+        reason,
+    })?;
     let count = usize::try_from(count)
         .ok()
         .filter(|n| n <= remaining)
@@ -1678,6 +1701,48 @@ impl<'a> Derive<'a> {
         Some((lo, hi))
     }
 
+    /// Resolve every DEF statement before deriving any per-layer grid. A statement
+    /// can supply tracks to several layers even if another name is unusable.
+    fn track_statements(&mut self, layers: usize) -> Result<Vec<Vec<usize>>, Error> {
+        let mut groups = vec![Vec::new(); layers];
+        for (i, tracks) in self.design.tracks.iter().enumerate() {
+            let subject = || format!("TRACKS {}", i + 1);
+            validate_track_run(
+                i128::from(tracks.start),
+                i128::from(tracks.count),
+                tracks.step,
+            )
+            .map_err(|reason| Error::Grid {
+                layer: tracks.layers.first().cloned().unwrap_or_else(subject),
+                reason,
+            })?;
+            if tracks.layers.is_empty() {
+                self.add(
+                    Status::Unsupported,
+                    "track_layer_unsupported",
+                    subject(),
+                    "this TRACKS statement has no layer assignment",
+                );
+            }
+            for name in &tracks.layers {
+                if let Some(index) = self.layer(name).and_then(|at| self.routing(at)) {
+                    let group = &mut groups[index];
+                    if group.last() != Some(&i) {
+                        group.push(i);
+                    }
+                } else {
+                    self.add(
+                        Status::Unsupported,
+                        "track_layer_unsupported",
+                        subject(),
+                        format!("TRACKS names {name}, which is not a routing layer of the graph"),
+                    );
+                }
+            }
+        }
+        Ok(groups)
+    }
+
     fn grids(&mut self, die: Option<((i64, i64), (i64, i64))>) -> Result<Vec<Grid>, Error> {
         let mut grids = Vec::new();
         let kept: Vec<(usize, Direction, i64)> = self
@@ -1694,8 +1759,9 @@ impl<'a> Derive<'a> {
         if kept.len() > detailed::MAX_LAYERS {
             return Err(Error::Kernel(DetailedError::TooManyLayers));
         }
+        let statements = self.track_statements(kept.len())?;
         let mut remaining = detailed::MAX_NODES;
-        for (at, direction, width) in kept {
+        for ((at, direction, width), statements) in kept.into_iter().zip(statements) {
             let name = self.tech.layers[at].name.clone();
             if width <= 0 {
                 return Err(Error::Grid {
@@ -1710,20 +1776,11 @@ impl<'a> Derive<'a> {
             let mut positions = Vec::new();
             let mut stated = None;
             let mut sideways = false;
-            for tracks in &self.design.tracks {
-                if !tracks.layers.iter().any(|layer| layer == &name) {
-                    continue;
-                }
+            for i in statements {
+                let tracks = &self.design.tracks[i];
                 if tracks.axis != wants {
                     sideways = true;
                     continue;
-                }
-                let grid = Error::Grid {
-                    layer: name.clone(),
-                    reason: "TRACKS STEP must be positive",
-                };
-                if tracks.step <= 0 {
-                    return Err(grid);
                 }
                 append_tracks(
                     &mut positions,
@@ -2022,6 +2079,21 @@ impl<'a> Derive<'a> {
                 drawing.obstacle_only = true;
                 continue;
             };
+            if entry.shapes.iter().any(|shape| match shape {
+                lef::ViaShape::Rect { mask, .. } | lef::ViaShape::Polygon { mask, .. } => {
+                    mask.is_some()
+                }
+            }) {
+                self.add(
+                    Status::Unverified,
+                    "via_mask_unverified",
+                    &via.name,
+                    format!(
+                        "via geometry on {} is checked without its mask assignment",
+                        entry.name
+                    ),
+                );
+            }
             for shape in &entry.shapes {
                 match shape {
                     lef::ViaShape::Rect { corners, .. } => {
@@ -2058,7 +2130,22 @@ impl<'a> Derive<'a> {
         conductors.sort_unstable();
         conductors.dedup();
         let stack = match conductors.as_slice() {
-            [a, b] if !obstacle_only => self.routing(*a).zip(self.routing(*b)),
+            [a, b] if !obstacle_only => {
+                if let Some(skipped) = (*a + 1..*b).find(|&layer| self.is_conductor(layer)) {
+                    self.add(
+                        Status::Unsupported,
+                        "via_stack_unsupported",
+                        name,
+                        format!(
+                            "via {name} has no landing on intervening conductor {}",
+                            self.tech.layers[skipped].name
+                        ),
+                    );
+                    None
+                } else {
+                    self.routing(*a).zip(self.routing(*b))
+                }
+            }
             [_, _] => None,
             _ => {
                 self.add(
@@ -2400,6 +2487,14 @@ impl<'a> Derive<'a> {
                 Some(BlockagePurpose::Slots) | Some(BlockagePurpose::Fills)
             ) {
                 continue;
+            }
+            if let Some(mask) = layer.mask {
+                self.add(
+                    Status::Unverified,
+                    "blockage_mask_unverified",
+                    &layer.layer,
+                    format!("the MASK {mask} blockage is applied to every mask on this layer"),
+                );
             }
             if let Some(rule) = &layer.rule {
                 let what = match rule {
@@ -2756,19 +2851,23 @@ impl<'a> Derive<'a> {
             .map(|s| s.rect)
     }
 
-    /// The cheapest via at `node` whose shapes clear the die boundary and
-    /// all metal except the terminal's own net.
-    fn access_via(&self, ctx: &Ctx, net: &str, node: Node, contact: &Rect) -> Option<usize> {
+    /// All conducting via exits at a candidate. The search chooses which
+    /// transition to use after the other terminals and conflicts are known.
+    fn access_vias<'s>(
+        &'s self,
+        ctx: &'s Ctx,
+        net: &'s str,
+        node: Node,
+        contact: &'s Rect,
+    ) -> impl Iterator<Item = usize> + 's {
         let layer = ctx.grids[node.layer].tech;
-        ctx.exits_at(node)
-            .filter(|&m| {
-                matches!(ctx.graph.get(m), Some(Move::Via { .. }))
-                    && Self::pads(ctx, m, layer).any(|pad| conducts(&pad, contact))
-                    && !ctx.shapes[m]
-                        .iter()
-                        .any(|s| self.shape_blocked(ctx.bins, s, Some(net)))
-            })
-            .min_by_key(|&m| (ctx.graph.cost(m), m))
+        ctx.exits_at(node).filter(move |&m| {
+            matches!(ctx.graph.get(m), Some(Move::Via { .. }))
+                && Self::pads(ctx, m, layer).any(|pad| conducts(&pad, contact))
+                && !ctx.shapes[m]
+                    .iter()
+                    .any(|s| self.shape_blocked(ctx.bins, s, Some(net)))
+        })
     }
 
     /// The candidates that reach one terminal shape; the access vias are
@@ -2816,15 +2915,35 @@ impl<'a> Derive<'a> {
         let free = |at| ctx.exits_at(at).any(|m| !ctx.blocked[m]);
         let crosses = |r| self.shape_blocked(ctx.bins, &LayerRect::new(tech, r), Some(net));
         let stops = &ctx.graph.layers()[routing].stops;
-        // Translate the pad's relative extent back from the pin edges to
-        // candidate track/stop centers. access_via tests actual pad contact.
+        // The pad bounds include the origin, so this range covers both direct
+        // contact with the pin and every crossing whose translated pad may reach it.
         let pad = ctx.pad_bounds[routing];
         let tracks = coordinate_range(&grid.tracks, c0 - pad[across + 2], c1 - pad[across]);
         let pad_stops = &stops[coordinate_range(stops, a0 - pad[along + 2], a1 - pad[along])];
         for &track in &grid.tracks[tracks] {
             for &stop in pad_stops {
                 let node = node(track, stop);
-                if let Some(m) = self.access_via(ctx, net, node, rect) {
+                let (x, y) = doubled((node.x, node.y));
+                if contains_point(rect, (x, y)) {
+                    // Another terminal can meet existing pin metal here. Its
+                    // local footprint preserves edge and corner contacts.
+                    let contact = [
+                        rect[0].max(x - half),
+                        rect[1].max(y - half),
+                        rect[2].min(x + half),
+                        rect[3].min(y + half),
+                    ];
+                    if !crosses(contact) {
+                        charge_access(remaining, 1)?;
+                        out.push(Access {
+                            node,
+                            cost: 0,
+                            kind: AccessKind::Pin,
+                            shapes: vec![contact],
+                        });
+                    }
+                }
+                for m in self.access_vias(ctx, net, node, rect) {
                     let pads = || Self::pads(ctx, m, tech);
                     charge_access(remaining, pads().count())?;
                     opened.insert(m);
@@ -2834,7 +2953,6 @@ impl<'a> Derive<'a> {
                         kind: AccessKind::Via,
                         shapes: pads().collect(),
                     });
-                    break;
                 }
             }
         }
@@ -2899,8 +3017,9 @@ impl<'a> Derive<'a> {
                     continue;
                 }
                 let node = node(track, stop);
-                let via = self.access_via(ctx, net, node, &access);
-                opened.extend(via);
+                let mut vias = self.access_vias(ctx, net, node, &access).peekable();
+                let has_via = vias.peek().is_some();
+                opened.extend(vias);
                 charge_access(remaining, 1)?;
                 out.push(Access {
                     node,
@@ -2910,7 +3029,7 @@ impl<'a> Derive<'a> {
                 });
                 // Without an exit this jog can still meet another port here.
                 // Keep looking for an independent connection to the graph.
-                if via.is_some() || free(node) {
+                if has_via || free(node) {
                     break;
                 }
             }
@@ -2972,11 +3091,15 @@ impl<'a> Derive<'a> {
         let mut ok = true;
         for terminal in terminals {
             terminal.access.retain(|a| {
+                // Via attachments already carry the pad needed to leave a
+                // covered stop by via. Keep a bare pin contact when another
+                // terminal can join it there without drawing that pad.
                 a.kind == AccessKind::Via
                     || at_node[&a.node].is_none()
-                    || ctx
-                        .exits_at(a.node)
-                        .any(|m| !ctx.blocked[m] || opened.contains(&m))
+                    || (a.kind != AccessKind::Pin
+                        && ctx
+                            .exits_at(a.node)
+                            .any(|m| !ctx.blocked[m] || opened.contains(&m)))
             });
             terminal.access.sort_by(|a, b| {
                 let order = |a: &Access| (a.cost, a.node.layer, a.node.x, a.node.y, a.kind);
