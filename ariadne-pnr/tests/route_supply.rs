@@ -1,0 +1,560 @@
+//! Coarse signal wire supply from tracks, blockages and fixed macros, on a
+//! hand-counted grid.
+//!
+//! The grid is four columns by two rows of 1000 DBU cells. `M1` is
+//! horizontal with tracks at `y` = 100, 500, 900, 1300 and 1700: three in
+//! row 0 and two in row 1. `M2` is vertical with tracks at `x` = 200, 1200,
+//! 2200 and 3200: one per column. So every `M1` edge of row 0 holds 3
+//! tracks, every one of row 1 holds 2, and every `M2` edge holds 1.
+//! Capacities are listed per layer in `(y, x)` order of the edge's lower
+//! end: six `M1` edges, then four `M2` edges.
+
+use ariadne_pnr::def::{self, Axis, Blockage, Design, LayerBlockage, ViaGeometry};
+use ariadne_pnr::lef::{self, Technology};
+use ariadne_pnr::route::global::{
+    route, Edge, EdgeKind, Node, RouteError, Routing, Schedule, UNLIMITED,
+};
+use ariadne_pnr::route::supply::{supply, BlockageOption, Supply, SupplyError, MAX_TRACKS};
+
+const LIBRARY: &str = "\
+VERSION 5.8 ;
+UNITS DATABASE MICRONS 1000 ; END UNITS
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.4 ;
+  WIDTH 0.1 ;
+  SPACING 0.1 ;
+END M1
+LAYER V1
+  TYPE CUT ;
+  WIDTH 0.05 ;
+  SPACING 0.05 ;
+END V1
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 1.0 ;
+  WIDTH 0.2 ;
+  SPACING 0.2 ;
+END M2
+MACRO BLOCK
+  CLASS BLOCK ;
+  ORIGIN 0.1 0.2 ;
+  SIZE 2.0 BY 1.0 ;
+  OBS
+    LAYER M1 ;
+      RECT 0.2 0.3 1.2 0.7 ;
+    LAYER M2 ;
+      RECT 0.4 0.1 0.8 0.6 ;
+  END
+END BLOCK
+MACRO NOSIZE
+  CLASS BLOCK ;
+END NOSIZE
+END LIBRARY";
+
+const HEADER: &str = "\
+VERSION 5.8 ;
+DESIGN s ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 4000 2000 ) ;
+GCELLGRID X 0 DO 4 STEP 1000 ;
+GCELLGRID Y 0 DO 2 STEP 1000 ;
+TRACKS Y 100 DO 5 STEP 400 LAYER M1 ;
+TRACKS X 200 DO 4 STEP 1000 LAYER M2 ;
+";
+
+/// `M1` row 0, `M1` row 1, then the four `M2` edges.
+const BASELINE: [&[u32]; 2] = [&[3, 3, 3, 2, 2, 2], &[1, 1, 1, 1]];
+
+fn library() -> Technology {
+    lef::parse(LIBRARY).expect("the LEF reads")
+}
+
+fn design(body: &str) -> Design {
+    designed(HEADER, body)
+}
+
+fn designed(header: &str, body: &str) -> Design {
+    def::parse(&format!("{header}{body}END DESIGN")).expect("the DEF reads")
+}
+
+fn derive(design: &Design, library: &Technology) -> Result<Supply, SupplyError> {
+    supply(design, library, 1)
+}
+
+fn node(x: usize, y: usize, layer: usize) -> Node {
+    Node { x, y, layer }
+}
+
+fn wire(x: usize, y: usize, layer: usize) -> Edge {
+    Edge {
+        from: node(x, y, layer),
+        kind: EdgeKind::Wire,
+    }
+}
+
+fn via(x: usize, y: usize, layer: usize) -> Edge {
+    Edge {
+        from: node(x, y, layer),
+        kind: EdgeKind::Via,
+    }
+}
+
+/// The capacity of every wire edge of each layer, in `(y, x)` order.
+fn capacities(supply: &Supply) -> Vec<Vec<u32>> {
+    (0..supply.layers().len())
+        .map(|layer| {
+            let mut edges = Vec::new();
+            for y in 0..supply.y_lines().len() {
+                for x in 0..supply.x_lines().len() {
+                    if let Some(capacity) = supply.grid().capacity(wire(x, y, layer)) {
+                        edges.push(capacity);
+                    }
+                }
+            }
+            edges
+        })
+        .collect()
+}
+
+fn assert_capacities(supply: &Supply, m1: &[u32], m2: &[u32]) {
+    assert_eq!(supply.layers(), ["M1", "M2"]);
+    let found = capacities(supply);
+    assert_eq!(found[0], m1, "M1");
+    assert_eq!(found[1], m2, "M2");
+}
+
+fn two_pin(supply: &Supply, from: Node, to: Node) -> Result<Routing, RouteError> {
+    route(supply.grid(), &[vec![from, to]], &Schedule::default())
+}
+
+fn usage(routing: &Routing, edge: Edge) -> u32 {
+    routing
+        .edge_use
+        .iter()
+        .find(|used| used.edge == edge)
+        .map_or(0, |used| used.usage)
+}
+
+/// The baseline, the grid lines, the cells and the determinism of it all.
+#[test]
+fn tracks_supply_their_cells() {
+    let supply = derive(&design(""), &library()).expect("the supply derives");
+    assert_capacities(&supply, BASELINE[0], BASELINE[1]);
+    assert_eq!(supply.x_lines(), [0, 1000, 2000, 3000, 4000]);
+    assert_eq!(supply.y_lines(), [0, 1000, 2000]);
+    assert_eq!(supply.cell(0, 0), Some((0, 0)));
+    assert_eq!(supply.cell(999, 999), Some((0, 0)));
+    assert_eq!(
+        supply.cell(1000, 1000),
+        Some((1, 1)),
+        "a shared line belongs to the cell above or right"
+    );
+    assert_eq!(supply.cell(3999, 1999), Some((3, 1)));
+    assert_eq!(supply.cell(4000, 0), None, "the last line is outside");
+    assert_eq!(supply.cell(0, 2000), None);
+    assert_eq!(supply.cell(-1, 500), None);
+    assert_eq!(supply.layer("M1"), Some(0));
+    assert_eq!(supply.layer("M2"), Some(1));
+    assert_eq!(supply.layer("V1"), None, "a cut layer is not in the stack");
+
+    // Via edges are the kernel's, unlimited, and the wire edges are ours.
+    assert_eq!(supply.grid().capacity(via(0, 0, 0)), Some(UNLIMITED));
+    assert_eq!(supply.grid().capacity(wire(2, 1, 0)), Some(2));
+    assert_eq!(
+        supply.grid().capacity(wire(3, 1, 0)),
+        None,
+        "no edge past the last column"
+    );
+    assert_eq!(
+        supply.grid().capacity(wire(0, 1, 1)),
+        None,
+        "M2 has no edge above row 1"
+    );
+
+    let again = derive(&design(""), &library()).expect("the supply derives");
+    assert_eq!(
+        capacities(&supply),
+        capacities(&again),
+        "the same design and library give the same supply"
+    );
+    assert_eq!(
+        (supply.x_lines(), supply.y_lines(), supply.layers()),
+        (again.x_lines(), again.y_lines(), again.layers())
+    );
+    let routing = two_pin(&supply, node(0, 0, 0), node(3, 0, 0)).expect("the net routes");
+    assert_eq!(
+        routing,
+        two_pin(&again, node(0, 0, 0), node(3, 0, 0)).unwrap()
+    );
+    assert_eq!((routing.wirelength, routing.vias), (3, 0));
+    assert_eq!(supply.into_grid().capacity(wire(1, 1, 0)), Some(2));
+}
+
+/// A track on a shared g-cell line belongs to the cell above it, a vertical
+/// one to the cell to its right; one on the last line supplies nothing; and
+/// a coordinate two statements define is one track.
+#[test]
+fn boundary_tracks_belong_to_one_cell() {
+    let body = "\
+TRACKS Y 0 DO 1 STEP 100 LAYER M1 ;
+TRACKS Y 1000 DO 1 STEP 100 LAYER M1 ;
+TRACKS Y 2000 DO 1 STEP 100 LAYER M1 ;
+TRACKS Y 500 DO 1 STEP 100 LAYER M1 ;
+TRACKS X 1000 DO 1 STEP 100 LAYER M2 ;
+";
+    let supply = derive(&design(body), &library()).expect("the supply derives");
+    // Row 0 gains y = 0; row 1 gains y = 1000; y = 2000 is outside; the
+    // second y = 500 is the same track. Column 1 gains x = 1000.
+    assert_capacities(&supply, &[4, 4, 4, 3, 3, 3], &[1, 2, 1, 1]);
+}
+
+/// A DEF rectangle on one layer removes the tracks that cross it, from the
+/// edges whose two cells it meets, and nothing else: a rectangle abutting a
+/// span's end removes nothing.
+#[test]
+fn def_rectangle_removes_crossing_tracks_on_its_layer() {
+    let body = "BLOCKAGES 1 ; - LAYER M1 RECT ( 1000 400 ) ( 2000 1000 ) ; END BLOCKAGES ";
+    let supply = derive(&design(body), &library()).expect("the supply derives");
+    // Row 0 tracks y = 500 and 900 cross the rectangle. Its x range
+    // [1000, 2000] meets the spans of edges (0, 0) and (1, 0), and ends
+    // where the span of (2, 0) begins.
+    assert_capacities(&supply, &[1, 1, 3, 2, 2, 2], BASELINE[1]);
+}
+
+/// A DEF polygon removes a track only where the polygon is, not where its
+/// bounding box is: the triangle's tracks at y = 1300 and 1700 lie inside
+/// its box but meet it only in column 3.
+#[test]
+fn def_polygon_removes_only_inside_the_polygon() {
+    let body =
+        "BLOCKAGES 1 ; - LAYER M1 POLYGON ( 2000 0 ) ( 4000 0 ) ( 4000 2000 ) ; END BLOCKAGES ";
+    let supply = derive(&design(body), &library()).expect("the supply derives");
+    // At y the triangle covers x in [2000 + y, 4000]. Row 0: every track
+    // meets it over the spans of edges (1, 0) and (2, 0) and none over
+    // (0, 0). Row 1: at y = 1300 and 1700 it lies at x >= 3300, so only
+    // edge (2, 1) loses them; edge (1, 1) keeps both although the box
+    // [2000, 4000] x [0, 2000] holds their spans' ends.
+    assert_capacities(&supply, &[3, 0, 0, 2, 2, 0], BASELINE[1]);
+}
+
+/// The oriented `OBS` of a fixed macro with a nonzero `ORIGIN`, placed with
+/// an orientation that swaps the axes, removes tracks where its hand-placed
+/// DEF rectangles do.
+#[test]
+fn fixed_macro_obstruction_removes_tracks_where_its_shapes_land() {
+    // Macro BLOCK: ORIGIN (100, 200), SIZE (2000, 1000), placed FIXED at
+    // (3000, 0) W. A LEF point p lands at O(p + o) + anchor_O(s) + location
+    // with O(x, y) = (-y, x) and anchor_W(s) = (1000, 0):
+    //   (4000 - (p.y + 200), p.x + 100 + 300) = (3800 - p.y, p.x + 100).
+    // M1 RECT (200, 300) (1200, 700) lands at x in [3100, 3500] and y in
+    // [300, 1300]; M2 RECT (400, 100) (800, 600) at x in [3200, 3700] and
+    // y in [500, 900].
+    let body = "COMPONENTS 1 ; - u_block BLOCK + FIXED ( 3000 0 ) W ; END COMPONENTS ";
+    let fixed = derive(&design(body), &library()).expect("the supply derives");
+    // M1: row 0 tracks 500 and 900 meet the M1 shape over edge (2, 0);
+    // row 1 track 1300 runs along its top edge over edge (2, 1).
+    // M2: track x = 3200 runs along the M2 shape's left edge in column 3.
+    assert_capacities(&fixed, &[3, 3, 1, 2, 2, 1], &[1, 1, 1, 0]);
+
+    let placed = "BLOCKAGES 2 ; \
+        - LAYER M1 RECT ( 3100 300 ) ( 3500 1300 ) ; \
+        - LAYER M2 RECT ( 3200 500 ) ( 3700 900 ) ; \
+        END BLOCKAGES ";
+    assert_eq!(
+        capacities(&fixed),
+        capacities(&derive(&design(placed), &library()).unwrap()),
+        "the OBS lands on the hand-placed rectangles"
+    );
+
+    let cover = "COMPONENTS 1 ; - u_block BLOCK + COVER ( 3000 0 ) W ; END COMPONENTS ";
+    assert_eq!(
+        capacities(&fixed),
+        capacities(&derive(&design(cover), &library()).unwrap())
+    );
+    // A placed component can move, so its OBS removes nothing.
+    let movable = "COMPONENTS 1 ; - u_block BLOCK + PLACED ( 3000 0 ) W ; END COMPONENTS ";
+    let supply = derive(&design(movable), &library()).expect("the supply derives");
+    assert_capacities(&supply, BASELINE[0], BASELINE[1]);
+}
+
+/// A track that meets several obstacles is removed once, and a capacity
+/// never drops below zero.
+#[test]
+fn overlapping_obstacles_remove_a_track_once() {
+    let body = "BLOCKAGES 3 ; \
+        - LAYER M1 RECT ( 1000 400 ) ( 2000 600 ) ; \
+        - LAYER M1 RECT ( 1500 400 ) ( 2500 600 ) ; \
+        - LAYER M1 POLYGON ( 1200 800 ) ( 1800 800 ) ( 1800 1000 ) ( 1200 1000 ) ; \
+        END BLOCKAGES ";
+    let supply = derive(&design(body), &library()).expect("the supply derives");
+    // Both rectangles hold track 500; the polygon holds track 900. Over
+    // edge (0, 0) both tracks go; over (1, 0) track 500 goes once for two
+    // rectangles; over (2, 0) only track 500, by the second rectangle.
+    assert_capacities(&supply, &[1, 1, 2, 2, 2, 2], BASELINE[1]);
+}
+
+/// Slots, fill and placement blockages leave the wire supply alone;
+/// `+ EXCEPTPGNET` keeps signal nets out in full.
+#[test]
+fn slots_fills_and_placement_blockages_leave_capacity_intact() {
+    let body = "BLOCKAGES 3 ; \
+        - LAYER M1 + SLOTS RECT ( 0 0 ) ( 4000 2000 ) ; \
+        - LAYER M2 + FILLS RECT ( 0 0 ) ( 4000 2000 ) ; \
+        - PLACEMENT RECT ( 0 0 ) ( 4000 2000 ) ; \
+        END BLOCKAGES ";
+    let supply = derive(&design(body), &library()).expect("the supply derives");
+    assert_capacities(&supply, BASELINE[0], BASELINE[1]);
+
+    let body =
+        "BLOCKAGES 1 ; - LAYER M1 + EXCEPTPGNET RECT ( 1000 0 ) ( 2000 2000 ) ; END BLOCKAGES ";
+    let supply = derive(&design(body), &library()).expect("the supply derives");
+    assert_capacities(&supply, &[0, 0, 3, 0, 0, 2], BASELINE[1]);
+}
+
+/// Each modifier that changes which tracks a record removes is refused by
+/// name and index; one on a record that removes nothing is not read.
+#[test]
+fn unmodelled_blockage_options_are_refused() {
+    let library = library();
+    for (text, option) in [
+        ("+ PUSHDOWN", BlockageOption::Pushdown),
+        ("+ COMPONENT u_block", BlockageOption::Component),
+        ("+ SPACING 10", BlockageOption::Spacing),
+        ("+ DESIGNRULEWIDTH 20", BlockageOption::DesignRuleWidth),
+        ("+ MASK 1", BlockageOption::Mask),
+    ] {
+        let body = format!(
+            "COMPONENTS 1 ; - u_block BLOCK + UNPLACED ; END COMPONENTS \
+            BLOCKAGES 2 ; - LAYER M1 RECT ( 0 0 ) ( 100 100 ) ; \
+            - LAYER M2 {text} RECT ( 0 0 ) ( 100 100 ) ; END BLOCKAGES "
+        );
+        assert_eq!(
+            derive(&design(&body), &library),
+            Err(SupplyError::UnsupportedBlockageOption {
+                blockage: 1,
+                option
+            }),
+            "{text}"
+        );
+    }
+    let body = "BLOCKAGES 2 ; \
+        - LAYER M1 + SLOTS + PUSHDOWN RECT ( 0 0 ) ( 4000 2000 ) ; \
+        - LAYER V1 + SPACING 10 RECT ( 0 0 ) ( 4000 2000 ) ; \
+        END BLOCKAGES ";
+    let supply = derive(&design(body), &library).expect("the supply derives");
+    assert_capacities(&supply, BASELINE[0], BASELINE[1]);
+}
+
+/// A two-pin net detours around an edge whose capacity a blockage zeroes,
+/// with no use of that edge; a cut through every layer is unreachable.
+#[test]
+fn routes_avoid_physically_blocked_edges() {
+    let body = "BLOCKAGES 1 ; - LAYER M1 RECT ( 1000 0 ) ( 2000 1000 ) ; END BLOCKAGES ";
+    let supply = derive(&design(body), &library()).expect("the supply derives");
+    assert_capacities(&supply, &[0, 0, 3, 2, 2, 2], BASELINE[1]);
+    let routing = two_pin(&supply, node(0, 0, 0), node(3, 0, 0)).expect("the net routes");
+    assert!(routing.converged);
+    assert_eq!(
+        (routing.wirelength, routing.vias),
+        (5, 4),
+        "up, over row 1, down"
+    );
+    assert_eq!(usage(&routing, wire(0, 0, 0)), 0);
+    assert_eq!(usage(&routing, wire(1, 0, 0)), 0);
+
+    let cut = "BLOCKAGES 2 ; \
+        - LAYER M1 RECT ( 1000 0 ) ( 2000 2000 ) ; \
+        - LAYER M2 RECT ( 1000 0 ) ( 2000 2000 ) ; \
+        END BLOCKAGES ";
+    let supply = derive(&design(cut), &library()).expect("the supply derives");
+    assert_capacities(&supply, &[0, 0, 3, 0, 0, 2], &[1, 0, 1, 1]);
+    assert_eq!(
+        two_pin(&supply, node(0, 0, 0), node(3, 0, 0)),
+        Err(RouteError::UnreachablePin { net: 0, pin: 1 })
+    );
+}
+
+/// The GCell grid must be present and well formed, and fit the kernel.
+#[test]
+fn invalid_grids_are_refused() {
+    let library = library();
+    let without_y = HEADER.replace("GCELLGRID Y 0 DO 2 STEP 1000 ;\n", "");
+    assert_eq!(
+        derive(&designed(&without_y, ""), &library),
+        Err(SupplyError::MissingGcellGrid { axis: Axis::Y })
+    );
+    let zero_step = HEADER.replace("GCELLGRID Y 0 DO 2 STEP 1000", "GCELLGRID Y 0 DO 2 STEP 0");
+    assert_eq!(
+        derive(&designed(&zero_step, ""), &library),
+        Err(SupplyError::InvalidGcellGrid { axis: Axis::Y })
+    );
+    let huge = HEADER
+        .replace(
+            "GCELLGRID X 0 DO 4 STEP 1000",
+            "GCELLGRID X 0 DO 2000 STEP 1",
+        )
+        .replace(
+            "GCELLGRID Y 0 DO 2 STEP 1000",
+            "GCELLGRID Y 0 DO 2000 STEP 1",
+        );
+    assert_eq!(
+        derive(&designed(&huge, ""), &library),
+        Err(SupplyError::Route(RouteError::GridTooLarge))
+    );
+    let far = HEADER.replace(
+        "GCELLGRID X 0 DO 4 STEP 1000",
+        "GCELLGRID X 9223372036854775700 DO 4 STEP 1000",
+    );
+    assert_eq!(
+        derive(&designed(&far, ""), &library),
+        Err(SupplyError::Overflow {
+            subject: "the GCELLGRID along X".into()
+        })
+    );
+    let mut no_units = design("");
+    no_units.scale = None;
+    assert_eq!(derive(&no_units, &library), Err(SupplyError::MissingUnits));
+}
+
+/// `TRACKS` statements must name a routing layer of the stack, run along
+/// its direction and step forward, and stay within [`MAX_TRACKS`].
+#[test]
+fn invalid_tracks_are_refused() {
+    let library = library();
+    let cases: [(String, SupplyError); 5] = [
+        (
+            "TRACKS X 100 DO 5 STEP 400 LAYER M1 ; ".to_owned(),
+            SupplyError::TrackAxis {
+                statement: 0,
+                layer: "M1".into(),
+            },
+        ),
+        (
+            "TRACKS Y 100 DO 5 STEP 0 LAYER M1 ; ".to_owned(),
+            SupplyError::TrackStep { statement: 0 },
+        ),
+        (
+            "TRACKS Y 100 DO 5 STEP 400 LAYER V1 ; ".to_owned(),
+            SupplyError::TrackLayer {
+                statement: 0,
+                layer: "V1".into(),
+            },
+        ),
+        (
+            "TRACKS Y 100 DO 5 STEP 400 LAYER M9 ; ".to_owned(),
+            SupplyError::TrackLayer {
+                statement: 0,
+                layer: "M9".into(),
+            },
+        ),
+        (
+            // Both statements together exceed MAX_TRACKS coordinates.
+            format!(
+                "TRACKS Y 100 DO {half} STEP 400 LAYER M1 ; TRACKS Y 0 DO {half} STEP 400 LAYER M1 ; ",
+                half = MAX_TRACKS / 2 + 1
+            ),
+            SupplyError::TooManyTracks { statement: 1 },
+        ),
+    ];
+    let header = HEADER
+        .replace("TRACKS Y 100 DO 5 STEP 400 LAYER M1 ;\n", "")
+        .replace("TRACKS X 200 DO 4 STEP 1000 LAYER M2 ;\n", "");
+    for (statement, error) in cases {
+        assert_eq!(
+            derive(&designed(&header, &statement), &library),
+            Err(error),
+            "{statement}"
+        );
+    }
+}
+
+/// A diagonal routing layer, an unknown macro, a macro without `SIZE`, a
+/// polygon with another edge and a bad via cost are each refused by name.
+#[test]
+fn unsupported_inputs_are_refused() {
+    // The library ends with END LIBRARY, so insert the layer before it.
+    let text = LIBRARY.replace("END LIBRARY", "LAYER M3 TYPE ROUTING ; DIRECTION DIAG45 ; PITCH 0.4 ; WIDTH 0.1 ; SPACING 0.1 ; END M3\nEND LIBRARY");
+    let diagonal = lef::parse(&text).unwrap();
+    assert_eq!(
+        derive(&design(""), &diagonal),
+        Err(SupplyError::DiagonalLayer { layer: "M3".into() })
+    );
+
+    let library = library();
+    let body = "COMPONENTS 1 ; - u_x NOPE + FIXED ( 0 0 ) N ; END COMPONENTS ";
+    assert_eq!(
+        derive(&design(body), &library),
+        Err(SupplyError::UnknownMacro {
+            component: "u_x".into(),
+            model: "NOPE".into()
+        })
+    );
+    let body = "COMPONENTS 1 ; - u_x NOSIZE + FIXED ( 0 0 ) N ; END COMPONENTS ";
+    assert_eq!(
+        derive(&design(body), &library),
+        Err(SupplyError::MissingSize {
+            model: "NOSIZE".into()
+        })
+    );
+
+    let mut broken = design("");
+    broken.blockages.push(Blockage::Layer(LayerBlockage {
+        layer: "M1".into(),
+        purpose: None,
+        pushdown: false,
+        except_pg_net: false,
+        component: None,
+        rule: None,
+        mask: None,
+        shapes: vec![ViaGeometry::Polygon(vec![(0, 0), (1000, 100), (2000, 0)])],
+    }));
+    assert_eq!(
+        derive(&broken, &library),
+        Err(SupplyError::InvalidPolygon {
+            subject: "blockage 0".into()
+        })
+    );
+    let plain = design("");
+    assert_eq!(
+        supply(&plain, &library, 0),
+        Err(SupplyError::Route(RouteError::ParameterOutOfRange(
+            "via_cost"
+        )))
+    );
+    let supply = supply(&plain, &library, 3).expect("the supply derives");
+    assert_capacities(&supply, BASELINE[0], BASELINE[1]);
+    assert_eq!(
+        two_pin(&supply, node(0, 0, 0), node(3, 0, 0)).unwrap().vias,
+        0
+    );
+}
+
+/// LEF and DEF scales need not agree: a LEF value converts exactly when it
+/// can, and a value that cannot is refused.
+#[test]
+fn lef_values_convert_exactly_or_not_at_all() {
+    // At 2000 units per micron every LEF value of BLOCK is even, so each
+    // lands on the same DEF coordinate as at 1000.
+    let odd = LIBRARY
+        .replace("DATABASE MICRONS 1000", "DATABASE MICRONS 2000")
+        .replace("ORIGIN 0.1 0.2", "ORIGIN 0.1005 0.2");
+    let odd = lef::parse(&odd).unwrap();
+    let body = "COMPONENTS 1 ; - u_block BLOCK + FIXED ( 3000 0 ) W ; END COMPONENTS ";
+    assert_eq!(
+        derive(&design(body), &odd),
+        Err(SupplyError::InexactScale {
+            model: "BLOCK".into()
+        })
+    );
+
+    let exact =
+        lef::parse(&LIBRARY.replace("DATABASE MICRONS 1000", "DATABASE MICRONS 2000")).unwrap();
+    let at_two_thousand = derive(&design(body), &exact).expect("the supply derives");
+    let at_one_thousand = derive(&design(body), &library()).expect("the supply derives");
+    assert_eq!(capacities(&at_two_thousand), capacities(&at_one_thousand));
+    assert_eq!(capacities(&at_two_thousand)[0], [3, 3, 1, 2, 2, 1]);
+    assert_eq!(capacities(&at_two_thousand)[1], [1, 1, 1, 0]);
+}
