@@ -1,5 +1,6 @@
 //! Free site intervals and the Abacus assignment. The documentation of
 //! [`super`] states the method and its sources.
+use super::regions::{carve, check_capacity, Confinement, Demand};
 use super::{overlap_witnesses, Cell, LegalizeError, Model, Rect, Site};
 use crate::def::{Design, Orientation, Placement, Position};
 use crate::geometry::Dbu;
@@ -96,8 +97,19 @@ pub fn legalize(
     technology: &Technology,
     targets: &HashMap<String, (f64, f64)>,
 ) -> Result<Legalized, LegalizeError> {
+    legalize_with(design, technology, targets, &design.region_membership()?)
+}
+
+/// [`legalize`] with the region membership already resolved.
+pub(crate) fn legalize_with(
+    design: &Design,
+    technology: &Technology,
+    targets: &HashMap<String, (f64, f64)>,
+    membership: &crate::def::RegionMembership,
+) -> Result<Legalized, LegalizeError> {
     let model = Model::build(design, technology)?;
     let name = |index: usize| design.components[index].name.clone();
+    let confinement = Confinement::with(design, membership);
 
     // The orientations of the rows of each site.
     let mut row_orientations = vec![Vec::new(); model.sites.len()];
@@ -147,19 +159,21 @@ pub fn legalize(
             }
         };
         let (site, sites) = model.movable(index)?;
-        let named = || (name(index), component.model.clone());
-        let orientations = &row_orientations[site];
-        if orientations.is_empty() {
-            let (component, model) = named();
-            return Err(LegalizeError::IncompatibleSite { component, model });
-        }
-        let cell = &model.cells[index];
-        if !orientations
-            .iter()
-            .any(|&row| orientation_in(row, cell, &model.sites[site]).is_some())
-        {
-            let (component, model) = named();
-            return Err(LegalizeError::IncompatibleOrientation { component, model });
+        if confinement.confined[index].is_none() {
+            let named = || (name(index), component.model.clone());
+            let orientations = &row_orientations[site];
+            if orientations.is_empty() {
+                let (component, model) = named();
+                return Err(LegalizeError::IncompatibleSite { component, model });
+            }
+            let cell = &model.cells[index];
+            if !orientations
+                .iter()
+                .any(|&row| orientation_in(row, cell, &model.sites[site]).is_some())
+            {
+                let (component, model) = named();
+                return Err(LegalizeError::IncompatibleOrientation { component, model });
+            }
         }
         movables.push(Movable {
             component: index,
@@ -190,148 +204,183 @@ pub fn legalize(
             second: name(obstacle_owners[second]),
         });
     }
-    let intervals = free_intervals(&model, model.takes_sites(&obstacles));
-    let mut required = vec![0_i64; model.sites.len()];
-    for cell in &movables {
-        required[cell.site] = required[cell.site].saturating_add(cell.sites);
-    }
-    let mut available = vec![0_i64; model.sites.len()];
-    for interval in &intervals {
-        let site = model.rows[interval.row].site;
-        available[site] = available[site].saturating_add(interval.sites);
-    }
-    if let Some(site) = (0..model.sites.len()).find(|&site| required[site] > available[site]) {
-        return Err(LegalizeError::InsufficientCapacity {
-            site: model.site_names[site].to_owned(),
-            required: required[site],
-            available: available[site],
-        });
-    }
-
+    // The free sites, split where the regions' ownership changes.
+    let owned = carve(
+        &free_intervals(&model, model.takes_sites(&obstacles)),
+        design,
+    );
+    check_capacity(
+        design,
+        &model,
+        &confinement,
+        &movables
+            .iter()
+            .map(|cell| Demand {
+                component: cell.component,
+                site: cell.site,
+                sites: cell.sites,
+            })
+            .collect::<Vec<_>>(),
+        &owned,
+    )?;
     let key = |cell: &Movable| design.components[cell.component].name.as_str();
     movables.sort_by(|a, b| {
         a.x.cmp(&b.x)
-            .then(a.y.cmp(&b.y))
+            .then_with(|| a.y.cmp(&b.y))
             .then_with(|| key(a).cmp(key(b)))
     });
 
-    // Intervals come in increasing (y, x). A band is the intervals of one y.
-    let mut segments: Vec<Segment> = intervals.iter().map(Segment::new).collect();
-    let mut bands: Vec<Range<usize>> = Vec::new();
-    for (index, interval) in intervals.iter().enumerate() {
-        match bands.last_mut() {
-            Some(band) if intervals[band.start].y == interval.y => band.end = index + 1,
-            _ => bands.push(index..index + 1),
-        }
-    }
-    let band_y = |band: usize| intervals[bands[band].start].y;
+    // One phase for the members of each confining region, in `REGIONS`
+    // order, then one for the cells no region confines, so that a cell an
+    // inclusive region does not confine does not take the sites its members
+    // still need. Each phase assigns into the runs of sites that admit its
+    // cells and that the earlier phases left free.
+    let class = |cell: &Movable| confinement.confined[cell.component];
+    let mut phases: Vec<Option<usize>> = movables.iter().map(class).collect();
+    phases.sort_unstable_by_key(|&region| region.unwrap_or(usize::MAX));
+    phases.dedup();
 
+    let mut legal = design.clone();
     let mut stats = Stats {
         cells: movables.len(),
         obstacles: obstacles.len(),
-        intervals: intervals.len(),
+        intervals: 0,
         row_trials: 0,
         interval_trials: 0,
         merges: 0,
         squared_displacement: 0.0,
         l1_displacement: 0.0,
     };
-    for (index, cell) in movables.iter().enumerate() {
-        let info = &model.cells[cell.component];
-        let mut best: Option<(RBig, usize, Appended)> = None;
-        let above = bands.partition_point(|band| cell.y > RBig::from(intervals[band.start].y));
-        outward(
-            0..bands.len(),
-            above,
-            |band| (&cell.y - RBig::from(band_y(band))).abs(),
-            |band, dy| {
-                let vertical = &dy * &dy;
-                if best.as_ref().is_some_and(|(cost, ..)| vertical >= *cost) {
-                    return false;
-                }
-                stats.row_trials += 1;
-                let band = bands[band].clone();
-                let right = band.start
-                    + intervals[band.clone()]
-                        .partition_point(|interval| cell.x >= RBig::from(interval.x));
-                // How far the cell must move in x to lie inside the interval:
-                // right to its start, or left to the last place it fits.
-                let reach = |segment: usize| {
-                    let interval = &intervals[segment];
-                    let end = interval.x + interval.sites * interval.site_width;
-                    let from_start = &cell.x - RBig::from(interval.x);
-                    if from_start < RBig::ZERO {
-                        -from_start
-                    } else {
-                        (&cell.x - RBig::from(end) + RBig::from(info.size.0)).max(RBig::ZERO)
-                    }
-                };
-                outward(band, right, reach, |segment, dx| {
-                    if best
-                        .as_ref()
-                        .is_some_and(|(cost, ..)| &vertical + &dx * &dx >= *cost)
-                    {
+    // The immovable footprints, then those of the cells already assigned.
+    let mut taken = obstacles;
+    for phase in phases {
+        let free = free_intervals(&model, model.takes_sites(&taken));
+        let intervals = confinement.runs(&carve(&free, design), phase);
+        stats.intervals += intervals.len();
+        // Intervals come in increasing (y, x). A band is the intervals of one y.
+        let mut segments: Vec<Segment> = intervals.iter().map(Segment::new).collect();
+        let mut bands: Vec<Range<usize>> = Vec::new();
+        for (index, interval) in intervals.iter().enumerate() {
+            match bands.last_mut() {
+                Some(band) if intervals[band.start].y == interval.y => band.end = index + 1,
+                _ => bands.push(index..index + 1),
+            }
+        }
+        let band_y = |band: usize| intervals[bands[band].start].y;
+
+        for (index, cell) in movables.iter().enumerate() {
+            if class(cell) != phase {
+                continue;
+            }
+            let info = &model.cells[cell.component];
+            let mut best: Option<(RBig, usize, Appended)> = None;
+            let above = bands.partition_point(|band| cell.y > RBig::from(intervals[band.start].y));
+            outward(
+                0..bands.len(),
+                above,
+                |band| (&cell.y - RBig::from(band_y(band))).abs(),
+                |band, dy| {
+                    let vertical = &dy * &dy;
+                    if best.as_ref().is_some_and(|(cost, ..)| vertical >= *cost) {
                         return false;
                     }
-                    stats.interval_trials += 1;
-                    let interval = &intervals[segment];
-                    let row = &model.rows[interval.row];
-                    let state = &segments[segment];
-                    if row.site != cell.site
-                        || cell.sites > interval.sites - state.used
-                        || orientation_in(interval.orientation, info, &model.sites[row.site])
-                            .is_none()
-                    {
-                        return true;
-                    }
-                    let target = &cell.x - RBig::from(interval.x);
-                    let appended = state.append(target, cell.sites, &mut stats.merges);
-                    let cost = &vertical + &appended.increase;
-                    if best.as_ref().is_none_or(|(least, ..)| cost < *least) {
-                        best = Some((cost, segment, appended));
-                    }
+                    stats.row_trials += 1;
+                    let band = bands[band].clone();
+                    let right = band.start
+                        + intervals[band.clone()]
+                            .partition_point(|interval| cell.x >= RBig::from(interval.x));
+                    // How far the cell must move in x to lie inside the interval:
+                    // right to its start, or left to the last place it fits.
+                    let reach = |segment: usize| {
+                        let interval = &intervals[segment];
+                        let end = interval.x + interval.sites * interval.site_width;
+                        let from_start = &cell.x - RBig::from(interval.x);
+                        if from_start < RBig::ZERO {
+                            -from_start
+                        } else {
+                            (&cell.x - RBig::from(end) + RBig::from(info.size.0)).max(RBig::ZERO)
+                        }
+                    };
+                    outward(band, right, reach, |segment, dx| {
+                        if best
+                            .as_ref()
+                            .is_some_and(|(cost, ..)| &vertical + &dx * &dx >= *cost)
+                        {
+                            return false;
+                        }
+                        stats.interval_trials += 1;
+                        let interval = &intervals[segment];
+                        let row = &model.rows[interval.row];
+                        let state = &segments[segment];
+                        if row.site != cell.site
+                            || cell.sites > interval.sites - state.used
+                            || orientation_in(interval.orientation, info, &model.sites[row.site])
+                                .is_none()
+                        {
+                            return true;
+                        }
+                        let target = &cell.x - RBig::from(interval.x);
+                        let appended = state.append(target, cell.sites, &mut stats.merges);
+                        let cost = &vertical + &appended.increase;
+                        if best.as_ref().is_none_or(|(least, ..)| cost < *least) {
+                            best = Some((cost, segment, appended));
+                        }
+                        true
+                    });
                     true
+                },
+            );
+            let Some((_, segment, appended)) = best else {
+                return Err(match confinement.confined[cell.component] {
+                    Some(region) => LegalizeError::UnassignedInRegion {
+                        component: name(cell.component),
+                        region: design.regions[region].name.clone(),
+                    },
+                    None => LegalizeError::Unassigned {
+                        component: name(cell.component),
+                    },
                 });
-                true
-            },
-        );
-        let Some((_, segment, appended)) = best else {
-            return Err(LegalizeError::Unassigned {
-                component: name(cell.component),
-            });
-        };
-        let state = &mut segments[segment];
-        state.clusters.truncate(appended.keep);
-        state.clusters.push(appended.cluster);
-        state.cells.push(index);
-        state.used += cell.sites;
-    }
+            };
+            let state = &mut segments[segment];
+            state.clusters.truncate(appended.keep);
+            state.clusters.push(appended.cluster);
+            state.cells.push(index);
+            state.used += cell.sites;
+        }
 
-    let mut legal = design.clone();
-    for (segment, interval) in segments.iter().zip(&intervals) {
-        let site = &model.sites[model.rows[interval.row].site];
-        let ends = segment
-            .clusters
-            .iter()
-            .skip(1)
-            .map(|cluster| cluster.first)
-            .chain([segment.cells.len()]);
-        for ((cluster, mut start), end) in segment.clusters.iter().zip(segment.starts()).zip(ends) {
-            for &index in &segment.cells[cluster.first..end] {
-                let cell = &movables[index];
-                let location = (interval.x + start * interval.site_width, interval.y);
-                start += cell.sites;
-                let info = &model.cells[cell.component];
-                let orientation = orientation_in(interval.orientation, info, site)
-                    .expect("the trial checked the orientation");
-                let dx = (&cell.x - RBig::from(location.0)).to_f64().value();
-                let dy = (&cell.y - RBig::from(location.1)).to_f64().value();
-                stats.squared_displacement += dx * dx + dy * dy;
-                stats.l1_displacement += dx.abs() + dy.abs();
-                legal.components[cell.component].placement = Placement::Placed(Position {
-                    location,
-                    orientation,
-                });
+        for (segment, interval) in segments.iter().zip(&intervals) {
+            let site = &model.sites[model.rows[interval.row].site];
+            let ends = segment
+                .clusters
+                .iter()
+                .skip(1)
+                .map(|cluster| cluster.first)
+                .chain([segment.cells.len()]);
+            for ((cluster, mut start), end) in
+                segment.clusters.iter().zip(segment.starts()).zip(ends)
+            {
+                for &index in &segment.cells[cluster.first..end] {
+                    let cell = &movables[index];
+                    let location = (interval.x + start * interval.site_width, interval.y);
+                    start += cell.sites;
+                    taken.push(Rect {
+                        x0: location.0,
+                        y0: location.1,
+                        x1: location.0 + cell.sites * interval.site_width,
+                        y1: location.1 + interval.site_height,
+                    });
+                    let info = &model.cells[cell.component];
+                    let orientation = orientation_in(interval.orientation, info, site)
+                        .expect("the trial checked the orientation");
+                    let dx = (&cell.x - RBig::from(location.0)).to_f64().value();
+                    let dy = (&cell.y - RBig::from(location.1)).to_f64().value();
+                    stats.squared_displacement += dx * dx + dy * dy;
+                    stats.l1_displacement += dx.abs() + dy.abs();
+                    legal.components[cell.component].placement = Placement::Placed(Position {
+                        location,
+                        orientation,
+                    });
+                }
             }
         }
     }
@@ -352,7 +401,7 @@ struct Movable {
 
 /// The orientation a cell takes in a row of orientation `row`: the row's
 /// own, or its mirror image about the y axis where the site is symmetric.
-fn orientation_in(row: Orientation, cell: &Cell, site: &Site) -> Option<Orientation> {
+pub(super) fn orientation_in(row: Orientation, cell: &Cell, site: &Site) -> Option<Orientation> {
     let mirrored = match row {
         Orientation::N => Orientation::FN,
         Orientation::FN => Orientation::N,

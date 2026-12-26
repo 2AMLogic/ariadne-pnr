@@ -2,6 +2,7 @@
 //! the legalizer. It checks the placements independently of the free
 //! intervals and row assignment, and a footprint's keep-out hits by
 //! comparing rectangles rather than through the blocked sites.
+use super::regions::{contains, rects, Confinement};
 use super::{flipped, overlap_witnesses, LegalizeError, Model, Rect};
 use crate::def::{Design, Placement};
 use crate::lef::Technology;
@@ -31,6 +32,12 @@ pub enum ViolationKind {
     /// blockage or with the halo of an immutable component. `other` names
     /// the component of the halo, and is absent for a blockage.
     KeepOut,
+    /// The component is a member of a `FENCE` or inclusive region and its
+    /// footprint is not inside it.
+    OutsideRegion,
+    /// The component is no member of the `FENCE` region and its footprint
+    /// shares area with it.
+    InsideFence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,8 +45,8 @@ pub struct Violation {
     pub kind: ViolationKind,
     /// The component at fault. For an overlap, the one declared first.
     pub component: String,
-    /// The other component of an overlap, or the component whose halo the
-    /// footprint is in.
+    /// The other component of an overlap, the owner of a halo hit, or
+    /// the region named in a region violation.
     pub other: Option<String>,
 }
 
@@ -94,11 +101,28 @@ impl Verification {
 /// overlapping pair is listed: within a horizontal slab a footprint is
 /// paired with the one that reaches farthest right before it.
 ///
+/// A movable cell that is a member of a `FENCE` or inclusive region lies
+/// inside the union of its rectangles, and a movable cell shares no area with
+/// a `FENCE` it is no member of; rectangles are half-open. `GUIDE`
+/// regions require nothing. The membership is [`Design::region_membership`],
+/// and a membership that does not resolve is an error.
+///
 /// A design that the legalizer cannot read is an error here too, including
 /// a movable component that is taller than its site and a keep-out the
 /// legalizer cannot honour.
 pub fn verify(design: &Design, technology: &Technology) -> Result<Verification, LegalizeError> {
+    verify_with(design, technology, &design.region_membership()?)
+}
+
+/// [`verify`] with the region membership already resolved.
+pub(crate) fn verify_with(
+    design: &Design,
+    technology: &Technology,
+    membership: &crate::def::RegionMembership,
+) -> Result<Verification, LegalizeError> {
     let model = Model::build(design, technology)?;
+    let confinement = Confinement::with(design, membership);
+    let regions: Vec<Vec<Rect>> = design.regions.iter().map(rects).collect();
     let mut rows: Vec<(Rect, usize)> = (0..model.rows.len())
         .map(|row| (model.row_rect(row), row))
         .collect();
@@ -139,6 +163,25 @@ pub fn verify(design: &Design, technology: &Technology) -> Result<Verification, 
                 name,
                 model.keep_outs[keep_out].halo.as_deref(),
             );
+        }
+        let own = confinement.confined[index];
+        if let Some(region) = own {
+            if !contains(&regions[region], &footprint) {
+                result.record(
+                    ViolationKind::OutsideRegion,
+                    name,
+                    Some(&design.regions[region].name),
+                );
+            }
+        }
+        for fence in (0..regions.len()).filter(|&r| confinement.exclusive[r] && own != Some(r)) {
+            if regions[fence].iter().any(|rect| rect.overlaps(&footprint)) {
+                result.record(
+                    ViolationKind::InsideFence,
+                    name,
+                    Some(&design.regions[fence].name),
+                );
+            }
         }
         if !model.die.contains(&footprint) {
             result.record(ViolationKind::OutsideDie, name, None);
