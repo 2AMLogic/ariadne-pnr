@@ -12,7 +12,7 @@
 use ariadne_pnr::def::{self, Axis, Blockage, Design, LayerBlockage, ViaGeometry};
 use ariadne_pnr::lef::{self, Technology};
 use ariadne_pnr::route::global::{
-    route, Edge, EdgeKind, Node, RouteError, Routing, Schedule, UNLIMITED,
+    route, Edge, EdgeKind, Node, RouteError, Routing, Schedule, MAX_CELLS, UNLIMITED,
 };
 use ariadne_pnr::route::supply::{supply, BlockageOption, Supply, SupplyError, MAX_TRACKS};
 
@@ -206,21 +206,39 @@ fn gcell_patterns_merge_only_their_declared_lines() {
 }
 
 /// A track on a shared g-cell line belongs to the cell above it, a vertical
-/// one to the cell to its right; one on the last line supplies nothing; and
-/// a coordinate two statements define is one track.
+/// one to the cell to its right. Two declarations at the same coordinate
+/// supply one track.
 #[test]
 fn boundary_tracks_belong_to_one_cell() {
     let body = "\
 TRACKS Y 0 DO 1 STEP 100 LAYER M1 ;
 TRACKS Y 1000 DO 1 STEP 100 LAYER M1 ;
-TRACKS Y 2000 DO 1 STEP 100 LAYER M1 ;
 TRACKS Y 500 DO 1 STEP 100 LAYER M1 ;
 TRACKS X 1000 DO 1 STEP 100 LAYER M2 ;
 ";
     let supply = derive(&design(body), &library()).expect("the supply derives");
-    // Row 0 gains y = 0; row 1 gains y = 1000; y = 2000 is outside; the
-    // second y = 500 is the same track. Column 1 gains x = 1000.
+    // Row 0 gains y = 0 and row 1 gains y = 1000. The second y = 500
+    // is the same track. Column 1 gains x = 1000.
     assert_capacities(&supply, &[4, 4, 4, 3, 3, 3], &[1, 2, 1, 1]);
+}
+
+#[test]
+fn tracks_must_belong_to_a_gcell() {
+    let library = library();
+    for (statement, axis, coordinate) in [
+        ("TRACKS X -1 DO 2 STEP 100 LAYER M2 ; ", Axis::X, -1),
+        ("TRACKS Y 1000 DO 2 STEP 1000 LAYER M1 ; ", Axis::Y, 2000),
+        ("TRACKS X 4001 DO 1 STEP 100 LAYER M2 ; ", Axis::X, 4001),
+    ] {
+        assert_eq!(
+            derive(&design(statement), &library),
+            Err(SupplyError::TrackOutsideGrid {
+                statement: 2,
+                axis,
+                coordinate,
+            })
+        );
+    }
 }
 
 /// A DEF rectangle on one layer removes the tracks that cross it, from the
@@ -352,8 +370,8 @@ fn slots_fills_and_placement_blockages_leave_capacity_intact() {
     assert_capacities(&supply, &[0, 0, 3, 0, 0, 2], BASELINE[1]);
 }
 
-/// Each modifier that changes which tracks a record removes is refused by
-/// name and index; one on a record that removes nothing is not read.
+/// Unsupported modifiers on wire blockages are reported by name and index.
+/// Slots and cut-layer blockages contribute no wire obstacles.
 #[test]
 fn unmodelled_blockage_options_are_refused() {
     let library = library();
@@ -447,6 +465,39 @@ fn routes_avoid_physically_blocked_edges() {
     );
 }
 
+#[test]
+fn grid_limit_counts_cells_between_distinct_lines() {
+    let mut library = library();
+    library.layers.retain(|layer| layer.name == "M1");
+    let mut design = design("");
+    design.tracks.clear();
+    design.gcell_grids[0].count = MAX_CELLS as i64 + 1;
+    design.gcell_grids[0].step = 1;
+    design.gcell_grids[1].count = 2;
+
+    // One full-width pattern and two overlapping partial patterns describe
+    // the same legal grid at the kernel limit.
+    let full = derive(&design, &library).unwrap();
+    assert_eq!(full.x_lines().len(), MAX_CELLS + 1);
+    assert_eq!(full.cell(MAX_CELLS as i64 - 1, 0), Some((MAX_CELLS - 1, 0)));
+
+    let half = MAX_CELLS as i64 / 2;
+    design.gcell_grids[0].count = half + 2;
+    let mut second = design.gcell_grids[0].clone();
+    second.start = half;
+    second.count = half + 1;
+    design.gcell_grids.push(second);
+    let overlapping = derive(&design, &library).unwrap();
+    assert_eq!(overlapping.x_lines(), full.x_lines());
+
+    // One more distinct boundary now exceeds the limit.
+    design.gcell_grids[2].count += 1;
+    assert_eq!(
+        derive(&design, &library).unwrap_err(),
+        SupplyError::Route(RouteError::GridTooLarge)
+    );
+}
+
 /// The GCell grid must be present and well formed, and fit the kernel.
 #[test]
 fn invalid_grids_are_refused() {
@@ -469,14 +520,18 @@ fn invalid_grids_are_refused() {
         derive(&designed(&one_line, ""), &library),
         Err(SupplyError::InvalidGcellGrid { axis: Axis::Y })
     );
+    assert_eq!(
+        derive(&design("GCELLGRID X 500 DO 1 STEP 100 ; "), &library),
+        Err(SupplyError::InvalidGcellGrid { axis: Axis::X })
+    );
     let huge = HEADER
         .replace(
             "GCELLGRID X 0 DO 5 STEP 1000",
-            "GCELLGRID X 0 DO 2000 STEP 1",
+            "GCELLGRID X 0 DO 2000 STEP 1000",
         )
         .replace(
             "GCELLGRID Y 0 DO 3 STEP 1000",
-            "GCELLGRID Y 0 DO 2000 STEP 1",
+            "GCELLGRID Y 0 DO 2000 STEP 1000",
         );
     assert_eq!(
         derive(&designed(&huge, ""), &library),
@@ -498,47 +553,39 @@ fn invalid_grids_are_refused() {
 }
 
 /// `TRACKS` statements must name a routing layer of the stack, run along
-/// its direction and step forward, and stay within [`MAX_TRACKS`].
+/// its direction and step forward.
 #[test]
 fn invalid_tracks_are_refused() {
     let library = library();
     let cases = [
         (
-            "TRACKS Y 500 DO 1 STEP 1000 ; ".to_owned(),
+            "TRACKS Y 500 DO 1 STEP 1000 ; ",
             SupplyError::MissingTrackLayers { statement: 0 },
         ),
         (
-            "TRACKS X 100 DO 5 STEP 400 LAYER M1 ; ".to_owned(),
+            "TRACKS X 100 DO 5 STEP 400 LAYER M1 ; ",
             SupplyError::TrackAxis {
                 statement: 0,
                 layer: "M1".into(),
             },
         ),
         (
-            "TRACKS Y 100 DO 5 STEP 0 LAYER M1 ; ".to_owned(),
+            "TRACKS Y 100 DO 5 STEP 0 LAYER M1 ; ",
             SupplyError::TrackStep { statement: 0 },
         ),
         (
-            "TRACKS Y 100 DO 5 STEP 400 LAYER V1 ; ".to_owned(),
+            "TRACKS Y 100 DO 5 STEP 400 LAYER V1 ; ",
             SupplyError::TrackLayer {
                 statement: 0,
                 layer: "V1".into(),
             },
         ),
         (
-            "TRACKS Y 100 DO 5 STEP 400 LAYER M9 ; ".to_owned(),
+            "TRACKS Y 100 DO 5 STEP 400 LAYER M9 ; ",
             SupplyError::TrackLayer {
                 statement: 0,
                 layer: "M9".into(),
             },
-        ),
-        (
-            // Both statements together exceed MAX_TRACKS coordinates.
-            format!(
-                "TRACKS Y 100 DO {half} STEP 400 LAYER M1 ; TRACKS Y 0 DO {half} STEP 400 LAYER M1 ; ",
-                half = MAX_TRACKS / 2 + 1
-            ),
-            SupplyError::TooManyTracks { statement: 1 },
         ),
     ];
     let header = HEADER
@@ -546,11 +593,25 @@ fn invalid_tracks_are_refused() {
         .replace("TRACKS X 200 DO 4 STEP 1000 LAYER M2 ;\n", "");
     for (statement, error) in cases {
         assert_eq!(
-            derive(&designed(&header, &statement), &library),
+            derive(&designed(&header, statement), &library),
             Err(error),
             "{statement}"
         );
     }
+}
+
+#[test]
+fn track_budget_counts_all_declarations() {
+    let mut design = design("");
+    design.gcell_grids[1].step = MAX_TRACKS as i64;
+    let mut tracks = design.tracks[0].clone();
+    tracks.count = MAX_TRACKS as i64 / 2 + 1;
+    tracks.step = 1;
+    design.tracks = vec![tracks.clone(), tracks];
+    assert_eq!(
+        derive(&design, &library()),
+        Err(SupplyError::TooManyTracks { statement: 1 })
+    );
 }
 
 #[test]
@@ -632,6 +693,35 @@ fn unsupported_inputs_are_refused() {
         two_pin(&supply, node(0, 0, 0), node(3, 0, 0)).unwrap().vias,
         0
     );
+}
+
+#[test]
+fn short_obstruction_polygons_identify_their_source() {
+    let mut def = design("BLOCKAGES 1 ; - LAYER M1 RECT ( 0 0 ) ( 1000 1000 ) ; END BLOCKAGES ");
+    let fixed = design("COMPONENTS 1 ; - u_block BLOCK + FIXED ( 0 0 ) N ; END COMPONENTS ");
+    let mut library = library();
+    let points = [(500, 500), (1500, 500)];
+    for count in 0..=2 {
+        let polygon = points[..count].to_vec();
+        let Blockage::Layer(blockage) = &mut def.blockages[0] else {
+            unreachable!()
+        };
+        blockage.shapes[0] = ViaGeometry::Polygon(polygon.clone());
+        assert_eq!(
+            derive(&def, &library),
+            Err(SupplyError::TooFewPolygonPoints {
+                subject: "blockage 0".into()
+            })
+        );
+
+        library.macros[0].obstructions[0].shapes[0] = lef::Shape::Polygon(polygon);
+        assert_eq!(
+            derive(&fixed, &library),
+            Err(SupplyError::TooFewPolygonPoints {
+                subject: "component u_block".into()
+            })
+        );
+    }
 }
 
 /// LEF and DEF scales need not agree: a LEF value converts exactly when it

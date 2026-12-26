@@ -28,9 +28,9 @@
 //!
 //! # GCell grid and cells
 //!
-//! Every `GCELLGRID` of an axis contributes exactly `DO` lines at
-//! `start + k * step` for `0 <= k < DO`. The lines of an axis are sorted
-//! and deduplicated into [`Supply::x_lines`] and [`Supply::y_lines`]. Column
+//! Each `GCELLGRID` contributes `DO` lines at `start + k * step` for
+//! `0 <= k < DO` and must declare at least two lines. The lines of an axis
+//! are sorted and deduplicated into [`Supply::x_lines`] and [`Supply::y_lines`]. Column
 //! `c` is `[x_lines[c], x_lines[c + 1])` and row `r` is `[y_lines[r],
 //! y_lines[r + 1])`: a point on a shared line lies in the cell above it or
 //! to its right, and one on the last line lies in no cell. The cell `(c, r)`
@@ -58,7 +58,8 @@
 //!   horizontal track at `y` crosses `wire(c, r, l)` for the one row `r`
 //!   with `y_lines[r] <= y < y_lines[r + 1]` and every column `c`; a
 //!   vertical track at `x` crosses `wire(c, r, l)` for its column and every
-//!   row. A track outside the grid, or on its last line, crosses nothing.
+//!   row. A track outside the grid, including one on the last line, is
+//!   rejected because it belongs to no cell.
 //! - An obstacle on the layer removes a track from an edge when it shares
 //!   a positive length with the track's *span*: the part of the track's
 //!   centre line inside the two cells the edge joins, `[x_lines[c],
@@ -80,10 +81,10 @@
 //!   `+ SLOTS` or `+ FILLS` record describes slots or fill, which no
 //!   signal wire avoids, and contributes nothing. `+ EXCEPTPGNET` exempts
 //!   power and ground nets only, so signal nets are kept out and the record
-//!   applies in full. `+ PUSHDOWN`, `+ COMPONENT`, `+ SPACING`,
-//!   `+ DESIGNRULEWIDTH` and `+ MASK` each change which tracks a record
-//!   removes, over the layers below, the nets it binds, a grown outline or
-//!   one mask, and none is modelled: each is
+//!   applies in full. `+ PUSHDOWN` identifies a blockage from a higher level
+//!   of the hierarchy. `+ COMPONENT` associates it with an instance. Supply
+//!   reports either modifier, as well as `+ SPACING`, `+ DESIGNRULEWIDTH`
+//!   and `+ MASK`, as
 //!   [`SupplyError::UnsupportedBlockageOption`]. A `- PLACEMENT` record
 //!   keeps cells out, not wires, and contributes nothing.
 //! - A `FIXED` or `COVER` component contributes every `OBS` shape of its
@@ -104,26 +105,29 @@
 //!
 //! # Errors
 //!
-//! Input that would make the supply wrong is refused before any capacity
-//! is set: a design without `UNITS`, a `GCELLGRID` missing along an axis
-//! or with a nonpositive count or step, a `TRACKS` statement without
-//! explicit layers, on a layer outside the stack or on the wrong axis,
-//! with a nonpositive count or step or with more than [`MAX_TRACKS`]
-//! coordinates in all, a diagonal routing layer, an undeclared obstacle
-//! layer, an unsupported blockage option, a fixed component whose macro
-//! is unknown or declares no `SIZE`, a LEF value with no exact DEF value,
-//! a polygon with another edge, a grid line beyond the signed 64-bit
-//! range, and whatever the kernel refuses, as [`SupplyError::Route`].
-//! Records that cannot change any wire capacity are skipped, as listed
-//! above.
+//! Supply checks the inputs before setting capacities:
+//!
+//! - The design needs `UNITS` and a `GCELLGRID` on each axis. Each grid
+//!   declaration needs at least two lines, a positive step and coordinates
+//!   representable in signed 64-bit database units.
+//! - Each `TRACKS` statement needs explicit routing layers of the matching
+//!   direction, a positive count and step, and coordinates inside the grid.
+//!   The total number of track coordinates is bounded by [`MAX_TRACKS`].
+//! - Supply reports diagonal routing layers, undeclared obstacle layers,
+//!   unsupported blockage options and fixed components whose macros are
+//!   unknown or lack `SIZE`. LEF coordinates must scale exactly to DEF units.
+//!   Obstruction polygons need at least three vertices and their edges must
+//!   be horizontal, vertical or at 45 degrees.
+//! - [`SupplyError::Route`] reports the kernel's size and parameter limits.
 //!
 //! # Determinism and complexity
 //!
 //! Lines and tracks are sorted integers, the stack is in declaration order
 //! and every edge is set in index order, so the same design and library
-//! give the same [`Supply`]. Reading is linear in the records plus a sort
-//! of the `T` track coordinates, `O(T log T)`. With `O_l` obstacles of a
-//! layer, `E_lr` the edges of a row or column, `T_lr` its tracks and
+//! give the same [`Supply`]. Inserting `G` declared grid coordinates with
+//! `U` distinct values costs `O(G log U)` and stores `O(U)` boundaries.
+//! Sorting the `T` track coordinates costs `O(T log T)`. With `O_l`
+//! obstacles of a layer, `E_lr` the edges of a row or column, `T_lr` its tracks and
 //! `O_lr` the obstacles whose extent meets it, setting the capacities takes
 //! `O(sum over layers and rows of O_l + E_lr * T_lr * O_lr)`. No step
 //! depends on a coordinate's magnitude beyond 128-bit integer arithmetic.
@@ -134,6 +138,7 @@ use crate::def::{
 };
 use crate::geometry::{Dbu, DbuScale};
 use crate::lef::{Direction as LayerDirection, Layer, LayerKind, Shape, Technology};
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// The most track coordinates, counted over every `TRACKS` statement and
@@ -143,8 +148,7 @@ pub const MAX_TRACKS: usize = 1 << 20;
 // A cell's free tracks are at most MAX_TRACKS, so they fit a capacity.
 const _: () = assert!(MAX_TRACKS <= u32::MAX as usize);
 
-/// An option of a `BLOCKAGES` `- LAYER` record that changes which tracks
-/// it removes and is not modelled.
+/// An unsupported option of a `BLOCKAGES` `- LAYER` record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockageOption {
     /// `+ PUSHDOWN`.
@@ -182,8 +186,7 @@ pub enum SupplyError {
         /// The axis.
         axis: Axis,
     },
-    /// A `GCELLGRID` of the axis has a nonpositive count or step, or the
-    /// lines of the axis bound no cell.
+    /// A `GCELLGRID` declares fewer than two lines or a nonpositive step.
     InvalidGcellGrid {
         /// The axis.
         axis: Axis,
@@ -217,6 +220,15 @@ pub enum SupplyError {
         statement: usize,
         /// The layer as written.
         layer: String,
+    },
+    /// A track lies outside the GCell grid on its declared axis.
+    TrackOutsideGrid {
+        /// Index of the statement.
+        statement: usize,
+        /// The track axis.
+        axis: Axis,
+        /// An out-of-grid coordinate from the statement.
+        coordinate: i128,
     },
     /// The `TRACKS` statements declare more than [`MAX_TRACKS`]
     /// coordinates in all.
@@ -261,6 +273,11 @@ pub enum SupplyError {
         /// The macro.
         model: String,
     },
+    /// A polygon has fewer than three vertices.
+    TooFewPolygonPoints {
+        /// What holds the polygon.
+        subject: String,
+    },
     /// A polygon edge is not horizontal, vertical or at 45 degrees.
     InvalidPolygon {
         /// What holds the polygon.
@@ -284,7 +301,7 @@ impl fmt::Display for SupplyError {
             }
             Self::InvalidGcellGrid { axis } => write!(
                 f,
-                "a GCELLGRID along {} has a nonpositive count or step, or bounds no cell",
+                "a GCELLGRID along {} declares fewer than two lines or a nonpositive step",
                 axis_name(*axis)
             ),
             Self::TrackCount { statement } => {
@@ -304,6 +321,11 @@ impl fmt::Display for SupplyError {
             Self::TrackAxis { statement, layer } => write!(
                 f,
                 "TRACKS statement {statement} runs across the direction of layer {layer}"
+            ),
+            Self::TrackOutsideGrid { statement, axis, coordinate } => write!(
+                f,
+                "TRACKS statement {statement} has coordinate {coordinate} outside the GCell grid along {}",
+                axis_name(*axis)
             ),
             Self::TooManyTracks { statement } => write!(
                 f,
@@ -329,6 +351,9 @@ impl fmt::Display for SupplyError {
                 f,
                 "a LEF value of macro {model} has no exact value in DEF database units"
             ),
+            Self::TooFewPolygonPoints { subject } => {
+                write!(f, "a polygon of {subject} has fewer than three vertices")
+            }
             Self::InvalidPolygon { subject } => write!(
                 f,
                 "a polygon of {subject} has an edge that is not horizontal, vertical or at 45 degrees"
@@ -418,7 +443,7 @@ pub fn supply(
     let x_lines = lines(&design.gcell_grids, Axis::X)?;
     let y_lines = lines(&design.gcell_grids, Axis::Y)?;
     let mut stack = stack_of(technology)?;
-    read_tracks(design, &mut stack)?;
+    read_tracks(design, &mut stack, &x_lines, &y_lines)?;
     read_obstacles(design, technology, def_scale, &mut stack)?;
     let directions: Vec<Direction> = stack.iter().map(|layer| layer.direction).collect();
     let mut grid = Grid::new(
@@ -433,21 +458,10 @@ pub fn supply(
     let layers = stack.into_iter().map(|layer| layer.name).collect();
     Ok(Supply {
         grid,
-        x_lines: narrow(&x_lines, Axis::X)?,
-        y_lines: narrow(&y_lines, Axis::Y)?,
+        x_lines,
+        y_lines,
         layers,
     })
-}
-
-/// The lines of `axis` in signed database units, or [`SupplyError::Overflow`].
-fn narrow(lines: &[i128], axis: Axis) -> Result<Vec<Dbu>, SupplyError> {
-    let subject = || SupplyError::Overflow {
-        subject: format!("the GCELLGRID along {}", axis_name(axis)),
-    };
-    lines
-        .iter()
-        .map(|&line| Dbu::try_from(line).map_err(|_| subject()))
-        .collect()
 }
 
 /// A routing layer of the stack with its tracks and obstacles.
@@ -498,34 +512,40 @@ impl StackLayer {
 }
 
 /// The GCell grid lines of `axis`, ascending and distinct.
-fn lines(grids: &[GcellGrid], axis: Axis) -> Result<Vec<i128>, SupplyError> {
-    let mut lines = Vec::new();
-    let mut found = false;
+fn lines(grids: &[GcellGrid], axis: Axis) -> Result<Vec<Dbu>, SupplyError> {
+    let mut lines = BTreeSet::new();
     for grid in grids.iter().filter(|grid| grid.axis == axis) {
-        found = true;
-        if grid.count <= 0 || grid.step <= 0 {
+        if grid.count < 2 || grid.step <= 0 {
             return Err(SupplyError::InvalidGcellGrid { axis });
         }
+        // Positive steps make every line of one pattern distinct. N cells
+        // need N + 1 boundaries, including the final edge of the grid.
+        if grid.count > MAX_CELLS as i64 + 1 {
+            return Err(SupplyError::Route(RouteError::GridTooLarge));
+        }
         for k in 0..grid.count {
-            lines.push(i128::from(grid.start) + i128::from(k) * i128::from(grid.step));
-            if lines.len() > MAX_CELLS {
+            let line = i128::from(grid.start) + i128::from(k) * i128::from(grid.step);
+            lines.insert(Dbu::try_from(line).map_err(|_| SupplyError::Overflow {
+                subject: format!("the GCELLGRID along {}", axis_name(axis)),
+            })?);
+            if lines.len() > MAX_CELLS + 1 {
                 return Err(SupplyError::Route(RouteError::GridTooLarge));
             }
         }
     }
-    if !found {
+    if lines.is_empty() {
         return Err(SupplyError::MissingGcellGrid { axis });
     }
-    lines.sort_unstable();
-    lines.dedup();
-    if lines.len() < 2 {
-        return Err(SupplyError::InvalidGcellGrid { axis });
-    }
-    Ok(lines)
+    Ok(lines.into_iter().collect())
 }
 
 /// Read the `TRACKS` statements into the tracks of their layers.
-fn read_tracks(design: &Design, stack: &mut [StackLayer]) -> Result<(), SupplyError> {
+fn read_tracks(
+    design: &Design,
+    stack: &mut [StackLayer],
+    x_lines: &[Dbu],
+    y_lines: &[Dbu],
+) -> Result<(), SupplyError> {
     let mut total: i64 = 0;
     for (statement, tracks) in design.tracks.iter().enumerate() {
         if tracks.count <= 0 {
@@ -540,6 +560,24 @@ fn read_tracks(design: &Design, stack: &mut [StackLayer]) -> Result<(), SupplyEr
         total = total.saturating_add(tracks.count.saturating_mul(tracks.layers.len() as i64));
         if total > MAX_TRACKS as i64 {
             return Err(SupplyError::TooManyTracks { statement });
+        }
+        let lines = match tracks.axis {
+            Axis::X => x_lines,
+            Axis::Y => y_lines,
+        };
+        // With a positive step, the endpoints bound every track in the run.
+        let start = i128::from(tracks.start);
+        let step = i128::from(tracks.step);
+        let end = start + i128::from(tracks.count - 1) * step;
+        let bounds = i128::from(lines[0])..i128::from(lines[lines.len() - 1]);
+        for coordinate in [start, end] {
+            if !bounds.contains(&coordinate) {
+                return Err(SupplyError::TrackOutsideGrid {
+                    statement,
+                    axis: tracks.axis,
+                    coordinate,
+                });
+            }
         }
         for name in &tracks.layers {
             let layer = index_of(stack, name).ok_or_else(|| SupplyError::TrackLayer {
@@ -556,7 +594,6 @@ fn read_tracks(design: &Design, stack: &mut [StackLayer]) -> Result<(), SupplyEr
                     layer: name.clone(),
                 });
             }
-            let (start, step) = (i128::from(tracks.start), i128::from(tracks.step));
             let layer = &mut stack[layer];
             for k in 0..tracks.count {
                 layer.tracks.push(start + i128::from(k) * step);
@@ -616,11 +653,7 @@ fn read_obstacles(
             let polygon = match shape {
                 ViaGeometry::Rect(corners) => Polygon::of_rect(corners.map(widen)),
                 ViaGeometry::Polygon(points) => {
-                    Polygon::new(points.iter().map(|&p| widen(p)).collect()).ok_or_else(|| {
-                        SupplyError::InvalidPolygon {
-                            subject: subject.clone(),
-                        }
-                    })?
+                    Polygon::new(points.iter().map(|&p| widen(p)).collect(), &subject)?
                 }
             };
             stack[layer].obstacles.push(polygon);
@@ -665,11 +698,7 @@ fn read_obstacles(
                     .collect::<Result<Vec<_>, SupplyError>>()?;
                 let polygon = match shape {
                     Shape::Rect(..) => Polygon::of_rect([placed[0], placed[1]]),
-                    Shape::Polygon(..) => {
-                        Polygon::new(placed).ok_or_else(|| SupplyError::InvalidPolygon {
-                            subject: subject.clone(),
-                        })?
-                    }
+                    Shape::Polygon(..) => Polygon::new(placed, &subject)?,
                 };
                 stack[layer].obstacles.push(polygon);
             }
@@ -678,8 +707,7 @@ fn read_obstacles(
     Ok(())
 }
 
-/// The option of a layer blockage that changes which tracks it removes,
-/// when it carries one.
+/// The first unsupported option of a layer blockage, if any.
 fn unmodelled(blockage: &LayerBlockage) -> Option<BlockageOption> {
     if blockage.pushdown {
         Some(BlockageOption::Pushdown)
@@ -744,8 +772,8 @@ fn on_component(position: Position, size: (i128, i128), point: (i128, i128)) -> 
 fn set_capacities(
     grid: &mut Grid,
     stack: &[StackLayer],
-    x_lines: &[i128],
-    y_lines: &[i128],
+    x_lines: &[Dbu],
+    y_lines: &[Dbu],
 ) -> Result<(), SupplyError> {
     for (layer, stack_layer) in stack.iter().enumerate() {
         let vertical = stack_layer.direction == Direction::Vertical;
@@ -757,7 +785,7 @@ fn set_capacities(
             (y_lines, x_lines)
         };
         for cell in 0..across.len() - 1 {
-            let (low, high) = (across[cell], across[cell + 1]);
+            let (low, high) = widen((across[cell], across[cell + 1]));
             let first = stack_layer.tracks.partition_point(|&t| t < low);
             let last = stack_layer.tracks.partition_point(|&t| t < high);
             let tracks = &stack_layer.tracks[first..last];
@@ -769,7 +797,7 @@ fn set_capacities(
                 .filter(|obstacle| obstacle.meets_range(low, high - 1, vertical))
                 .collect();
             for step in 0..along.len() - 2 {
-                let (a, b) = (along[step], along[step + 2]);
+                let (a, b) = widen((along[step], along[step + 2]));
                 let free = tracks
                     .iter()
                     .filter(|&&t| {
@@ -815,9 +843,13 @@ struct Polygon {
 }
 
 impl Polygon {
-    /// The polygon of `points`, or `None` when an edge is not horizontal,
-    /// vertical or at 45 degrees.
-    fn new(points: Vec<(i128, i128)>) -> Option<Self> {
+    /// Validate both DEF blockage polygons and placed LEF obstruction polygons.
+    fn new(points: Vec<(i128, i128)>, subject: &str) -> Result<Self, SupplyError> {
+        if points.len() < 3 {
+            return Err(SupplyError::TooFewPolygonPoints {
+                subject: subject.to_owned(),
+            });
+        }
         let mut x_low = i128::MAX;
         let mut x_high = i128::MIN;
         let mut y_low = i128::MAX;
@@ -835,7 +867,12 @@ impl Polygon {
                 .all(|(&(ax, ay), &(bx, by))| {
                     ax == bx || ay == by || (ax - bx).abs() == (ay - by).abs()
                 });
-        straight.then_some(Self {
+        if !straight {
+            return Err(SupplyError::InvalidPolygon {
+                subject: subject.to_owned(),
+            });
+        }
+        Ok(Self {
             points,
             x_low,
             x_high,
