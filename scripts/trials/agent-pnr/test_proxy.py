@@ -20,6 +20,9 @@ STREAM = (b'data: {"id":"c1","model":"glm-5.4","choices":[{"delta":{"content":"h
           b'"usage":{"prompt_tokens":1200,"completion_tokens":40,"total_tokens":1240,'
           b'"prompt_tokens_details":{"cached_tokens":1000},"completion_tokens_details":{"reasoning_tokens":12}}}\n\n'
           b'data: [DONE]\n\n')
+# The stream without its last two events: the host ends it without the usage.
+CUT = (b'data: {"id":"c1","model":"glm-5.4","choices":[{"delta":{"content":"he"}}]}\n\n'
+       b'data: {"id":"c1","model":"glm-5.4","choices":[{"delta":{"content":"llo"}}]}\n\n')
 USAGE = {"prompt_tokens": 1200, "completion_tokens": 40, "total_tokens": 1240,
          "prompt_tokens_details": {"cached_tokens": 1000}, "completion_tokens_details": {"reasoning_tokens": 12}}
 
@@ -44,6 +47,12 @@ class Model(http.server.BaseHTTPRequestHandler):
             self.reply(json.dumps({"error": {"message": "rate limited"}}).encode(), status=429)
         elif self.headers.get("X-Model-Mode") == "drop":
             self.close_connection = True
+        elif self.headers.get("X-Model-Mode") == "cut":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(CUT)
+            self.wfile.flush()
         elif json.loads(body).get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -123,6 +132,8 @@ class Proxy(unittest.TestCase):
         self.assertEqual((start["event"], start["id"], end["id"]), ("start", 1, 1))
         self.assertLessEqual(start["at"], end["at"])
         self.assertEqual(row["request"], {"model": "glm-5.4", "stream": True})
+        self.assertEqual(row["request_bytes"], len(json.dumps({"model": "glm-5.4", "stream": True, "messages": []}).encode()))
+        self.assertEqual(row["output_bytes"], len("hello"))
         self.assertEqual(row["path"], PREFIX + "/chat/completions")
         self.assertNotIn("credential", json.dumps(row))
 
@@ -183,6 +194,12 @@ class Proxy(unittest.TestCase):
         self.assertEqual((response.status, data), (200, STREAM))
         row, = self.rows()
         self.assertEqual((row["ended"], row["usage"]), ("done", USAGE))
+
+    def test_a_stream_the_host_ends_without_its_usage_keeps_what_it_generated(self):
+        self.request("POST", PREFIX + "/chat/completions", {"model": "glm-5.4", "stream": True}, **{"X-Model-Mode": "cut"})
+        row, = self.rows()
+        self.assertEqual((row["status"], row["ended"], "usage" in row, row["output_bytes"]), (200, "closed", False, len("hello")))
+        self.assertNotIn("the credential", json.dumps(row))
 
     def test_turns_in_flight_are_counted(self):
         meter = proxy.Proxy.meter

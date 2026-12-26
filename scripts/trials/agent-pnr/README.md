@@ -116,8 +116,10 @@ leaves an incomplete run in the ledger and makes `judge` exit nonzero.
 `container.sh start` needs `--limit` and leaves `trial.py supervise` running,
 apart from the judge. It stops the container at the limit, at `/out/DONE`, at
 `--cap` plan credits counted from the container's start, or when they cannot
-be counted: a turn has incomplete counts, a model has no multipliers, or
-the meter becomes unreadable. `--grace` (600 seconds) allows time for an
+be counted: a model has no multipliers, or a turn was answered in a way the
+proxy cannot bound. A turn the host answered without its usage is counted at
+an upper bound, its bytes, and reported as such. `--grace` (600 seconds)
+allows time for an
 initial session and metered turn to appear. The credits are counted from the
 proxy's meter (`--meter`) or from a harness's store (`--store` with `--session`
 or `--directory`). The supervisor records the stop only once the container is

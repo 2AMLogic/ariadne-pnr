@@ -183,6 +183,13 @@ class Metered(unittest.TestCase):
         report = tokens.metered(self.meter, rfc(0), None)
         self.assertEqual((report["turns"], report["incomplete_turns"]), (2, 0))
 
+    def test_a_turn_answered_without_its_usage_is_counted_at_its_upper_bound(self):
+        self.row(1, usage=None, request_bytes=1000, output_bytes=50)
+        report = tokens.metered(self.meter, rfc(0), None)
+        self.assertEqual((report["turns"], report["bounded_turns"], report["incomplete_turns"]), (0, 1, 0))
+        self.assertEqual(report["tokens"], {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 50, "reasoning": 0})
+        self.assertAlmostEqual(report["credits"]["glm-5.4"], (1000 * 4.6 + 50 * 16) / 10_000)
+
     def test_a_turn_in_flight_has_no_tokens_yet(self):
         self.row(1, event="start", id=1, turn=None, status=None, ended=None)
         report = tokens.metered(self.meter, rfc(0), None)

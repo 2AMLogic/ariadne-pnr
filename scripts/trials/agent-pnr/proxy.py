@@ -142,7 +142,8 @@ class Proxy(BaseHTTPRequestHandler):
             return self.refuse("the request body is too large", 413)
         except (ValueError, OSError) as error:
             return self.refuse(f"the request body could not be read: {type(error).__name__}", 400)
-        row = {"method": self.command, "path": self.path, "turn": turn, "request": described(body)}
+        row = {"method": self.command, "path": self.path, "turn": turn, "request": described(body),
+               "request_bytes": len(body), "output_bytes": 0}
         if turn:
             row["id"], row["overlap"] = self.meter.enter()
             self.meter.write(event="start", id=row["id"], path=self.path, request=row["request"])
@@ -303,16 +304,27 @@ class Proxy(BaseHTTPRequestHandler):
 
     @staticmethod
     def note(row, data):
-        """Keep a response's `usage` and model, if it has them, from one JSON document."""
+        """Keep a response's `usage` and model, if it has them, from one JSON
+        document, and count the bytes it generated: a bound on its tokens when
+        the host ends the stream without saying what it used."""
         try:
             document = json.loads(data)
         except ValueError:
             return
-        if isinstance(document, dict):
-            if isinstance(document.get("usage"), dict):
-                row["usage"] = document["usage"]
-            if isinstance(document.get("model"), str):
-                row["model"] = document["model"]
+        if not isinstance(document, dict):
+            return
+        if isinstance(document.get("usage"), dict):
+            row["usage"] = document["usage"]
+        if isinstance(document.get("model"), str):
+            row["model"] = document["model"]
+        for choice in document.get("choices") or []:
+            delta = choice.get("delta") if isinstance(choice, dict) else None
+            if not isinstance(delta, dict):
+                continue
+            generated = [delta.get("content"), delta.get("reasoning_content")]
+            calls = delta.get("tool_calls") if isinstance(delta.get("tool_calls"), list) else []
+            generated += [(call.get("function") or {}).get("arguments") for call in calls if isinstance(call, dict)]
+            row["output_bytes"] += sum(len(text.encode()) for text in generated if isinstance(text, str))
 
 
 def main():
