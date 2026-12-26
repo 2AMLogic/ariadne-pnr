@@ -178,23 +178,11 @@ pub struct AccessId {
     pub candidate: usize,
 }
 
-/// A pad that occupies just one quadrant beside the track crossing. Two
-/// opposite corners meet at a point. All other pairs share an edge or area.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Corner(u8);
-
-impl Corner {
-    pub(super) fn new(east: bool, north: bool) -> Self {
-        Self(2 * u8::from(east) + u8::from(north))
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct Landing {
     pub id: AccessId,
     pub node: Node,
     pub length: u64,
-    pub corner: Option<Corner>,
 }
 
 /// A wire segment, via stack or physical terminal attachment.
@@ -378,6 +366,8 @@ pub enum DetailedError {
     TooManyMoves,
     /// More than [`MAX_CONFLICTS`] conflict pairs.
     TooManyConflicts,
+    /// The physical endpoints exceeded the contact comparison budget.
+    TooManyContactChecks,
     /// A blocked move or a move of a conflict pair is not in the graph.
     NoSuchMove(Move),
     /// A conflict pair names the same move twice.
@@ -466,6 +456,9 @@ impl fmt::Display for DetailedError {
             Self::TooManyNodes => write!(f, "more than {MAX_NODES} nodes"),
             Self::TooManyMoves => write!(f, "more than {MAX_MOVES} moves"),
             Self::TooManyConflicts => write!(f, "more than {MAX_CONFLICTS} conflict pairs"),
+            Self::TooManyContactChecks => {
+                write!(f, "physical endpoint contact comparison limit exceeded")
+            }
             Self::NoSuchMove(m) => write!(f, "the graph has no move {m:?}"),
             Self::SelfConflict(m) => write!(f, "move {m:?} conflicts with itself"),
             Self::TooManyNets => write!(f, "more than {MAX_NETS} nets"),
@@ -567,16 +560,15 @@ pub struct Graph {
     conflicts: Adjacency,
 }
 
-/// A physical node is still one resource for different nets. Within one
-/// net, remember the quadrant of an arriving pad so the next move must
-/// actually conduct. Ordinary wire ends and pads spanning an axis join any
-/// incident shape. They need only the original node index as search state.
+/// Each node is one resource for different nets. Within a net, endpoints
+/// at a node that need geometric contact checks receive separate search
+/// states, joined only where their shapes conduct.
 #[derive(Debug, Clone, Default)]
 struct ContactStates {
     nodes: usize,
     by_move: HashMap<(usize, usize), usize>,
-    by_node: HashMap<usize, [Option<usize>; 4]>,
-    extra: Vec<(usize, Corner)>,
+    extra: Vec<usize>,
+    neighbors: Vec<Vec<usize>>,
 }
 
 impl ContactStates {
@@ -585,34 +577,27 @@ impl ContactStates {
     }
 
     fn physical_node(&self, state: usize) -> usize {
-        self.corner(state).map_or(state, |(node, _)| node)
-    }
-
-    fn insert(&mut self, m: usize, node: usize, corner: Corner) {
-        let slot = &mut self.by_node.entry(node).or_default()[usize::from(corner.0)];
-        let state = *slot.get_or_insert_with(|| {
-            let state = self.nodes + self.extra.len();
-            self.extra.push((node, corner));
-            state
-        });
-        self.by_move.insert((m, node), state);
+        state
+            .checked_sub(self.nodes)
+            .map_or(state, |i| self.extra[i])
     }
 
     fn at(&self, m: usize, node: usize) -> usize {
         self.by_move.get(&(m, node)).copied().unwrap_or(node)
     }
 
-    fn corner(&self, state: usize) -> Option<(usize, Corner)> {
-        state.checked_sub(self.nodes).map(|i| self.extra[i])
+    fn neighbors(&self, state: usize) -> &[usize] {
+        state
+            .checked_sub(self.nodes)
+            .map_or(&[], |i| &self.neighbors[i])
     }
 
-    /// Both states are at the same physical node.
+    fn joined(&self, state: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(state).chain(self.neighbors(state).iter().copied())
+    }
+
     fn join(&self, a: usize, b: usize) -> bool {
-        match (self.corner(a), self.corner(b)) {
-            // The two bits encode the east/west and north/south half-planes.
-            (Some((_, a)), Some((_, b))) => a.0 ^ b.0 != 0b11,
-            _ => true,
-        }
+        a == b || self.neighbors(a).binary_search(&b).is_ok()
     }
 }
 
@@ -670,7 +655,7 @@ impl Graph {
         blocked: &[Move],
         conflicts: &[[Move; 2]],
     ) -> Result<Self, DetailedError> {
-        Self::with_access(layers, vias, blocked, conflicts, &[], &[], &[])
+        Self::with_access(layers, vias, blocked, conflicts, &[], &[])
     }
 
     pub(super) fn with_access(
@@ -680,7 +665,6 @@ impl Graph {
         conflicts: &[[Move; 2]],
         landings: &[Landing],
         reserved: &[(Move, usize)],
-        via_corners: &[[Option<Corner>; 2]],
     ) -> Result<Self, DetailedError> {
         use DetailedError::*;
         if layers.is_empty() {
@@ -791,10 +775,6 @@ impl Graph {
                 }
             }
         }
-        let mut contacts = ContactStates {
-            nodes,
-            ..ContactStates::default()
-        };
         for (v, via) in vias.iter().enumerate() {
             let range = via_base[v]..via_base[v + 1];
             for &(x, y) in &via_positions[range.clone()] {
@@ -808,13 +788,6 @@ impl Graph {
                 let [bottom, .., top] = stack[..] else {
                     unreachable!("a via stack has a bottom and a top layer")
                 };
-                if let Some(corners) = via_corners.get(v) {
-                    for (node, corner) in [bottom, top].into_iter().zip(corners) {
-                        if let Some(corner) = corner {
-                            contacts.insert(ends.len(), node, *corner);
-                        }
-                    }
-                }
                 ends.push([bottom, top]);
                 move_at.push(move_nodes.len());
                 cost.push(u64::from(via.cost));
@@ -825,9 +798,6 @@ impl Graph {
                 net: landing.id.net,
                 terminal: landing.id.terminal,
             })?;
-            if let Some(corner) = landing.corner {
-                contacts.insert(ends.len(), at, corner);
-            }
             ends.push([at, at]);
             move_nodes.push(at);
             move_at.push(move_nodes.len());
@@ -856,7 +826,10 @@ impl Graph {
             coords,
             move_count,
             landings: landings.to_vec(),
-            contacts,
+            contacts: ContactStates {
+                nodes,
+                ..ContactStates::default()
+            },
             owners: Default::default(),
             move_nodes,
             move_at,
@@ -994,6 +967,23 @@ impl Graph {
     /// Whether no net may use the move.
     pub fn is_blocked(&self, m: usize) -> bool {
         self.blocked[m]
+    }
+
+    /// Install the electrical contacts between specific move ends at a node.
+    /// Pairs are indices into `moves`, sorted by first and then second index.
+    pub(super) fn set_contact_node(&mut self, node: usize, moves: &[usize], pairs: &[[usize; 2]]) {
+        let start = self.contacts.len();
+        let offset = self.contacts.extra.len();
+        for &m in moves {
+            let state = self.contacts.len();
+            self.contacts.by_move.insert((m, node), state);
+            self.contacts.extra.push(node);
+            self.contacts.neighbors.push(Vec::new());
+        }
+        for &[a, b] in pairs {
+            self.contacts.neighbors[offset + a].push(start + b);
+            self.contacts.neighbors[offset + b].push(start + a);
+        }
     }
 
     /// Whether this net is excluded by an obstacle or a reservation.
@@ -1678,18 +1668,8 @@ impl Search {
         }
         for &tip in targets {
             let access = ctx.attachment_cost(graph, tip);
-            let corners = graph
-                .contacts
-                .by_node
-                .get(&tip.node)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .copied();
-            for state in std::iter::once(tip.node).chain(corners) {
-                if graph.contacts.join(state, tip.state)
-                    && (self.wanted[state] != stamp || access < self.access[state])
-                {
+            for state in graph.contacts.joined(tip.state) {
+                if self.wanted[state] != stamp || access < self.access[state] {
                     self.wanted[state] = stamp;
                     self.access[state] = access;
                     self.attachment[state] = tip.attachment;

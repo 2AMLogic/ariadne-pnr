@@ -28,7 +28,8 @@
 //! `HORIZONTAL` or `VERTICAL` and whose plain `SPACING` the reader kept, in
 //! declaration order. A `DIAG45` or `DIAG135` layer and a layer with no plain
 //! `SPACING` are left out and reported. Each kept layer needs a positive
-//! `WIDTH`, or derivation returns [`Error::Grid`].
+//! `WIDTH`. Negative routing or cut `SPACING` is invalid. These layer
+//! errors return [`Error::Grid`].
 //!
 //! A layer's tracks are the `TRACKS` statements that name it and run across
 //! its direction: `TRACKS Y` for a `HORIZONTAL` layer, giving the `y` of its
@@ -99,7 +100,8 @@
 //!
 //! Obstacles include macro `OBS`, macro and top-level pin shapes on routing
 //! and cut layers, routing blockages, and existing regular and special wiring.
-//! The latter includes end extensions, via pads and cuts, and `RECT` patches.
+//! The latter includes end extensions, square same-layer bends in special
+//! paths, via pads and cuts, and `RECT` patches.
 //! An unavailable array pattern still supplies the conductor transition for
 //! the following wire. Orientations N and FW can place macro metal without
 //! a `SIZE`. Missing dimensions needed by other orientations are reported.
@@ -129,16 +131,17 @@
 //!   connected pad shares area or an edge with the port. Retain its pad as an
 //!   attachment and make the transition available to the owning net. The search
 //!   chooses and pays for any via it traverses.
-//! - *Pin*: another terminal on the same net can meet existing pin metal at a
-//!   covered crossing, even when a blockage prevents any via. Its zero-length
-//!   attachment uses the pin metal within half a wire width of the crossing
-//!   on each axis. A shared edge conducts and a point contact does not.
-//! - *On track*: draw a wire from the shape's edge to the first clear
-//!   stop beyond that edge with an unblocked move. The nearest clear stop
-//!   also qualifies when another terminal can attach there on the same net.
-//!   The distance from the edge is the wire length and cost.
-//! - *Jog*: no track's wire overlaps the shape, and the nearest track on a
-//!   side lies within one track step. The candidate is the stop, nearest the
+//! - *Pin*: another terminal on the same net can meet existing pin metal
+//!   within the width of a wire at a crossing, even if the center misses
+//!   the pin or a blockage prevents any via. A shared edge conducts and a
+//!   point contact does not.
+//! - *On track*: draw a wire from the shape's edge to the first stop with
+//!   an unblocked move, keeping earlier stops where a via can be reserved.
+//!   The nearest clear stop also qualifies when another terminal can attach
+//!   there on the same net. The distance from the edge is the wire length
+//!   and cost.
+//! - *Jog*: when a crossing track offers no usable exit, try the nearest
+//!   track on either side within one track step. The candidate is the stop, nearest the
 //!   shape's middle, whose wire of the layer's width would land inside the
 //!   shape, reached by a wire across the direction from the track to the
 //!   shape's edge. It can join another port at the stop, a wire, or a
@@ -157,7 +160,8 @@
 //! `+ DESIGNRULEWIDTH` of a layer blockage, and of a pin shape; a net under a
 //! `+ NONDEFAULTRULE`, which is not routed, and a wire under `TAPERRULE`; a
 //! wire that runs neither horizontally nor vertically; a special wire
-//! without a width; a via that is unknown, has a `PATTERN` or an array
+//! without a width; placed pin or obstruction geometry on an undeclared
+//! layer; a via that is unknown, has a `PATTERN` or an array
 //! beyond the bound. Omitted routing restrictions such as `MINIMUMCUT`,
 //! minimum area, and qualified spacing are reported at the granularity kept
 //! by the reader. Manufacturing-grid alignment, cut `WIDTH` and `SAMENET`
@@ -177,14 +181,14 @@
 //! admits up to 2¹⁶ rectangles across all stored via definitions,
 //! 2²⁰ placed obstacle rectangles, 2²² graph wire/via rectangles,
 //! 2²² candidate access rectangles, 2²⁴ spatial index entries per index,
-//! and 2²⁵ candidate shape comparisons in conflict collection.
+//! and 2²⁵ shape comparisons each for conflicts and endpoint contacts.
 //! Polygon decomposition has a cumulative budget of 4,000,000 slab-edge
 //! visits. The pad connectivity and enclosure checks have a separate
 //! 4,000,000-comparison budget. Exceeding a budget returns [`Error::WorkLimit`].
 
 use super::detailed::{
-    self, AccessId, Candidate, Corner, DetailedError, Direction, Graph, Landing, Layer, Move, Net,
-    Node, Options, Routing, Via, MAX_CANDIDATES, MAX_FACTOR,
+    self, AccessId, Candidate, DetailedError, Direction, Graph, Landing, Layer, Move, Net, Node,
+    Options, Routing, Via, MAX_CANDIDATES, MAX_FACTOR,
 };
 use crate::def::{
     self, Axis, Blockage, BlockagePurpose, Component, Connection, Design, Net as DefNet, PinRule,
@@ -213,7 +217,7 @@ const MAX_MOVE_SHAPES: usize = 4 * detailed::MAX_MOVES;
 /// Maximum total postings in a spatial index.
 const MAX_BIN_ENTRIES: usize = 4 * MAX_MOVE_SHAPES;
 /// Maximum broad-phase shape comparisons in one conflict build.
-const MAX_CONFLICT_PROBES: usize = 8 * detailed::MAX_CONFLICTS;
+const MAX_SHAPE_PROBES: usize = 8 * detailed::MAX_CONFLICTS;
 
 /// `[x0, y0, x1, y1]` in twice the DEF database units, edges included.
 type Rect = [i128; 4];
@@ -402,8 +406,7 @@ impl NetInput {
 pub struct Inputs {
     pub layers: Vec<Layer>,
     pub vias: Vec<Via>,
-    /// Physical contact at each via endpoint, in via definition order.
-    via_corners: Vec<[Option<Corner>; 2]>,
+    contacts: ContactGeometry,
     /// The moves no net may use, in graph order.
     pub blocked: Vec<Move>,
     /// The pairs of moves too close for two nets, in graph order.
@@ -434,15 +437,16 @@ impl Inputs {
     /// The kernel graph. Net, terminal and candidate indices refer to
     /// [`Self::nets`] in their original order.
     pub fn graph(&self) -> Result<Graph, DetailedError> {
-        Graph::with_access(
+        let mut graph = Graph::with_access(
             &self.layers,
             &self.vias,
             &self.blocked,
             &self.conflicts,
             &landings(&self.nets, &self.layers)?,
             &self.reserved,
-            &self.via_corners,
-        )
+        )?;
+        self.contacts.install(&mut graph, &self.nets)?;
+        Ok(graph)
     }
 
     /// Route every net of these inputs.
@@ -494,7 +498,6 @@ fn landings(nets: &[NetInput], layers: &[Layer]) -> Result<Vec<Landing>, Detaile
                     id,
                     node: access.node,
                     length,
-                    corner: landing_corner(&access.shapes, doubled((access.node.x, access.node.y))),
                 });
             }
         }
@@ -925,6 +928,17 @@ fn derive_with_obstacle_limit(
     if def != Some(lef) {
         return Err(Error::Units { lef, def });
     }
+    let invalid_spacing = technology.layers.iter().find(|layer| match &layer.kind {
+        LayerKind::Routing(r) => r.spacing.iter().any(|&spacing| spacing < 0),
+        LayerKind::Cut(c) => c.spacing.iter().any(|spacing| spacing.distance < 0),
+        _ => false,
+    });
+    if let Some(layer) = invalid_spacing {
+        return Err(Error::Grid {
+            layer: layer.name.clone(),
+            reason: "SPACING must be nonnegative",
+        });
+    }
     let mut findings = Findings::default();
     let info = layer_info(technology, &mut findings);
     let macros: HashMap<_, _> = technology
@@ -1159,26 +1173,113 @@ fn contains_point(r: &Rect, (x, y): (i128, i128)) -> bool {
     has_area(r) && r[0] <= x && x <= r[2] && r[1] <= y && y <= r[3]
 }
 
-/// Only a single occupied quadrant can be incompatible with another
-/// landing at the node. A pad extending across either axis meets every
-/// incident pad along at least an edge.
-fn landing_corner<'a>(
-    pads: impl IntoIterator<Item = &'a Rect>,
-    point: (i128, i128),
-) -> Option<Corner> {
-    let (x, y) = point;
-    let mut found = None;
-    for r in pads.into_iter().filter(|r| contains_point(r, point)) {
-        if (r[0] < x && x < r[2]) || (r[1] < y && y < r[3]) {
-            return None;
-        }
-        let corner = Corner::new(x == r[0], y == r[1]);
-        if found.is_some_and(|other| other != corner) {
-            return None;
-        }
-        found = Some(corner);
+/// An endpoint that spans an axis through the center can join any other
+/// endpoint that does the same. Corner-only and off-center contacts require
+/// checking the actual shapes on both incident moves.
+fn spans_center(shapes: &[Rect], (x, y): (i128, i128)) -> bool {
+    shapes
+        .iter()
+        .any(|r| contains_point(r, (x, y)) && ((r[0] < x && x < r[2]) || (r[1] < y && y < r[3])))
+}
+
+fn wire_rect(from: Node, to: Node, direction: Direction, width: i64) -> Rect {
+    let half = i128::from(width);
+    let (x, y) = doubled((from.x, from.y));
+    match direction {
+        Direction::Horizontal => [x, y - half, 2 * i128::from(to.x), y + half],
+        Direction::Vertical => [x - half, y, x + half, 2 * i128::from(to.y)],
     }
-    found
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContactGeometry {
+    widths: Vec<i64>,
+    /// Rectangles centered on the via origin, on its bottom and top layers.
+    via_pads: Vec<[Vec<Rect>; 2]>,
+}
+
+impl ContactGeometry {
+    /// Center-spanning endpoints share the base node state. Only nodes with
+    /// a restricted endpoint need separate states and physical join checks.
+    fn install(&self, graph: &mut Graph, nets: &[NetInput]) -> Result<(), DetailedError> {
+        let access = |id: AccessId| &nets[id.net].terminals[id.terminal].access[id.candidate];
+        let via_spans: Vec<_> = self
+            .via_pads
+            .iter()
+            .map(|pads| {
+                [
+                    spans_center(&pads[0], (0, 0)),
+                    spans_center(&pads[1], (0, 0)),
+                ]
+            })
+            .collect();
+        let mut exact = BTreeSet::new();
+        for m in 0..graph.move_count() {
+            if graph.is_blocked(m) {
+                continue;
+            }
+            let ends = graph.ends_of(m);
+            match graph.get(m).expect("a move of the graph") {
+                Move::Wire { .. } => {}
+                Move::Via { via, .. } => {
+                    exact.extend(
+                        ends.into_iter()
+                            .zip(via_spans[via])
+                            .filter_map(|(node, spans)| (!spans).then_some(node)),
+                    );
+                }
+                Move::Access(id) => {
+                    let a = access(id);
+                    if !spans_center(&a.shapes, doubled((a.node.x, a.node.y))) {
+                        exact.insert(ends[0]);
+                    }
+                }
+            }
+        }
+        let mut remaining = MAX_SHAPE_PROBES;
+        for node in exact {
+            let moves: Vec<_> = graph
+                .moves_at(node)
+                .iter()
+                .copied()
+                .filter(|&m| !graph.is_blocked(m) && graph.ends_of(m).contains(&node))
+                .collect();
+            let shapes: Vec<_> = moves
+                .iter()
+                .map(|&m| match graph.get(m).expect("a move of the graph") {
+                    Move::Wire { from, to } => vec![wire_rect(
+                        from,
+                        to,
+                        graph.layers()[from.layer].direction,
+                        self.widths[from.layer],
+                    )],
+                    Move::Via { via, x, y } => {
+                        let (x, y) = doubled((x, y));
+                        let side = usize::from(graph.ends_of(m)[1] == node);
+                        self.via_pads[via][side]
+                            .iter()
+                            .map(|&[x0, y0, x1, y1]| [x + x0, y + y0, x + x1, y + y1])
+                            .collect()
+                    }
+                    Move::Access(id) => access(id).shapes.clone(),
+                })
+                .collect();
+            let mut pairs = Vec::new();
+            for (a, left) in shapes.iter().enumerate() {
+                for (b, right) in shapes.iter().enumerate().skip(a + 1) {
+                    let probes = left.len().max(1).saturating_mul(right.len().max(1));
+                    remaining = remaining
+                        .checked_sub(probes)
+                        .ok_or(DetailedError::TooManyContactChecks)?;
+                    if left.iter().any(|l| right.iter().any(|r| conducts(l, r))) {
+                        pairs.push([a, b]);
+                    }
+                }
+            }
+            graph.set_contact_node(node, &moves, &pairs);
+        }
+        Ok(())
+    }
 }
 
 /// An admitted conductor has a single connected pad reaching the track crossing.
@@ -1429,6 +1530,12 @@ impl<'a> Derive<'a> {
         let mut out = Geometry::default();
         for entry in geometry {
             let Some(layer) = self.layer(&entry.layer) else {
+                self.add(
+                    Status::Unsupported,
+                    "layer_unknown",
+                    label,
+                    format!("{label} has geometry on undeclared layer {}", entry.layer),
+                );
                 continue;
             };
             if matches!(self.info[layer], Info::Other) {
@@ -1510,20 +1617,21 @@ impl<'a> Derive<'a> {
                 *b = [b[0].min(x0), b[1].min(y0), b[2].max(x1), b[3].max(y1)];
             }
         }
-        let via_corners: Vec<_> = defs
-            .iter()
-            .map(|def| {
-                [def.conductors[0], def.conductors[1]].map(|layer| {
-                    landing_corner(
+        let contacts = ContactGeometry {
+            widths: grids.iter().map(|grid| grid.width).collect(),
+            via_pads: defs
+                .iter()
+                .map(|def| {
+                    [def.conductors[0], def.conductors[1]].map(|layer| {
                         def.shapes
                             .iter()
-                            .filter(|s| s.layer == layer)
-                            .map(|s| &s.rect),
-                        (0, 0),
-                    )
+                            .filter(|s| s.layer == layer && has_area(&s.rect))
+                            .map(|s| s.rect)
+                            .collect()
+                    })
                 })
-            })
-            .collect();
+                .collect(),
+        };
         let vias: Vec<Via> = defs
             .iter()
             .map(|def| Via {
@@ -1554,16 +1662,9 @@ impl<'a> Derive<'a> {
             .collect();
         let landings = landings(&nets, &layers).map_err(Error::Kernel)?;
         drop(graph);
-        let graph = Graph::with_access(
-            &layers,
-            &vias,
-            &blocked,
-            &[],
-            &landings,
-            &reserved,
-            &via_corners,
-        )
-        .map_err(Error::Kernel)?;
+        let mut graph = Graph::with_access(&layers, &vias, &blocked, &[], &landings, &reserved)
+            .map_err(Error::Kernel)?;
+        contacts.install(&mut graph, &nets).map_err(Error::Kernel)?;
         for landing in &landings {
             let AccessId {
                 net,
@@ -1580,7 +1681,7 @@ impl<'a> Derive<'a> {
             &move_shapes,
             least,
             detailed::MAX_CONFLICTS,
-            MAX_CONFLICT_PROBES,
+            MAX_SHAPE_PROBES,
         )?;
         Ok(Inputs {
             obstacles: self
@@ -1595,7 +1696,7 @@ impl<'a> Derive<'a> {
                 .collect(),
             layers,
             vias,
-            via_corners,
+            contacts,
             blocked,
             conflicts,
             reserved,
@@ -2670,11 +2771,26 @@ impl<'a> Derive<'a> {
             return Ok(());
         };
         let mut previous: Option<&RoutePoint> = None;
+        let mut incoming = None;
         for point in &segment.points {
             let here = doubled(point.location);
             if let Some(from) = previous.filter(|from| from.location != point.location) {
                 match self.wire_size(record, special, segment, layer) {
-                    Ok(size) => self.wire(record, special, from, point, size, layer)?,
+                    Ok(size) => {
+                        let outgoing = wire_axis(from, point).map(|axis| (layer, axis));
+                        if special
+                            && from.extension.is_none()
+                            && matches!((incoming, outgoing),
+                                (Some((before, a)), Some((after, b))) if before == after && a != b)
+                        {
+                            let (x, y) = doubled(from.location);
+                            let half = i128::from(size.0);
+                            let join = [x - half, y - half, x + half, y + half];
+                            self.push(LayerRect::new(layer, join), Source::Wiring, net)?;
+                        }
+                        self.wire(record, special, from, point, size, layer)?;
+                        incoming = outgoing;
+                    }
                     Err(problem) => self.add(
                         Status::Unsupported,
                         problem.code,
@@ -2714,7 +2830,7 @@ impl<'a> Derive<'a> {
             .then_some(record.name.as_str());
         let here = doubled(to.location);
         let there = doubled(from.location);
-        if here.0 != there.0 && here.1 != there.1 {
+        let Some(along) = wire_axis(from, to) else {
             self.add(
                 Status::Unsupported,
                 "wire_not_manhattan",
@@ -2726,7 +2842,7 @@ impl<'a> Derive<'a> {
                 ),
             );
             return Ok(());
-        }
+        };
         let half = i128::from(size.0);
         let reach = |end: &RoutePoint| match end.extension {
             Some(extension) => 2 * i128::from(extension),
@@ -2734,7 +2850,7 @@ impl<'a> Derive<'a> {
             None => size.1.map_or(half, |value| 2 * i128::from(value)),
         };
         let (before, after) = (reach(from), reach(to));
-        let wire = if here.1 == there.1 {
+        let wire = if along == 0 {
             let (low, high) = if there.0 < here.0 {
                 (there.0 - before, here.0 + after)
             } else {
@@ -2796,12 +2912,7 @@ impl<'a> Derive<'a> {
                         .checked_sub(1)
                         .ok_or(Error::WorkLimit("move shapes"))?;
                     let grid = &grids[from.layer];
-                    let half = i128::from(grid.width);
-                    let (x, y) = (2 * i128::from(from.x), 2 * i128::from(from.y));
-                    let r = match grid.direction {
-                        Direction::Horizontal => [x, y - half, 2 * i128::from(to.x), y + half],
-                        Direction::Vertical => [x - half, y, x + half, 2 * i128::from(to.y)],
-                    };
+                    let r = wire_rect(from, to, grid.direction, grid.width);
                     vec![LayerRect::new(grid.tech, r)]
                 }
                 Move::Via { via, x, y } => {
@@ -2870,6 +2981,21 @@ impl<'a> Derive<'a> {
         })
     }
 
+    /// Reserve the vias that meet a stub and clear every other net.
+    fn reserve_stub_vias(
+        &self,
+        ctx: &Ctx,
+        net: &str,
+        node: Node,
+        stub: &Rect,
+        opened: &mut BTreeSet<usize>,
+    ) -> bool {
+        let mut vias = self.access_vias(ctx, net, node, stub).peekable();
+        let has_via = vias.peek().is_some();
+        opened.extend(vias);
+        has_via
+    }
+
     /// The candidates that reach one terminal shape; the access vias are
     /// added to `opened`.
     #[allow(clippy::too_many_arguments)]
@@ -2915,38 +3041,42 @@ impl<'a> Derive<'a> {
         let free = |at| ctx.exits_at(at).any(|m| !ctx.blocked[m]);
         let crosses = |r| self.shape_blocked(ctx.bins, &LayerRect::new(tech, r), Some(net));
         let stops = &ctx.graph.layers()[routing].stops;
-        // The pad bounds include the origin, so this range covers both direct
-        // contact with the pin and every crossing whose translated pad may reach it.
+        // Wires that share an edge with the pin may make contact at the stop.
+        // Extending a stub from the pin's end needs positive overlap across the track.
+        let crossing = coordinate_range(&grid.tracks, c0 - half + 1, c1 + half - 1);
         let pad = ctx.pad_bounds[routing];
-        let tracks = coordinate_range(&grid.tracks, c0 - pad[across + 2], c1 - pad[across]);
-        let pad_stops = &stops[coordinate_range(stops, a0 - pad[along + 2], a1 - pad[along])];
-        for &track in &grid.tracks[tracks] {
-            for &stop in pad_stops {
+        let tracks = coordinate_range(
+            &grid.tracks,
+            c0 - pad[across + 2].max(half),
+            c1 - pad[across].min(-half),
+        );
+        let candidates = &stops[coordinate_range(
+            stops,
+            a0 - pad[along + 2].max(half),
+            a1 - pad[along].min(-half),
+        )];
+        let mut track_has_exit = false;
+        for i in tracks {
+            let track = grid.tracks[i];
+            for &stop in candidates {
                 let node = node(track, stop);
-                let (x, y) = doubled((node.x, node.y));
-                if contains_point(rect, (x, y)) {
-                    // Another terminal can meet existing pin metal here. Its
-                    // local footprint preserves edge and corner contacts.
-                    let contact = [
-                        rect[0].max(x - half),
-                        rect[1].max(y - half),
-                        rect[2].min(x + half),
-                        rect[3].min(y + half),
-                    ];
-                    if !crosses(contact) {
-                        charge_access(remaining, 1)?;
-                        out.push(Access {
-                            node,
-                            cost: 0,
-                            kind: AccessKind::Pin,
-                            shapes: vec![contact],
-                        });
-                    }
+                let center = doubled((node.x, node.y));
+                if let Some(contact) =
+                    pin_contact(rect, center, half).filter(|&contact| !crosses(contact))
+                {
+                    charge_access(remaining, 1)?;
+                    out.push(Access {
+                        node,
+                        cost: 0,
+                        kind: AccessKind::Pin,
+                        shapes: vec![contact],
+                    });
                 }
                 for m in self.access_vias(ctx, net, node, rect) {
                     let pads = || Self::pads(ctx, m, tech);
                     charge_access(remaining, pads().count())?;
                     opened.insert(m);
+                    track_has_exit |= crossing.contains(&i);
                     out.push(Access {
                         node,
                         cost: 0,
@@ -2956,44 +3086,43 @@ impl<'a> Derive<'a> {
                 }
             }
         }
-        // Wire intersections need positive overlap on the transverse axis.
-        // All endpoints are integers in doubled DBU, so exclude both equalities.
-        let crossing = coordinate_range(&grid.tracks, c0 - half + 1, c1 + half - 1);
-        if !crossing.is_empty() {
-            let inside = coordinate_range(stops, a0, a1);
-            let sides = [
-                (a1, &stops[inside.end..], false),
-                (a0, &stops[..inside.start], true),
-            ];
-            for &track in &grid.tracks[crossing] {
-                let across = [2 * i128::from(track) - half, 2 * i128::from(track) + half];
-                for (edge, stops, reverse) in sides {
-                    for i in 0..stops.len() {
-                        let stop = stops[if reverse { stops.len() - 1 - i } else { i }];
-                        let s = 2 * i128::from(stop);
-                        let access = wire(across, [edge.min(s), edge.max(s)]);
-                        if crosses(access) {
-                            break;
-                        }
-                        let node = node(track, stop);
-                        let connects_to_graph = free(node);
-                        // The nearest stub can also join a second attachment at this node.
-                        if i == 0 || connects_to_graph {
-                            charge_access(remaining, 1)?;
-                            out.push(Access {
-                                node,
-                                cost: access_length(s.abs_diff(edge), routing)
-                                    .map_err(Error::Kernel)?,
-                                kind: AccessKind::Track,
-                                shapes: vec![access],
-                            });
-                        }
-                        if connects_to_graph {
-                            break;
-                        }
+        let inside = coordinate_range(stops, a0, a1);
+        let sides = [
+            (a1, &stops[inside.end..], false),
+            (a0, &stops[..inside.start], true),
+        ];
+        for &track in &grid.tracks[crossing.clone()] {
+            let across = [2 * i128::from(track) - half, 2 * i128::from(track) + half];
+            for (edge, stops, reverse) in sides {
+                for i in 0..stops.len() {
+                    let stop = stops[if reverse { stops.len() - 1 - i } else { i }];
+                    let s = 2 * i128::from(stop);
+                    let access = wire(across, [edge.min(s), edge.max(s)]);
+                    if crosses(access) {
+                        break;
+                    }
+                    let node = node(track, stop);
+                    let has_via = self.reserve_stub_vias(ctx, net, node, &access, opened);
+                    let free = free(node);
+                    track_has_exit |= has_via || free;
+                    // The nearest stub can also join a second attachment at this node.
+                    if i == 0 || has_via || free {
+                        charge_access(remaining, 1)?;
+                        out.push(Access {
+                            node,
+                            cost: access_length(s.abs_diff(edge), routing)
+                                .map_err(Error::Kernel)?,
+                            kind: AccessKind::Track,
+                            shapes: vec![access],
+                        });
+                    }
+                    if free {
+                        break;
                     }
                 }
             }
+        }
+        if track_has_exit {
             return Ok(());
         }
         let below = grid.tracks[..crossing.start].last();
@@ -3017,9 +3146,7 @@ impl<'a> Derive<'a> {
                     continue;
                 }
                 let node = node(track, stop);
-                let mut vias = self.access_vias(ctx, net, node, &access).peekable();
-                let has_via = vias.peek().is_some();
-                opened.extend(vias);
+                let has_via = self.reserve_stub_vias(ctx, net, node, &access, opened);
                 charge_access(remaining, 1)?;
                 out.push(Access {
                     node,
@@ -3203,6 +3330,40 @@ impl<'a> Derive<'a> {
             }
         }
         Ok((routed, reserved))
+    }
+}
+
+/// The portion of the pin a full-width wire at a stop can meet. Keep
+/// actual pin metal at an edge-only contact so it remains a physical shape.
+fn pin_contact(pin: &Rect, (x, y): (i128, i128), half: i128) -> Option<Rect> {
+    let reach = [x - half, y - half, x + half, y + half];
+    if !conducts(pin, &reach) {
+        return None;
+    }
+    let mut contact = [
+        pin[0].max(reach[0]),
+        pin[1].max(reach[1]),
+        pin[2].min(reach[2]),
+        pin[3].min(reach[3]),
+    ];
+    for axis in 0..2 {
+        if contact[axis] == contact[axis + 2] {
+            contact[axis] = pin[axis];
+            contact[axis + 2] = pin[axis + 2];
+        }
+    }
+    Some(contact)
+}
+
+/// The changing axis of a nonzero Manhattan wire.
+fn wire_axis(from: &RoutePoint, to: &RoutePoint) -> Option<usize> {
+    match (
+        from.location.0 != to.location.0,
+        from.location.1 != to.location.1,
+    ) {
+        (true, false) => Some(0),
+        (false, true) => Some(1),
+        _ => None,
     }
 }
 

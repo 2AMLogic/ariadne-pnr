@@ -517,12 +517,20 @@ fn oriented_cell_pins_get_access_and_other_pins_limit_it() {
     );
     // W swaps the axes: the bar stands on x 2325..2495, y 750..890, and the
     // horizontal track 850 crosses it; 2660 is 165 beyond it, inside the
-    // keep-out of SPACING 170, so 2940 is the first free stop and 2100 the
-    // first below.
+    // keep-out of SPACING 170. A via at 2660 can still be reserved by the
+    // owner, and 2940 is the first free stop (2100 on the other side).
     assert_eq!(
         terminal(&inputs, "nw", "u3/A").access,
         vec![
             up(2380, 850),
+            access(
+                0,
+                2660,
+                850,
+                165,
+                AccessKind::Track,
+                r(2495, 765, 2660, 935)
+            ),
             access(
                 0,
                 2100,
@@ -653,8 +661,8 @@ fn a_placed_macro_pin_and_a_top_level_pin_get_candidates() {
             ),
         ]
     );
-    // On M2 the SPACING 280 equals the stop pitch, so the first stop past
-    // pa, 2660, has every move within the pin's keep-out; 2940 keeps a via.
+    // On M2 the first stop past pa, 2660, has every move within the pin's
+    // keep-out. The stub can reserve its via and also reach the free stop 2940.
     assert_eq!(
         terminal(&inputs, "np", "PIN pa").access,
         vec![
@@ -662,6 +670,14 @@ fn a_placed_macro_pin_and_a_top_level_pin_get_candidates() {
             access(2, 1820, 340, 0, AccessKind::Via, r(1720, 240, 1920, 440)),
             access(2, 2100, 340, 0, AccessKind::Via, r(2000, 240, 2200, 440)),
             access(2, 2380, 340, 0, AccessKind::Via, r(2280, 240, 2480, 440)),
+            access(
+                2,
+                2660,
+                340,
+                260,
+                AccessKind::Track,
+                r(2400, 200, 2660, 480)
+            ),
             access(
                 2,
                 2940,
@@ -1477,13 +1493,17 @@ fn end_to_end_tracks_access_and_conflicts_reach_the_search_and_route_two_nets() 
     // candidates, so it needs the kernel's guide expansion.
     let tight = inputs.route(&Options::default()).unwrap();
     assert!(!tight.success);
-    assert!(matches!(
-        tight.findings[0],
-        ariadne_pnr::route::detailed::Finding::Inaccessible {
-            net: 1,
-            terminal: 1
-        }
-    ));
+    assert!(
+        matches!(
+            tight.findings[0],
+            ariadne_pnr::route::detailed::Finding::Inaccessible {
+                net: 1,
+                terminal: 1
+            }
+        ),
+        "{:?}",
+        tight.findings
+    );
     let options = Options {
         expansion: 1200,
         ..Options::default()
@@ -2799,8 +2819,15 @@ fn existing_pin_metal_can_meet_a_stub_at_a_cut_blocked_crossing() {
     let pins = HV_PINS
         .replace("+ LAYER V", "+ LAYER H")
         .replace("( 100 50 )", "( 150 100 )");
-    // Interior, edge and corner of the first pin all conduct to the approaching stub.
-    for center in ["( 100 100 )", "( 95 100 )", "( 95 105 )"] {
+    // The approaching stub can land across its full width, even when the
+    // stop's center falls outside the pin.
+    for center in [
+        "( 100 100 )",
+        "( 95 100 )",
+        "( 95 105 )",
+        "( 100 107 )",
+        "( 100 110 )",
+    ] {
         let pins = pins.replace("( 50 100 )", center);
         let design = format!(
             "{HEADER}{ONE_CROSSING}BLOCKAGES 1 ;
@@ -2941,5 +2968,193 @@ fn invalid_track_runs_are_refused_even_without_an_assignable_layer() {
     ] {
         let result = derive_from(&format!("{HEADER}{statement} END DESIGN"), SPARSE);
         assert!(matches!(result, Err(Error::Grid {reason: got, ..}) if got == reason));
+    }
+}
+
+#[test]
+fn a_special_wire_bend_blocks_the_outside_corner() {
+    let tech = SPARSE.replace(
+        "RECT ( -0.030 -0.030 ) ( 0.030 0.030 )",
+        "RECT ( -0.010 -0.010 ) ( 0.010 0.010 )",
+    );
+    let tracks = ONE_CROSSING
+        .replace("X 100", "X 230")
+        .replace("Y 100", "Y 120");
+    let pins = HV_PINS
+        .replace("( 50 100 )", "( 300 120 )")
+        .replace("( 100 50 )", "( 230 70 )");
+    let library = lef::parse(&tech).unwrap();
+    for (turn, covers_corner) in [
+        ("( 200 150 )", false),
+        ("( 200 150 0 ) ( 200 250 )", false),
+        ("( 200 150 ) ( 200 250 )", true),
+    ] {
+        let design = format!(
+            "{HEADER}{tracks} SPECIALNETS 1 ;
+            - power + USE POWER + ROUTED H 100 ( 100 150 ) {turn} ;
+            END SPECIALNETS {pins}"
+        );
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        // The two flush strips omit this part of the join. The signal via's H
+        // pad sits entirely in it, so the bend must block all 400 DBU² of the
+        // pad even without a spacing margin or the DEF checker's reconstruction.
+        let pad = r(220, 110, 240, 130);
+        let covers_pad = inputs.obstacles.iter().any(|obstacle| {
+            let shape = obstacle.rect;
+            obstacle.layer == "H"
+                && obstacle.source == Source::Wiring
+                && shape[0] <= pad[0]
+                && shape[1] <= pad[1]
+                && shape[2] >= pad[2]
+                && shape[3] >= pad[3]
+        });
+        assert_eq!(covers_pad, covers_corner);
+        assert_eq!(blocked(&inputs, via(0, 230, 120)), covers_corner);
+        if covers_corner {
+            assert!(inputs.nets.is_empty());
+        } else {
+            let routed = inputs.route(&Options::default()).unwrap();
+            assert!(routed.success);
+            assert_eq!((routed.vias, routed.wirelength), (1, 110));
+        }
+    }
+}
+
+#[test]
+fn negative_layer_spacing_is_rejected_before_checking_foreign_metal() {
+    let pins = HV_PINS.replace(
+        "END DESIGN",
+        "SPECIALNETS 1 ; - power + USE POWER + ROUTED H 10 ( 65 100 ) ( 70 100 ) ;
+         END SPECIALNETS END DESIGN",
+    );
+    let design = format!("{HEADER}{ONE_CROSSING}{pins}");
+    for (from, to, layer) in [
+        ("SPACING 0.010 ; END H", "SPACING -2 ; END H", "H"),
+        ("SPACING 0.010 ; ENCLOSURE", "SPACING -2 ; ENCLOSURE", "C"),
+        (
+            "SPACING 0.010 ; ENCLOSURE",
+            "SPACING 0.010 ; SPACING -2 CENTERTOCENTER ; ENCLOSURE",
+            "C",
+        ),
+    ] {
+        let library = lef::parse(&SPARSE.replace(from, to)).unwrap();
+        let design = def::validate(&design, &library).unwrap();
+        assert_eq!(
+            derive(&design, &library),
+            Err(Error::Grid {
+                layer: layer.to_owned(),
+                reason: "SPACING must be nonnegative",
+            })
+        );
+    }
+    for spacing in ["0", "0.010"] {
+        let tech = SPARSE.replace(
+            "SPACING 0.010 ; END H",
+            &format!("SPACING {spacing} ; END H"),
+        );
+        let inputs = derive_from(&design, &tech).unwrap();
+        assert!(inputs.nets.is_empty(), "the power stripe blocks the stub");
+    }
+}
+
+#[test]
+fn a_track_stub_opens_a_via_over_its_own_existing_patch() {
+    let design = format!("{HEADER}{ONE_CROSSING}{HV_PINS}").replace(
+        "( PIN b ) ;",
+        "( PIN b ) + ROUTED H ( 100 100 ) RECT ( -2 -2 2 2 ) ;",
+    );
+    let library = lef::parse(SPARSE).unwrap();
+    let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+    assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+    assert_eq!(inputs.reserved, [(via(0, 100, 100), 0)]);
+    let routed = inputs.route(&Options::default()).unwrap();
+    assert!(routed.success);
+    assert_eq!((routed.vias, routed.wirelength), (1, 90));
+    let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+    assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+
+    let design = design
+        .replace("NETS 1", "NETS 2")
+        .replace(" + ROUTED H", " ; - other + ROUTED H");
+    let inputs = derive_from(&design, SPARSE).unwrap();
+    assert!(blocked(&inputs, via(0, 100, 100)));
+    assert!(inputs.nets.is_empty());
+}
+
+#[test]
+fn a_crossing_with_no_exit_keeps_a_jog_to_the_adjacent_track() {
+    let pins = HV_PINS
+        .replace("+ LAYER V", "+ LAYER H")
+        .replace("( 50 100 )", "( 100 250 )")
+        .replace("( 100 50 )", "( 180 100 )");
+    let library = lef::parse(SPARSE).unwrap();
+    for tracks in [
+        ONE_CROSSING.to_owned(),
+        ONE_CROSSING.replace("Y 100 DO 1 STEP 1000", "Y 100 DO 2 STEP 150"),
+    ] {
+        let design = format!(
+            "{HEADER}{tracks} BLOCKAGES 1 ;
+             - LAYER C RECT ( 95 245 ) ( 105 255 ) ; END BLOCKAGES {pins}"
+        );
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert!(routed.success);
+        assert_eq!((routed.vias, routed.wirelength), (0, 220));
+        let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+        assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    }
+}
+
+#[test]
+fn off_center_pins_with_only_point_contact_do_not_join() {
+    let pins = "PINS 2 ;
+        - a + NET n + LAYER H ( 95 101 ) ( 100 103 ) + FIXED ( 0 0 ) N ;
+        - b + NET n + LAYER H ( 100 103 ) ( 105 105 ) + FIXED ( 0 0 ) N ; END PINS
+        NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN";
+    let design = format!(
+        "{HEADER}{ONE_CROSSING}BLOCKAGES 1 ;
+         - LAYER C RECT ( 95 95 ) ( 105 105 ) ; END BLOCKAGES {pins}"
+    );
+    let inputs = derive_from(&design, SPARSE).unwrap();
+    assert_eq!(inputs.nets.len(), 1);
+    let routed = inputs.route(&Options::default()).unwrap();
+    assert!(!routed.success);
+    let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+    assert!(drawn.findings.iter().any(|f| f.code == "net_open"));
+}
+
+#[test]
+fn a_placed_macro_reports_an_unresolved_obstruction_layer() {
+    let tech = SPARSE.replace(
+        "END LIBRARY",
+        "MACRO M CLASS BLOCK ; ORIGIN 0 0 ; SIZE 0.5 BY 0.5 ;
+          OBS LAYER typo ; RECT ( 0 0 ) ( 0.5 0.5 ) ; END
+         END M END LIBRARY",
+    );
+    let design = format!(
+        "{HEADER}{ONE_CROSSING}COMPONENTS 1 ;
+         - inst M + FIXED ( 90 90 ) N ; END COMPONENTS {HV_PINS}"
+    );
+    for layer in ["typo", "H"] {
+        let library = lef::parse(&tech.replace("LAYER typo", &format!("LAYER {layer}"))).unwrap();
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        let messages = findings(&inputs, Status::Unsupported, "layer_unknown");
+        if layer == "typo" {
+            assert_eq!(messages, ["OBS of inst"]);
+            assert!(inputs.findings[0].message.contains("typo"));
+            assert!(!inputs
+                .obstacles
+                .iter()
+                .any(|o| o.source == Source::Observation));
+            assert!(inputs.route(&Options::default()).unwrap().success);
+        } else {
+            assert!(messages.is_empty());
+            assert!(inputs
+                .obstacles
+                .iter()
+                .any(|o| o.source == Source::Observation));
+            assert!(inputs.nets.is_empty());
+        }
     }
 }
