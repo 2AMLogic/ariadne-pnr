@@ -110,3 +110,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq tcl
       - name: Parsers and DEF-unit derivation
         run: python3 -m unittest discover -s scripts/agentic-eda -p 'test_*.py' -v
+      - name: Trial channel and token reading
+        run: python3 -m unittest discover -s scripts/trials/agent-pnr -p 'test_*.py' -v
+      - name: Trial container script
+        run: bash -n scripts/trials/agent-pnr/container.sh

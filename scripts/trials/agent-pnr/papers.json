@@ -1,0 +1,59 @@
+{
+  "papers": [
+    {
+      "reference": "Cadence Design Systems, LEF/DEF 5.8 Language Reference (2003), the published format of every LEF and DEF file in the container",
+      "url": null,
+      "sha256": null
+    },
+    {
+      "reference": "P. Spindler, U. Schlichtmann and F. M. Johannes, \"Abacus: Fast Legalization of Standard Cell Circuits with Minimal Movement\", ISPD 2008",
+      "url": null,
+      "sha256": null
+    },
+    {
+      "reference": "M.-K. Hsu, Y.-W. Chang and V. Balabanov, \"TSV-aware analytical placement for 3D IC designs based on a novel weighted-average wirelength model\", DAC 2011",
+      "url": null,
+      "sha256": null
+    },
+    {
+      "reference": "J. Lu et al., \"ePlace: Electrostatics-Based Placement Using Fast Fourier Transform and Newton's Method\", ACM Transactions on Design Automation of Electronic Systems",
+      "url": null,
+      "sha256": null
+    },
+    {
+      "reference": "C.-K. Cheng, A. B. Kahng, B. Liu and I. Kang, \"Analytical Placement by Overlap Removal and Compensation\" (RePlAce), DAC 2018",
+      "url": null,
+      "sha256": null
+    },
+    {
+      "reference": "M. A. B. Jackson, A. Srinivasan and E. S. Kuh, \"Clock Routing for High-Performance ICs\", DAC 1990",
+      "url": null,
+      "sha256": null
+    },
+    {
+      "reference": "W. C. Elmore, \"The transient response of damped linear networks with particular regard to wideband amplifiers\", Journal of Applied Physics 19(1), 1948",
+      "url": null,
+      "sha256": null
+    },
+    {
+      "reference": "L. McMurchie and C. Ebeling, \"PathFinder: A Negotiation-Based Performance-Driven Router for FPGAs\", FPGA 1995",
+      "url": null,
+      "sha256": null
+    },
+    {
+      "reference": "V. Betz and J. Rose, \"VPR: A New Packing, Placement and Routing Tool for FPGA Research\", FPL 1997",
+      "url": null,
+      "sha256": null
+    },
+    {
+      "reference": "E. W. Dijkstra, \"A note on two problems in connexion with graphs\", Numerische Mathematik, 1959",
+      "url": null,
+      "sha256": null
+    },
+    {
+      "reference": "The GDSII stream format, as KLayout publishes its description of it, the published format of sky130_fd_sc_hd.gds",
+      "url": null,
+      "sha256": null
+    }
+  ]
+}
