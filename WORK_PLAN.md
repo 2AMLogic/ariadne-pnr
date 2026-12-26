@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T14:16:29Z (snapshot; compare against live labels)_
+_Generated: 2026-12-26T17:57:10Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -19,20 +19,25 @@ _None._
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#3**: Add the Nesterov analytical global placer loop, legalization handoff and placement benchmarks
+_None._
 
 ## Important
 
 `loom:important`; taken before unlabelled work.
 
-_None._
+- **#189**: Add a soft-block and macro+fence rectilinear floorplan packer (sequence-pair + Stockmeyer shape curves)
+- **#191**: Honor DEF BLOCKAGES (PLACEMENT and ROUTING) and component + HALO in place, legalize, and route *(held)*
+- **#192**: Add track assignment and DRC-aware A* detailed router writing DEF 5.8 + ROUTED wiring *(held)*
+- **#193**: Add timing-driven placement net weighting and gate buffering/sizing from chronos timing JSON *(held)*
+- **#196**: Emit and independently verify routed DEF from physical GCell guides *(held)*
+- **#198**: Enforce DEF partial placement blockage density limits
+- **#215**: Repair placement electrical violations with sizing and repeaters *(held)*
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#3**: Add the Nesterov analytical global placer loop, legalization handoff and placement benchmarks
-- **#151**: Checker: verify from the DEF geometry that each net's wiring joins its pins, supplies included
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -44,32 +49,30 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#174**: Checker baselines: timing and power metrics are unverified on both designs, and stack.wells is not yet used
+- **#195**: Derive detailed tracks, pin access and obstacle checks from placed LEF/DEF
+- **#214**: Weight global placement by Chronos net criticality
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#205**: Derive detailed tracks, pin access and obstacle checks from placed LEF/DEF
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#185**: trials: protocol, harness and pilot of the agent place-and-route trial
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-- **#3**: Add the Nesterov analytical global placer loop, legalization handoff and placement benchmarks *(curated)*
-- **#79**: Trial: one agent builds an end-to-end place-and-route flow against the independent checker *(curated)*
-- **#97**: LEF reader refuses VERSION 5.6, so ariadne-check cannot read the Nangate45 cell LEF *(curated)* *(held)*
-- **#116**: scorer reads 0 mm of wire from asap7-black_parrot: routed points with a third value are skipped *(curated)* *(held)*
-- **#120**: Check the library SPACING block and the MACRO statement order against the published LEF/DEF reference *(curated)* *(held)*
-- **#127**: layout_stats.py counts a + USE SIGNAL-only net as routed and a net's closing ; as a via *(curated)* *(held)*
-- **#151**: Checker: verify from the DEF geometry that each net's wiring joins its pins, supplies included *(curated)*
-- **#174**: Checker baselines: timing and power metrics are unverified on both designs, and stack.wells is not yet used *(curated)*
+- **#79**: Trial: one agent builds an end-to-end place-and-route flow against the independent checker *(curated)* *(held)*
+- **#195**: Derive detailed tracks, pin access and obstacle checks from placed LEF/DEF *(curated)*
+- **#196**: Emit and independently verify routed DEF from physical GCell guides *(curated)* *(held)*
+- **#198**: Enforce DEF partial placement blockage density limits *(curated)*
+- **#214**: Weight global placement by Chronos net criticality *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -84,14 +87,14 @@ _None._
 | Bucket | Count |
 |------|-------|
 | Operator merge-risk holds | 0 |
-| Very important | 1 |
-| Important | 0 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
-| In Progress (`loom:building`) | 1 |
-| Held, no other bucket | 3 |
-| PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 0 |
-| Curated | 8 |
+| Very important | 0 |
+| Important | 7 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
+| In Progress (`loom:building`) | 2 |
+| Held, no other bucket | 2 |
+| PRs awaiting review | 1 |
+| Approved PRs awaiting merge | 1 |
+| Curated | 5 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
