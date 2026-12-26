@@ -1,7 +1,6 @@
 use super::*;
 use crate::diagnostic::{Diagnostic, Span};
 use crate::tokens::{Token, Tokens};
-use std::collections::HashMap;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
@@ -179,13 +178,8 @@ pub(super) fn read(source: &str) -> Result<(Design, SourceIndex)> {
                 let name = name.ok_or_else(|| key.span.error("missing DESIGN statement"))?;
                 // Prefer the recommended special-first order when it keeps the
                 // last explicit USE of every net. Otherwise keep source order.
-                let mut regular = nets.iter();
-                let mut special = special_nets.iter();
-                let source_order = net_order.iter().filter_map(|kind| match kind {
-                    NetKind::Regular => regular.next(),
-                    NetKind::Special => special.next(),
-                });
-                if effective_uses(source_order) == effective_uses(special_nets.iter().chain(&nets))
+                if effective_net_uses(&nets, &special_nets, &net_order)
+                    == effective_net_uses(&nets, &special_nets, &[])
                 {
                     net_order.clear();
                 }
@@ -270,11 +264,6 @@ pub(super) struct NetSpans {
     pub layers: Vec<Span>,
     /// The name of each via reference of the net's routes, in order.
     pub vias: Vec<Span>,
-}
-
-fn effective_uses<'a>(nets: impl Iterator<Item = &'a Net>) -> HashMap<&'a str, Use> {
-    nets.filter_map(|net| net.purpose.map(|purpose| (net.name.as_str(), purpose)))
-        .collect()
 }
 
 struct Parser<'a> {

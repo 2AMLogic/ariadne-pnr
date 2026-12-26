@@ -62,7 +62,7 @@
 //! against its LEF library.
 
 use crate::geometry::{Dbu, DbuScale};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 mod constraints;
 mod parser;
@@ -384,6 +384,34 @@ impl Connection {
 pub enum NetKind {
     Regular,
     Special,
+}
+
+/// The last explicit USE of each physical net in DEF record order.
+/// An empty order uses the canonical special-first order.
+pub(crate) fn effective_net_uses<'a>(
+    regular: &'a [Net],
+    special: &'a [Net],
+    order: &[NetKind],
+) -> HashMap<&'a str, Use> {
+    let mut uses = HashMap::new();
+    let mut record_use = |net: &'a Net| {
+        if let Some(purpose) = net.purpose {
+            uses.insert(net.name.as_str(), purpose);
+        }
+    };
+    let mut regular = regular.iter();
+    let mut special = special.iter();
+    for kind in order {
+        let next = match kind {
+            NetKind::Regular => regular.next(),
+            NetKind::Special => special.next(),
+        };
+        if let Some(net) = next {
+            record_use(net);
+        }
+    }
+    special.chain(regular).for_each(record_use);
+    uses
 }
 
 /// A `NETS` or `SPECIALNETS` entry: what it connects and how it is wired.
