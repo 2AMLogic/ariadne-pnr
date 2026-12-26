@@ -485,10 +485,11 @@ fn oriented_cell_pins_get_access_and_other_pins_limit_it() {
         terminal(&inputs, "na", "u1/A").access,
         vec![
             up(140, 170),
-            access(0, 420, 170, 210, AccessKind::Track, r(210, 85, 420, 255))
+            access(0, 420, 170, 210, AccessKind::Track, r(210, 85, 420, 255)),
+            access(0, 140, 510, 255, AccessKind::Jog, r(55, 255, 225, 510))
         ]
     );
-    // Z spans 910..1050; the via at its inner stop 980 meets the M1
+    // Z spans 910..1050. The via at its inner stop 980 meets the M1
     // observation of the cell, which is no net's metal, so only the wires
     // from 700 and 1260 reach it.
     assert_eq!(
@@ -513,6 +514,7 @@ fn oriented_cell_pins_get_access_and_other_pins_limit_it() {
                 AccessKind::Track,
                 r(1330, 425, 1540, 595)
             ),
+            access(0, 1260, 850, 255, AccessKind::Jog, r(1175, 595, 1345, 850)),
         ]
     );
     // W swaps the axes: the bar stands on x 2325..2495, y 750..890, and the
@@ -538,6 +540,14 @@ fn oriented_cell_pins_get_access_and_other_pins_limit_it() {
                 225,
                 AccessKind::Track,
                 r(2100, 765, 2325, 935)
+            ),
+            access(
+                0,
+                2380,
+                1190,
+                300,
+                AccessKind::Jog,
+                r(2295, 890, 2465, 1190)
             ),
             access(
                 0,
@@ -569,6 +579,8 @@ fn oriented_cell_pins_get_access_and_other_pins_limit_it() {
                 AccessKind::Track,
                 r(1050, 1105, 1260, 1275)
             ),
+            access(0, 980, 850, 255, AccessKind::Jog, r(895, 850, 1065, 1105)),
+            access(0, 980, 1530, 255, AccessKind::Jog, r(895, 1275, 1065, 1530)),
         ]
     );
     // The access vias are open for their net: the move is not blocked.
@@ -643,6 +655,15 @@ fn a_placed_macro_pin_and_a_top_level_pin_get_candidates() {
         vec![
             up(700, 1190),
             up(980, 1190),
+            access(1, 420, 1190, 170, AccessKind::Jog, r(420, 1120, 590, 1260)),
+            access(
+                1,
+                1260,
+                1190,
+                270,
+                AccessKind::Jog,
+                r(990, 1120, 1260, 1260)
+            ),
             access(
                 1,
                 700,
@@ -686,8 +707,50 @@ fn a_placed_macro_pin_and_a_top_level_pin_get_candidates() {
                 AccessKind::Track,
                 r(2400, 200, 2940, 480)
             ),
+            access(
+                2,
+                1820,
+                1020,
+                620,
+                AccessKind::Jog,
+                r(1680, 400, 1960, 1020)
+            ),
+            access(
+                2,
+                2100,
+                1020,
+                620,
+                AccessKind::Jog,
+                r(1960, 400, 2240, 1020)
+            ),
+            access(
+                2,
+                2380,
+                1020,
+                620,
+                AccessKind::Jog,
+                r(2240, 400, 2520, 1020)
+            ),
         ]
     );
+}
+
+// For the M1 pin spanning (230,100) to (310,500). Each jog is 140 DBU wide.
+fn jogs_to_m1_pin() -> Vec<Access> {
+    let mut jogs = Vec::new();
+    for (x, lo, hi, length) in [(140, 140, 230, 90), (420, 310, 420, 110)] {
+        for y in [170, 340, 510] {
+            jogs.push(access(
+                1,
+                x,
+                y,
+                length,
+                AccessKind::Jog,
+                r(lo, y - 70, hi, y + 70),
+            ));
+        }
+    }
+    jogs
 }
 
 #[test]
@@ -702,24 +765,17 @@ fn a_short_access_jog_reaches_a_pin_between_two_tracks() {
     let inputs = from_def(&def);
     assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
     // No M1 wire overlaps x 230..310: 140 spans 70..210 and 420 spans
-    // 350..490. Each is within one step. The jog lands at 340, the stop
-    // nearest the middle of y 100..500, where M2 has a track and a via
-    // stands; the net leaves upward through it.
-    assert_eq!(
-        terminal(&inputs, "nj", "PIN pj").access,
-        vec![
-            access(1, 140, 340, 90, AccessKind::Jog, r(140, 270, 230, 410)),
-            access(1, 420, 340, 110, AccessKind::Jog, r(310, 270, 420, 410)),
-        ]
-    );
+    // 350..490. Each is within one step. Full-width jogs can reach the
+    // pin at stops 170, 340 and 510. The via at 340 leads up to M2.
+    assert_eq!(terminal(&inputs, "nj", "PIN pj").access, jogs_to_m1_pin());
     assert!(
         !blocked(&inputs, via(1, 140, 340)),
         "the jog's via is open for the net"
     );
     assert!(!blocked(&inputs, via(1, 420, 340)));
     assert!(
-        blocked(&inputs, via(0, 140, 170)),
-        "no jog reaches this one"
+        !blocked(&inputs, via(0, 140, 170)),
+        "the jog at 170 can descend to Li"
     );
     assert!(
         blocked(&inputs, wire(1, 140, 340, 140, 510)),
@@ -753,7 +809,7 @@ fn a_pin_walled_in_by_obstacles_is_inaccessible_and_its_net_is_not_routed() {
          END PINS \
          END DESIGN"
     ));
-    assert_eq!(terminal(&control, "nj", "PIN pj").access.len(), 2);
+    assert_eq!(terminal(&control, "nj", "PIN pj").access, jogs_to_m1_pin());
 }
 
 #[test]
@@ -843,13 +899,7 @@ fn other_nets_metal_stops_an_access_via_but_the_nets_own_metal_does_not() {
          END DESIGN"
     ));
     assert!(own.findings.is_empty(), "{:?}", own.findings);
-    assert_eq!(
-        terminal(&own, "nj", "PIN pj").access,
-        vec![
-            access(1, 140, 340, 90, AccessKind::Jog, r(140, 270, 230, 410)),
-            access(1, 420, 340, 110, AccessKind::Jog, r(310, 270, 420, 410)),
-        ]
-    );
+    assert_eq!(terminal(&own, "nj", "PIN pj").access, jogs_to_m1_pin());
     // Control: the same wire on another net overlaps the via pad at 140 and
     // comes 125 from the pad at 420, under SPACING 140, at every stop with
     // a via: the pin is unreachable.
@@ -1042,6 +1092,34 @@ fn a_layer_without_plain_spacing_a_diagonal_layer_and_omitted_rules_are_reported
         vec!["SPACING on routing layers"]
     );
     assert_eq!(inputs.layers.len(), 3);
+}
+
+#[test]
+fn a_spacingtable_only_layer_is_named_when_the_grid_loses_its_stops() {
+    let design = format!("{HEADER}{ONE_CROSSING}END DESIGN");
+    for layer in ["H", "V"] {
+        let tech = SPARSE.replace(
+            &format!("SPACING 0.010 ; END {layer}"),
+            &format!("SPACINGTABLE PARALLELRUNLENGTH 0.1 WIDTH 0.01 0.02 ; END {layer}"),
+        );
+        let library = lef::parse(&tech).unwrap();
+        let error = derive(&def::validate(&design, &library).unwrap(), &library).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(&format!("layer {layer}")), "{message}");
+        assert!(message.contains("SPACINGTABLE"), "{message}");
+        let Error::IncompleteGrid {
+            findings,
+            dropped_findings,
+            ..
+        } = error
+        else {
+            panic!("expected an incomplete grid with its derivation findings");
+        };
+        assert_eq!(dropped_findings, 0);
+        assert!(findings.iter().any(|f| f.status == Status::Unverified
+            && f.code == "spacing_unverified"
+            && f.subject == layer));
+    }
 }
 
 #[test]
@@ -2144,6 +2222,40 @@ fn nonpositive_routing_width_is_rejected_before_any_attachment() {
 }
 
 #[test]
+fn a_placed_via_reports_a_wire_entering_from_an_unrelated_conductor() {
+    let tech = sparse_three_metal();
+    let library = lef::parse(&tech).unwrap();
+    for (entry, continuation) in [("H", "V"), ("V", "H"), ("H2", "H2")] {
+        let design = format!("{HEADER}{ONE_CROSSING}{HV_PINS}").replace(
+            "( PIN b ) ;",
+            &format!("( PIN b ) + ROUTED {entry} ( 1200 1200 ) HV ( 1200 1300 ) ;"),
+        );
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        let mismatches = findings(&inputs, Status::Unverified, "via_layer_mismatch");
+        if entry == "H2" {
+            assert_eq!(mismatches, ["n"]);
+            let message = &inputs
+                .findings
+                .iter()
+                .find(|f| f.code == "via_layer_mismatch")
+                .unwrap()
+                .message;
+            assert!(message.contains("HV") && message.contains("H2"));
+        } else {
+            assert!(mismatches.is_empty());
+        }
+        assert!(inputs
+            .obstacles
+            .iter()
+            .any(|o| o.layer == "C" && o.rect == r(1195, 1195, 1205, 1205)));
+        assert!(inputs
+            .obstacles
+            .iter()
+            .any(|o| o.layer == continuation && o.rect == r(1195, 1195, 1205, 1305)));
+    }
+}
+
+#[test]
 fn an_undrawn_cut_array_keeps_the_layer_of_the_following_stripe() {
     let tech = sparse_without_via();
     for pattern in ["", " + PATTERN 2_F_1_D", " + ROWCOL 4097 1"] {
@@ -2445,6 +2557,46 @@ fn a_supply_in_either_net_section_only_contributes_obstacles() {
         assert_eq!(routed.routes.len(), 1);
         let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
         assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    }
+}
+
+#[test]
+fn the_last_explicit_use_controls_routing_and_existing_metal_ownership() {
+    let library = lef::parse(SPARSE).unwrap();
+    let pins = HV_PINS.split_once("NETS 1").unwrap().0;
+    for (special_first, special_use, regular_use, signal) in [
+        (true, "+ USE POWER", "+ USE SIGNAL", true),
+        (false, "+ USE POWER", "+ USE SIGNAL", false),
+        (false, "+ USE SIGNAL", "+ USE GROUND", true),
+        (true, "+ USE SIGNAL", "+ USE GROUND", false),
+        (true, "+ USE GROUND", "", false),
+        (false, "", "+ USE SIGNAL", true),
+    ] {
+        let special = format!(
+            "SPECIALNETS 1 ; - n ( PIN a ) {special_use}
+            + ROUTED H 10 ( 50 100 ) ( 55 100 ) ; END SPECIALNETS"
+        );
+        let regular = format!("NETS 1 ; - n ( PIN b ) {regular_use} ; END NETS");
+        let sections = if special_first {
+            format!("{special} {regular}")
+        } else {
+            format!("{regular} {special}")
+        };
+        let design = format!("{HEADER}{ONE_CROSSING}{pins}{sections} END DESIGN");
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+        assert_eq!(inputs.nets.len(), usize::from(signal), "{sections}");
+        assert_eq!(inputs.obstacles.len(), 3);
+        assert!(inputs
+            .obstacles
+            .iter()
+            .all(|o| o.net.as_deref() == signal.then_some("n")));
+        if signal {
+            assert_eq!(inputs.nets[0].terminals.len(), 2);
+            let routed = inputs.route(&Options::default()).unwrap();
+            assert!(routed.success);
+            assert_eq!((routed.vias, routed.wirelength), (1, 90));
+        }
     }
 }
 
@@ -2972,7 +3124,7 @@ fn invalid_track_runs_are_refused_even_without_an_assignable_layer() {
 }
 
 #[test]
-fn a_special_wire_bend_blocks_the_outside_corner() {
+fn a_special_wire_turn_covers_the_join_unless_its_extension_is_explicit() {
     let tech = SPARSE.replace(
         "RECT ( -0.030 -0.030 ) ( 0.030 0.030 )",
         "RECT ( -0.010 -0.010 ) ( 0.010 0.010 )",
@@ -2988,6 +3140,8 @@ fn a_special_wire_bend_blocks_the_outside_corner() {
         ("( 200 150 )", false),
         ("( 200 150 0 ) ( 200 250 )", false),
         ("( 200 150 ) ( 200 250 )", true),
+        ("( 200 150 0 ) ( 120 150 )", false),
+        ("( 200 150 ) ( 120 150 )", true),
     ] {
         let design = format!(
             "{HEADER}{tracks} SPECIALNETS 1 ;
@@ -2995,9 +3149,8 @@ fn a_special_wire_bend_blocks_the_outside_corner() {
             END SPECIALNETS {pins}"
         );
         let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
-        // The two flush strips omit this part of the join. The signal via's H
-        // pad sits entirely in it, so the bend must block all 400 DBU² of the
-        // pad even without a spacing margin or the DEF checker's reconstruction.
+        // The H pad sits wholly past the flush end. Both a bend and a reversal
+        // with default end reach cover these 400 DBU² before spacing is applied.
         let pad = r(220, 110, 240, 130);
         let covers_pad = inputs.obstacles.iter().any(|obstacle| {
             let shape = obstacle.rect;
@@ -3016,6 +3169,71 @@ fn a_special_wire_bend_blocks_the_outside_corner() {
             let routed = inputs.route(&Options::default()).unwrap();
             assert!(routed.success);
             assert_eq!((routed.vias, routed.wirelength), (1, 110));
+        }
+    }
+}
+
+#[test]
+fn reversal_extends_only_the_outside_end_of_a_short_special_wire() {
+    let library = lef::parse(SPARSE).unwrap();
+    // Each path doubles back over itself before a half width has elapsed.
+    // The mid-point adds 50 DBU outward while the two external ends are flush.
+    for (points, expected) in [
+        ("( 190 150 ) ( 200 150 ) ( 180 150 )", r(180, 100, 250, 200)),
+        ("( 210 150 ) ( 200 150 ) ( 220 150 )", r(150, 100, 220, 200)),
+        ("( 200 140 ) ( 200 150 ) ( 200 130 )", r(150, 130, 250, 200)),
+        ("( 200 160 ) ( 200 150 ) ( 200 170 )", r(150, 100, 250, 170)),
+        (
+            "( 190 150 ) ( 200 150 10 ) ( 180 150 )",
+            r(180, 100, 210, 200),
+        ),
+    ] {
+        let design = format!(
+            "{HEADER}{ONE_CROSSING}SPECIALNETS 1 ;
+            - p + USE POWER + ROUTED H 100 {points} ; END SPECIALNETS END DESIGN"
+        );
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        let mut metal = inputs
+            .obstacles
+            .iter()
+            .filter(|o| o.source == Source::Wiring);
+        let first = metal.next().unwrap().rect;
+        let extent = metal.fold(first, |[x0, y0, x1, y1], o| {
+            [
+                x0.min(o.rect[0]),
+                y0.min(o.rect[1]),
+                x1.max(o.rect[2]),
+                y1.max(o.rect[3]),
+            ]
+        });
+        assert_eq!(extent, expected, "{points}");
+    }
+}
+
+#[test]
+fn a_right_angle_bend_with_a_short_arm_reports_its_conservative_extent() {
+    let library = lef::parse(SPARSE).unwrap();
+    for (start_x, end_y, approximate) in [
+        (150, 200, false),
+        (151, 200, true),
+        (150, 199, true),
+        (190, 160, true),
+    ] {
+        let design = format!(
+            "{HEADER}{ONE_CROSSING}SPECIALNETS 1 ;
+            - p + USE POWER + ROUTED H 100 ( {start_x} 150 ) ( 200 150 ) ( 200 {end_y} ) ;
+            END SPECIALNETS END DESIGN"
+        );
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        assert!(inputs
+            .obstacles
+            .iter()
+            .any(|o| o.rect == r(150, 100, 250, 200)));
+        let warnings = findings(&inputs, Status::Unverified, "short_bend_unverified");
+        if approximate {
+            assert_eq!(warnings, ["p"]);
+        } else {
+            assert!(warnings.is_empty());
         }
     }
 }
@@ -3103,6 +3321,102 @@ fn a_crossing_with_no_exit_keeps_a_jog_to_the_adjacent_track() {
         assert_eq!((routed.vias, routed.wirelength), (0, 220));
         let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
         assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    }
+}
+
+#[test]
+fn two_jogs_to_one_track_can_reach_disconnected_parts_of_it() {
+    let tracks = ONE_CROSSING.replace("X 100 DO 1 STEP 1000", "X 100 DO 2 STEP 200");
+    let pins = "PINS 2 ;
+        - a + NET n + LAYER H ( 95 145 ) ( 305 155 ) + FIXED ( 0 0 ) N ;
+        - b + NET n + LAYER H ( 375 95 ) ( 385 105 ) + FIXED ( 0 0 ) N ; END PINS
+        NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN";
+    let design = format!(
+        "{HEADER}{tracks} BLOCKAGES 1 ;
+        - LAYER H RECT ( 190 95 ) ( 210 105 ) ; END BLOCKAGES {pins}"
+    );
+    let library = lef::parse(SPARSE).unwrap();
+    let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+    let routed = inputs.route(&Options::default()).unwrap();
+    assert!(routed.success, "{:?}", routed.findings);
+    assert_eq!((routed.vias, routed.wirelength), (0, 120));
+    let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+    assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+}
+
+#[test]
+fn a_dead_end_via_leaves_the_adjacent_track_jog_available() {
+    let tracks = ONE_CROSSING.replace("Y 100 DO 1 STEP 1000", "Y 100 DO 2 STEP 150");
+    let pins = HV_PINS
+        .replace("+ LAYER V", "+ LAYER H")
+        .replace("( 50 100 )", "( 100 250 )")
+        .replace("( 100 50 )", "( 180 100 )");
+    let design = format!(
+        "{HEADER}{tracks} BLOCKAGES 1 ;
+        - LAYER V RECT ( 95 170 ) ( 105 180 ) ; END BLOCKAGES {pins}"
+    );
+    let library = lef::parse(SPARSE).unwrap();
+    let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+    let candidates = &terminal(&inputs, "n", "PIN a").access;
+    assert!(candidates
+        .iter()
+        .any(|a| a.kind == AccessKind::Via && a.node == node(0, 100, 250)));
+    let route = inputs.route(&Options::default()).unwrap();
+    assert!(route.success, "{:?}", route.findings);
+    assert_eq!((route.vias, route.wirelength), (0, 220));
+    let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &route.routes);
+    assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+}
+
+#[test]
+fn remote_dense_tracks_do_not_shorten_a_local_access_jog() {
+    let tracks = ONE_CROSSING.replace("Y 100 DO 1", "Y 100 DO 2");
+    let pins = HV_PINS
+        .replace("+ LAYER V", "+ LAYER H")
+        .replace("( 50 100 )", "( 100 150 )")
+        .replace("( 100 50 )", "( 180 100 )");
+    let library = lef::parse(SPARSE).unwrap();
+    for remote in ["", "TRACKS Y 3000 DO 2 STEP 30 LAYER H ;"] {
+        let design = format!("{HEADER}{tracks}{remote} {pins}");
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert!(routed.success);
+        assert_eq!((routed.vias, routed.wirelength), (0, 120));
+        let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+        assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    }
+}
+
+#[test]
+fn a_jog_outside_the_grid_is_limited_by_its_last_interval() {
+    let tech = SPARSE.replace("0.030", "0.010");
+    let library = lef::parse(&tech).unwrap();
+    for (y, reachable) in [(3065, true), (3066, false)] {
+        let design = format!(
+            "{HEADER}{ONE_CROSSING}TRACKS Y 3000 DO 2 STEP 30 LAYER H ;
+            PINS 1 ; - p + NET n + LAYER H ( -5 -5 ) ( 5 5 ) + FIXED ( 100 {y} ) N ; END PINS
+            NETS 1 ; - n ( PIN p ) ; END NETS END DESIGN"
+        );
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        if reachable {
+            assert_eq!(
+                terminal(&inputs, "n", "PIN p").access,
+                [access(
+                    0,
+                    100,
+                    3030,
+                    30,
+                    AccessKind::Jog,
+                    r(95, 3030, 105, 3060)
+                )]
+            );
+        } else {
+            assert_eq!(
+                findings(&inputs, Status::Inaccessible, "pin_inaccessible"),
+                ["PIN p"]
+            );
+        }
     }
 }
 

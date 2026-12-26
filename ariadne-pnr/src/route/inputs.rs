@@ -100,8 +100,10 @@
 //!
 //! Obstacles include macro `OBS`, macro and top-level pin shapes on routing
 //! and cut layers, routing blockages, and existing regular and special wiring.
-//! The latter includes end extensions, square same-layer bends in special
-//! paths, via pads and cuts, and `RECT` patches.
+//! The latter includes end extensions, square same-layer joins at bends and
+//! reversals in special paths, via pads and cuts, and `RECT` patches. At a
+//! right-angle bend with an arm shorter than half the width, the square
+//! join is a conservative envelope and is reported as unverified.
 //! An unavailable array pattern still supplies the conductor transition for
 //! the following wire. Orientations N and FW can place macro metal without
 //! a `SIZE`. Missing dimensions needed by other orientations are reported.
@@ -117,8 +119,9 @@
 //! # Access
 //!
 //! Each signal net includes its connections in both `NETS` and `SPECIALNETS`.
-//! A `USE POWER` or `USE GROUND` in either section makes the grouped net's
-//! metal an obstacle and excludes the net from signal routing.
+//! The last explicit `USE` in DEF record order governs the entire physical
+//! net. Power and ground nets supply obstacles and are excluded from
+//! signal routing.
 //! Each `PORT` of a macro or DEF pin is a separate terminal. The shapes
 //! within one port conduct together and supply alternative attachment sites.
 //! The selected attachments are [`Move::Access`] entries in the route.
@@ -140,12 +143,12 @@
 //!   The nearest clear stop also qualifies when another terminal can attach
 //!   there on the same net. The distance from the edge is the wire length
 //!   and cost.
-//! - *Jog*: when a crossing track offers no usable exit, try the nearest
-//!   track on either side within one track step. The candidate is the stop, nearest the
-//!   shape's middle, whose wire of the layer's width would land inside the
-//!   shape, reached by a wire across the direction from the track to the
-//!   shape's edge. It can join another port at the stop, a wire, or a
-//!   usable via. Its length and cost are the distance to the edge.
+//! - *Jog*: also try the nearest noncrossing track on either side within
+//!   one local track interval. Beyond the outermost track, use the adjacent
+//!   interval, or the stated step for a single track. Each stop on that track
+//!   whose full-width jog can reach the pin is a possible attachment. A jog
+//!   runs from the track to the pin edge and can meet a wire, via or another
+//!   port there. Its length and cost are the distance to the edge.
 //!
 //! An access wire may not come too close to the shape of another net; the
 //! metal of the terminal's own net does not stop it. A terminal with no
@@ -175,8 +178,9 @@
 //! cost, then node; blocked moves by graph order. No limit depends on time
 //! or on hash order. Findings are at most [`MAX_FINDINGS`], the rest counted
 //! in [`Inputs::dropped_findings`]; the graph is bounded by the kernel, whose
-//! refusals come back as [`Error::Kernel`]. At most [`detailed::MAX_NODES`]
-//! raw track positions can be expanded across all layers. Coordinate ranges
+//! refusals come back as [`Error::Kernel`]. When the graph has no tracks or
+//! stops, [`Error::IncompleteGrid`] preserves any findings. At most
+//! [`detailed::MAX_NODES`] raw track positions can be expanded across all layers. Coordinate ranges
 //! and track/stop products are checked before allocation. The geometry build
 //! admits up to 2¹⁶ rectangles across all stored via definitions,
 //! 2²⁰ placed obstacle rectangles, 2²² graph wire/via rectangles,
@@ -282,6 +286,13 @@ pub enum Error {
         /// What is wrong.
         reason: &'static str,
     },
+    /// The graph has no layers, tracks or stops. Includes the bounded findings
+    /// from derivation, such as the missing rules that excluded a layer.
+    IncompleteGrid {
+        cause: DetailedError,
+        findings: Vec<Finding>,
+        dropped_findings: usize,
+    },
     /// The derived graph or nets break a bound of the kernel.
     Kernel(DetailedError),
     /// Expanding or comparing physical shapes exhausted a derivation budget.
@@ -298,6 +309,20 @@ impl fmt::Display for Error {
             ),
             Self::Grid { layer, reason } => {
                 write!(f, "the track grid of layer {layer}: {reason}")
+            }
+            Self::IncompleteGrid {
+                cause,
+                findings,
+                dropped_findings,
+            } => {
+                cause.fmt(f)?;
+                for finding in findings {
+                    write!(f, ". {}", finding.message)?;
+                }
+                if *dropped_findings > 0 {
+                    write!(f, ". {dropped_findings} more findings omitted")?;
+                }
+                Ok(())
             }
             Self::Kernel(error) => error.fmt(f),
             Self::WorkLimit(work) => {
@@ -797,6 +822,18 @@ struct Grid {
     step: i64,
 }
 
+impl Grid {
+    /// Track interval straddling a pin edge. Outside the grid, extend the
+    /// nearest interval. A lone track retains its declared DEF step or LEF pitch.
+    fn local_step(&self, split: usize) -> u64 {
+        if self.tracks.len() < 2 {
+            return self.step.unsigned_abs();
+        }
+        let upper = split.clamp(1, self.tracks.len() - 1);
+        self.tracks[upper].abs_diff(self.tracks[upper - 1])
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PinName<'a> {
     Top(&'a str),
@@ -948,20 +985,20 @@ fn derive_with_obstacle_limit(
         .collect();
     let mut records = BTreeMap::<&str, Vec<&DefNet>>::new();
     let mut net_order = Vec::new();
+    let uses = def::effective_net_uses(&design.nets, &design.special_nets, &design.net_order);
     for record in design.nets.iter().chain(&design.special_nets) {
+        if matches!(
+            uses.get(record.name.as_str()),
+            Some(Use::Power | Use::Ground)
+        ) {
+            continue;
+        }
         let group = records.entry(&record.name).or_default();
         if group.is_empty() {
             net_order.push(record.name.as_str());
         }
         group.push(record);
     }
-    // A supply declaration in either section governs the whole physical net.
-    records.retain(|_, group| {
-        !group
-            .iter()
-            .any(|record| matches!(record.purpose, Some(Use::Power | Use::Ground)))
-    });
-    net_order.retain(|name| records.contains_key(name));
     let mut pin_nets = BTreeMap::new();
     for net in design.special_nets.iter().chain(&design.nets) {
         let owner = records
@@ -1641,7 +1678,19 @@ impl<'a> Derive<'a> {
                 cost: via_cost(def, &grids),
             })
             .collect();
-        let graph = Graph::new(&layers, &vias, &[], &[]).map_err(Error::Kernel)?;
+        let graph = match Graph::new(&layers, &vias, &[], &[]) {
+            Ok(graph) => graph,
+            Err(cause @ (DetailedError::EmptyGraph | DetailedError::EmptyLayer { .. }))
+                if !self.findings.items.is_empty() =>
+            {
+                return Err(Error::IncompleteGrid {
+                    cause,
+                    findings: self.findings.items,
+                    dropped_findings: self.findings.dropped,
+                });
+            }
+            Err(cause) => return Err(Error::Kernel(cause)),
+        };
         let (mut move_shapes, flags) = self.moves(&graph, &grids, &defs, &bins)?;
         let ctx = Ctx {
             graph: &graph,
@@ -2719,6 +2768,7 @@ impl<'a> Derive<'a> {
         via: &ViaReference,
         at: (i128, i128),
         from: usize,
+        record: &str,
         net: Option<&'a str>,
     ) -> Result<usize, Error> {
         let Some(def) = self.vias.iter().find(|def| def.name == via.name) else {
@@ -2744,7 +2794,18 @@ impl<'a> Derive<'a> {
         Ok(match def.conductors.as_slice() {
             [a, b] if *a == from => *b,
             [a, b] if *b == from => *a,
-            _ => from,
+            _ => {
+                self.add(
+                    Status::Unverified,
+                    "via_layer_mismatch",
+                    record,
+                    format!(
+                        "via {} at ({}, {}) has no transition from layer {}. The continuation uses that layer",
+                        via.name, at.0 / 2, at.1 / 2, self.tech.layers[from].name,
+                    ),
+                );
+                from
+            }
         })
     }
 
@@ -2775,32 +2836,52 @@ impl<'a> Derive<'a> {
         for point in &segment.points {
             let here = doubled(point.location);
             if let Some(from) = previous.filter(|from| from.location != point.location) {
-                match self.wire_size(record, special, segment, layer) {
-                    Ok(size) => {
-                        let outgoing = wire_axis(from, point).map(|axis| (layer, axis));
-                        if special
-                            && from.extension.is_none()
-                            && matches!((incoming, outgoing),
-                                (Some((before, a)), Some((after, b))) if before == after && a != b)
-                        {
-                            let (x, y) = doubled(from.location);
-                            let half = i128::from(size.0);
-                            let join = [x - half, y - half, x + half, y + half];
-                            self.push(LayerRect::new(layer, join), Source::Wiring, net)?;
+                let previous_delta = incoming
+                    .filter(|(previous_layer, _)| *previous_layer == layer)
+                    .map(|(_, delta)| delta);
+                let stroke = self
+                    .wire_size(record, special, segment, layer)
+                    .and_then(|size| {
+                        existing_wire(from, point, size, special, previous_delta).ok_or_else(|| {
+                            PinProblem {
+                                code: "wire_not_manhattan",
+                                message: format!(
+                                    "a wire of net {} on {} is diagonal and cannot be drawn",
+                                    record.name, self.tech.layers[layer].name
+                                ),
+                            }
+                        })
+                    });
+                incoming = match stroke {
+                    Ok(stroke) => {
+                        if let Some((bounds, short_arm)) = stroke.bend {
+                            if short_arm {
+                                self.add(
+                                    Status::Unverified,
+                                    "short_bend_unverified",
+                                    &record.name,
+                                    format!("on {} the bend at {:?} has an arm shorter than half the wire width. Its square envelope is blocked",
+                                        self.tech.layers[layer].name, from.location),
+                                );
+                            }
+                            self.push(LayerRect::new(layer, bounds), Source::Wiring, net)?;
                         }
-                        self.wire(record, special, from, point, size, layer)?;
-                        incoming = outgoing;
+                        self.push(LayerRect::new(layer, stroke.body), Source::Wiring, net)?;
+                        Some((layer, stroke.delta))
                     }
-                    Err(problem) => self.add(
-                        Status::Unsupported,
-                        problem.code,
-                        &record.name,
-                        problem.message,
-                    ),
-                }
+                    Err(problem) => {
+                        self.add(
+                            Status::Unsupported,
+                            problem.code,
+                            &record.name,
+                            problem.message,
+                        );
+                        None
+                    }
+                };
             }
             for via in &point.vias {
-                layer = self.place_via(via, here, layer, net)?;
+                layer = self.place_via(via, here, layer, &record.name, net)?;
             }
             for [x1, y1, x2, y2] in &point.patches {
                 let patch = rect(
@@ -2812,60 +2893,6 @@ impl<'a> Derive<'a> {
             previous = Some(point);
         }
         Ok(())
-    }
-
-    /// The wire between two consecutive points of a segment.
-    fn wire(
-        &mut self,
-        record: &'a DefNet,
-        special: bool,
-        from: &RoutePoint,
-        to: &RoutePoint,
-        size: (i64, Option<i64>),
-        layer: usize,
-    ) -> Result<(), Error> {
-        let net = self
-            .records
-            .contains_key(record.name.as_str())
-            .then_some(record.name.as_str());
-        let here = doubled(to.location);
-        let there = doubled(from.location);
-        let Some(along) = wire_axis(from, to) else {
-            self.add(
-                Status::Unsupported,
-                "wire_not_manhattan",
-                record.name.clone(),
-                format!(
-                    "a wire of net {} on {} runs neither horizontally nor vertically; it is \
-                     not drawn",
-                    record.name, self.tech.layers[layer].name
-                ),
-            );
-            return Ok(());
-        };
-        let half = i128::from(size.0);
-        let reach = |end: &RoutePoint| match end.extension {
-            Some(extension) => 2 * i128::from(extension),
-            None if special => 0,
-            None => size.1.map_or(half, |value| 2 * i128::from(value)),
-        };
-        let (before, after) = (reach(from), reach(to));
-        let wire = if along == 0 {
-            let (low, high) = if there.0 < here.0 {
-                (there.0 - before, here.0 + after)
-            } else {
-                (here.0 - after, there.0 + before)
-            };
-            [low, here.1 - half, high, here.1 + half]
-        } else {
-            let (low, high) = if there.1 < here.1 {
-                (there.1 - before, here.1 + after)
-            } else {
-                (here.1 - after, there.1 + before)
-            };
-            [here.0 - half, low, here.0 + half, high]
-        };
-        self.push(LayerRect::new(layer, wire), Source::Wiring, net)
     }
 
     fn wiring(&mut self) -> Result<(), Error> {
@@ -3055,7 +3082,6 @@ impl<'a> Derive<'a> {
             a0 - pad[along + 2].max(half),
             a1 - pad[along].min(-half),
         )];
-        let mut track_has_exit = false;
         for i in tracks {
             let track = grid.tracks[i];
             for &stop in candidates {
@@ -3076,7 +3102,6 @@ impl<'a> Derive<'a> {
                     let pads = || Self::pads(ctx, m, tech);
                     charge_access(remaining, pads().count())?;
                     opened.insert(m);
-                    track_has_exit |= crossing.contains(&i);
                     out.push(Access {
                         node,
                         cost: 0,
@@ -3104,7 +3129,6 @@ impl<'a> Derive<'a> {
                     let node = node(track, stop);
                     let has_via = self.reserve_stub_vias(ctx, net, node, &access, opened);
                     let free = free(node);
-                    track_has_exit |= has_via || free;
                     // The nearest stub can also join a second attachment at this node.
                     if i == 0 || has_via || free {
                         charge_access(remaining, 1)?;
@@ -3122,31 +3146,26 @@ impl<'a> Derive<'a> {
                 }
             }
         }
-        if track_has_exit {
-            return Ok(());
-        }
         let below = grid.tracks[..crossing.start].last();
         let above = grid.tracks[crossing.end..].first();
-        let middle = (a0 + a1) / 2;
-        let mut inside = stops[coordinate_range(stops, a0 - half + 1, a1 + half - 1)].to_vec();
-        inside.sort_by_key(|&s| ((2 * i128::from(s) - middle).abs(), s));
-        for (track, edge) in [(below, c0), (above, c1)] {
+        let inside = &stops[coordinate_range(stops, a0 - half + 1, a1 + half - 1)];
+        for (track, edge, split) in [(below, c0, crossing.start), (above, c1, crossing.end)] {
             let Some(&track) = track else {
                 continue;
             };
             let t = 2 * i128::from(track);
             let length = edge.abs_diff(t);
-            if length > 2 * u128::from(grid.step.unsigned_abs()) {
+            if length > 2 * u128::from(grid.local_step(split)) {
                 continue;
             }
-            for &stop in &inside {
+            for &stop in inside {
                 let s = 2 * i128::from(stop);
                 let access = wire([t.min(edge), t.max(edge)], [s - half, s + half]);
                 if crosses(access) {
                     continue;
                 }
                 let node = node(track, stop);
-                let has_via = self.reserve_stub_vias(ctx, net, node, &access, opened);
+                self.reserve_stub_vias(ctx, net, node, &access, opened);
                 charge_access(remaining, 1)?;
                 out.push(Access {
                     node,
@@ -3154,11 +3173,6 @@ impl<'a> Derive<'a> {
                     kind: AccessKind::Jog,
                     shapes: vec![access],
                 });
-                // Without an exit this jog can still meet another port here.
-                // Keep looking for an independent connection to the graph.
-                if has_via || free(node) {
-                    break;
-                }
             }
         }
         Ok(())
@@ -3355,16 +3369,72 @@ fn pin_contact(pin: &Rect, (x, y): (i128, i128), half: i128) -> Option<Rect> {
     Some(contact)
 }
 
-/// The changing axis of a nonzero Manhattan wire.
-fn wire_axis(from: &RoutePoint, to: &RoutePoint) -> Option<usize> {
-    match (
-        from.location.0 != to.location.0,
-        from.location.1 != to.location.1,
-    ) {
-        (true, false) => Some(0),
-        (false, true) => Some(1),
-        _ => None,
-    }
+struct Stroke {
+    body: Rect,
+    /// Bounds of a right-angle bend and whether an arm is shorter than half the width.
+    bend: Option<(Rect, bool)>,
+    /// Signed displacement in doubled DBU, used at the next vertex.
+    delta: (i128, i128),
+}
+
+/// Rectangles for one nonzero Manhattan stroke, including its path join.
+fn existing_wire(
+    from: &RoutePoint,
+    to: &RoutePoint,
+    (width, rule_extension): (i64, Option<i64>),
+    special: bool,
+    incoming: Option<(i128, i128)>,
+) -> Option<Stroke> {
+    let ((x0, y0), (x1, y1)) = (doubled(from.location), doubled(to.location));
+    let (axis, start, end, cross) = if y0 == y1 {
+        (Axis::X, x0, x1, y0)
+    } else if x0 == x1 {
+        (Axis::Y, y0, y1, x0)
+    } else {
+        return None;
+    };
+    let half = i128::from(width);
+    let default_reach = if special {
+        0
+    } else {
+        rule_extension.map_or(half, |v| 2 * i128::from(v))
+    };
+    let reach = |p: &RoutePoint| p.extension.map_or(default_reach, |v| 2 * i128::from(v));
+    let forward = start < end;
+    // Resolve the previous stroke onto the current axes. No join is needed
+    // at a path end, an explicit extension, or an ordinary regular wire.
+    let (dx, dy) = incoming
+        .filter(|_| special && from.extension.is_none())
+        .unwrap_or_default();
+    let (along, across) = match axis {
+        Axis::X => (dx, dy),
+        Axis::Y => (dy, dx),
+    };
+    // At a reversal only the outside of the shared end grows. A full
+    // square would reach behind the flush ends of two short retraced wires.
+    let before = if along != 0 && (along > 0) != forward {
+        half
+    } else {
+        reach(from)
+    };
+    let (lo, hi) = if forward {
+        (start - before, end + reach(to))
+    } else {
+        (end - reach(to), start + before)
+    };
+    let body = match axis {
+        Axis::X => [lo, cross - half, hi, cross + half],
+        Axis::Y => [cross - half, lo, cross + half, hi],
+    };
+    let bend = (across != 0).then(|| {
+        let bounds = [x0 - half, y0 - half, x0 + half, y0 + half];
+        (bounds, across.abs() < half || (end - start).abs() < half)
+    });
+    Some(Stroke {
+        body,
+        bend,
+        delta: (x1 - x0, y1 - y0),
+    })
 }
 
 /// Sorted DBU coordinates in a closed interval given in doubled DBU.
