@@ -29,8 +29,8 @@
 //! the placer, the legalizer and the verifier enforce: a `FENCE` confines
 //! its members and keeps other cells out, a region without `+ TYPE` confines
 //! its members alone ([`RegionType`]), and a `GUIDE` only attracts them.
-//! Blockages and halos are not used by the placer, the density surfaces, the
-//! metrics or the legalizer.
+//! Placement blockages and component halos are the keep-outs of
+//! [`crate::legalize`], which the placer honours and the metrics report.
 //!
 //! A g-cell grid keeps its axis, start, `DO` count and `STEP`. The writer
 //! emits the statements after the tracks, in declaration order.

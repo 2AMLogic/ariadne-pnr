@@ -963,3 +963,283 @@ fn the_filler_bound_covers_all_partitions_together() {
         GlobalPlaceError::TooManyFillers
     );
 }
+
+/// Exercise the same layouts after DEF serialization and validation.
+fn checked(design: &Design, technology: &Technology) -> Design {
+    def::validate(&def::write(design).unwrap(), technology).unwrap()
+}
+
+#[test]
+fn a_fence_extending_past_the_row_does_not_wrap_its_site_offsets() {
+    let technology = lef::parse(&LIBRARY.replace("0.2 BY", "0.001 BY")).unwrap();
+    let mut design = design(
+        4,
+        vec![region(
+            "fence",
+            &[rect(-1000, 0, i64::MAX, 2 * ROW)],
+            Some(RegionKind::Fence),
+        )],
+        vec![movable("cell", "W1")],
+    );
+    design.die_area.as_mut().unwrap().points = vec![(-1000, 0), (-996, 2 * ROW)];
+    for row in &mut design.rows {
+        row.origin.0 = -1000;
+        row.repeat.as_mut().unwrap().step = Some((1, 0));
+    }
+    let error = place(&checked(&design, &technology), &technology, &options()).unwrap_err();
+    assert_eq!(
+        error,
+        GlobalPlaceError::Legalize(LegalizeError::InsufficientCapacity {
+            site: "unit".into(),
+            required: 1,
+            available: 0,
+        })
+    );
+
+    // The fence covers the first row and touches only part of the second.
+    // Members can use the first row and the second row has no usable sites.
+    design.regions[0].rects[0][1].1 -= 1;
+    assign(&[("cell", "fence")], &mut design);
+    let design = checked(&design, &technology);
+    let placed = place(&design, &technology, &options()).unwrap();
+    let legal = &placed.legalized.design;
+    assert_eq!(location(legal, "cell").1, 0);
+    assert!(verify(legal, &technology).unwrap().is_legal());
+    assert_eq!(
+        placed.global.telemetry.regions.unwrap().items[0].available_site_area,
+        i128::from(4 * ROW)
+    );
+}
+
+#[test]
+fn inclusive_members_and_unconfined_cells_share_density_and_overflow() {
+    use ariadne_pnr::place::density::{evaluate, Rect};
+    use ariadne_pnr::place::global::StopReason;
+
+    let technology = unit_library();
+    let mut design = design(
+        2,
+        vec![region("shared", &[rect(0, 0, 2 * SITE, ROW)], None)],
+        vec![movable("member", "W1"), movable("other", "W1")],
+    );
+    design.rows.truncate(1);
+    assign(&[("member", "shared")], &mut design);
+    let design = checked(&design, &technology);
+    let initial = GlobalPlaceOptions {
+        target_density: 1.0,
+        max_iterations: 0,
+        ..options()
+    };
+    let placed = global_place(&design, &technology, &initial).unwrap();
+    let cells = ["member", "other"].map(|name| {
+        let (x, y) = placed.targets[name];
+        Rect {
+            x,
+            y,
+            width: SITE as f64,
+            height: ROW as f64,
+        }
+    });
+    let field = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: (2 * SITE) as f64,
+        height: ROW as f64,
+    };
+    let bins = placed.telemetry.bins;
+    let joint = evaluate(field, (bins, bins), &cells, &[], &[], 1.0).unwrap();
+    assert!(joint.overflow > 0.4, "{}", joint.overflow);
+    assert!((placed.telemetry.final_overflow - joint.overflow).abs() < 1e-12);
+    assert_eq!(placed.telemetry.fillers, 0);
+    assert_eq!(placed.telemetry.stop, StopReason::IterationLimit);
+
+    let optimized = global_place(
+        &design,
+        &technology,
+        &GlobalPlaceOptions {
+            max_iterations: 4,
+            ..initial
+        },
+    )
+    .unwrap();
+    assert!(optimized.telemetry.iterations > 0);
+    assert!(optimized.telemetry.final_overflow < joint.overflow);
+}
+
+#[test]
+fn overlapping_inclusive_regions_share_fillers_and_keep_their_own_bounds() {
+    let technology = unit_library();
+    let mut design = design(
+        8,
+        vec![
+            region("left", &[rect(0, 0, 3 * SITE, ROW)], None),
+            region("right", &[rect(2 * SITE, 0, 8 * SITE, ROW)], None),
+        ],
+        vec![
+            movable("a", "W1"),
+            movable("b", "W1"),
+            movable("other", "W1"),
+        ],
+    );
+    design.rows.truncate(1);
+    assign(&[("a", "left"), ("b", "right")], &mut design);
+    let design = checked(&design, &technology);
+    let placed = place(
+        &design,
+        &technology,
+        &GlobalPlaceOptions {
+            target_density: 1.0,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(placed.global.telemetry.fillers, 5);
+    let targets = &placed.global.targets;
+    assert!((0.0..=(2 * SITE) as f64).contains(&targets["a"].0));
+    assert!(((2 * SITE) as f64..=(7 * SITE) as f64).contains(&targets["b"].0));
+    assert!(verify(&placed.legalized.design, &technology)
+        .unwrap()
+        .is_legal());
+}
+
+#[test]
+fn fence_capacity_counts_only_compatible_runs() {
+    let technology = lef::parse(&LIBRARY.replace("SYMMETRY X Y", "SYMMETRY Y")).unwrap();
+    let mut design = design(
+        2,
+        vec![region(
+            "a",
+            &[rect(0, ROW, 2 * SITE, 2 * ROW)],
+            Some(RegionKind::Fence),
+        )],
+        vec![movable("member", "W1")],
+    );
+    design.rows[1].orientation = Orientation::FS;
+    assign(&[("member", "a")], &mut design);
+
+    let design_fs = checked(&design, &technology);
+    let expected = |required, available| LegalizeError::InsufficientRegionCapacity {
+        region: "a".into(),
+        site: "unit".into(),
+        required,
+        available,
+    };
+    assert_eq!(
+        global_place(&design_fs, &technology, &options()).unwrap_err(),
+        GlobalPlaceError::Legalize(expected(1, 0))
+    );
+    assert_eq!(
+        legalize(&design_fs, &technology, &all_targets(&design_fs)).unwrap_err(),
+        expected(1, 0)
+    );
+
+    // The members can individually use the one N site, which is also
+    // the entire compatible capacity they have to share.
+    design.regions[0].rects.push(rect(0, 0, SITE, ROW));
+    design.components.push(movable("second", "W1"));
+    assign(&[("second", "a")], &mut design);
+    let design = checked(&design, &technology);
+    assert_eq!(
+        global_place(&design, &technology, &options()).unwrap_err(),
+        GlobalPlaceError::Legalize(expected(2, 1))
+    );
+}
+
+#[test]
+fn guide_available_area_excludes_fences_and_keep_outs() {
+    let technology = unit_library();
+    let mut design = design(
+        4,
+        vec![
+            region(
+                "guide",
+                &[rect(0, 0, 4 * SITE, ROW)],
+                Some(RegionKind::Guide),
+            ),
+            region(
+                "fence",
+                &[rect(0, 0, 4 * SITE, ROW)],
+                Some(RegionKind::Fence),
+            ),
+        ],
+        vec![movable("member", "W1")],
+    );
+    assign(&[("member", "guide")], &mut design);
+    let fully_reserved = checked(&design, &technology);
+    assert_eq!(
+        region_compliance(&fully_reserved, &technology)
+            .unwrap()
+            .items[0]
+            .available_site_area,
+        0
+    );
+
+    // Leave one usable site of the guide between the fence and the hard
+    // blockage. The optimizer, legalization and reporting share these rows.
+    design.regions[1].rects[0][1].0 = 2 * SITE;
+    design.blockages = vec![def::Blockage::Placement(def::PlacementBlockage {
+        limit: None,
+        pushdown: false,
+        component: None,
+        rects: vec![rect(3 * SITE, 0, 4 * SITE, ROW)],
+    })];
+    let design = checked(&design, &technology);
+    let placed = place(&design, &technology, &options()).unwrap();
+    assert!(verify(&placed.legalized.design, &technology)
+        .unwrap()
+        .is_legal());
+    assert_eq!(
+        placed.global.telemetry.regions.unwrap().items[0].available_site_area,
+        i128::from(SITE * ROW)
+    );
+}
+
+#[test]
+fn zero_area_fence_does_not_overlap_a_cell() {
+    let technology = unit_library();
+    let design = design(
+        2,
+        vec![region(
+            "empty",
+            &[rect(100, 0, 100, ROW)],
+            Some(RegionKind::Fence),
+        )],
+        vec![placed("member", "W1", 0, 0)],
+    );
+    let design = checked(&design, &technology);
+    assert!(verify(&design, &technology).unwrap().is_legal());
+    let legal = legalize(&design, &technology, &HashMap::new())
+        .unwrap()
+        .design;
+    assert_eq!(location(&legal, "member"), (0, 0));
+    assert!(verify(&legal, &technology).unwrap().is_legal());
+}
+
+#[test]
+fn compliance_floors_distance_across_the_dbu_range() {
+    let technology = unit_library();
+    let guide = region(
+        "guide",
+        &[rect(i64::MIN, i64::MIN, i64::MIN + 1, i64::MIN + 1)],
+        Some(RegionKind::Guide),
+    );
+    // The first squared distance exceeds i128::MAX, the second exceeds
+    // u128::MAX. The expected values are the integer roots of the exact
+    // squared gaps from the footprint's lower left to the guide's upper right.
+    for (x, y, expected) in [
+        (SITE, 0, 13_043_817_825_332_782_352),
+        (i64::MAX - 999, i64::MAX - 4999, 26_087_635_650_665_560_180),
+    ] {
+        let mut design = design(4, vec![guide.clone()], vec![placed("member", "W1", x, y)]);
+        design.die_area.as_mut().unwrap().points = vec![(x - SITE, y), (x + 3 * SITE, y + 2 * ROW)];
+        for row in &mut design.rows {
+            row.origin.0 += x - SITE;
+            row.origin.1 += y;
+        }
+        assign(&[("member", "guide")], &mut design);
+        let design = checked(&design, &technology);
+        let report = region_compliance(&design, &technology).unwrap();
+        assert_eq!(report.items[0].outside, 1);
+        assert_eq!(report.items[0].max_outside_distance, expected);
+    }
+}

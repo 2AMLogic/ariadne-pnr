@@ -7,8 +7,9 @@
 //! placement. [`verify`] checks any placement against the same rows. It
 //! shares the reading of the inputs with the legalizer, but neither its free
 //! intervals nor its assignment, so each can be tested against the other.
-//! [`site_intervals`] lists the free sites of the rows and
-//! [`empty_site_intervals`] those no placed footprint occupies.
+//! [`site_intervals`] lists the free sites of the rows, those no immutable
+//! footprint and no keep-out meets, and [`empty_site_intervals`] those no
+//! placed footprint occupies either.
 //!
 //! # Sources
 //!
@@ -46,6 +47,31 @@
 //! crosses. [`site_intervals`] returns the maximal runs of free sites.
 //! If two immutable footprints overlap, [`legalize`] returns
 //! [`LegalizeError::OverlappingObstacles`] with both component names.
+//!
+//! # Keep-outs
+//!
+//! A `PLACEMENT` blockage and the halo of an immutable component are
+//! keep-outs: no movable footprint may share area with one, in
+//! [`site_intervals`], [`legalize`] and [`verify`] alike. A keep-out takes
+//! every site it shares area with, as a footprint does, so one that clips
+//! a row or covers part of a site takes that site, and a footprint that
+//! only touches one is legal. [`keep_outs`] lists the keep-outs of a design
+//! with the row area they remove.
+//!
+//! - A `PLACEMENT` blockage keeps out each of its `RECT` rectangles, hard
+//!   and `SOFT` alike: the flag is kept and reported, but nothing relaxes
+//!   a soft keep-out yet. `+ PARTIAL`, `+ PUSHDOWN` and `+ COMPONENT` are
+//!   [`LegalizeError::UnsupportedBlockageOption`].
+//! - The `HALO` of a `FIXED` or `COVER` component keeps out its footprint
+//!   grown by the four margins. The margins are the macro's own, so each
+//!   follows its side as the footprint is turned and mirrored; the table
+//!   of `halo_rect` gives the eight cases. A `HALO` on a movable component
+//!   is [`LegalizeError::UnsupportedHalo`] and a negative margin
+//!   [`LegalizeError::NegativeHalo`].
+//! - A keep-out may overlap another keep-out or an immutable footprint: a
+//!   halo that reaches over a neighbouring macro removes nothing more, and
+//!   the sites under two keep-outs count once. Only two immutable
+//!   footprints that share area are an error.
 //!
 //! A component names its macro, and a row or a macro names its site. The
 //! LEF reader refuses a second declaration of either name, but a library
@@ -120,9 +146,10 @@
 //! span a change of ownership when every site it takes admits it. The members
 //! of each region are assigned in turn, in `REGIONS` order, before the cells
 //! no region confines, which then take the sites left over. The rows must
-//! have the sites the members need, or the result is
-//! [`LegalizeError::InsufficientRegionCapacity`], and a run of them as wide as
-//! each member, or it is [`LegalizeError::RegionTooNarrow`]. Rectangles are half-open,
+//! have enough sites in compatible row orientations for the members, or
+//! the result is [`LegalizeError::InsufficientRegionCapacity`]. A member
+//! without a compatible run as wide as its footprint yields
+//! [`LegalizeError::RegionTooNarrow`]. Rectangles are half-open,
 //! so a cell that only shares an edge with a fence lies outside it. A
 //! `GUIDE` region changes nothing here. [`verify`] checks a placement
 //! against the regions' rectangles alone, and [`region_compliance`] measures
@@ -143,7 +170,10 @@
 //! - A die outline that is not a rectangle is
 //!   [`LegalizeError::UnsupportedDieArea`]. A rectangle is two opposite
 //!   corners, or a ring that follows its perimeter once in either direction.
-//! - `COVER` components block sites like `FIXED` ones.
+//! - `COVER` components block sites like `FIXED` ones, and carry their
+//!   `HALO` like them.
+//! - A soft blockage or halo is enforced like a hard one; the flag is kept
+//!   for the reports.
 //!
 //! # Complexity
 //!
@@ -158,22 +188,30 @@
 //! Legalization also checks the immutable footprints for overlap.
 //! Building intervals visits `k` candidate row/obstacle pairs and sorts the
 //! blocked ranges within each row, taking `O((r + b + k) log(r + b + 1))`
-//! time and `O(r + k)` space. Sorting the movable cells is
-//! `O(n log n)` comparisons, and assignment uses `O(n log r + R log i + T + C)`
-//! arithmetic operations and comparisons. The cost per rational operation
-//! depends on the bit lengths of its numerators and denominators. A cell
-//! tries rows outward until a row's distance alone rules it out, so `R` is
-//! `O(n r)` and `T` is `O(n i)` in the worst case, which a design with many
-//! full intervals near the targets approaches. A trial walks back only
-//! through the clusters it merges, and a trial that is not committed leaves
-//! them in place, so `C` is `O(T n)` in the worst case. No step enumerates
-//! sites or DBUs.
+//! time and `O(r + k)` space; the keep-outs are obstacles among the rest.
+//! Sorting the movable cells is `O(n log n)` comparisons, and assignment
+//! uses `O(n log r + R log i + T + C)` arithmetic operations and
+//! comparisons. The cost per rational operation depends on the bit lengths
+//! of its numerators and denominators. A cell tries rows outward until a
+//! row's distance alone rules it out, so `R` is `O(n r)` and `T` is
+//! `O(n i)` in the worst case, which a design with many full intervals near
+//! the targets approaches. A trial walks back only through the clusters it
+//! merges, and a trial that is not committed leaves them in place, so `C`
+//! is `O(T n)` in the worst case. No step enumerates sites or DBUs.
 //!
 //! After reading the inputs, [`verify`] sorts the rows in `O(r log r)` time,
 //! looks up rows in `O(n log(r + 1))` time and runs the overlap check on all
-//! placed footprints.
+//! placed footprints. With `q` keep-outs, reading them takes `O(q log q)`
+//! time, and [`verify`] and [`keep_outs`] compare each placed movable
+//! footprint with those whose `y0` lies within the tallest keep-out height
+//! of its bottom edge, in `O(n log(q + 1) + c)` time for `c` candidates;
+//! [`keep_outs`] also runs the interval sweep once more per kind of
+//! keep-out the design has, and never more than four times.
 
-use crate::def::{Design, DieArea, Orientation, Position, RegionError, Row};
+use crate::def::{
+    Blockage, Design, DieArea, Halo, Orientation, Placement, PlacementLimit, Position, RegionError,
+    Row,
+};
 use crate::geometry::Dbu;
 use crate::lef::{Macro, Symmetry, Technology};
 use crate::metrics::geometry::footprint;
@@ -185,13 +223,14 @@ mod abacus;
 mod regions;
 mod verify;
 
+use abacus::free_intervals;
 pub(crate) use abacus::legalize_with;
 pub use abacus::{empty_site_intervals, legalize, site_intervals, Legalized, SiteInterval, Stats};
 pub use regions::{
     check_region_capacity, confinement, owned_site_intervals, region_compliance, Confinement,
     OwnedInterval, RegionCompliance, Regions, MAX_REGIONS,
 };
-pub(crate) use regions::{check_region_capacity_with, region_compliance_with};
+pub(crate) use regions::{region_compliance_with, RegionSites};
 pub(crate) use verify::verify_with;
 pub use verify::{verify, Verification, Violation, ViolationKind, MAX_VIOLATIONS};
 
@@ -212,6 +251,81 @@ impl Rect {
 
     fn contains(&self, other: &Rect) -> bool {
         self.x0 <= other.x0 && other.x1 <= self.x1 && self.y0 <= other.y0 && other.y1 <= self.y1
+    }
+
+    /// Whether the half-open rectangles share positive area.
+    fn overlaps(&self, other: &Rect) -> bool {
+        self.x0.max(other.x0) < self.x1.min(other.x1)
+            && self.y0.max(other.y0) < self.y1.min(other.y1)
+    }
+
+    /// The rectangle of two opposite corners, whichever corner comes first.
+    fn of_corners([(ax, ay), (bx, by)]: [(Dbu, Dbu); 2]) -> Self {
+        Self {
+            x0: ax.min(bx),
+            y0: ay.min(by),
+            x1: ax.max(bx),
+            y1: ay.max(by),
+        }
+    }
+}
+
+/// An area that no movable footprint may share: a rectangle of a
+/// `PLACEMENT` blockage, or the halo of an immutable component around its
+/// footprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepOut {
+    pub rect: Rect,
+    /// The `SOFT` flag of the blockage or of the halo. A soft keep-out is
+    /// enforced like a hard one; the flag is kept for the reports.
+    pub soft: bool,
+    /// The component whose `HALO` this is; `None` for a placement blockage.
+    pub halo: Option<String>,
+}
+
+/// What the placement keep-outs of a design remove from its rows and which
+/// of its placed cells they hit; see [`keep_outs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeepOuts {
+    /// The keep-outs: the placement blockage rectangles in `BLOCKAGES`
+    /// order, then the halos in `COMPONENTS` order.
+    pub items: Vec<KeepOut>,
+    /// The area of the sites that are free without the keep-outs and not
+    /// free with them, in squared DEF database units. A site under two
+    /// keep-outs counts once, and a keep-out over an immutable footprint or
+    /// outside the die removes nothing.
+    pub removed_area: i128,
+    /// The same, for the placement blockages alone: measured against the
+    /// rows without any keep-out, so a site under a blockage and a halo is
+    /// in both this and [`KeepOuts::halo_area`], and once in
+    /// [`KeepOuts::removed_area`].
+    pub blockage_area: i128,
+    /// The same, for the halos alone.
+    pub halo_area: i128,
+    /// The `PLACED` components whose footprint shares area with a keep-out,
+    /// in the placement the design holds.
+    pub overlapping: usize,
+}
+
+/// An option of a `PLACEMENT` blockage that the legalizer cannot honour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockageOption {
+    /// `+ PARTIAL`: a cap on the occupancy of the region.
+    Partial,
+    /// `+ PUSHDOWN`.
+    Pushdown,
+    /// `+ COMPONENT`: the blockage applies to one component only.
+    Component,
+}
+
+impl BlockageOption {
+    /// The uppercase keyword of the option.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Partial => "PARTIAL",
+            Self::Pushdown => "PUSHDOWN",
+            Self::Component => "COMPONENT",
+        }
     }
 }
 
@@ -239,8 +353,21 @@ pub enum LegalizeError {
     MissingDieArea,
     /// The die outline is not a rectangle.
     UnsupportedDieArea,
-    /// Empty site intervals are undefined with placement blockages.
-    UnsupportedPlacementBlockage,
+    /// The placement blockage at `blockage`, zero-based in `BLOCKAGES`,
+    /// carries an option the legalizer cannot honour.
+    UnsupportedBlockageOption {
+        blockage: usize,
+        option: BlockageOption,
+    },
+    /// A movable component carries a `HALO`, which only `FIXED` and `COVER`
+    /// components may keep out.
+    UnsupportedHalo {
+        component: String,
+    },
+    /// The `HALO` of the component has a negative margin.
+    NegativeHalo {
+        component: String,
+    },
     /// A LEF dimension of `subject` has no exact value in DEF database units.
     InexactScale {
         subject: String,
@@ -335,8 +462,8 @@ pub enum LegalizeError {
         required: i64,
         available: i64,
     },
-    /// The members of the region that are cells of the site need more
-    /// sites than the region has free inside it.
+    /// Members of the region need more sites than the rows have
+    /// available to them in compatible orientations.
     InsufficientRegionCapacity {
         region: String,
         site: String,
@@ -373,8 +500,17 @@ impl fmt::Display for LegalizeError {
             Self::MissingUnits => f.write_str("the design has no UNITS statement"),
             Self::MissingDieArea => f.write_str("the design has no DIEAREA statement"),
             Self::UnsupportedDieArea => f.write_str("the die outline is not a rectangle"),
-            Self::UnsupportedPlacementBlockage => {
-                f.write_str("empty site intervals do not support placement blockages")
+            Self::UnsupportedBlockageOption { blockage, option } => write!(
+                f,
+                "placement blockage {blockage} has + {}, which is not supported",
+                option.as_str()
+            ),
+            Self::UnsupportedHalo { component } => write!(
+                f,
+                "the HALO of movable component {component} is not supported"
+            ),
+            Self::NegativeHalo { component } => {
+                write!(f, "the HALO of component {component} has a negative margin")
             }
             Self::InexactScale { subject } => write!(
                 f,
@@ -567,6 +703,13 @@ struct Model<'a> {
     rows: Vec<RowSites>,
     /// One per `Design::components` entry.
     cells: Vec<Cell>,
+    /// The keep-outs, as [`KeepOuts::items`] orders them.
+    keep_outs: Vec<KeepOut>,
+    /// The indices in `keep_outs` of those with area, in increasing
+    /// `(y0, x0)` of their rectangles.
+    keep_out_order: Vec<usize>,
+    /// The greatest height of a keep-out, for `keep_out_hits`.
+    tallest_keep_out: i128,
 }
 
 impl<'a> Model<'a> {
@@ -592,6 +735,9 @@ impl<'a> Model<'a> {
             site_names: Vec::new(),
             rows: Vec::with_capacity(design.rows.len()),
             cells: Vec::with_capacity(design.components.len()),
+            keep_outs: Vec::new(),
+            keep_out_order: Vec::new(),
+            tallest_keep_out: 0,
         };
         for row in &design.rows {
             let sites = model.row(row, technology, scale)?;
@@ -644,7 +790,133 @@ impl<'a> Model<'a> {
             };
             model.cells.push(cell);
         }
+        model.keep_outs = model.read_keep_outs()?;
+        model.keep_out_order = (0..model.keep_outs.len())
+            .filter(|&k| !model.keep_outs[k].rect.is_empty())
+            .collect();
+        model
+            .keep_out_order
+            .sort_unstable_by_key(|&k| (model.keep_outs[k].rect.y0, model.keep_outs[k].rect.x0));
+        model.tallest_keep_out = model
+            .keep_out_order
+            .iter()
+            .map(|&k| {
+                let rect = model.keep_outs[k].rect;
+                i128::from(rect.y1) - i128::from(rect.y0)
+            })
+            .max()
+            .unwrap_or(0);
         Ok(model)
+    }
+
+    /// The keep-outs of the design, in the order [`KeepOuts::items`]
+    /// gives, or the first option or attachment the legalizer cannot
+    /// honour.
+    fn read_keep_outs(&self) -> Result<Vec<KeepOut>, LegalizeError> {
+        let mut keep_outs = Vec::new();
+        for (index, blockage) in self.design.blockages.iter().enumerate() {
+            let Blockage::Placement(blockage) = blockage else {
+                continue;
+            };
+            let unsupported = |option| LegalizeError::UnsupportedBlockageOption {
+                blockage: index,
+                option,
+            };
+            let soft = match &blockage.limit {
+                None => false,
+                Some(PlacementLimit::Soft) => true,
+                Some(PlacementLimit::Partial(_)) => {
+                    return Err(unsupported(BlockageOption::Partial));
+                }
+            };
+            if blockage.pushdown {
+                return Err(unsupported(BlockageOption::Pushdown));
+            }
+            if blockage.component.is_some() {
+                return Err(unsupported(BlockageOption::Component));
+            }
+            keep_outs.extend(blockage.rects.iter().map(|&corners| KeepOut {
+                rect: Rect::of_corners(corners),
+                soft,
+                halo: None,
+            }));
+        }
+        for (index, component) in self.design.components.iter().enumerate() {
+            let Some(halo) = &component.options.halo else {
+                continue;
+            };
+            let position = match component.placement {
+                Placement::Fixed(position) | Placement::Cover(position) => position,
+                Placement::Placed(_) | Placement::Unplaced => {
+                    return Err(LegalizeError::UnsupportedHalo {
+                        component: component.name.clone(),
+                    });
+                }
+            };
+            let footprint = self.footprint(index, position)?;
+            keep_outs.push(KeepOut {
+                rect: halo_rect(footprint, position.orientation, halo, &component.name)?,
+                soft: halo.soft,
+                halo: Some(component.name.clone()),
+            });
+        }
+        Ok(keep_outs)
+    }
+
+    /// The footprints of the immutable components, and of the `PLACED` ones
+    /// too when `placed_too`, with the indices of their owners.
+    fn placed_footprints(
+        &self,
+        placed_too: bool,
+    ) -> Result<(Vec<Rect>, Vec<usize>), LegalizeError> {
+        let mut rects = Vec::with_capacity(self.design.components.len());
+        let mut owners = Vec::with_capacity(self.design.components.len());
+        for (index, component) in self.design.components.iter().enumerate() {
+            let position = match component.placement {
+                Placement::Fixed(position) | Placement::Cover(position) => Some(position),
+                Placement::Placed(position) if placed_too => Some(position),
+                Placement::Placed(_) | Placement::Unplaced => None,
+            };
+            if let Some(position) = position {
+                rects.push(self.footprint(index, position)?);
+                owners.push(index);
+            }
+        }
+        Ok((rects, owners))
+    }
+
+    /// `obstacles` and then the keep-outs: every rectangle that takes
+    /// sites from the rows.
+    fn takes_sites<'b>(&'b self, obstacles: &'b [Rect]) -> impl Iterator<Item = Rect> + 'b {
+        obstacles
+            .iter()
+            .copied()
+            .chain(self.keep_outs.iter().map(|keep_out| keep_out.rect))
+    }
+
+    /// Leaves in `hits` the indices in `keep_outs` of the keep-outs that
+    /// share area with `rect`, in that order: none if `rect` has no area.
+    fn keep_out_hits(&self, rect: Rect, hits: &mut Vec<usize>) {
+        hits.clear();
+        if rect.is_empty() {
+            return;
+        }
+        // A keep-out that starts the tallest height or more below the
+        // footprint ends at or below it.
+        let lowest = i128::from(rect.y0) - self.tallest_keep_out;
+        let first = self
+            .keep_out_order
+            .partition_point(|&k| i128::from(self.keep_outs[k].rect.y0) <= lowest);
+        for &k in &self.keep_out_order[first..] {
+            let other = self.keep_outs[k].rect;
+            if other.y0 >= rect.y1 {
+                break;
+            }
+            if rect.overlaps(&other) {
+                hits.push(k);
+            }
+        }
+        hits.sort_unstable();
     }
 
     /// The index of site `name`, converted on first use, if the library has
@@ -849,6 +1121,133 @@ fn die_rect(die: &DieArea) -> Result<Rect, LegalizeError> {
         return Err(LegalizeError::UnsupportedDieArea);
     }
     Ok(Rect { x0, y0, x1, y1 })
+}
+
+/// What the placement keep-outs of `design` remove from its rows and which
+/// of its placed cells they hit; see [`KeepOuts`].
+///
+/// # Errors
+///
+/// Whatever [`site_intervals`] returns, including a keep-out the legalizer
+/// cannot honour.
+pub fn keep_outs(design: &Design, technology: &Technology) -> Result<KeepOuts, LegalizeError> {
+    let model = Model::build(design, technology)?;
+    let (obstacles, _) = model.placed_footprints(false)?;
+    // The free site area with the keep-outs `select` names, in squared DBU.
+    let free = |select: &[usize]| -> Result<i128, LegalizeError> {
+        let blocked = obstacles
+            .iter()
+            .copied()
+            .chain(select.iter().map(|&k| model.keep_outs[k].rect));
+        free_intervals(&model, blocked)
+            .iter()
+            .try_fold(0_i128, |sum, interval| {
+                let area = i128::from(interval.sites)
+                    .checked_mul(i128::from(interval.site_width))
+                    .and_then(|area| area.checked_mul(i128::from(interval.site_height)))
+                    .and_then(|area| sum.checked_add(area));
+                area.ok_or_else(|| LegalizeError::Overflow {
+                    subject: "the free site area".to_owned(),
+                })
+            })
+    };
+    let of_kind = |halo: bool| -> Vec<usize> {
+        (0..model.keep_outs.len())
+            .filter(|&k| model.keep_outs[k].halo.is_some() == halo)
+            .collect()
+    };
+    let (blockages, halos) = (of_kind(false), of_kind(true));
+    let without = free(&[])?;
+    // What `select` removes, measured against the rows without any
+    // keep-out; nothing when there is nothing of that kind.
+    let removed = |select: &[usize]| -> Result<i128, LegalizeError> {
+        Ok(if select.is_empty() {
+            0
+        } else {
+            without - free(select)?
+        })
+    };
+    let every: Vec<usize> = (0..model.keep_outs.len()).collect();
+    let (removed_area, blockage_area, halo_area) =
+        (removed(&every)?, removed(&blockages)?, removed(&halos)?);
+    let mut hits = Vec::new();
+    let mut overlapping = 0;
+    for (index, component) in design.components.iter().enumerate() {
+        if let Placement::Placed(position) = component.placement {
+            model.keep_out_hits(model.footprint(index, position)?, &mut hits);
+            overlapping += usize::from(!hits.is_empty());
+        }
+    }
+    Ok(KeepOuts {
+        items: model.keep_outs,
+        removed_area,
+        blockage_area,
+        halo_area,
+        overlapping,
+    })
+}
+
+/// The halo `halo` around a footprint `rect` placed with `orientation`.
+///
+/// The margins are the macro's own, so each follows its side as the
+/// footprint is turned and mirrored. The table gives the growth of the box
+/// `(x0, y0, x1, y1)` on each side, from the margins `left`, `bottom`,
+/// `right` and `top` of an `N` instance; the orientation's map takes the
+/// macro's x axis to the side its right margin grows towards, and its y
+/// axis to the side its top margin grows towards:
+///
+/// | Orientation | x0 | y0 | x1 | y1 |
+/// |-------------|------|-------|------|-------|
+/// | `N` | left | bottom | right | top |
+/// | `S` | right | top | left | bottom |
+/// | `W` | top | left | bottom | right |
+/// | `E` | bottom | right | top | left |
+/// | `FN` | right | bottom | left | top |
+/// | `FS` | left | top | right | bottom |
+/// | `FW` | bottom | left | top | right |
+/// | `FE` | top | right | bottom | left |
+///
+/// `tests/legalize.rs` checks the eight against OpenROAD as a black-box
+/// oracle.
+fn halo_rect(
+    rect: Rect,
+    orientation: Orientation,
+    halo: &Halo,
+    component: &str,
+) -> Result<Rect, LegalizeError> {
+    let Halo {
+        left,
+        bottom,
+        right,
+        top,
+        ..
+    } = *halo;
+    let margins = match orientation {
+        Orientation::N => [left, bottom, right, top],
+        Orientation::S => [right, top, left, bottom],
+        Orientation::W => [top, left, bottom, right],
+        Orientation::E => [bottom, right, top, left],
+        Orientation::FN => [right, bottom, left, top],
+        Orientation::FS => [left, top, right, bottom],
+        Orientation::FW => [bottom, left, top, right],
+        Orientation::FE => [top, right, bottom, left],
+    };
+    if margins.iter().any(|&margin| margin < 0) {
+        return Err(LegalizeError::NegativeHalo {
+            component: component.to_owned(),
+        });
+    }
+    let coordinate = |value: i128| {
+        Dbu::try_from(value).map_err(|_| LegalizeError::Overflow {
+            subject: component.to_owned(),
+        })
+    };
+    Ok(Rect {
+        x0: coordinate(i128::from(rect.x0) - i128::from(margins[0]))?,
+        y0: coordinate(i128::from(rect.y0) - i128::from(margins[1]))?,
+        x1: coordinate(i128::from(rect.x1) + i128::from(margins[2]))?,
+        y1: coordinate(i128::from(rect.y1) + i128::from(margins[3]))?,
+    })
 }
 
 /// Pairs of rectangles that share area, as indices in increasing order.

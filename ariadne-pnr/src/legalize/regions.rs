@@ -2,10 +2,12 @@
 //! fences and inclusive regions of the design, the capacity of a region for
 //! its members, and how a placement complies with the regions. The
 //! documentation of [`super`] states the model and its sources.
+use super::abacus::orientation_in;
 use super::{LegalizeError, Model, Rect, SiteInterval};
 use crate::def::{Design, Placement, Region, RegionType};
-use crate::geometry::Dbu;
+use crate::geometry::{Dbu, Orientation};
 use crate::metrics::json::Writer;
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// The most regions a [`Regions`] report lists. The count stays exact.
@@ -106,27 +108,7 @@ impl Confinement {
 /// The rectangles of `region` in the order of the axes, whatever corners the
 /// DEF file names.
 pub(super) fn rects(region: &Region) -> Vec<Rect> {
-    region
-        .rects
-        .iter()
-        .map(|&[(ax, ay), (bx, by)]| Rect {
-            x0: ax.min(bx),
-            y0: ay.min(by),
-            x1: ax.max(bx),
-            y1: ay.max(by),
-        })
-        .collect()
-}
-
-/// The number of sites of width `width` from the start of the interval to
-/// `offset`, rounded down.
-fn floor_site(offset: i128, width: i128) -> i64 {
-    offset.div_euclid(width) as i64
-}
-
-/// As [`floor_site`], rounded up.
-fn ceil_site(offset: i128, width: i128) -> i64 {
-    -(-offset).div_euclid(width) as i64
+    region.rects.iter().copied().map(Rect::of_corners).collect()
 }
 
 /// Half-open ranges of site offsets.
@@ -174,14 +156,14 @@ fn coverage(rects: &[Rect], interval: &SiteInterval) -> (Ranges, Ranges) {
         return (Vec::new(), Vec::new());
     }
     let offset = |at: Dbu| i128::from(at) - i128::from(x);
+    // A region can extend beyond either end of the DBU range relative to
+    // the row's origin. Clip the quotient to the interval before narrowing.
+    let clip = |site: i128| site.clamp(0, i128::from(sites)) as i64;
+    let floor_site = |offset: i128| clip(offset.div_euclid(width));
+    let ceil_site = |offset: i128| clip(-(-offset).div_euclid(width));
     let meets = join(
         near.iter()
-            .map(|rect| {
-                (
-                    floor_site(offset(rect.x0), width).clamp(0, sites),
-                    ceil_site(offset(rect.x1), width).clamp(0, sites),
-                )
-            })
+            .map(|rect| (floor_site(offset(rect.x0)), ceil_site(offset(rect.x1))))
             .collect(),
     );
     // The row cut into slabs at the rectangles' y edges: a site is whole
@@ -212,12 +194,7 @@ fn coverage(rects: &[Rect], interval: &SiteInterval) -> (Ranges, Ranges) {
         }
         let covered: Vec<(i64, i64)> = covered
             .into_iter()
-            .map(|(from, until)| {
-                (
-                    ceil_site(from, width).max(0),
-                    floor_site(until, width).min(sites),
-                )
-            })
+            .map(|(from, until)| (ceil_site(from), floor_site(until)))
             .collect();
         whole = join(
             whole
@@ -297,7 +274,6 @@ pub fn carve(intervals: &[SiteInterval], design: &Design) -> Vec<OwnedInterval> 
                 }
             }
         }
-        cuts.retain(|&cut| (0..=sites).contains(&cut));
         cuts.sort_unstable();
         cuts.dedup();
         for pair in cuts.windows(2) {
@@ -347,86 +323,149 @@ pub(super) struct Demand {
     pub sites: i64,
 }
 
-/// Whether the rows have room for the movable cells: in the sites open to
-/// unconfined cells, and in those of each confining region for its members;
-/// and, where a region constrains the rows, whether each cell has a run of
-/// sites as wide as it is. A shortfall in number comes first, by site, then
-/// by region; then the first cell, in `demands` order, too wide for its runs.
+/// Whether the rows have room for the movable cells, by class and site.
+/// For confined members, both the capacity and widest run must also
+/// accommodate the member's allowed row orientations.
 pub(super) fn check_capacity(
     design: &Design,
     model: &Model<'_>,
     regions: &Confinement,
     demands: &[Demand],
     owned: &[OwnedInterval],
-) -> Result<(), super::LegalizeError> {
-    use super::LegalizeError;
-    // Per class, unconfined first: per site, the sites needed, those the
-    // runs hold and the widest run.
+) -> Result<(), LegalizeError> {
+    const ORIENTATIONS: [Orientation; 4] = [
+        Orientation::N,
+        Orientation::FN,
+        Orientation::S,
+        Orientation::FS,
+    ];
     let classes = 1 + design.regions.len();
     let class = |region: Option<usize>| region.map_or(0, |region| region + 1);
-    let none = vec![0_i64; model.sites.len()];
-    let mut required = vec![none.clone(); classes];
-    let mut available = vec![none.clone(); classes];
-    let mut widest = vec![none; classes];
+    let mut required = vec![vec![0_i64; model.sites.len()]; classes];
+    // Per class, site and row orientation: total sites and widest run.
+    let mut capacity = vec![vec![[(0_i64, 0_i64); 4]; model.sites.len()]; classes];
     for demand in demands {
         let total = &mut required[class(regions.confined[demand.component])][demand.site];
         *total = total.saturating_add(demand.sites);
     }
-    for index in 0..classes {
-        if required[index].iter().all(|&sites| sites == 0) {
+    for (index, needed) in required.iter().enumerate() {
+        if needed.iter().all(|&sites| sites == 0) {
             continue;
         }
         for run in regions.runs(owned, index.checked_sub(1)) {
             let site = model.rows[run.row].site;
-            available[index][site] = available[index][site].saturating_add(run.sites);
-            widest[index][site] = widest[index][site].max(run.sites);
+            let orientation = ORIENTATIONS
+                .iter()
+                .position(|&o| o == run.orientation)
+                .expect("the row model accepts only horizontal orientations");
+            let (available, widest) = &mut capacity[index][site][orientation];
+            *available = available.saturating_add(run.sites);
+            *widest = (*widest).max(run.sites);
         }
-    }
-    for index in 0..classes {
-        if let Some(site) =
-            (0..model.sites.len()).find(|&site| required[index][site] > available[index][site])
-        {
-            let (site_name, required, available) = (
-                model.site_names[site].to_owned(),
-                required[index][site],
-                available[index][site],
-            );
-            return Err(match index.checked_sub(1) {
-                Some(region) => LegalizeError::InsufficientRegionCapacity {
-                    region: design.regions[region].name.clone(),
-                    site: site_name,
-                    required,
-                    available,
-                },
-                None => LegalizeError::InsufficientCapacity {
-                    site: site_name,
-                    required,
-                    available,
-                },
-            });
+        for (site, &required) in needed.iter().enumerate() {
+            let available = capacity[index][site]
+                .iter()
+                .fold(0_i64, |total, &(sites, _)| total.saturating_add(sites));
+            if required > available {
+                let site = model.site_names[site].to_owned();
+                return Err(match index.checked_sub(1) {
+                    Some(region) => LegalizeError::InsufficientRegionCapacity {
+                        region: design.regions[region].name.clone(),
+                        site,
+                        required,
+                        available,
+                    },
+                    None => LegalizeError::InsufficientCapacity {
+                        site,
+                        required,
+                        available,
+                    },
+                });
+            }
         }
     }
     // Without a fence or a member, fragmentation is left to the assignment.
     if !regions.constrains() {
         return Ok(());
     }
+    const MASKS: usize = 1 << ORIENTATIONS.len();
+    let mut constrained_demand = BTreeMap::<_, [i64; MASKS]>::new();
     for demand in demands {
         let region = regions.confined[demand.component];
-        let available = widest[class(region)][demand.site];
-        if demand.sites <= available {
+        let cell = &model.cells[demand.component];
+        let site = &model.sites[demand.site];
+        let mut available = 0_i64;
+        let mut widest = 0_i64;
+        let mut feasible = 0;
+        let capacities = &capacity[class(region)][demand.site];
+        for (index, (&orientation, &(count, width))) in
+            ORIENTATIONS.iter().zip(capacities).enumerate()
+        {
+            if region.is_none() || orientation_in(orientation, cell, site).is_some() {
+                available = available.saturating_add(count);
+                widest = widest.max(width);
+                if width >= demand.sites {
+                    feasible |= 1 << index;
+                }
+            }
+        }
+        if feasible != 0 {
+            if let Some(region) = region {
+                let count = &mut constrained_demand
+                    .entry((region, demand.site))
+                    .or_insert([0; MASKS])[feasible];
+                *count = count.saturating_add(demand.sites);
+            }
             continue;
         }
         let component = design.components[demand.component].name.clone();
-        return Err(match region {
-            Some(region) => LegalizeError::RegionTooNarrow {
-                component,
-                region: design.regions[region].name.clone(),
-                site: model.site_names[demand.site].to_owned(),
-                required: demand.sites,
-                available,
-            },
-            None => LegalizeError::Unassigned { component },
-        });
+        if let Some(region) = region {
+            let region = design.regions[region].name.clone();
+            let site = model.site_names[demand.site].to_owned();
+            let required = demand.sites;
+            return Err(if required > available {
+                LegalizeError::InsufficientRegionCapacity {
+                    region,
+                    site,
+                    required,
+                    available,
+                }
+            } else {
+                LegalizeError::RegionTooNarrow {
+                    component,
+                    region,
+                    site,
+                    required,
+                    available: widest,
+                }
+            });
+        }
+        return Err(LegalizeError::Unassigned { component });
+    }
+    // Cells restricted to the same subset of orientations share its
+    // capacity. There are only four row orientations to consider.
+    for ((region, site), counts) in constrained_demand {
+        let capacities = &capacity[class(Some(region))][site];
+        for mask in 1..MASKS {
+            let required = counts
+                .iter()
+                .enumerate()
+                .filter(|(feasible, _)| feasible & mask == *feasible)
+                .fold(0_i64, |total, (_, &count)| total.saturating_add(count));
+            let available = capacities
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .fold(0_i64, |total, (_, &(count, _))| total.saturating_add(count));
+            if required > available {
+                return Err(LegalizeError::InsufficientRegionCapacity {
+                    region: design.regions[region].name.clone(),
+                    site: model.site_names[site].to_owned(),
+                    required,
+                    available,
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -464,11 +503,6 @@ pub(super) fn contains(rects: &[Rect], footprint: &Rect) -> bool {
     })
 }
 
-/// Whether the half-open rectangles share area.
-pub(super) fn overlaps(a: &Rect, b: &Rect) -> bool {
-    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
-}
-
 /// The distance from `footprint` to the nearer of the region's rectangles,
 /// as the floor of the Euclidean distance in DBU; zero when they meet.
 fn exterior_distance(rects: &[Rect], footprint: &Rect) -> i128 {
@@ -481,7 +515,17 @@ fn exterior_distance(rects: &[Rect], footprint: &Rect) -> i128 {
             let dy = (i128::from(rect.y0) - i128::from(footprint.y1))
                 .max(i128::from(footprint.y0) - i128::from(rect.y1))
                 .max(0);
-            (dx * dx + dy * dy).isqrt()
+            // Each squared DBU gap fits in u128, but their sum can have
+            // 129 bits. A quarter of the sum fits, and its integer root
+            // gives the distance rounded down to an even integer.
+            let x = dx.unsigned_abs().pow(2);
+            let y = dy.unsigned_abs().pow(2);
+            let quarter = x / 4 + y / 4; // Square remainders mod 4 are 0 or 1.
+            let root = quarter.isqrt();
+            // The next odd square is 4 * (root * (root + 1)) + 1.
+            let odd_square = root * (root + 1);
+            let odd = quarter > odd_square || (quarter == odd_square && x % 4 + y % 4 != 0);
+            (2 * root + u128::from(odd)) as i128
         })
         .min()
         .unwrap_or(0)
@@ -496,7 +540,7 @@ pub struct RegionCompliance {
     pub members: usize,
     /// The footprint area of the movable members, in square DEF DBU.
     pub member_area: i128,
-    /// The area of the free row sites inside the region, in square DEF DBU.
+    /// The area of the row sites its members can use inside the region, in square DEF DBU.
     pub available_site_area: i128,
     /// Members whose whole footprint lies inside the region.
     pub inside: usize,
@@ -575,7 +619,7 @@ impl fmt::Display for Regions {
 }
 
 /// The region compliance of the placement of `design`: for every region,
-/// its movable members, their area, the free row sites inside it, and how
+/// its movable members, their area, the sites available to them inside it, and how
 /// many members lie inside, with the greatest distance of the others.
 ///
 /// A member lies inside when its whole footprint is in the union of the
@@ -642,17 +686,17 @@ pub(crate) fn region_compliance_with(
         }
         for piece in &owned {
             let interval = &piece.interval;
-            let sites = if region.region_type() == RegionType::Guide {
-                // A guide owns no interval: its free sites are those inside it.
-                coverage(&rects, interval)
-                    .0
-                    .iter()
-                    .map(|&(from, until)| until - from)
-                    .sum()
-            } else if regions.admits_class(Some(index), &piece.owners) {
-                interval.sites
-            } else {
-                0
+            let sites = match region.region_type() {
+                RegionType::Guide if regions.admits_class(None, &piece.owners) => {
+                    coverage(&rects, interval)
+                        .0
+                        .iter()
+                        .map(|&(from, until)| until - from)
+                        .sum()
+                }
+                RegionType::Guide => 0,
+                _ if regions.admits_class(Some(index), &piece.owners) => interval.sites,
+                _ => 0,
             };
             item.available_site_area += i128::from(sites)
                 * i128::from(interval.site_width)
@@ -670,13 +714,8 @@ pub(super) fn owned_intervals(
     design: &Design,
     model: &Model<'_>,
 ) -> Result<Vec<OwnedInterval>, super::LegalizeError> {
-    let mut obstacles = Vec::new();
-    for (index, component) in design.components.iter().enumerate() {
-        if let Placement::Fixed(position) | Placement::Cover(position) = component.placement {
-            obstacles.push(model.footprint(index, position)?);
-        }
-    }
-    let free = super::abacus::free_intervals(model, &obstacles);
+    let (obstacles, _) = model.placed_footprints(false)?;
+    let free = super::abacus::free_intervals(model, model.takes_sites(&obstacles));
     Ok(carve(&free, design))
 }
 
@@ -729,23 +768,37 @@ pub fn check_region_capacity(
     design: &Design,
     technology: &crate::lef::Technology,
 ) -> Result<(), LegalizeError> {
-    check_region_capacity_with(design, technology, &design.region_membership()?)
+    let membership = design.region_membership()?;
+    RegionSites::build(design, technology)?.check_capacity(&membership)
 }
 
-/// [`check_region_capacity`] with the membership already resolved.
-pub(crate) fn check_region_capacity_with(
-    design: &Design,
-    technology: &crate::lef::Technology,
-    membership: &crate::def::RegionMembership,
-) -> Result<(), LegalizeError> {
-    let model = Model::build(design, technology)?;
-    let confinement = Confinement::with(design, membership);
-    let owned = owned_intervals(design, &model)?;
-    check_capacity(
-        design,
-        &model,
-        &confinement,
-        &demands(design, &model)?,
-        &owned,
-    )
+/// A single carving of the physical rows, also used to check their capacity.
+pub(crate) struct RegionSites<'a> {
+    model: Model<'a>,
+    pub(crate) intervals: Vec<OwnedInterval>,
+}
+
+impl<'a> RegionSites<'a> {
+    pub(crate) fn build(
+        design: &'a Design,
+        technology: &'a crate::lef::Technology,
+    ) -> Result<Self, LegalizeError> {
+        let model = Model::build(design, technology)?;
+        let intervals = owned_intervals(design, &model)?;
+        Ok(Self { model, intervals })
+    }
+
+    pub(crate) fn check_capacity(
+        &self,
+        membership: &crate::def::RegionMembership,
+    ) -> Result<(), LegalizeError> {
+        let design = self.model.design;
+        check_capacity(
+            design,
+            &self.model,
+            &Confinement::with(design, membership),
+            &demands(design, &self.model)?,
+            &self.intervals,
+        )
+    }
 }

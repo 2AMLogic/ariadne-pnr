@@ -26,8 +26,11 @@
 //! - Movable components are those `PLACED` or unplaced, as for the
 //!   legalizer. `FIXED` and `COVER` components never move.
 //! - The density region is the bounding box of the free site intervals of
-//!   the rows. Every part of it outside those intervals, such as a macro or a
-//!   gap between rows, is a fixed charge.
+//!   the rows, as [`legalize::site_intervals`] lists them: the sites inside the die
+//!   that no `FIXED` or `COVER` footprint, no placement blockage and no
+//!   halo of an immutable component meets. Every part of the region outside
+//!   those intervals, such as a macro, a keep-out or a gap between rows, is
+//!   a fixed charge, and the fillers fill the free area that is left.
 //! - A movable pin sits at the centre of its LEF port shapes with the cell
 //!   oriented `N`. The legalizer may mirror the cell afterwards.
 //! - Fillers of the mean cell width take up `target * free - movable` area.
@@ -104,27 +107,28 @@
 //! of the reference's `TYPE {FENCE | GUIDE}` that OpenROAD applies, which
 //! `tests/regions.rs` checks against the installed binary.
 //!
-//! The free site intervals are cut where the ownership of their sites
-//! changes ([`legalize::owned_site_intervals`]): a site lies in a region
-//! when the union of the region's rectangles contains it, and a site a fence only
-//! partly covers, or a row it cuts across, takes no cell at all. The members
-//! of a `FENCE` or inclusive region are one density partition of their own
-//! over the region's free sites, with its bins, its target, its fixed
-//! charges and its fillers, and each member is kept inside it by
-//! [`Model::clamp`]; the cells no region confines share the first partition
-//! over the sites open to them, which no fence owns. The overflow of the
-//! partitions is weighed by their cell area. A region without the free
-//! sites its members need is
-//! [`LegalizeError::InsufficientRegionCapacity`], named with the shortfall,
-//! before any iteration. A design with no `FENCE` or inclusive region places
-//! byte for byte as one without `REGIONS`.
+//! The free site intervals are cut where their region ownership changes
+//! ([`legalize::owned_site_intervals`]). A site lies in a region when the
+//! union of its rectangles contains it. A site only partly covered by a
+//! fence is unusable. Each fence with movable members has its own density
+//! field over the sites available to them. Inclusive members and unconfined
+//! cells share a field over the sites outside fences, so they compete for
+//! the same capacity and attract one set of fillers. Inclusive members
+//! are clamped to their own region's envelope within the shared field.
+//! Overflow is weighted by movable area across the fields. A region with
+//! too few free sites or no compatible run for a member is diagnosed
+//! before optimization begins.
 //!
 //! # Unsupported input
 //!
-//! Placement blockages and component halos are not honoured by the
-//! legalizer, so a design that has one is refused with
-//! [`GlobalPlaceError::Unsupported`] instead of being placed as if it had
-//! none. Movable cells must satisfy the legalizer's limits (one row high).
+//! Placement blockages and the halos of `FIXED` and `COVER` components are
+//! keep-outs, honoured as the legalizer does: they take their sites before
+//! the density is built, and the legalizer never places a cell in one. A
+//! keep-out the legalizer cannot honour, such as a `PARTIAL` blockage, a
+//! blockage with `+ PUSHDOWN` or `+ COMPONENT`, or a `HALO` on a movable
+//! component, is refused with the legalizer's error in
+//! [`GlobalPlaceError::Legalize`]. Movable cells must satisfy the legalizer's
+//! limits (one row high).
 //!
 //! # Telemetry schema `ariadne-pnr/global-place/2`
 //!
@@ -199,7 +203,7 @@ use crate::def::{Connection, Design, Orientation, Placement};
 use crate::def::{RegionMembership, RegionType};
 use crate::lef::Technology;
 use crate::legalize::{
-    self, legalize_with, owned_site_intervals, LegalizeError, Legalized, OwnedInterval, Regions,
+    self, legalize_with, LegalizeError, Legalized, OwnedInterval, RegionSites, Regions,
 };
 use crate::metrics::json::Writer;
 use crate::metrics::{macro_library, pin_bounds, MetricsError};
@@ -502,7 +506,6 @@ pub fn place(
 ) -> Result<Placed, GlobalPlaceError> {
     // The membership is resolved once, for every step.
     check_options(options)?;
-    check_constraints(design)?;
     let membership = membership_of(design)?;
     let mut global = place_globally(design, technology, options, &membership)?;
     let legalized = legalize_with(design, technology, &global.targets, &membership)?;
@@ -544,7 +547,6 @@ pub fn global_place(
     options: &GlobalPlaceOptions,
 ) -> Result<GlobalPlacement, GlobalPlaceError> {
     check_options(options)?;
-    check_constraints(design)?;
     place_globally(design, technology, options, &membership_of(design)?)
 }
 
@@ -589,7 +591,7 @@ fn place_globally(
 
     // The rows carved by the regions, and the capacity of each region for
     // its members, checked before any iteration.
-    let owned = owned_site_intervals(design, technology)?;
+    let rows = RegionSites::build(design, technology)?;
     // Where regions constrain the rows, a shortfall is named before the
     // model is built over them.
     let constrained = design
@@ -597,11 +599,11 @@ fn place_globally(
         .iter()
         .any(|region| region.region_type() != RegionType::Guide);
     if constrained {
-        legalize::check_region_capacity_with(design, technology, membership)?;
+        rows.check_capacity(membership)?;
     }
-    let model = Model::build(design, technology, &owned, membership, options)?;
+    let model = Model::build(design, technology, &rows.intervals, membership, options)?;
     if !constrained {
-        legalize::check_region_capacity_with(design, technology, membership)?;
+        rows.check_capacity(membership)?;
     }
     telemetry.target_density = model.target;
     telemetry.movable = model.names.len();
@@ -650,24 +652,6 @@ fn check_options(options: &GlobalPlaceOptions) -> Result<(), GlobalPlaceError> {
     Ok(())
 }
 
-fn check_constraints(design: &Design) -> Result<(), GlobalPlaceError> {
-    use crate::def::Blockage;
-    let unsupported = |what: String| Err(GlobalPlaceError::Unsupported(what));
-    if design
-        .blockages
-        .iter()
-        .any(|blockage| matches!(blockage, Blockage::Placement(_)))
-    {
-        return unsupported("a placement blockage".into());
-    }
-    for component in &design.components {
-        if component.options.halo.is_some() {
-            return unsupported(format!("the HALO of component {}", component.name));
-        }
-    }
-    Ok(())
-}
-
 /// A splitmix64 generator of numbers in `[0, 1)`.
 struct Random(u64);
 
@@ -682,10 +666,9 @@ impl Random {
     }
 }
 
-/// One electrostatic field: the cells of a set of sites over the free
-/// sites open to them, with the fixed charges among them and their own
-/// fillers. The unconfined cells share the first partition; the members of
-/// each `FENCE` or inclusive region have one of their own.
+/// One electrostatic field over its own free sites, fixed charges and
+/// fillers. Each occupied `FENCE` has its own field. Unconfined cells
+/// and inclusive members share the field outside fences.
 struct Partition {
     /// The lower left corner of the field, in scaled units.
     at: (f64, f64),
@@ -721,7 +704,7 @@ struct Model<'a> {
     unit: f64,
     /// The bounding box of the free site intervals.
     region: Rect,
-    /// The bins of the unconfined partition per axis, which set the
+    /// The bins of the first partition per axis, which set the
     /// smoothing scales.
     bins: usize,
     target: f64,
@@ -741,6 +724,9 @@ struct Model<'a> {
     guide_bounds: Vec<f64>,
     /// The partition of every cell and filler.
     partition_of: Vec<usize>,
+    /// For each movable cell in an inclusive region, its motion envelope
+    /// within the shared density field, in the model's coordinates.
+    inclusive_bounds: Vec<Option<Rect>>,
     partitions: Vec<Partition>,
     nets: Vec<Net>,
     /// One cohesion net per group of at least two movable members, its
@@ -800,6 +786,25 @@ fn blocked(width: f64, height: f64, free: &[Rect]) -> Vec<Rect> {
         }
     }
     blocked
+}
+
+/// The bounding rectangle of a collection of sites in the model's frame.
+fn bounds(mut sites: impl Iterator<Item = Rect>) -> Option<Rect> {
+    let first = sites.next()?;
+    let (mut left, mut bottom) = (first.x, first.y);
+    let (mut right, mut top) = (first.x + first.width, first.y + first.height);
+    for site in sites {
+        left = left.min(site.x);
+        bottom = bottom.min(site.y);
+        right = right.max(site.x + site.width);
+        top = top.max(site.y + site.height);
+    }
+    Some(Rect {
+        x: left,
+        y: bottom,
+        width: right - left,
+        height: top - bottom,
+    })
 }
 
 impl<'a> Model<'a> {
@@ -864,10 +869,10 @@ impl<'a> Model<'a> {
         let mut sizes = Vec::new();
         // Per component name: its movable index, if it moves.
         let mut components = HashMap::with_capacity(design.components.len());
-        // The confining regions with a movable member, in region order, and
-        // the partition of each confined cell.
-        let mut confining: Vec<usize> = Vec::new();
-        let mut partition_of = Vec::new();
+        // The shared field first, then one field per occupied fence, in
+        // DEF order. Inclusive memberships only restrict motion.
+        let mut members = vec![Vec::new(); 1 + design.regions.len()];
+        let mut inclusive_of = Vec::new();
         for (index, component) in design.components.iter().enumerate() {
             let movable = match component.placement {
                 Placement::Placed(_) | Placement::Unplaced => {
@@ -878,18 +883,10 @@ impl<'a> Model<'a> {
                     }
                     names.push(component.name.as_str());
                     sizes.push(size);
-                    if let Some(region) = confinement.confined[index] {
-                        let partition = match confining.iter().position(|&r| r == region) {
-                            Some(partition) => partition,
-                            None => {
-                                confining.push(region);
-                                confining.len() - 1
-                            }
-                        };
-                        partition_of.push(partition + 1);
-                    } else {
-                        partition_of.push(0);
-                    }
+                    let region = confinement.confined[index];
+                    let fence = region.filter(|&r| confinement.exclusive[r]);
+                    members[fence.map_or(0, |r| r + 1)].push(names.len() - 1);
+                    inclusive_of.push(region.filter(|&r| !confinement.exclusive[r]));
                     Some(names.len() - 1)
                 }
                 Placement::Fixed(_) | Placement::Cover(_) => None,
@@ -986,34 +983,27 @@ impl<'a> Model<'a> {
         }
 
         let movable = names.len();
-        // The partitions, in order: the unconfined cells over the open
-        // pieces, when there are any, then the members of each confining
-        // region over the pieces inside it. `partition_of` is renumbered
-        // to that order.
-        let has_open = partition_of.contains(&0);
-        let shift = usize::from(!has_open);
-        let mut partition_of: Vec<usize> = partition_of.iter().map(|&p| p - shift).collect();
-        let mut free: Vec<Vec<Rect>> = Vec::new();
-        let mut members: Vec<Vec<usize>> = Vec::new();
-        let admitted = |class: Option<usize>| -> Vec<Rect> {
+        let admitted = |class: Option<usize>| {
+            let confinement = &confinement;
             pieces
                 .iter()
-                .filter(|(_, owners)| confinement.admits_class(class, owners))
+                .filter(move |(_, owners)| confinement.admits_class(class, owners))
                 .map(|(rect, _)| *rect)
-                .collect()
         };
-        if has_open {
-            free.push(admitted(None));
-        }
-        for &region in &confining {
-            free.push(admitted(Some(region)));
-        }
-        for partition in 0..free.len() {
-            members.push(
-                (0..movable)
-                    .filter(|&c| partition_of[c] == partition)
-                    .collect(),
-            );
+        let mut limits = vec![None; design.regions.len()];
+        let mut inclusive_bounds = Vec::with_capacity(movable);
+        for region in inclusive_of {
+            let envelope = if let Some(region) = region {
+                if limits[region].is_none() {
+                    limits[region] = Some(
+                        bounds(admitted(Some(region))).ok_or(GlobalPlaceError::InsufficientArea)?,
+                    );
+                }
+                limits[region]
+            } else {
+                None
+            };
+            inclusive_bounds.push(envelope);
         }
 
         let height = row_height as f64 / unit;
@@ -1021,32 +1011,46 @@ impl<'a> Model<'a> {
         let width = sizes[..movable].iter().map(|s| s.0).sum::<f64>() / movable as f64;
         // Never zero, however narrow the cells are beside the row height.
         let width = (width * 1024.0).round().max(1.0) / 1024.0;
-        let mut partitions = Vec::with_capacity(members.len());
+        let mut partitions = Vec::new();
+        let mut partition_of = vec![0; movable];
         let mut fillers = movable;
-        for (cells, free) in members.iter().zip(&free) {
-            let free_area: f64 = free.iter().map(|r| r.width * r.height).sum();
-            if free.is_empty() {
-                return Err(GlobalPlaceError::InsufficientArea);
+        let has_unconfined = members[0]
+            .iter()
+            .any(|&cell| inclusive_bounds[cell].is_none());
+        for (class, cells) in members.into_iter().enumerate() {
+            if cells.is_empty() {
+                continue;
             }
-            let at = (
-                free.iter().map(|r| r.x).fold(f64::INFINITY, f64::min),
-                free.iter().map(|r| r.y).fold(f64::INFINITY, f64::min),
-            );
-            let far = (
-                free.iter()
-                    .map(|r| r.x + r.width)
-                    .fold(f64::NEG_INFINITY, f64::max),
-                free.iter()
-                    .map(|r| r.y + r.height)
-                    .fold(f64::NEG_INFINITY, f64::max),
-            );
+            let free: Vec<Rect> = if class == 0 && !has_unconfined {
+                // With no unconfined cells, only sites that an inclusive
+                // member can reach contribute to this shared field.
+                pieces
+                    .iter()
+                    .filter(|(_, owners)| {
+                        confinement.admits_class(None, owners)
+                            && owners.iter().any(|&owner| limits[owner].is_some())
+                    })
+                    .map(|(rect, _)| *rect)
+                    .collect()
+            } else {
+                admitted(class.checked_sub(1)).collect()
+            };
+            let envelope =
+                bounds(free.iter().copied()).ok_or(GlobalPlaceError::InsufficientArea)?;
+            let at = (envelope.x, envelope.y);
             let region = Rect {
                 x: 0.0,
                 y: 0.0,
-                width: far.0 - at.0,
-                height: far.1 - at.1,
+                ..envelope
             };
+            let free_area: f64 = free.iter().map(|r| r.width * r.height).sum();
             let area: f64 = cells.iter().map(|&c| sizes[c].0 * sizes[c].1).sum();
+            if area > free_area {
+                return Err(GlobalPlaceError::InsufficientArea);
+            }
+            for &cell in &cells {
+                partition_of[cell] = partitions.len();
+            }
             // About one cell per bin, but no bin much finer than a row: a
             // cell larger than a bin overfills it wherever the target is
             // below one.
@@ -1081,7 +1085,7 @@ impl<'a> Model<'a> {
                 softness: (region.width + region.height) / (2.0 * bins as f64),
                 target,
                 area,
-                cells: cells.clone(),
+                cells,
                 fillers: fillers..fillers + count,
             });
             sizes.extend(std::iter::repeat_n((width, height), count));
@@ -1175,6 +1179,7 @@ impl<'a> Model<'a> {
             degrees,
             guide_bounds,
             partition_of,
+            inclusive_bounds,
             partitions,
             nets,
             groups,
@@ -1202,10 +1207,15 @@ impl<'a> Model<'a> {
             };
             at.clamp(margin, extent - size - margin)
         };
-        (
-            along(x - partition.at.0, width, region.width, partition.bins) + partition.at.0,
-            along(y - partition.at.1, height, region.height, partition.bins) + partition.at.1,
-        )
+        let x = along(x - partition.at.0, width, region.width, partition.bins) + partition.at.0;
+        let y = along(y - partition.at.1, height, region.height, partition.bins) + partition.at.1;
+        match self.inclusive_bounds.get(index).copied().flatten() {
+            Some(bounds) => (
+                x.clamp(bounds.x, bounds.x + (bounds.width - width).max(0.0)),
+                y.clamp(bounds.y, bounds.y + (bounds.height - height).max(0.0)),
+            ),
+            None => (x, y),
+        }
     }
 
     /// Cells at the mean of their nets, fillers uniformly over the region.
@@ -1365,18 +1375,12 @@ impl<'a> Model<'a> {
 
     /// The density of each partition at `at`, in its own frame: the cells
     /// and fillers of `partition` as rectangles.
-    fn in_frame(
-        &self,
-        partition: &Partition,
-        at: &[(f64, f64)],
-        rects: &[Rect],
-    ) -> (Vec<Rect>, Vec<Rect>) {
+    fn in_frame(&self, partition: &Partition, rects: &[Rect]) -> (Vec<Rect>, Vec<Rect>) {
         let local = |index: usize| Rect {
             x: rects[index].x - partition.at.0,
             y: rects[index].y - partition.at.1,
             ..rects[index]
         };
-        let _ = at;
         (
             partition.cells.iter().map(|&index| local(index)).collect(),
             partition.fillers.clone().map(local).collect(),
@@ -1389,7 +1393,7 @@ impl<'a> Model<'a> {
         let rects = self.rects(at);
         let (mut excess, mut area, mut single) = (0.0, 0.0, 0.0);
         for partition in &self.partitions {
-            let (cells, _) = self.in_frame(partition, at, &rects);
+            let (cells, _) = self.in_frame(partition, &rects);
             let density = density::evaluate(
                 partition.region,
                 (partition.bins, partition.bins),
@@ -1423,7 +1427,7 @@ impl<'a> Model<'a> {
             self.partitions
                 .iter()
                 .try_for_each(|partition| {
-                    let (_, fillers) = self.in_frame(partition, at, &rects);
+                    let (_, fillers) = self.in_frame(partition, &rects);
                     let centres = fillers
                         .iter()
                         .map(|rect| (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0))
@@ -1475,7 +1479,7 @@ impl<'a> Model<'a> {
         let mut density_gradient = vec![(0.0, 0.0); at.len()];
         let (mut energy, mut excess, mut single) = (0.0, 0.0, 0.0);
         for partition in &self.partitions {
-            let (cells, fillers) = self.in_frame(partition, at, &rects);
+            let (cells, fillers) = self.in_frame(partition, &rects);
             let density = density::evaluate(
                 partition.region,
                 (partition.bins, partition.bins),
@@ -1769,6 +1773,7 @@ mod tests {
             degrees: vec![0.0],
             guide_bounds: Vec::new(),
             partition_of: vec![0],
+            inclusive_bounds: Vec::new(),
             partitions: vec![Partition {
                 at: (0.0, 0.0),
                 region: Rect {
