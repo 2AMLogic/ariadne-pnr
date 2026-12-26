@@ -6,15 +6,17 @@
 //! out in its test.
 
 use ariadne_pnr::def::{
-    self, Component, Design, DieArea, Orientation, Placement, Position, Row, RowRepeat,
+    self, Blockage, Component, Design, DieArea, Halo, Orientation, Placement, PlacementBlockage,
+    PlacementLimit, Position, Row, RowRepeat,
 };
 use ariadne_pnr::geometry::DbuScale;
 use ariadne_pnr::lef::{self, Technology};
 use ariadne_pnr::legalize::{
-    legalize, site_intervals, verify, LegalizeError, Legalized, RowDefect, SiteInterval,
-    Verification, ViolationKind, MAX_VIOLATIONS,
+    keep_outs, legalize, site_intervals, verify, BlockageOption, KeepOut, KeepOuts, LegalizeError,
+    Legalized, Rect, RowDefect, SiteInterval, Verification, ViolationKind, MAX_VIOLATIONS,
 };
 use std::collections::{BTreeSet, HashMap};
+use std::process::Command;
 use std::time::Instant;
 use Orientation::{FE, FN, FS, N, S, W};
 
@@ -1460,4 +1462,520 @@ fn defects_are_typed_errors_and_leave_the_design_as_it_was() {
         site: "unit".into(),
     };
     assert_eq!(legalize(&design, &flat, &wanted), Err(error));
+}
+
+/// A placement blockage of `limit` over one rectangle.
+fn blockage(limit: Option<PlacementLimit>, rect: [(i64, i64); 2]) -> Blockage {
+    Blockage::Placement(PlacementBlockage {
+        limit,
+        pushdown: false,
+        component: None,
+        rects: vec![rect],
+    })
+}
+
+fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Rect {
+    Rect { x0, y0, x1, y1 }
+}
+
+/// A `HALO` of the four margins, hard or soft.
+fn halo(soft: bool, left: i64, bottom: i64, right: i64, top: i64) -> Halo {
+    Halo {
+        soft,
+        left,
+        bottom,
+        right,
+        top,
+    }
+}
+
+/// Four rows of forty sites under a die that fits them, with two fixed
+/// `RAM`s, a fixed cell, three blockages and two halos:
+///
+/// ```text
+///             0        5        10       15       20       25       30       35
+/// row 3 (FS): .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  B  R  R  R  R  R  .  .  .
+/// row 2 (N):  A  A  A  A  A  A  A  A  A  A  A  A  A  A  A  A  .  .  .  .  R  R  R  R  .  .  .
+/// row 1 (FS): A  A  A  A  A  A  A  A  A  A  A  A  A  A  A  A  .  .  .  .  R  R  R  R  .  .  .
+/// row 0 (N):  A  A  A  A  A  A  A  A  A  A  A  A  A  A  A  A  .  T  T  .  .  .  C  C  C  C  C  C  C  C  .  .
+/// ```
+///
+/// `A` is `ram2`, [0, 3100] by [0, 5000], `R` is `ram`, [4000, 7100] by
+/// [3000, 8000], `T` the cell `tap` and `C` the two hard blockages, [6100,
+/// 7100] and [6500, 7500] by [0, 1000], which overlap each other and clip
+/// the lower half of row 0, touching sites 30 and 37 in part. The soft
+/// blockage is [3400, 5000] by [6000, 8000], under `ram` and its halo.
+/// The halo of `ram2` is (1000, 100, 500, 600), soft: [-1000, -100] by
+/// [3600, 5600], which reaches over `tap`. The halo of `ram` is (500, 300,
+/// 200, 400), hard: [3500, 2700] by [7300, 8400]; the two halos overlap
+/// over sites 17 and 18 of rows 1 and 2.
+fn keep_out_design() -> Design {
+    let mut design = design(
+        (8000, 8000),
+        rows(4, 40),
+        vec![
+            placed("u0", "W1", 6200, 0, N),
+            placed("u1", "W1", 1800, 2000, FS),
+            component("u2", "W2", Placement::Unplaced),
+            component("ram2", "RAM", Placement::Fixed(at(0, 0, N))),
+            fixed("tap", "W2", 3400, 0, N),
+            component("ram", "RAM", Placement::Fixed(at(4000, 3000, N))),
+        ],
+    );
+    design.components[3].options.halo = Some(halo(true, 1000, 100, 500, 600));
+    design.components[5].options.halo = Some(halo(false, 500, 300, 200, 400));
+    design.blockages = vec![
+        blockage(None, [(6100, 0), (7100, 1000)]),
+        blockage(Some(PlacementLimit::Soft), [(3400, 6000), (5000, 8000)]),
+        blockage(None, [(6500, 0), (7500, 1000)]),
+    ];
+    design
+}
+
+#[test]
+fn keep_outs_take_sites_that_are_hand_counted() {
+    let library = library();
+    let design = keep_out_design();
+    let found = keep_outs(&design, &library).unwrap();
+    assert_eq!(
+        found.items,
+        [
+            KeepOut {
+                rect: rect(6100, 0, 7100, 1000),
+                soft: false,
+                halo: None,
+            },
+            KeepOut {
+                rect: rect(3400, 6000, 5000, 8000),
+                soft: true,
+                halo: None,
+            },
+            KeepOut {
+                rect: rect(6500, 0, 7500, 1000),
+                soft: false,
+                halo: None,
+            },
+            KeepOut {
+                rect: rect(-1000, -100, 3600, 5600),
+                soft: true,
+                halo: Some("ram2".into()),
+            },
+            KeepOut {
+                rect: rect(3500, 2700, 7300, 8400),
+                soft: false,
+                halo: Some("ram".into()),
+            },
+        ]
+    );
+
+    // Free sites before the keep-outs: 22, 8, 8 and 24; after: 13, 3, 3
+    // and 20. Row 0 loses site 16 to the halo of `ram2` and 30 to 37 to
+    // the two blockages together, each of which alone takes six; rows 1
+    // and 2 lose 16 to 19, where the two halos meet over sites 17 and 18,
+    // and 36; row 3 loses 17 to 19, under the soft blockage and the halo
+    // of `ram` alike, and 36. The halos alone remove 1 + 5 + 5 + 4 sites
+    // and the blockages alone 8 + 0 + 0 + 3; three of the sites of row 3
+    // are in both sums and once in the total.
+    let site_area = |sites: i128| sites * 200 * 2000;
+    assert_eq!(found.removed_area, site_area(23));
+    assert_eq!(found.halo_area, site_area(15));
+    assert_eq!(found.blockage_area, site_area(11));
+    assert_eq!(found.overlapping, 2, "u0 is in the blockage, u1 in a halo");
+    assert_eq!(
+        runs(&site_intervals(&design, &library).unwrap()),
+        [
+            (0, 19, 11),
+            (0, 38, 2),
+            (1, 37, 3),
+            (2, 37, 3),
+            (3, 0, 17),
+            (3, 37, 3)
+        ]
+    );
+
+    // A cell in an exclusion moves out; `u2`, wanted in the halo of `ram`,
+    // takes the sites before it. The halos meet over the footprints of
+    // nothing: `ram2`'s reaches over `tap` and both are legal.
+    let legal = legalize(&design, &library, &targets(&[("u2", 3500.0, 6000.0)])).unwrap();
+    assert_eq!(location(&legal.design, "u0"), at(5800, 0, N));
+    assert_eq!(location(&legal.design, "u1"), at(3800, 0, N));
+    assert_eq!(location(&legal.design, "u2"), at(3000, 6000, FS));
+    assert_eq!(legal.stats.intervals, 6);
+    audit(&legal.design);
+    let report = verify(&legal.design, &library).unwrap();
+    assert_eq!(report.violations, []);
+    let after = keep_outs(&legal.design, &library).unwrap();
+    assert_eq!((after.overlapping, after.items), (0, found.items));
+    let written = def::write(&legal.design).unwrap();
+    assert_eq!(&def::parse(&written).unwrap(), &legal.design);
+    let read = def::parse(&written).unwrap();
+    assert_eq!(read.blockages, design.blockages);
+    assert_eq!(read.components[3].options, design.components[3].options);
+
+    // Without the keep-outs the same design has other free sites: the
+    // intervals join up around them.
+    let mut plain = design.clone();
+    plain.blockages.clear();
+    for component in &mut plain.components {
+        component.options.halo = None;
+    }
+    assert_eq!(
+        runs(&site_intervals(&plain, &library).unwrap()),
+        [
+            (0, 16, 1),
+            (0, 19, 21),
+            (1, 16, 4),
+            (1, 36, 4),
+            (2, 16, 4),
+            (2, 36, 4),
+            (3, 0, 20),
+            (3, 36, 4)
+        ]
+    );
+    assert_eq!(
+        keep_outs(&plain, &library).unwrap(),
+        KeepOuts {
+            items: Vec::new(),
+            removed_area: 0,
+            blockage_area: 0,
+            halo_area: 0,
+            overlapping: 0,
+        }
+    );
+}
+
+/// The free runs of each row as `(row, first site, sites)`.
+fn runs(intervals: &[SiteInterval]) -> Vec<(usize, i64, i64)> {
+    intervals
+        .iter()
+        .map(|run| (run.row, run.x / SITE, run.sites))
+        .collect()
+}
+
+#[test]
+fn exclusions_reduce_capacity_and_the_diagnostic_repeats() {
+    let library = library();
+    let none = Targets::new();
+    // Nine cells on a row of ten sites fit; with the first eight sites
+    // blocked they do not, and twice over.
+    let cells: Vec<Component> = (0..9)
+        .map(|i| placed(&format!("u{i}"), "W1", i * 200, 0, N))
+        .collect();
+    let mut blocked = design((2000, ROW), rows(1, 10), cells);
+    blocked.blockages = vec![blockage(None, [(-100, -100), (1600, 500)])];
+    let error = LegalizeError::InsufficientCapacity {
+        site: "unit".into(),
+        required: 9,
+        available: 2,
+    };
+    for _ in 0..2 {
+        assert_eq!(legalize(&blocked, &library, &none), Err(error.clone()));
+    }
+    assert_eq!(
+        site_intervals(&blocked, &library)
+            .unwrap()
+            .iter()
+            .map(|run| run.sites)
+            .sum::<i64>(),
+        2
+    );
+    // A soft blockage, or a halo, removes the same sites.
+    blocked.blockages[0] = blockage(Some(PlacementLimit::Soft), [(-100, -100), (1600, 500)]);
+    assert_eq!(legalize(&blocked, &library, &none), Err(error.clone()));
+    blocked.blockages.clear();
+    blocked
+        .components
+        .insert(0, component("held", "W1", Placement::Fixed(at(0, 0, N))));
+    blocked.components[0].options.halo = Some(halo(true, 0, 0, 1200, 0));
+    assert_eq!(
+        legalize(&blocked, &library, &none),
+        Err(LegalizeError::InsufficientCapacity {
+            site: "unit".into(),
+            required: 9,
+            available: 3,
+        })
+    );
+    // Without the exclusions the cells fit, and the halo is kept out.
+    let mut plain = blocked.clone();
+    plain.components[0].options.halo = None;
+    assert!(legalize(&plain, &library, &none).is_ok());
+}
+
+#[test]
+fn the_verifier_names_a_cell_in_each_kind_of_keep_out() {
+    let library = library();
+    // One row of fourteen sites. A hard and a soft blockage each cover two
+    // sites with a cell on them, and a third blockage reaches into both.
+    // `m1` and `m2` are fixed cells whose halos, hard and soft, cover the
+    // two sites right of them; `e` touches the soft halo and is legal.
+    let cells = vec![
+        placed("a", "W2", 0, 0, N),
+        placed("b", "W2", 400, 0, N),
+        placed("c", "W2", 1200, 0, N),
+        placed("d", "W1", 2200, 0, N),
+        placed("e", "W2", 2400, 0, N),
+        component("m1", "W2", Placement::Fixed(at(800, 0, N))),
+        component("m2", "W2", Placement::Fixed(at(1600, 0, N))),
+    ];
+    let mut layout = design((2800, ROW), rows(1, 14), cells);
+    layout.blockages = vec![
+        blockage(None, [(0, 0), (400, 2000)]),
+        blockage(Some(PlacementLimit::Soft), [(400, 0), (800, 2000)]),
+        blockage(None, [(200, 0), (600, 2000)]),
+    ];
+    layout.components[5].options.halo = Some(halo(false, 0, 0, 400, 0));
+    layout.components[6].options.halo = Some(halo(true, 0, 0, 400, 0));
+    let (hard, soft) = (ViolationKind::KeepOut, ViolationKind::KeepOut);
+    assert_eq!(
+        violations(&layout),
+        [
+            (hard, "a".into(), None),
+            (hard, "a".into(), None),
+            (soft, "b".into(), None),
+            (soft, "b".into(), None),
+            (hard, "c".into(), Some("m1".into())),
+            (soft, "d".into(), Some("m2".into())),
+        ]
+    );
+    assert_eq!(keep_outs(&layout, &library).unwrap().overlapping, 4);
+    // No other violation: every cell is on its sites and overlaps nothing.
+    assert_eq!(verify(&layout, &library).unwrap().violation_count, 6);
+    // A cell that only touches a keep-out is legal, and one DBU inside it
+    // is not.
+    let of_e = |x: i64| {
+        violations(&moved(layout.clone(), "e", at(x, 0, N)))
+            .into_iter()
+            .filter(|v| v.1 == "e")
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of_e(2400), []);
+    assert_eq!(
+        of_e(2399),
+        [
+            (soft, "e".into(), Some("m2".into())),
+            (ViolationKind::OffSite, "e".into(), None)
+        ]
+    );
+
+    // A fixed component inside a keep-out is legal; a placed one is not.
+    let row = |cells: Vec<Component>, blockages: Vec<Blockage>| {
+        let mut row = design((2000, ROW), rows(1, 10), cells);
+        row.blockages = blockages;
+        row
+    };
+    let whole = vec![blockage(None, [(0, 0), (2000, 2000)])];
+    let under = row(vec![fixed("held", "W2", 400, 0, N)], whole.clone());
+    assert_eq!(violations(&under), []);
+    assert_eq!(keep_outs(&under, &library).unwrap().overlapping, 0);
+    let inside = row(vec![placed("held", "W2", 400, 0, N)], whole);
+    assert_eq!(violations(&inside), one(ViolationKind::KeepOut, "held"));
+    assert_eq!(keep_outs(&inside, &library).unwrap().overlapping, 1);
+}
+
+#[test]
+fn halos_follow_the_orientation_of_their_component() {
+    let library = library();
+    // `RAM` has its ORIGIN at (300, 100) in DEF units, which moves its
+    // pins and not its box: the footprint is [2000, 3000] to [5100, 8000]
+    // or, turned, to [7000, 6100]. The margins (100, 200, 300, 400) follow
+    // the orientation: the expected boxes come from the table of
+    // `halo_rect`, which OpenROAD confirms below.
+    let expected = [
+        (N, [1900, 2800, 5400, 8400]),
+        (S, [1700, 2600, 5200, 8200]),
+        (W, [1600, 2900, 7200, 6400]),
+        (Orientation::E, [1800, 2700, 7400, 6200]),
+        (FN, [1700, 2800, 5200, 8400]),
+        (FS, [1900, 2600, 5400, 8200]),
+        (Orientation::FW, [1800, 2900, 7400, 6400]),
+        (FE, [1600, 2700, 7200, 6200]),
+    ];
+    let cell = vec![component("u", "W1", Placement::Unplaced)];
+    for (orientation, [x0, y0, x1, y1]) in expected {
+        for status in [Placement::Fixed, Placement::Cover] {
+            let mut design = design((10_000, 10_000), rows(5, 50), cell.clone());
+            design
+                .components
+                .push(component("ram", "RAM", status(at(2000, 3000, orientation))));
+            design.components[1].options.halo = Some(halo(true, 100, 200, 300, 400));
+            let found = keep_outs(&design, &library).unwrap();
+            assert_eq!(
+                found.items,
+                [KeepOut {
+                    rect: rect(x0, y0, x1, y1),
+                    soft: true,
+                    halo: Some("ram".into()),
+                }],
+                "{orientation:?} {status:?}"
+            );
+        }
+    }
+}
+
+/// Writes the halo probe for OpenROAD and compares the halo it reports
+/// around each orientation with the legalizer's.
+#[test]
+fn openroad_agrees_on_the_halo_of_every_orientation() {
+    if Command::new("openroad").arg("-version").output().is_err() {
+        eprintln!("openroad is not installed; the oracle check is skipped");
+        return;
+    }
+    let directory =
+        std::env::temp_dir().join(format!("ariadne-legalize-test-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let lef_text = "VERSION 5.8 ; UNITS DATABASE MICRONS 1000 ; END UNITS\n\
+                    SITE unit CLASS CORE ; SIZE 0.2 BY 2 ; END unit\n\
+                    MACRO blk CLASS BLOCK ; ORIGIN 0.3 0.1 ; SIZE 3.1 BY 5 ; END blk\nEND LIBRARY\n";
+    let mut instances = String::new();
+    for spelled in ["N", "S", "W", "E", "FN", "FS", "FW", "FE"] {
+        instances.push_str(&format!(
+            "    - m_{spelled} blk + FIXED ( 2000 3000 ) {spelled} + HALO 100 200 300 400 ;\n"
+        ));
+    }
+    let probe = format!(
+        "VERSION 5.8 ; DESIGN probe ; UNITS DISTANCE MICRONS 1000 ;\n\
+         DIEAREA ( 0 0 ) ( 20000 20000 ) ;\nCOMPONENTS 8 ;\n{instances}END COMPONENTS\nEND DESIGN\n"
+    );
+    let _ = std::fs::write(directory.join("probe.lef"), lef_text);
+    let _ = std::fs::write(directory.join("probe.def"), &probe);
+    let script = "read_lef probe.lef\nread_def probe.def\n\
+        set block [ord::get_db_block]\n\
+        foreach inst [$block getInsts] { set b [$inst getBBox]; set h [$inst getTransformedHalo]; puts \"ARIADNE [$inst getName] [$b xMin] [$b yMin] [$b xMax] [$b yMax] [$h xMin] [$h yMin] [$h xMax] [$h yMax]\" }\n";
+    let _ = std::fs::write(directory.join("probe.tcl"), script);
+    let run = Command::new("openroad")
+        .args(["-no_init", "-exit", "probe.tcl"])
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+    assert!(run.status.success(), "{text}");
+    assert!(
+        !text.contains("[WARNING") && !text.contains("[ERROR"),
+        "{text}"
+    );
+
+    let library = lef::parse(lef_text).unwrap();
+    let design = def::parse(&probe).unwrap();
+    let found = keep_outs(&design, &library).unwrap();
+    assert_eq!(found.items.len(), 8);
+    let mut checked = 0;
+    for line in text.lines().filter(|line| line.starts_with("ARIADNE ")) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let numbers: Vec<i64> = fields[2..].iter().map(|f| f.parse().unwrap()).collect();
+        let [x0, y0, x1, y1] = numbers[..4].try_into().unwrap();
+        let [l, b, r, t] = numbers[4..].try_into().unwrap();
+        let keep_out = &found.items[checked];
+        assert_eq!(keep_out.halo.as_deref(), Some(fields[1]));
+        assert_eq!(
+            keep_out.rect,
+            rect(x0 - l, y0 - b, x1 + r, y1 + t),
+            "{line}"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 8, "{text}");
+}
+
+#[test]
+fn unsupported_keep_outs_are_typed_errors_for_every_entry_point() {
+    use LegalizeError::*;
+    let library = library();
+    let cells = vec![placed("u", "W1", 600, 0, N), fixed("held", "W2", 0, 0, N)];
+    let base = |blockages: Vec<Blockage>, halo: Option<(usize, Halo)>| {
+        let mut design = design((2000, ROW), rows(1, 10), cells.clone());
+        design.blockages = blockages;
+        if let Some((index, halo)) = halo {
+            design.components[index].options.halo = Some(halo);
+        }
+        design
+    };
+    let refused = |design: &Design, error: &LegalizeError| {
+        let each = [error.clone(), error.clone(), error.clone()];
+        assert_eq!(refusals(design, &library), each, "{error}");
+        assert_eq!(keep_outs(design, &library).as_ref(), Err(error), "{error}");
+        assert!(!error.to_string().is_empty());
+    };
+    let option = |blockage, option| UnsupportedBlockageOption { blockage, option };
+
+    // A layer blockage is not a keep-out and counts in the index.
+    let layer =
+        "- LAYER m1 RECT ( 0 0 ) ( 1 1 ) ; - PLACEMENT + PARTIAL 50 RECT ( 0 0 ) ( 400 2000 ) ;";
+    refused(
+        &base(
+            def::parse(&format!(
+                "DESIGN d ; UNITS DISTANCE MICRONS 1000 ; BLOCKAGES 2 ; {layer} END BLOCKAGES END DESIGN"
+            ))
+            .unwrap()
+            .blockages,
+            None,
+        ),
+        &option(1, BlockageOption::Partial),
+    );
+    for (modifier, kind) in [
+        ("PUSHDOWN", BlockageOption::Pushdown),
+        ("COMPONENT u", BlockageOption::Component),
+    ] {
+        let text = format!(
+            "DESIGN d ; UNITS DISTANCE MICRONS 1000 ; BLOCKAGES 1 ; - PLACEMENT + {modifier} RECT ( 0 0 ) ( 400 2000 ) ; END BLOCKAGES END DESIGN"
+        );
+        refused(
+            &base(def::parse(&text).unwrap().blockages, None),
+            &option(0, kind),
+        );
+    }
+    // Both at once: the first is named.
+    let mut pushdown = blockage(None, [(0, 0), (400, 2000)]);
+    if let Blockage::Placement(blockage) = &mut pushdown {
+        blockage.pushdown = true;
+        blockage.component = Some("u".into());
+    }
+    refused(
+        &base(vec![pushdown], None),
+        &option(0, BlockageOption::Pushdown),
+    );
+
+    // A halo on a movable component, placed or not; the same halo on the
+    // fixed one is read.
+    for status in [Placement::Placed(at(600, 0, N)), Placement::Unplaced] {
+        let mut design = base(Vec::new(), Some((0, halo(false, 1, 1, 1, 1))));
+        design.components[0].placement = status;
+        refused(
+            &design,
+            &UnsupportedHalo {
+                component: "u".into(),
+            },
+        );
+    }
+    let held = base(Vec::new(), Some((1, halo(false, 1, 1, 1, 1))));
+    assert_eq!(keep_outs(&held, &library).unwrap().items.len(), 1);
+    // A negative margin.
+    refused(
+        &base(Vec::new(), Some((1, halo(false, -1, 1, 1, 1)))),
+        &NegativeHalo {
+            component: "held".into(),
+        },
+    );
+    // A margin that leaves the signed range.
+    let far = design((2000, ROW), rows(1, 10), vec![fixed("far", "W1", 0, 0, N)]);
+    let mut far = with(far, "far", |c| {
+        c.placement = Placement::Fixed(at(i64::MIN, 0, N))
+    });
+    far.components[0].options.halo = Some(halo(false, 1, 0, 0, 0));
+    assert_eq!(
+        keep_outs(&far, &library),
+        Err(Overflow {
+            subject: "far".into()
+        })
+    );
+    assert_eq!(
+        site_intervals(&far, &library),
+        Err(Overflow {
+            subject: "far".into()
+        })
+    );
 }
