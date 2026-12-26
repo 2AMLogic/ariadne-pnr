@@ -5,4 +5,5 @@
 
 pub mod density;
 pub mod global;
+pub mod guidance;
 pub mod wirelength;

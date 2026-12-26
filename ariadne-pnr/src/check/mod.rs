@@ -101,7 +101,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 mod gates;
-mod json;
+pub(crate) mod json;
 mod layout;
 mod liberty;
 mod metrics;

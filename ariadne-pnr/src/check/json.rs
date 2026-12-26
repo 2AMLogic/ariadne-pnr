@@ -111,6 +111,56 @@ pub(crate) fn parse(text: &str) -> Result<Value, String> {
     }
 }
 
+/// The members of the object `text` holds, in order, each value as written,
+/// for a caller that must judge a number more exactly than [`Value`] keeps
+/// it. `text` is a document or value that [`parse`] has accepted; anything
+/// but an object gives nothing.
+pub(crate) fn members(text: &str) -> Vec<(String, &str)> {
+    items(text, '{', '}')
+}
+
+/// The elements of the array `text` holds, in order and as written, under the
+/// terms of [`members`].
+pub(crate) fn elements(text: &str) -> Vec<&str> {
+    items(text, '[', ']')
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect()
+}
+
+/// The values between `open` and `close`, each with its member name when
+/// `open` starts an object and an empty name otherwise.
+fn items(text: &str, open: char, close: char) -> Vec<(String, &str)> {
+    let mut parser = Parser { text, pos: 0 };
+    let mut items = Vec::new();
+    parser.space();
+    if !parser.eat(open) {
+        return items;
+    }
+    loop {
+        parser.space();
+        if parser.eat(close) {
+            break;
+        }
+        let mut name = String::new();
+        if open == '{' {
+            let Ok(read) = parser.string() else { break };
+            name = read;
+            parser.space();
+            parser.eat(':');
+            parser.space();
+        }
+        let start = parser.pos;
+        if parser.value(1).is_err() {
+            break;
+        }
+        items.push((name, &text[start..parser.pos]));
+        parser.space();
+        parser.eat(',');
+    }
+    items
+}
+
 struct Parser<'a> {
     text: &'a str,
     pos: usize,
@@ -233,7 +283,8 @@ impl Parser<'_> {
                 .find(['"', '\\'])
                 .ok_or_else(|| format!("unterminated string at byte {start}"))?;
             let (plain, _) = rest.split_at(end);
-            if plain.chars().any(char::is_control) {
+            // RFC 8259 §7: only U+0000 to U+001F must be escaped.
+            if plain.chars().any(|c| c < ' ') {
                 return Err(format!("control character in a string at byte {start}"));
             }
             out.push_str(plain);
@@ -285,20 +336,30 @@ impl Parser<'_> {
         let start = self.pos;
         self.eat('-');
         let integer_start = self.pos;
-        let digits = |parser: &mut Self| parser.skip_while(|c| c.is_ascii_digit());
-        digits(self);
+        // RFC 8259 asks for a digit in the integer part and after `.` and
+        // `e`; Rust's float parser, used below, does not.
+        let digits = |parser: &mut Self| {
+            let from = parser.pos;
+            parser.skip_while(|c| c.is_ascii_digit());
+            if parser.pos > from {
+                Ok(())
+            } else {
+                Err(format!("invalid number at byte {start}"))
+            }
+        };
+        digits(self)?;
         if self.text[integer_start..self.pos].starts_with('0') && self.pos > integer_start + 1 {
             return Err(format!("leading zero in a number at byte {start}"));
         }
         if self.eat('.') {
-            digits(self);
+            digits(self)?;
         }
         if matches!(self.peek(), Some('e' | 'E')) {
             self.pos += 1;
             if !self.eat('+') {
                 self.eat('-');
             }
-            digits(self);
+            digits(self)?;
         }
         let text = &self.text[start..self.pos];
         if let Ok(int) = text.parse::<i64>() {
@@ -362,6 +423,13 @@ mod tests {
             "+1",
             "\"a\nb\"",
             ".5",
+            "-",
+            "-.0",
+            "1.",
+            "1.e2",
+            "1e",
+            "1e+",
+            "[-.5]",
         ] {
             assert!(
                 parse(text).is_err(),
@@ -369,6 +437,30 @@ mod tests {
                 parse(text)
             );
         }
+    }
+
+    #[test]
+    fn only_c0_controls_must_be_escaped() {
+        for text in ["\"\u{85}\"", "\"\\u0085\""] {
+            assert_eq!(parse(text), Ok(Value::String("\u{85}".to_owned())));
+        }
+        assert!(parse("\"\u{1f}\"").is_err());
+    }
+
+    #[test]
+    fn keeps_values_as_written() {
+        let text = r#" { "a" : 1.50 , "b":[ 1e0, "]", {} ], "a":2 } "#;
+        let found = members(text);
+        assert_eq!(
+            found,
+            [
+                ("a".to_owned(), "1.50"),
+                ("b".to_owned(), r#"[ 1e0, "]", {} ]"#),
+                ("a".to_owned(), "2"),
+            ]
+        );
+        assert_eq!(elements(found[1].1), ["1e0", r#""]""#, "{}"]);
+        assert!(members("[1]").is_empty() && elements("{}").is_empty());
     }
 
     #[test]
