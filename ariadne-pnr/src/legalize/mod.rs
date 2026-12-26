@@ -753,15 +753,7 @@ impl<'a> Model<'a> {
             });
         }
 
-        // The one macro of each name, or `None` for a name declared again.
-        let mut macros: HashMap<&str, Option<&Macro>> =
-            HashMap::with_capacity(technology.macros.len());
-        for macro_ in &technology.macros {
-            macros
-                .entry(macro_.name.as_str())
-                .and_modify(|unique| *unique = None)
-                .or_insert(Some(macro_));
-        }
+        let macros = technology.macro_index();
         let mut names = HashSet::with_capacity(design.components.len());
         let mut converted: HashMap<&str, Cell> = HashMap::new();
         for component in &design.components {

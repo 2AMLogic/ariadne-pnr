@@ -128,6 +128,7 @@
 //! then [`load_cells`] for each cell file.
 
 use crate::geometry::{Dbu, DbuScale};
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 mod omitted;
@@ -157,6 +158,25 @@ impl Technology {
     /// The macro declared with this name, compared case-sensitively.
     pub fn macro_by_name(&self, name: &str) -> Option<&Macro> {
         self.macros.iter().find(|mac| mac.name == name)
+    }
+
+    /// The macros by name, compared case-sensitively, for the stages that
+    /// must not let declaration order decide geometry: placement, metrics
+    /// and routing supply. A name declared once maps to its macro and a
+    /// name declared again to `None`, whatever the order and content of its
+    /// declarations. [`HashMap::get`] therefore tells the three cases apart:
+    /// `Some(Some(_))` is one macro, `Some(None)` a repeated name and `None`
+    /// a name the library does not declare. Unlike [`Technology::macro_by_name`],
+    /// the index never returns the first of several macros of one name.
+    pub(crate) fn macro_index(&self) -> HashMap<&str, Option<&Macro>> {
+        let mut macros = HashMap::with_capacity(self.macros.len());
+        for macro_ in &self.macros {
+            macros
+                .entry(macro_.name.as_str())
+                .and_modify(|unique| *unique = None)
+                .or_insert(Some(macro_));
+        }
+        macros
     }
 }
 

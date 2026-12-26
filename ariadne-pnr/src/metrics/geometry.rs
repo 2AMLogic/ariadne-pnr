@@ -220,13 +220,7 @@ impl<'a> Library<'a> {
         scale: &Scale,
         collector: &mut Collector,
     ) -> Self {
-        let mut source_macros = HashMap::with_capacity(technology.macros.len());
-        for macro_ in &technology.macros {
-            source_macros
-                .entry(macro_.name.as_str())
-                .and_modify(|unique| *unique = None)
-                .or_insert(Some(macro_));
-        }
+        let source_macros = technology.macro_index();
         let mut models: Vec<&'a str> = design
             .components
             .iter()
