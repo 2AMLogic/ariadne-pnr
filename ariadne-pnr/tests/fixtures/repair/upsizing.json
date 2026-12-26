@@ -1,0 +1,167 @@
+{
+  "design": "upsizing",
+  "summary": {
+    "worst_setup_slack_ps": 25.5,
+    "total_negative_setup_slack_ps": 0.0,
+    "worst_hold_slack_ps": 41.25,
+    "total_negative_hold_slack_ps": 0.0,
+    "electrical_violation_count": 2,
+    "net_count": 7,
+    "nets_truncated": false,
+    "reference_slack_ps": 200.0
+  },
+  "nets": [
+    {
+      "net_name": "in",
+      "driver_pin": "in",
+      "sink_count": 1,
+      "total_load_ff": 2.0,
+      "max_cap_limit_ff": null,
+      "cap_slack_ff": null,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 130.0,
+      "worst_setup_slack_ps": 140.0,
+      "worst_hold_slack_ps": 66.0,
+      "criticality": 0.3
+    },
+    {
+      "net_name": "n1",
+      "driver_pin": "u1/Z",
+      "sink_count": 3,
+      "total_load_ff": 7.735,
+      "max_cap_limit_ff": 6.0,
+      "cap_slack_ff": -1.735,
+      "worst_sink_slew_ps": 40.0,
+      "max_slew_limit_ps": 30.0,
+      "slew_slack_ps": -10.0,
+      "worst_setup_slack_ps": 25.5,
+      "worst_hold_slack_ps": 41.25,
+      "criticality": 0.95
+    },
+    {
+      "net_name": "n2",
+      "driver_pin": "u2/ZN",
+      "sink_count": 1,
+      "total_load_ff": 1.2,
+      "max_cap_limit_ff": 60.0,
+      "cap_slack_ff": 58.8,
+      "worst_sink_slew_ps": 28.4,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 121.6,
+      "worst_setup_slack_ps": 71.5,
+      "worst_hold_slack_ps": 60.0,
+      "criticality": 0.6
+    },
+    {
+      "net_name": "b",
+      "driver_pin": "b",
+      "sink_count": 1,
+      "total_load_ff": 2.0,
+      "max_cap_limit_ff": null,
+      "cap_slack_ff": null,
+      "worst_sink_slew_ps": 30.0,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 120.0,
+      "worst_setup_slack_ps": 120.0,
+      "worst_hold_slack_ps": 70.0,
+      "criticality": 0.2
+    },
+    {
+      "net_name": "n3",
+      "driver_pin": "u3/Y",
+      "sink_count": 1,
+      "total_load_ff": 1.2,
+      "max_cap_limit_ff": 60.0,
+      "cap_slack_ff": 58.8,
+      "worst_sink_slew_ps": 28.4,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 121.6,
+      "worst_setup_slack_ps": 71.5,
+      "worst_hold_slack_ps": 60.0,
+      "criticality": 0.6
+    },
+    {
+      "net_name": "clk",
+      "driver_pin": "clk",
+      "sink_count": 1,
+      "total_load_ff": 2.0,
+      "max_cap_limit_ff": null,
+      "cap_slack_ff": null,
+      "worst_sink_slew_ps": 32.5,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 117.5,
+      "worst_setup_slack_ps": 10.0,
+      "worst_hold_slack_ps": 5.0,
+      "criticality": null
+    },
+    {
+      "net_name": "n4",
+      "driver_pin": "u4/Q",
+      "sink_count": 1,
+      "total_load_ff": 1.2,
+      "max_cap_limit_ff": 60.0,
+      "cap_slack_ff": 58.8,
+      "worst_sink_slew_ps": 28.4,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 121.6,
+      "worst_setup_slack_ps": 71.5,
+      "worst_hold_slack_ps": 60.0,
+      "criticality": 0.7
+    }
+  ],
+  "violations": [
+    {
+      "pin": "u1/Z",
+      "kind": "max_capacitance",
+      "limit": 6.0,
+      "value": 7.735,
+      "slack": -1.735
+    },
+    {
+      "pin": "u4/D",
+      "kind": "max_transition",
+      "limit": 30.0,
+      "value": 40.0,
+      "slack": -10.0
+    }
+  ],
+  "cell_groups": [
+    {
+      "cells": [
+        {
+          "name": "RBUF_1",
+          "drive_ps_per_ff": 50.0,
+          "footprint": "RBUF"
+        },
+        {
+          "name": "RBUF_2",
+          "drive_ps_per_ff": 25.0,
+          "footprint": "RBUF"
+        },
+        {
+          "name": "RBUF_4",
+          "drive_ps_per_ff": 12.0,
+          "footprint": "RBUF"
+        },
+        {
+          "name": "RBUF_W",
+          "drive_ps_per_ff": 8.0,
+          "footprint": "RBUF"
+        }
+      ]
+    }
+  ],
+  "buffer_cells": [
+    {
+      "name": "RBUF_2",
+      "drive_ps_per_ff": 25.0,
+      "footprint": "RBUF"
+    },
+    {
+      "name": "RBUF_4",
+      "drive_ps_per_ff": 12.0,
+      "footprint": "RBUF"
+    }
+  ]
+}

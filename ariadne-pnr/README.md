@@ -134,6 +134,68 @@ in a debug build; both placements are legal. Run it with:
 cargo test -p ariadne-pnr --test timing_guidance -- --nocapture
 ```
 
+### Electrical repair
+
+`ariadne_pnr::repair::repair` is the post-placement pass that edits a
+placed DEF design where a driver is overloaded, a pin breaks a drive limit
+or a Steiner branch is long: it swaps the driver for the weakest stronger
+cell of the same footprint among the cells the guidance groups with it, or
+splits the net into a chain of non-inverting repeaters, then legalizes the
+edited design with `legalize::legalize` and verifies it with
+`legalize::verify`; a failure of either returns an error and no design. It
+takes the timing guidance of Chronos through
+`ariadne_pnr::repair::Guidance::parse`, which reads the net records,
+`violations`, `cell_groups` and `buffer_cells` of the same export the
+placer reads, and a `RepairOptions` with the data the guidance does not
+state: the capacitance of each `(cell, pin)` in fF and of each port, the
+wire capacitance in fF per DBU of Steiner wirelength, the `max_capacitance`
+of a cell in fF where the guidance gives none (a candidate cell or a
+repeater), the longest root-to-sink branch in DBU and the fanout limit.
+The load of a net is the sum of its loads' pin capacitances and its wire
+capacitance over `ariadne_pnr::metrics::steiner`'s tree; the module
+documentation states the model, the compatibility contract, the edits, the
+policies for special nets, `( * pin )` connections and routed wiring, and
+the report schema `ariadne-pnr/repair/1`, whose `edits`, `nets`,
+`violations` and `diagnostics` lists are each bounded with their total and
+omitted counts and byte-identical across runs. Repeater insertion preserves
+bidirectional and tristate nets by leaving their sinks connected directly.
+Upsizing preserves each connected pin's LEF direction, including
+`OUTPUT TRISTATE`. Both replacement and legalization check routed supply
+contacts using the bounding rectangles described in the module documentation.
+
+The report judges capacitance, wire and fanout from the declared model and
+slew not at all: a `max_transition` violation is `unverified`, never
+`pass`. To settle the edited nets, run the timing analysis again on the
+repaired design and either read the `violations` of its guidance, or pass
+that guidance to `repair` once more: a net the first pass left above its
+limit or without data is judged again, `diagnostics` names each with its
+code, and a net already repaired needs no further edit.
+`ariadne_pnr::check` on a submission proves the netlist unchanged by
+`klt equiv`.
+
+`tests/repair.rs` runs the pass on the fixtures of `tests/repair/common.rs`
+and the guidance documents under `tests/fixtures/repair`, written in the
+shape of the Chronos export: an overloaded buffer takes the next drive of
+its footprint and nothing moves, the FIXED and COVER cells included; a long
+net becomes a chain of three repeaters whose every net holds its limit,
+and after a DEF round trip each original load is still driven by the
+original driver through the repeaters with one driver per net; and each
+policy leaves its net alone with its diagnostic. Every figure is computed
+in the test by hand from the fixture. `tests/repair_equivalence.rs` writes
+the Verilog of a combinational fixture before and after both edits and runs
+`klt equiv` with the engine `yosys-sequential` on the original cell library
+`tests/fixtures/repair/cells.lib`: with `klt 0.10.14.dev14+g05cb9a93fdbc`
+and Yosys `0.67+post` on an 8-vCPU AWS dispatch worker, the repaired
+netlist is `status: "equivalent"` (exit 0), a copy whose second repeater is
+written as an inverter is `status: "counterexample"` with
+`confirmed_by_simulation: true` (exit 3), which `ariadne-check` judges
+`not_equivalent`, and the original against itself is `equivalent`. Run
+them with:
+
+```
+cargo test -p ariadne-pnr --test repair --test repair_equivalence -- --nocapture
+```
+
 ### Placement keep-outs
 
 A `PLACEMENT` blockage and the `HALO` of a `FIXED` or `COVER` component
