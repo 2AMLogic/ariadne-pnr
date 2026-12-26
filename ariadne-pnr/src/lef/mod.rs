@@ -476,7 +476,10 @@ pub struct Macro {
     pub obstructions: Vec<LayerGeometry>,
 }
 
-fn check_macro_dimension(value: Dbu, dimension: &'static str) -> Result<Dbu, WriteError> {
+pub(crate) fn check_macro_dimension(
+    value: Dbu,
+    dimension: &'static str,
+) -> Result<Dbu, WriteError> {
     if value < 0 {
         Err(WriteError::NegativeMacroDimension(dimension))
     } else {
@@ -582,6 +585,15 @@ pub struct LayerGeometry {
     pub shapes: Vec<Shape>,
 }
 
+impl LayerGeometry {
+    pub(crate) fn validate_nonempty(&self) -> Result<(), WriteError> {
+        if self.shapes.is_empty() {
+            return Err(WriteError::EmptyLayerGeometry(self.layer.clone()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shape {
     Rect((Dbu, Dbu), (Dbu, Dbu)),
@@ -589,6 +601,21 @@ pub enum Shape {
 }
 
 impl Shape {
+    pub(crate) fn validate_geometry(&self) -> Result<(), WriteError> {
+        self.validate_area()?;
+        let Self::Polygon(points) = self else {
+            return Ok(());
+        };
+        if points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .any(|(&a, &b)| !valid_polygon_edge(a, b))
+        {
+            return Err(WriteError::InvalidPolygonEdge);
+        }
+        Ok(())
+    }
+
     fn validate_area(&self) -> Result<(), WriteError> {
         match self {
             Self::Rect((x1, y1), (x2, y2)) if x1 == x2 || y1 == y2 => {
@@ -626,7 +653,7 @@ fn valid_polygon_edge((x1, y1): (Dbu, Dbu), (x2, y2): (Dbu, Dbu)) -> bool {
 
 // LEF/DEF 5.8, “Units”, table of LEF convert factors. DEF and the shared
 // geometry API can have their own constraints on the scale.
-fn valid_lef_scale(scale: i64) -> bool {
+pub(crate) fn valid_lef_scale(scale: i64) -> bool {
     matches!(
         scale,
         100 | 200 | 400 | 800 | 1000 | 2000 | 4000 | 8000 | 10000 | 20000
