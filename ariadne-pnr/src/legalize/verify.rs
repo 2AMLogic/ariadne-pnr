@@ -1,6 +1,7 @@
 //! The placement verifier shares the input geometry and overlap sweep with
 //! the legalizer. It checks the placements independently of the free
 //! intervals and row assignment.
+use super::regions::{contains, overlaps, rects, Confinement};
 use super::{flipped, overlap_witnesses, LegalizeError, Model, Rect};
 use crate::def::{Design, Placement};
 use crate::lef::Technology;
@@ -26,6 +27,12 @@ pub enum ViolationKind {
     WrongOrientation,
     /// The footprint shares area with that of another component.
     Overlap,
+    /// The component is a member of a `FENCE` or inclusive region and its
+    /// footprint is not inside it.
+    OutsideRegion,
+    /// The component is no member of the `FENCE` region and its footprint
+    /// shares area with it.
+    InsideFence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +40,8 @@ pub struct Violation {
     pub kind: ViolationKind,
     /// The component at fault. For an overlap, the one declared first.
     pub component: String,
-    /// The other component of an overlap.
+    /// The other component of an overlap, or the region of a region
+    /// violation.
     pub other: Option<String>,
 }
 
@@ -84,10 +92,18 @@ impl Verification {
 /// overlapping pair is listed: within a horizontal slab a footprint is
 /// paired with the one that reaches farthest right before it.
 ///
+/// A movable cell that is a member of a `FENCE` or inclusive region lies
+/// inside the union of its rectangles, and a movable cell that is no member
+/// of a `FENCE` shares no area with it; rectangles are half-open. `GUIDE`
+/// regions require nothing. The membership is [`Design::region_membership`],
+/// and a membership that does not resolve is an error.
+///
 /// A design that the legalizer cannot read is an error here too, including
 /// a movable component that is taller than its site.
 pub fn verify(design: &Design, technology: &Technology) -> Result<Verification, LegalizeError> {
     let model = Model::build(design, technology)?;
+    let confinement = Confinement::with(design, &design.region_membership()?);
+    let regions: Vec<Vec<Rect>> = design.regions.iter().map(rects).collect();
     let mut rows: Vec<(Rect, usize)> = (0..model.rows.len())
         .map(|row| (model.row_rect(row), row))
         .collect();
@@ -120,6 +136,28 @@ pub fn verify(design: &Design, technology: &Technology) -> Result<Verification, 
         let footprint = model.footprint(index, position)?;
         footprints.push(footprint);
         owners.push(index);
+        match confinement.confined[index] {
+            Some(region) => {
+                if !contains(&regions[region], &footprint) {
+                    result.record(
+                        ViolationKind::OutsideRegion,
+                        name,
+                        Some(&design.regions[region].name),
+                    );
+                }
+            }
+            None => {
+                for fence in (0..regions.len()).filter(|&r| confinement.exclusive[r]) {
+                    if regions[fence].iter().any(|rect| overlaps(rect, &footprint)) {
+                        result.record(
+                            ViolationKind::InsideFence,
+                            name,
+                            Some(&design.regions[fence].name),
+                        );
+                    }
+                }
+            }
+        }
         if !model.die.contains(&footprint) {
             result.record(ViolationKind::OutsideDie, name, None);
         }

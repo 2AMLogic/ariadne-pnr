@@ -59,7 +59,7 @@
 //!   weight is in the units of the density gradient, and on the benchmark of
 //!   `tests/global_place.rs` the fillers pack into a ring from about 0.1.
 //!   The local density target and the filler budget are unchanged. No
-//!   filler, no force.
+//!   filler, no force. Each partition has its own potential.
 //! - **Group cohesion**, [`GlobalPlaceOptions::cohesion_weight`]. Every
 //!   `GROUPS` entry without a `REGION` names its members as
 //!   [`Design::unbound_groups`] resolves them: a member without `*` or `%`
@@ -76,15 +76,94 @@
 //!   one weighs a group like a net. The membership is the one the metrics
 //!   report, so `ariadne-metrics` fills and net classes describe the groups
 //!   the placer pulled.
+//! - **`GUIDE` attraction**, [`GlobalPlaceOptions::guide_weight`], 3 by
+//!   default. A region with `+ TYPE GUIDE` adds nothing confining; its
+//!   members feel a penalty on the exterior distance of their centres to
+//!   the union of its rectangles, `s^2 (d/s - ln(1 + d/s))` for the softness
+//!   `s`, the mean bin size, times the weight: zero inside, a spring within
+//!   a bin, and beyond it a force that approaches the weight times `s`, the
+//!   pull of a net, so no member is thrown across the die. The force is
+//!   bounded in the preconditioner like a net's. On the cones benchmark of
+//!   seed 7 with forty members of a guide across the die, the median member
+//!   distance to the guide is 23,710 DBU without the guide and 5,502 DBU
+//!   with the default weight, at a legalized HPWL of 2.17M against 3.4M DBU
+//!   (`tests/regions.rs::a_guide_attracts_its_members`, debug build on an
+//!   8-vCPU AWS dispatch worker); weights of 2 and below move no member.
+//!
+//! # Regions
+//!
+//! Membership comes from [`Design::region_membership`]: the `+ REGION` of a
+//! component and of every group that names it, outright or through a
+//! pattern, must agree, or the design is refused with
+//! [`GlobalPlaceError::Legalize`] holding a
+//! [`RegionError`](crate::def::RegionError). A `REGIONS` entry without `+ TYPE`
+//! is inclusive: like a `FENCE` for its members, who must lie inside it, and
+//! unlike a `FENCE` it keeps no other cell out. This is the three-way reading
+//! of the reference's `TYPE {FENCE | GUIDE}` that OpenROAD applies, which
+//! `tests/regions.rs` checks against the installed binary.
+//!
+//! The free site intervals are cut where the ownership of their sites
+//! changes ([`legalize::owned_site_intervals`]): a site lies in a region
+//! when a rectangle of the region contains it, and a site a fence only
+//! partly covers, or a row it cuts across, takes no cell at all. The members
+//! of a `FENCE` or inclusive region are one density partition of their own
+//! over the region's free sites, with its bins, its target, its fixed
+//! charges and its fillers, and each member is kept inside it by
+//! [`Model::clamp`]; the cells no region confines share the first partition
+//! over the sites open to them, which no fence owns. The overflow of the
+//! partitions is weighed by their cell area. A region without the free
+//! sites its members need is
+//! [`LegalizeError::InsufficientRegionCapacity`], named with the shortfall,
+//! before any iteration. A design with no `FENCE` or inclusive region places
+//! byte for byte as one without `REGIONS`.
 //!
 //! # Unsupported input
 //!
-//! Placement blockages, component halos and `REGION` constraints, a
-//! component's or a group's, are not honoured by the legalizer, so a design
-//! that has one is refused with [`GlobalPlaceError::Unsupported`] instead of
-//! being placed as if it had none. Movable cells must satisfy the legalizer's
-//! limits (one row high).
+//! Placement blockages and component halos are not honoured by the
+//! legalizer, so a design that has one is refused with
+//! [`GlobalPlaceError::Unsupported`] instead of being placed as if it had
+//! none. Movable cells must satisfy the legalizer's limits (one row high).
 //!
+//! # Telemetry schema `ariadne-pnr/global-place/2`
+//!
+//! [`Telemetry::to_json`] writes one object with these keys, in order.
+//! Lengths are DEF database units.
+//!
+//! - `schema`, `design`;
+//! - `seed`, `target_density` (after raising), `overflow_threshold`,
+//!   `max_iterations`;
+//! - `movable`, `fillers`, `nets`, `bins` (per axis);
+//! - `stop`: `"overflow_reached"`, `"iteration_limit"` or
+//!   `"no_movable_cells"`;
+//! - `iterations`: iterations run; `final_overflow`; `final_hpwl`, the
+//!   half-perimeter wirelength of the model's pins at the final positions,
+//!   before legalization;
+//! - `regions`: `null` from [`global_place`], whose targets are not legal,
+//!   and from [`place`] the [`Regions`] report of the legalized design
+//!   ([`legalize::region_compliance`]): `total`, `returned`, `omitted` and
+//!   `items`, one per `REGIONS` entry in order, with `region_name`,
+//!   `region_type` (`"fence"`, `"inclusive"` or `"guide"`), `member_count`
+//!   (movable members), `member_area_dbu2`, `available_site_area_dbu2`,
+//!   `inside_count`, `outside_count` and `max_outside_distance_dbu`, the
+//!   floor of the greatest Euclidean distance from a placed outside member
+//!   to the region. At most [`legalize::MAX_REGIONS`] items are kept.
+//!   Version 2 adds this key; version 1 has no other difference.
+//! - `records`: `total`, `returned`, `omitted` and `items`. An item has
+//!   `iteration`, `hpwl`, `wirelength` (smoothed), `overflow`, `energy` (in
+//!   scaled units, summed over the partitions), `lambda`, `gamma`, `step`
+//!   (in scaled units) and `backtracks`, as [`Record`] describes them.
+//!   Record 0 is the start. `final_overflow` and `final_hpwl` repeat those
+//!   of the last item.
+//!
+//! At most [`GlobalPlaceOptions::max_records`] items are kept, itself at most
+//! [`MAX_RECORDS`]. A longer run keeps the first half and the last half and
+//! counts the rest as `omitted`.
+//!
+//! # Determinism
+//!
+//! Every sum runs in a fixed order and the only randomness is the seeded
+//! generator, so equal inputs give identical results on one platform.
+
 //! # Telemetry schema `ariadne-pnr/global-place/1`
 //!
 //! [`Telemetry::to_json`] writes one object with these keys, in order.
@@ -114,18 +193,22 @@
 //! Every sum runs in a fixed order and the only randomness is the seeded
 //! generator, so equal inputs give identical results on one platform.
 
+use crate::def::RegionType;
 use crate::def::{Connection, Design, Orientation, Placement};
 use crate::lef::Technology;
-use crate::legalize::{self, legalize, site_intervals, LegalizeError, Legalized, SiteInterval};
+use crate::legalize::{
+    self, legalize, owned_site_intervals, LegalizeError, Legalized, OwnedInterval, Regions,
+};
 use crate::metrics::json::Writer;
 use crate::metrics::{macro_library, pin_bounds, MetricsError};
 use crate::place::density::{self, DensityError, Rect};
 use crate::place::wirelength::{self, Net, Pin, WirelengthError};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::ops::Range;
 
 /// The telemetry schema spelling.
-pub const SCHEMA: &str = "ariadne-pnr/global-place/1";
+pub const SCHEMA: &str = "ariadne-pnr/global-place/2";
 /// The largest permitted [`GlobalPlaceOptions::max_records`].
 pub const MAX_RECORDS: usize = 10_000;
 /// The largest number of fillers a placement may need. A design that needs
@@ -152,6 +235,9 @@ pub struct GlobalPlaceOptions {
     /// The weight of the within-group cohesion term, a finite number of at
     /// least zero; zero turns it off. One weighs each group like a net.
     pub cohesion_weight: f64,
+    /// The weight of the `GUIDE` attraction, a finite number of at least
+    /// zero; zero turns it off. See the module documentation for the scale.
+    pub guide_weight: f64,
 }
 
 impl Default for GlobalPlaceOptions {
@@ -164,6 +250,7 @@ impl Default for GlobalPlaceOptions {
             max_records: 1000,
             periphery_bias: 0.0,
             cohesion_weight: 0.0,
+            guide_weight: 3.0,
         }
     }
 }
@@ -234,6 +321,9 @@ pub struct Telemetry {
     pub total_records: usize,
     /// The kept records in iteration order.
     pub records: Vec<Record>,
+    /// The region compliance of the legalized placement, which [`place`]
+    /// fills; `None` from [`global_place`], whose targets are not legal.
+    pub regions: Option<Regions>,
 }
 
 impl Telemetry {
@@ -275,6 +365,11 @@ impl Telemetry {
         w.float(self.final_overflow);
         w.key("final_hpwl");
         w.float(self.final_hpwl);
+        w.key("regions");
+        match &self.regions {
+            Some(regions) => w.raw_json(&regions.to_json()),
+            None => w.null(),
+        }
         w.key("records");
         w.begin_object();
         w.key("total");
@@ -401,9 +496,16 @@ pub fn place(
     technology: &Technology,
     options: &GlobalPlaceOptions,
 ) -> Result<Placed, GlobalPlaceError> {
-    let global = global_place(design, technology, options)?;
+    let mut global = global_place(design, technology, options)?;
     let legalized = legalize(design, technology, &global.targets)?;
+    if global.telemetry.regions.is_none() && !design.regions.is_empty() {
+        global.telemetry.regions = Some(regions_of(&legalized.design, technology)?);
+    }
     Ok(Placed { global, legalized })
+}
+
+fn regions_of(design: &Design, technology: &Technology) -> Result<Regions, GlobalPlaceError> {
+    legalize::region_compliance(design, technology).map_err(GlobalPlaceError::Legalize)
 }
 
 /// Places the movable components of `design` without regard to overlap.
@@ -442,6 +544,7 @@ pub fn global_place(
         final_hpwl: 0.0,
         total_records: 0,
         records: Vec::new(),
+        regions: None,
     };
     if design
         .components
@@ -454,8 +557,11 @@ pub fn global_place(
         });
     }
 
-    let intervals = site_intervals(design, technology)?;
-    let model = Model::build(design, technology, &intervals, options)?;
+    // The rows carved by the regions, and the capacity of each region for
+    // its members, checked before any iteration.
+    let owned = owned_site_intervals(design, technology)?;
+    let model = Model::build(design, technology, &owned, options)?;
+    legalize::check_region_capacity(design, technology)?;
     telemetry.target_density = model.target;
     telemetry.movable = model.names.len();
     telemetry.fillers = model.sizes.len() - model.names.len();
@@ -494,6 +600,7 @@ fn check_options(options: &GlobalPlaceOptions) -> Result<(), GlobalPlaceError> {
     for (name, weight) in [
         ("periphery_bias", options.periphery_bias),
         ("cohesion_weight", options.cohesion_weight),
+        ("guide_weight", options.guide_weight),
     ] {
         if !(weight.is_finite() && weight >= 0.0) {
             return Err(invalid(name));
@@ -516,12 +623,6 @@ fn check_constraints(design: &Design) -> Result<(), GlobalPlaceError> {
         if component.options.halo.is_some() {
             return unsupported(format!("the HALO of component {}", component.name));
         }
-        if component.options.region.is_some() {
-            return unsupported(format!("the REGION of component {}", component.name));
-        }
-    }
-    if let Some(group) = design.groups.iter().find(|group| group.region.is_some()) {
-        return unsupported(format!("the REGION of group {}", group.name));
     }
     Ok(())
 }
@@ -540,32 +641,77 @@ impl Random {
     }
 }
 
+/// One electrostatic field: the cells of a set of sites over the free
+/// sites open to them, with the fixed charges among them and their own
+/// fillers. The unconfined cells share the first partition; the members of
+/// each `FENCE` or inclusive region have one of their own.
+struct Partition {
+    /// The lower left corner of the field, in scaled units.
+    at: (f64, f64),
+    /// The field, from its corner.
+    region: Rect,
+    bins: usize,
+    /// The parts of the region that no free site of the partition covers.
+    fixed: Vec<Rect>,
+    /// The softness of the periphery potential, in scaled units: the mean
+    /// bin size.
+    softness: f64,
+    target: f64,
+    /// The area of the partition's cells, in scaled units.
+    area: f64,
+    /// The cells of the partition, in index order.
+    cells: Vec<usize>,
+    /// The fillers of the partition, in `Model::sizes` order.
+    fillers: Range<usize>,
+}
+
+/// A `GUIDE` region with its movable members: a soft attraction toward the
+/// union of its rectangles.
+struct Guide {
+    rects: Vec<Rect>,
+    members: Vec<usize>,
+}
+
 /// The optimizer's view of the design, in scaled units from `origin`.
 struct Model<'a> {
     /// The lower left corner of the region in DEF DBU.
     origin: (f64, f64),
     /// DEF DBU per scaled unit: a power of two.
     unit: f64,
+    /// The bounding box of the free site intervals.
     region: Rect,
+    /// The bins of the unconfined partition per axis, which set the
+    /// smoothing scales.
     bins: usize,
     target: f64,
-    /// The softness of the periphery potential, in scaled units: the
-    /// mean bin size.
-    softness: f64,
     periphery_bias: f64,
+    guide_weight: f64,
+    /// The softness of the `GUIDE` attraction, in scaled units: the mean
+    /// bin size, which the force approaches.
+    softness: f64,
     /// Movable component names, in declaration order.
     names: Vec<&'a str>,
     /// Sizes of the movable cells and then of the fillers.
     sizes: Vec<(f64, f64)>,
     /// Pins per movable cell.
     degrees: Vec<f64>,
-    fixed: Vec<Rect>,
+    /// Per movable cell, the bound `guide_weight * softness` of its
+    /// `GUIDE` force, zero for a cell no guide names.
+    guide_bounds: Vec<f64>,
+    /// The partition of every cell and filler.
+    partition_of: Vec<usize>,
+    partitions: Vec<Partition>,
     nets: Vec<Net>,
     /// One cohesion net per group of at least two movable members, its
     /// pins at the centres of the members and its weight the cohesion
     /// weight.
     groups: Vec<Net>,
+    guides: Vec<Guide>,
 }
+
+/// The periphery potential of every partition, and its gradient over every
+/// cell and filler.
+type Periphery = (f64, Vec<(f64, f64)>);
 
 /// One evaluation of both kernels.
 struct Evaluation {
@@ -619,10 +765,10 @@ impl<'a> Model<'a> {
     fn build(
         design: &'a Design,
         technology: &'a Technology,
-        intervals: &[SiteInterval],
+        owned: &[OwnedInterval],
         options: &GlobalPlaceOptions,
     ) -> Result<Self, GlobalPlaceError> {
-        if intervals.is_empty() {
+        if owned.is_empty() {
             return Err(GlobalPlaceError::InsufficientArea);
         }
         let def_dbu = design
@@ -631,14 +777,25 @@ impl<'a> Model<'a> {
             .dbu_per_micron();
         let library =
             macro_library(design, technology, def_dbu).map_err(GlobalPlaceError::Library)?;
+        let membership = design
+            .region_membership()
+            .map_err(|error| GlobalPlaceError::Legalize(error.into()))?;
+        let confinement = legalize::confinement(design, &membership);
 
-        let right = |i: &SiteInterval| i.x + i.sites * i.site_width;
-        let x0 = intervals.iter().map(|i| i.x).min().unwrap_or(0);
-        let y0 = intervals.iter().map(|i| i.y).min().unwrap_or(0);
-        let x1 = intervals.iter().map(right).max().unwrap_or(0);
-        let y1 = intervals.iter().map(|i| i.y + i.site_height).max();
+        let right = |i: &OwnedInterval| i.interval.x + i.interval.sites * i.interval.site_width;
+        let x0 = owned.iter().map(|i| i.interval.x).min().unwrap_or(0);
+        let y0 = owned.iter().map(|i| i.interval.y).min().unwrap_or(0);
+        let x1 = owned.iter().map(right).max().unwrap_or(0);
+        let y1 = owned
+            .iter()
+            .map(|i| i.interval.y + i.interval.site_height)
+            .max();
         let y1 = y1.unwrap_or(0);
-        let row_height = intervals.iter().map(|i| i.site_height).min().unwrap_or(1);
+        let row_height = owned
+            .iter()
+            .map(|i| i.interval.site_height)
+            .min()
+            .unwrap_or(1);
         let unit = (1u64 << row_height.max(1).ilog2()) as f64;
         let scaled = |value: i64, from: i64| (i128::from(value) - i128::from(from)) as f64 / unit;
         let region = Rect {
@@ -647,23 +804,32 @@ impl<'a> Model<'a> {
             width: scaled(x1, x0),
             height: scaled(y1, y0),
         };
-        let free: Vec<Rect> = intervals
+        // Each carved piece as a rectangle of the scaled frame.
+        let pieces: Vec<(Rect, &[usize])> = owned
             .iter()
-            .map(|i| Rect {
-                x: scaled(i.x, x0),
-                y: scaled(i.y, y0),
-                width: scaled(right(i), i.x),
-                height: i.site_height as f64 / unit,
+            .map(|piece| {
+                let interval = &piece.interval;
+                (
+                    Rect {
+                        x: scaled(interval.x, x0),
+                        y: scaled(interval.y, y0),
+                        width: scaled(right(piece), interval.x),
+                        height: interval.site_height as f64 / unit,
+                    },
+                    piece.owners.as_slice(),
+                )
             })
             .collect();
-        let free_area: f64 = free.iter().map(|r| r.width * r.height).sum();
-        let fixed = blocked(region.width, region.height, &free);
 
         let mut names = Vec::new();
         let mut sizes = Vec::new();
         // Per component name: its movable index, if it moves.
         let mut components = HashMap::with_capacity(design.components.len());
-        for component in &design.components {
+        // The confining regions with a movable member, in region order, and
+        // the partition of each confined cell.
+        let mut confining: Vec<usize> = Vec::new();
+        let mut partition_of = Vec::new();
+        for (index, component) in design.components.iter().enumerate() {
             let movable = match component.placement {
                 Placement::Placed(_) | Placement::Unplaced => {
                     let size = library.macros[component.model.as_str()].size;
@@ -673,6 +839,18 @@ impl<'a> Model<'a> {
                     }
                     names.push(component.name.as_str());
                     sizes.push(size);
+                    if let Some(region) = confinement.confined[index] {
+                        let partition = match confining.iter().position(|&r| r == region) {
+                            Some(partition) => partition,
+                            None => {
+                                confining.push(region);
+                                confining.len() - 1
+                            }
+                        };
+                        partition_of.push(partition + 1);
+                    } else {
+                        partition_of.push(0);
+                    }
                     Some(names.len() - 1)
                 }
                 Placement::Fixed(_) | Placement::Cover(_) => None,
@@ -680,6 +858,10 @@ impl<'a> Model<'a> {
             components.insert(component.name.as_str(), (component, movable));
         }
         let movable_area: f64 = sizes.iter().map(|s| s.0 * s.1).sum();
+        let free_area: f64 = pieces
+            .iter()
+            .map(|(rect, _)| rect.width * rect.height)
+            .sum();
         if movable_area > free_area {
             return Err(GlobalPlaceError::InsufficientArea);
         }
@@ -765,27 +947,119 @@ impl<'a> Model<'a> {
         }
 
         let movable = names.len();
-        // About one cell per bin, but no bin much finer than a row: a cell
-        // larger than a bin overfills it wherever the target is below one.
-        let rows = (region.height / (row_height as f64 / unit)) as usize;
-        let bins = ((movable as f64).sqrt().ceil() as usize)
-            .next_power_of_two()
-            .min(rows.max(1).next_power_of_two())
-            .clamp(16, 256);
-        let target = options.target_density.max(movable_area / free_area);
+        // The partitions, in order: the unconfined cells over the open
+        // pieces, when there are any, then the members of each confining
+        // region over the pieces inside it. `partition_of` is renumbered
+        // to that order.
+        let has_open = partition_of.contains(&0);
+        let shift = usize::from(!has_open);
+        let mut partition_of: Vec<usize> = partition_of.iter().map(|&p| p - shift).collect();
+        let mut free: Vec<Vec<Rect>> = Vec::new();
+        let mut members: Vec<Vec<usize>> = Vec::new();
+        if has_open {
+            free.push(
+                pieces
+                    .iter()
+                    .filter(|(_, owners)| {
+                        !owners
+                            .iter()
+                            .any(|&r| design.regions[r].region_type() == RegionType::Fence)
+                    })
+                    .map(|(rect, _)| *rect)
+                    .collect(),
+            );
+        }
+        for &region in &confining {
+            free.push(
+                pieces
+                    .iter()
+                    .filter(|(_, owners)| owners.contains(&region))
+                    .map(|(rect, _)| *rect)
+                    .collect(),
+            );
+        }
+        for partition in 0..free.len() {
+            members.push(
+                (0..movable)
+                    .filter(|&c| partition_of[c] == partition)
+                    .collect(),
+            );
+        }
+
+        let height = row_height as f64 / unit;
         // A multiple of 1/1024, so a filler at the far wall fits exactly.
-        let width = sizes.iter().map(|s| s.0).sum::<f64>() / movable as f64;
+        let width = sizes[..movable].iter().map(|s| s.0).sum::<f64>() / movable as f64;
         // Never zero, however narrow the cells are beside the row height.
         let width = (width * 1024.0).round().max(1.0) / 1024.0;
-        let width = width.min(region.width);
-        let height = row_height as f64 / unit;
-        let filler_area = target * free_area - movable_area;
-        let count = (filler_area / (width * height)).floor().max(0.0);
-        // Judged before the conversion and the allocation.
-        if count > MAX_FILLERS as f64 {
-            return Err(GlobalPlaceError::TooManyFillers);
+        let mut partitions = Vec::with_capacity(members.len());
+        let mut fillers = movable;
+        for (cells, free) in members.iter().zip(&free) {
+            let free_area: f64 = free.iter().map(|r| r.width * r.height).sum();
+            if free.is_empty() {
+                return Err(GlobalPlaceError::InsufficientArea);
+            }
+            let at = (
+                free.iter().map(|r| r.x).fold(f64::INFINITY, f64::min),
+                free.iter().map(|r| r.y).fold(f64::INFINITY, f64::min),
+            );
+            let far = (
+                free.iter()
+                    .map(|r| r.x + r.width)
+                    .fold(f64::NEG_INFINITY, f64::max),
+                free.iter()
+                    .map(|r| r.y + r.height)
+                    .fold(f64::NEG_INFINITY, f64::max),
+            );
+            let region = Rect {
+                x: 0.0,
+                y: 0.0,
+                width: far.0 - at.0,
+                height: far.1 - at.1,
+            };
+            let area: f64 = cells.iter().map(|&c| sizes[c].0 * sizes[c].1).sum();
+            // About one cell per bin, but no bin much finer than a row: a
+            // cell larger than a bin overfills it wherever the target is
+            // below one.
+            let rows = (region.height / height) as usize;
+            let bins = ((cells.len() as f64).sqrt().ceil() as usize)
+                .next_power_of_two()
+                .min(rows.max(1).next_power_of_two())
+                .clamp(16, 256);
+            let target = options.target_density.max(area / free_area);
+            let width = width.min(region.width);
+            let filler_area = target * free_area - area;
+            let count = (filler_area / (width * height)).floor().max(0.0);
+            // Judged before the conversion and the allocation.
+            if count > MAX_FILLERS as f64 {
+                return Err(GlobalPlaceError::TooManyFillers);
+            }
+            let free: Vec<Rect> = free
+                .iter()
+                .map(|r| Rect {
+                    x: r.x - at.0,
+                    y: r.y - at.1,
+                    ..*r
+                })
+                .collect();
+            let fixed = blocked(region.width, region.height, &free);
+            let count = count as usize;
+            partitions.push(Partition {
+                at,
+                region,
+                bins,
+                fixed,
+                softness: (region.width + region.height) / (2.0 * bins as f64),
+                target,
+                area,
+                cells: cells.clone(),
+                fillers: fillers..fillers + count,
+            });
+            sizes.extend(std::iter::repeat_n((width, height), count));
+            partition_of.extend(std::iter::repeat_n(partitions.len() - 1, count));
+            fillers += count;
         }
-        sizes.extend(std::iter::repeat_n((width, height), count as usize));
+        let target = partitions[0].target;
+        let bins = partitions[0].bins;
 
         // Groups without a region: a net over the centres of the movable
         // members, deduplicated by the resolver. Fewer than two pins
@@ -814,25 +1088,72 @@ impl<'a> Model<'a> {
             }
         }
 
+        // `GUIDE` regions with a movable member, when they pull.
+        let mut guides = Vec::new();
+        if options.guide_weight > 0.0 {
+            for (index, region) in design.regions.iter().enumerate() {
+                if region.region_type() != RegionType::Guide {
+                    continue;
+                }
+                let members: Vec<usize> = membership.members[index]
+                    .iter()
+                    .filter_map(|&component| {
+                        components
+                            .get(design.components[component].name.as_str())?
+                            .1
+                    })
+                    .collect();
+                if members.is_empty() {
+                    continue;
+                }
+                let rects = region
+                    .rects
+                    .iter()
+                    .map(|&[(ax, ay), (bx, by)]| {
+                        let (low_x, high_x) = if ax <= bx { (ax, bx) } else { (bx, ax) };
+                        let (low_y, high_y) = if ay <= by { (ay, by) } else { (by, ay) };
+                        Rect {
+                            x: scaled(low_x, x0),
+                            y: scaled(low_y, y0),
+                            width: scaled(high_x, low_x),
+                            height: scaled(high_y, low_y),
+                        }
+                    })
+                    .collect();
+                guides.push(Guide { rects, members });
+            }
+        }
+
+        let softness = (region.width + region.height) / (2.0 * bins as f64);
+        let mut guide_bounds = vec![0.0; movable];
+        for guide in &guides {
+            for &cell in &guide.members {
+                guide_bounds[cell] = options.guide_weight * softness;
+            }
+        }
         Ok(Self {
             origin: (x0 as f64, y0 as f64),
             unit,
             region,
             bins,
             target,
-            softness: (region.width + region.height) / (2.0 * bins as f64),
+            softness,
             periphery_bias: options.periphery_bias,
+            guide_weight: options.guide_weight,
             names,
             sizes,
             degrees,
-            fixed,
+            guide_bounds,
+            partition_of,
+            partitions,
             nets,
             groups,
+            guides,
         })
     }
 
-    /// The nearest position of cell `index` that keeps it in the region and
-    /// keeps its density gradient.
+    /// The nearest position of cell `index` that keeps it in the region of
+    /// its partition and keeps its density gradient.
     ///
     /// The density kernel widens a cell narrower than a bin to one bin and
     /// slides that footprint inside the region, so a cell within half the
@@ -840,8 +1161,10 @@ impl<'a> Model<'a> {
     /// there however crowded it is. Cells are kept just outside that margin.
     fn clamp(&self, index: usize, (x, y): (f64, f64)) -> (f64, f64) {
         let (width, height) = self.sizes[index];
-        let along = |at: f64, size: f64, extent: f64| {
-            let margin = (extent / self.bins as f64 - size) / 2.0;
+        let partition = &self.partitions[self.partition_of[index]];
+        let region = &partition.region;
+        let along = |at: f64, size: f64, extent: f64, bins: usize| {
+            let margin = (extent / bins as f64 - size) / 2.0;
             let margin = if margin > 0.0 {
                 (margin + 1.0 / 4096.0).min((extent - size) / 2.0)
             } else {
@@ -850,8 +1173,8 @@ impl<'a> Model<'a> {
             at.clamp(margin, extent - size - margin)
         };
         (
-            along(x, width, self.region.width),
-            along(y, height, self.region.height),
+            along(x - partition.at.0, width, region.width, partition.bins) + partition.at.0,
+            along(y - partition.at.1, height, region.height, partition.bins) + partition.at.1,
         )
     }
 
@@ -913,9 +1236,10 @@ impl<'a> Model<'a> {
             *cell = self.clamp(index, (cell.0 + dx, cell.1 + dy));
         }
         for (index, &(width, height)) in self.sizes.iter().enumerate().skip(movable) {
+            let partition = &self.partitions[self.partition_of[index]];
             let at = (
-                random.next() * (self.region.width - width),
-                random.next() * (self.region.height - height),
+                partition.at.0 + random.next() * (partition.region.width - width),
+                partition.at.1 + random.next() * (partition.region.height - height),
             );
             cells.push(self.clamp(index, at));
         }
@@ -940,27 +1264,137 @@ impl<'a> Model<'a> {
         Ok(wirelength::evaluate(at, &self.groups, gamma)?)
     }
 
-    /// The periphery potential of the fillers, in scaled units, and its
-    /// gradient; `None` without the bias.
-    fn periphery(&self, at: &[(f64, f64)]) -> Option<Result<density::Periphery, GlobalPlaceError>> {
-        if self.periphery_bias == 0.0 {
-            return None;
+    /// The `GUIDE` attraction of the movable cells, in scaled units, and
+    /// its gradient: for each member, `guide_weight` times the penalty
+    ///
+    /// ```text
+    /// s^2 * (d / s - ln(1 + d / s))
+    /// ```
+    ///
+    /// of the exterior distance `d` from its centre to the union of its
+    /// guide's rectangles, which the nearest rectangle measures, with the
+    /// softness `s`. The penalty is zero inside the union and smooth
+    /// outside it; its derivative `d / (1 + d / s)` is the distance near
+    /// the rectangle and approaches the softness far away, so the force is
+    /// that of a spring within a bin and never more than `guide_weight`
+    /// times the softness, the pull of a net. The gradient points away from
+    /// the rectangle, so descent draws the member to it. Without guides
+    /// every gradient is zero.
+    fn guide(&self, at: &[(f64, f64)]) -> wirelength::Objective {
+        let mut gradient = vec![(0.0, 0.0); at.len()];
+        let mut value = 0.0;
+        let softness = self.softness;
+        for guide in &self.guides {
+            for &cell in &guide.members {
+                let (width, height) = self.sizes[cell];
+                let (cx, cy) = (at[cell].0 + width / 2.0, at[cell].1 + height / 2.0);
+                // The signed offsets of the centre beyond the nearest
+                // rectangle's edges, pointing away from it.
+                let (dx, dy, distance) =
+                    guide
+                        .rects
+                        .iter()
+                        .fold((0.0, 0.0, f64::INFINITY), |best, rect| {
+                            let sx = cx - cx.clamp(rect.x, rect.x + rect.width);
+                            let sy = cy - cy.clamp(rect.y, rect.y + rect.height);
+                            let distance = sx.hypot(sy);
+                            if distance < best.2 {
+                                (sx, sy, distance)
+                            } else {
+                                best
+                            }
+                        });
+                let ratio = distance / softness;
+                value += self.guide_weight * softness * softness * (ratio - (1.0 + ratio).ln());
+                if distance > 0.0 {
+                    // The force grows toward the rectangle, against the gradient.
+                    let pull = self.guide_weight * ratio / (1.0 + ratio);
+                    gradient[cell] = (pull * dx / distance, pull * dy / distance);
+                }
+            }
         }
-        let centres = at[self.names.len()..]
-            .iter()
-            .zip(&self.sizes[self.names.len()..])
-            .map(|(&(x, y), &(width, height))| (x + width / 2.0, y + height / 2.0))
-            .collect::<Vec<_>>();
-        Some(
-            density::periphery(self.region, &centres, self.softness)
-                .map_err(GlobalPlaceError::from),
+        wirelength::Objective { value, gradient }
+    }
+
+    /// The density of each partition at `at`, in its own frame: the cells
+    /// and fillers of `partition` as rectangles.
+    fn in_frame(
+        &self,
+        partition: &Partition,
+        at: &[(f64, f64)],
+        rects: &[Rect],
+    ) -> (Vec<Rect>, Vec<Rect>) {
+        let local = |index: usize| Rect {
+            x: rects[index].x - partition.at.0,
+            y: rects[index].y - partition.at.1,
+            ..rects[index]
+        };
+        let _ = at;
+        (
+            partition.cells.iter().map(|&index| local(index)).collect(),
+            partition.fillers.clone().map(local).collect(),
         )
     }
 
-    fn evaluate(&self, at: &[(f64, f64)], gamma: f64) -> Result<Evaluation, GlobalPlaceError> {
-        let movable = self.names.len();
-        let rects: Vec<Rect> = at
-            .iter()
+    /// The overflow of the cells at `at` without fillers, weighted by the
+    /// area of each partition; the partition's own when there is one.
+    fn overflow(&self, at: &[(f64, f64)]) -> Result<f64, GlobalPlaceError> {
+        let rects = self.rects(at);
+        let (mut excess, mut area, mut single) = (0.0, 0.0, 0.0);
+        for partition in &self.partitions {
+            let (cells, _) = self.in_frame(partition, at, &rects);
+            let density = density::evaluate(
+                partition.region,
+                (partition.bins, partition.bins),
+                &cells,
+                &partition.fixed,
+                &[],
+                partition.target,
+            )?;
+            excess += density.overflow * partition.area;
+            area += partition.area;
+            single = density.overflow;
+        }
+        Ok(if self.partitions.len() == 1 {
+            single
+        } else {
+            excess / area
+        })
+    }
+
+    /// The periphery potential of the fillers of every partition, in
+    /// scaled units, and its gradient over every cell and filler; `None`
+    /// without the bias.
+    fn periphery(&self, at: &[(f64, f64)]) -> Option<Result<Periphery, GlobalPlaceError>> {
+        if self.periphery_bias == 0.0 {
+            return None;
+        }
+        let rects = self.rects(at);
+        let mut total = 0.0;
+        let mut gradient = vec![(0.0, 0.0); at.len()];
+        Some(
+            self.partitions
+                .iter()
+                .try_for_each(|partition| {
+                    let (_, fillers) = self.in_frame(partition, at, &rects);
+                    let centres = fillers
+                        .iter()
+                        .map(|rect| (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0))
+                        .collect::<Vec<_>>();
+                    let periphery =
+                        density::periphery(partition.region, &centres, partition.softness)?;
+                    total += periphery.value;
+                    for (index, push) in partition.fillers.clone().zip(periphery.gradient) {
+                        gradient[index] = push;
+                    }
+                    Ok::<(), GlobalPlaceError>(())
+                })
+                .map(|()| (total, gradient)),
+        )
+    }
+
+    fn rects(&self, at: &[(f64, f64)]) -> Vec<Rect> {
+        at.iter()
             .zip(&self.sizes)
             .map(|(&(x, y), &(width, height))| Rect {
                 x,
@@ -968,16 +1402,13 @@ impl<'a> Model<'a> {
                 width,
                 height,
             })
-            .collect();
+            .collect()
+    }
+
+    fn evaluate(&self, at: &[(f64, f64)], gamma: f64) -> Result<Evaluation, GlobalPlaceError> {
+        let movable = self.names.len();
+        let rects = self.rects(at);
         let wire = wirelength::evaluate(&at[..movable], &self.nets, gamma)?;
-        let density = density::evaluate(
-            self.region,
-            (self.bins, self.bins),
-            &rects[..movable],
-            &self.fixed,
-            &rects[movable..],
-            self.target,
-        )?;
         let mut wire_gradient = wire.gradient;
         for (gradient, pull) in wire_gradient
             .iter_mut()
@@ -986,31 +1417,64 @@ impl<'a> Model<'a> {
             gradient.0 += pull.0;
             gradient.1 += pull.1;
         }
+        for (gradient, pull) in wire_gradient
+            .iter_mut()
+            .zip(self.guide(&at[..movable]).gradient)
+        {
+            gradient.0 += pull.0;
+            gradient.1 += pull.1;
+        }
         wire_gradient.resize(at.len(), (0.0, 0.0));
-        let mut density_gradient = density.movable_gradient;
-        density_gradient.extend(density.filler_gradient);
+        let mut density_gradient = vec![(0.0, 0.0); at.len()];
+        let (mut energy, mut excess, mut single) = (0.0, 0.0, 0.0);
+        for partition in &self.partitions {
+            let (cells, fillers) = self.in_frame(partition, at, &rects);
+            let density = density::evaluate(
+                partition.region,
+                (partition.bins, partition.bins),
+                &cells,
+                &partition.fixed,
+                &fillers,
+                partition.target,
+            )?;
+            // Each field's overflow is relative to its own cells; together
+            // they weigh by area, which is the one field's own when alone.
+            excess += density.overflow * partition.area;
+            single = density.overflow;
+            energy += density.energy;
+            for (index, gradient) in partition.cells.iter().zip(density.movable_gradient) {
+                density_gradient[*index] = gradient;
+            }
+            for (index, gradient) in partition.fillers.clone().zip(density.filler_gradient) {
+                density_gradient[index] = gradient;
+            }
+        }
         if let Some(periphery) = self.periphery(at) {
             // The bias rides on the density weight: `direction` scales
             // both by lambda, so the fillers' preference for the walls
             // keeps its share of their step as lambda grows.
-            for (gradient, push) in density_gradient[movable..]
-                .iter_mut()
-                .zip(periphery?.gradient)
-            {
+            for (gradient, push) in density_gradient.iter_mut().zip(periphery?.1) {
                 gradient.0 += self.periphery_bias * push.0;
                 gradient.1 += self.periphery_bias * push.1;
             }
         }
         Ok(Evaluation {
             wirelength: wire.value,
-            energy: density.energy,
-            overflow: density.overflow,
+            energy,
+            overflow: if self.partitions.len() == 1 {
+                single
+            } else {
+                excess / self.partitions.iter().map(|p| p.area).sum::<f64>()
+            },
             wire_gradient,
             density_gradient,
         })
     }
 
-    /// The preconditioned gradient of `W + lambda D`.
+    /// The preconditioned gradient of `W + lambda D`. The diagonal holds
+    /// the bound of every wire-level force on the cell, the nets' and the
+    /// `GUIDE`'s, and `lambda` times its area, so no term's share of the
+    /// step grows past one.
     fn direction(&self, evaluation: &Evaluation, lambda: f64) -> Vec<(f64, f64)> {
         evaluation
             .wire_gradient
@@ -1019,7 +1483,8 @@ impl<'a> Model<'a> {
             .enumerate()
             .map(|(index, (w, d))| {
                 let (width, height) = self.sizes[index];
-                let degree = self.degrees.get(index).copied().unwrap_or(0.0);
+                let degree = self.degrees.get(index).copied().unwrap_or(0.0)
+                    + self.guide_bounds.get(index).copied().unwrap_or(0.0);
                 let scale = (degree + lambda * width * height).max(1.0);
                 ((w.0 + lambda * d.0) / scale, (w.1 + lambda * d.1) / scale)
             })
@@ -1156,25 +1621,8 @@ impl<'a> Model<'a> {
             momentum = next_momentum;
             overflow = at_v.overflow;
 
-            let cells: Vec<Rect> = u[..self.names.len()]
-                .iter()
-                .zip(&self.sizes)
-                .map(|(&(x, y), &(width, height))| Rect {
-                    x,
-                    y,
-                    width,
-                    height,
-                })
-                .collect();
-            overflow_u = density::evaluate(
-                self.region,
-                (self.bins, self.bins),
-                &cells,
-                &self.fixed,
-                &[],
-                self.target,
-            )?
-            .overflow;
+            // Overflow is judged at `u`, the positions that are returned.
+            overflow_u = self.overflow(&u)?;
 
             let next_hpwl = self.hpwl(&u);
             // Raise lambda quickly while wirelength holds, slowly when a
@@ -1252,6 +1700,8 @@ impl Records {
 mod tests {
     use super::*;
 
+    /// One partition of `bins` per axis over the 8 by 8 region at the
+    /// origin, holding every cell and filler.
     fn model(bins: usize) -> Model<'static> {
         Model {
             origin: (0.0, 0.0),
@@ -1266,12 +1716,31 @@ mod tests {
             target: 1.0,
             softness: 1.0,
             periphery_bias: 0.0,
+            guide_weight: 0.0,
             names: vec!["a"],
             sizes: vec![(1.0, 1.0)],
             degrees: vec![0.0],
-            fixed: Vec::new(),
+            guide_bounds: Vec::new(),
+            partition_of: vec![0],
+            partitions: vec![Partition {
+                at: (0.0, 0.0),
+                region: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 8.0,
+                    height: 8.0,
+                },
+                bins,
+                fixed: Vec::new(),
+                softness: 1.0,
+                target: 1.0,
+                area: 1.0,
+                cells: vec![0],
+                fillers: 1..1,
+            }],
             nets: Vec::new(),
             groups: Vec::new(),
+            guides: Vec::new(),
         }
     }
 
@@ -1295,6 +1764,24 @@ mod tests {
             names: vec!["a", "b", "c", "d"],
             sizes: vec![(1.0, 1.0); 7],
             degrees: vec![1.0, 1.0, 0.0, 0.0],
+            guide_bounds: Vec::new(),
+            partition_of: vec![0; 7],
+            partitions: vec![Partition {
+                at: (0.0, 0.0),
+                region: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 16.0,
+                    height: 12.0,
+                },
+                bins: 4,
+                fixed: Vec::new(),
+                softness: 3.5,
+                target: 1.0,
+                area: 4.0,
+                cells: vec![0, 1, 2, 3],
+                fillers: 4..7,
+            }],
             nets: vec![Net {
                 weight: 1.0,
                 pins: vec![centre(0), centre(1)],
@@ -1306,6 +1793,7 @@ mod tests {
                 })
                 .into_iter()
                 .collect(),
+            guides: Vec::new(),
             ..model(4)
         }
     }
@@ -1338,7 +1826,7 @@ mod tests {
         ));
         let mut biased = model(4);
         biased.periphery_bias = 1.0;
-        biased.softness = 0.0;
+        biased.partitions[0].softness = 0.0;
         assert!(matches!(
             biased.evaluate(&at, 1.0),
             Err(GlobalPlaceError::Density(DensityError::InvalidSoftness))
@@ -1413,10 +1901,17 @@ mod tests {
         let none = Model {
             names: vec!["a"],
             sizes: vec![(1.0, 1.0)],
+            partition_of: vec![0],
+            partitions: vec![Partition {
+                cells: vec![0],
+                fillers: 1..1,
+                area: 1.0,
+                ..populated(2.0, 0.0).partitions.into_iter().next().unwrap()
+            }],
             ..populated(2.0, 0.0)
         };
         let empty = none.periphery(&[(1.0, 1.0)]).unwrap().unwrap();
-        assert_eq!((empty.value, empty.gradient.len()), (0.0, 0));
+        assert_eq!((empty.0, empty.1), (0.0, vec![(0.0, 0.0)]));
         assert_eq!(populated(0.0, 0.0).periphery(&positions()), None);
     }
 
@@ -1510,5 +2005,124 @@ mod tests {
             blocked(8.0, 6.0, &free),
             [rect(3.0, 2.0, 2.0, 2.0), rect(0.0, 4.0, 8.0, 2.0)]
         );
+    }
+
+    /// A model whose cell `a` of size 2 by 2 is drawn to the guide `rect`
+    /// with weight 1 and softness 1, over a 16 by 12 region of 4 bins.
+    fn guided(rect: Rect) -> Model<'static> {
+        let mut model = populated(0.0, 0.0);
+        model.sizes[0] = (2.0, 2.0);
+        model.softness = 1.0;
+        model.guide_weight = 1.0;
+        model.guide_bounds = vec![1.0, 0.0, 0.0, 0.0];
+        model.guides = vec![Guide {
+            rects: vec![rect],
+            members: vec![0],
+        }];
+        model
+    }
+
+    /// The `GUIDE` penalty is zero inside the rectangle, grows smoothly
+    /// from zero at its boundary, and its gradient matches central
+    /// differences at interior, boundary and exterior centres, including
+    /// the softness where the force saturates and the exterior of a corner.
+    #[test]
+    fn guide_gradient_matches_finite_differences() {
+        let rect = Rect {
+            x: 3.0,
+            y: 4.0,
+            width: 5.0,
+            height: 2.0,
+        };
+        let model = guided(rect);
+        // The lower left corner of the 2 by 2 cell for each centre.
+        let centre = |cx: f64, cy: f64| (cx - 1.0, cy - 1.0);
+        let at = |cell: (f64, f64)| {
+            vec![
+                cell,
+                (4.2, 7.7),
+                (9.1, 3.4),
+                (12.5, 9.8),
+                (2.6, 5.9),
+                (8.3, 1.2),
+                (13.4, 6.6),
+            ]
+        };
+        // Interior: no penalty and no force.
+        for cell in [
+            centre(5.0, 5.0),
+            centre(3.0, 4.0),
+            centre(8.0, 6.0),
+            centre(7.0, 5.0),
+        ] {
+            let term = model.guide(&at(cell));
+            assert_eq!(
+                (term.value, term.gradient[0]),
+                (0.0, (0.0, 0.0)),
+                "{cell:?}"
+            );
+            assert!(term.gradient[1..].iter().all(|&g| g == (0.0, 0.0)));
+        }
+        // The penalty grows with the distance and is smooth at the softness.
+        let far = |cell: (f64, f64)| model.guide(&at(cell)).value;
+        assert!(far(centre(10.0, 5.0)) < far(centre(11.0, 5.0)));
+        // Two softnesses below the rectangle: `2 - ln 3`.
+        assert!((far(centre(3.0, 2.0)) - (2.0 - 3.0f64.ln())).abs() < 1e-12);
+        // Boundary, exterior within the softness, beyond it, and beyond a
+        // corner: the analytic gradient against central differences.
+        let h = 1e-6;
+        for cell in [
+            centre(8.0, 5.0),
+            centre(3.0, 6.0),
+            centre(3.0, 4.0),
+            centre(8.5, 5.0),
+            centre(8.0, 7.25),
+            centre(3.0, 2.0),
+            centre(12.0, 5.0),
+            centre(10.5, 8.0),
+            centre(1.5, 2.5),
+        ] {
+            let term = model.guide(&at(cell));
+            for axis in [0, 1] {
+                let mut plus = at(cell);
+                let mut minus = at(cell);
+                if axis == 0 {
+                    plus[0].0 += h;
+                    minus[0].0 -= h;
+                } else {
+                    plus[0].1 += h;
+                    minus[0].1 -= h;
+                }
+                let difference = (model.guide(&plus).value - model.guide(&minus).value) / (2.0 * h);
+                let analytic = if axis == 0 {
+                    term.gradient[0].0
+                } else {
+                    term.gradient[0].1
+                };
+                assert!(
+                    (analytic - difference).abs() <= 1e-6 * difference.abs().max(1.0),
+                    "{cell:?}, axis {axis}: {analytic} vs {difference}"
+                );
+            }
+        }
+        // The gradient points away from the rectangle, so descent draws
+        // the cell to it, and is bounded by the weight times the softness.
+        let term = model.guide(&at(centre(12.0, 5.0)));
+        assert!(term.gradient[0].0 > 0.0 && term.gradient[0].1 == 0.0);
+        assert!(term.gradient[0].0 <= 1.0);
+        let term = model.guide(&at(centre(1.5, 2.5)));
+        assert!(term.gradient[0].0 < 0.0 && term.gradient[0].1 < 0.0);
+        assert!(term.gradient[0].0.hypot(term.gradient[0].1) <= 1.0);
+        let term = model.guide(&at(centre(10.5, 8.0)));
+        assert!(term.gradient[0].0 > 0.0 && term.gradient[0].1 > 0.0);
+        // No guide, or a zero weight: no force anywhere.
+        let plain = populated(0.0, 0.0);
+        let term = plain.guide(&positions());
+        assert_eq!(term.value, 0.0);
+        assert!(term.gradient.iter().all(|&g| g == (0.0, 0.0)));
+        let mut off = guided(rect);
+        off.guide_weight = 0.0;
+        let term = off.guide(&at(centre(12.0, 5.0)));
+        assert_eq!((term.value, term.gradient[0]), (0.0, (0.0, 0.0)));
     }
 }

@@ -131,7 +131,8 @@ fn telemetry_reports_truncation() {
     let kept: Vec<usize> = telemetry.records.iter().map(|r| r.iteration).collect();
     assert_eq!(kept, [0, 1, 2, 17, 18, 19, 20]);
     let json = telemetry.to_json();
-    assert!(json.starts_with(r#"{"schema":"ariadne-pnr/global-place/1","design":"bench","#));
+    assert!(json.starts_with(r#"{"schema":"ariadne-pnr/global-place/2","design":"bench","#));
+    assert!(json.contains(r#""regions":null,"records":{"total":21"#));
     assert!(json.contains(r#""stop":"iteration_limit""#));
     assert!(json.contains(r#""records":{"total":21,"returned":7,"omitted":14,"items":[{"#));
 }

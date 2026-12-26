@@ -3,7 +3,7 @@
 //! of group membership.
 use super::{Component, Design, PinRule, ViaGeometry, WriteError};
 use crate::geometry::Dbu;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The options of a `COMPONENTS` entry besides its placement (“Components”).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -194,7 +194,120 @@ pub struct Members<'a> {
     pub components: Vec<&'a Component>,
 }
 
+/// How a region confines its members and the other cells: the meaning of
+/// `+ TYPE`, with the reference's reading of a region without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionType {
+    /// `+ TYPE FENCE`: every member lies inside the region and no other
+    /// movable cell overlaps it.
+    Fence,
+    /// No `+ TYPE`: every member lies inside the region, and other cells
+    /// may enter it.
+    Inclusive,
+    /// `+ TYPE GUIDE`: members are drawn to the region, and nothing is
+    /// required of them.
+    Guide,
+}
+
+impl RegionType {
+    /// The spelling in reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fence => "fence",
+            Self::Inclusive => "inclusive",
+            Self::Guide => "guide",
+        }
+    }
+}
+
+impl Region {
+    /// How the region confines, per its `+ TYPE` and the reference's
+    /// reading of a region without one: inclusive.
+    pub fn region_type(&self) -> RegionType {
+        match self.kind {
+            Some(RegionKind::Fence) => RegionType::Fence,
+            Some(RegionKind::Guide) => RegionType::Guide,
+            None => RegionType::Inclusive,
+        }
+    }
+}
+
+/// Which components belong to which region, from both membership sources.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegionMembership {
+    /// Per `REGIONS` entry, the indices in `COMPONENTS` of its members, in
+    /// increasing order.
+    pub members: Vec<Vec<usize>>,
+    /// Per component, the index of its region.
+    pub region_of: Vec<Option<usize>>,
+}
+
+/// Why a design's region membership does not resolve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegionError {
+    /// A component's or a group's `REGION` names no `REGIONS` entry.
+    UnknownRegion { owner: String, region: String },
+    /// A component is assigned to two different regions, outright or
+    /// through a group; the regions are named in the order met.
+    ConflictingMembership {
+        component: String,
+        first: String,
+        second: String,
+    },
+}
+
+impl std::fmt::Display for RegionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownRegion { owner, region } => {
+                write!(f, "{owner} uses unknown region {region}")
+            }
+            Self::ConflictingMembership {
+                component,
+                first,
+                second,
+            } => write!(
+                f,
+                "component {component} is assigned to regions {first} and {second}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RegionError {}
+
 impl Design {
+    /// The members of `group` as [`Members::components`] describes them.
+    fn group_components<'a>(
+        &'a self,
+        group: &'a Group,
+        literal: &[&'a Component],
+    ) -> Vec<&'a Component> {
+        let mut components = Vec::new();
+        let mut seen: HashSet<&'a str> = HashSet::new();
+        let mut push = |component: &'a Component| {
+            if seen.insert(component.name.as_str()) {
+                components.push(component);
+            }
+        };
+        for member in &group.members {
+            if is_pattern(member) {
+                for component in &self.components {
+                    if matches(member, &component.name) {
+                        push(component);
+                    }
+                }
+            } else {
+                // Every component of that name, in declaration order.
+                let first = literal.partition_point(|c| c.name.as_str() < member.as_str());
+                for component in literal[first..].iter().take_while(|c| c.name == *member) {
+                    push(component);
+                }
+            }
+        }
+        components
+    }
+
     /// Every group without a `REGION`, in `GROUPS` order, with its members
     /// as [`Members::components`] describes them. A component that a group
     /// names more than once, outright and through a pattern, is one member.
@@ -205,35 +318,99 @@ impl Design {
         self.groups
             .iter()
             .filter(|group| group.region.is_none())
-            .map(|group| {
-                let mut members = Members {
-                    group,
-                    components: Vec::new(),
-                };
-                let mut seen: HashSet<&'a str> = HashSet::new();
-                let mut push = |component: &'a Component| {
-                    if seen.insert(component.name.as_str()) {
-                        members.components.push(component);
-                    }
-                };
-                for member in &group.members {
-                    if is_pattern(member) {
-                        for component in &self.components {
-                            if matches(member, &component.name) {
-                                push(component);
-                            }
-                        }
-                    } else {
-                        // The first component of that name, if any.
-                        let first = literal.partition_point(|c| c.name.as_str() < member.as_str());
-                        for component in literal[first..].iter().take_while(|c| c.name == *member) {
-                            push(component);
-                        }
-                    }
-                }
-                members
+            .map(|group| Members {
+                components: self.group_components(group, &literal),
+                group,
             })
             .collect()
+    }
+
+    /// Which components belong to which region, from the `+ REGION` of a
+    /// component and from that of every group that names it, outright or
+    /// through a pattern, with the membership of [`Self::unbound_groups`].
+    /// A region of a name declared twice is the first one. A component
+    /// assigned to two regions is [`RegionError::ConflictingMembership`],
+    /// the first in `COMPONENTS` order, then `GROUPS` order.
+    pub fn region_membership(&self) -> Result<RegionMembership, RegionError> {
+        // The first declaration of a name.
+        let mut declared: HashMap<&str, usize> = HashMap::with_capacity(self.regions.len());
+        for (index, region) in self.regions.iter().enumerate() {
+            declared.entry(region.name.as_str()).or_insert(index);
+        }
+        let mut members = vec![Vec::new(); self.regions.len()];
+        let mut region_of = vec![None; self.components.len()];
+        let assign = |component: usize,
+                      index: usize,
+                      region_of: &mut [Option<usize>],
+                      members: &mut [Vec<usize>]|
+         -> Result<(), RegionError> {
+            match region_of[component] {
+                Some(first) if first != index => {
+                    return Err(RegionError::ConflictingMembership {
+                        component: self.components[component].name.clone(),
+                        first: self.regions[first].name.clone(),
+                        second: self.regions[index].name.clone(),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    region_of[component] = Some(index);
+                    members[index].push(component);
+                }
+            }
+            Ok(())
+        };
+        for (component, entry) in self.components.iter().enumerate() {
+            if let Some(region) = &entry.options.region {
+                let index = declared.get(region.as_str()).copied().ok_or_else(|| {
+                    RegionError::UnknownRegion {
+                        owner: format!("component {}", entry.name),
+                        region: region.clone(),
+                    }
+                })?;
+                assign(component, index, &mut region_of, &mut members)?;
+            }
+        }
+        // Components by name, in declaration order, for the literal members.
+        let mut literal: Vec<(&str, usize)> = self
+            .components
+            .iter()
+            .enumerate()
+            .map(|(index, c)| (c.name.as_str(), index))
+            .collect();
+        literal.sort_by(|a, b| a.0.cmp(b.0));
+        for group in &self.groups {
+            let Some(region) = &group.region else {
+                continue;
+            };
+            let index = declared.get(region.as_str()).copied().ok_or_else(|| {
+                RegionError::UnknownRegion {
+                    owner: format!("group {}", group.name),
+                    region: region.clone(),
+                }
+            })?;
+            for member in &group.members {
+                if is_pattern(member) {
+                    for (component, entry) in self.components.iter().enumerate() {
+                        if matches(member, &entry.name) {
+                            assign(component, index, &mut region_of, &mut members)?;
+                        }
+                    }
+                } else {
+                    let first = literal.partition_point(|(name, _)| *name < member.as_str());
+                    for (_, component) in literal[first..]
+                        .iter()
+                        .take_while(|(name, _)| *name == member.as_str())
+                    {
+                        assign(*component, index, &mut region_of, &mut members)?;
+                    }
+                }
+            }
+        }
+        for members in &mut members {
+            members.sort_unstable();
+        }
+        Ok(RegionMembership { members, region_of })
     }
 }
 

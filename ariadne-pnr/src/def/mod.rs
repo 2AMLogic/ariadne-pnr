@@ -24,8 +24,13 @@
 //! emits `REGIONS` before the components, `BLOCKAGES` after the pins and
 //! `GROUPS` last. Groups without a `REGION` carry the placer's cohesion
 //! term and the metrics' group fill and net split ([`Design::unbound_groups`]);
-//! blockages, regions and halos are not used by the placer, the density
-//! surfaces, the metrics or the legalizer.
+//! [`Design::region_membership`] resolves which components a region holds,
+//! from the `+ REGION` of a component and of the groups that name it, which
+//! the placer, the legalizer and the verifier enforce: a `FENCE` confines
+//! its members and keeps other cells out, a region without `+ TYPE` confines
+//! its members alone ([`RegionType`]), and a `GUIDE` only attracts them.
+//! Blockages and halos are not used by the placer, the density surfaces, the
+//! metrics or the legalizer.
 //!
 //! A g-cell grid keeps its axis, start, `DO` count and `STEP`. The writer
 //! emits the statements after the tracks, in declaration order.
@@ -67,7 +72,8 @@ pub use crate::geometry::Orientation;
 pub(crate) use constraints::{density, is_pattern};
 pub use constraints::{
     matches, Blockage, BlockagePurpose, BlockageShape, ComponentOptions, ComponentSource, Group,
-    Halo, LayerBlockage, Members, PlacementBlockage, PlacementLimit, Region, RegionKind, RouteHalo,
+    Halo, LayerBlockage, Members, PlacementBlockage, PlacementLimit, Region, RegionError,
+    RegionKind, RegionMembership, RegionType, RouteHalo,
 };
 pub use parser::parse;
 pub use validate::validate;

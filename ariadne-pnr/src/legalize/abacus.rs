@@ -1,5 +1,6 @@
 //! Free site intervals and the Abacus assignment. The documentation of
 //! [`super`] states the method and its sources.
+use super::regions::{carve, check_capacity, Confinement, Demand};
 use super::{overlap_witnesses, Cell, LegalizeError, Model, Rect, Site};
 use crate::def::{Blockage, Design, Orientation, Placement, Position};
 use crate::geometry::Dbu;
@@ -115,6 +116,7 @@ pub fn legalize(
 ) -> Result<Legalized, LegalizeError> {
     let model = Model::build(design, technology)?;
     let name = |index: usize| design.components[index].name.clone();
+    let confinement = Confinement::with(design, &design.region_membership()?);
 
     // The orientations of the rows of each site.
     let mut row_orientations = vec![Vec::new(); model.sites.len()];
@@ -207,28 +209,36 @@ pub fn legalize(
             second: name(obstacle_owners[second]),
         });
     }
-    let intervals = free_intervals(&model, &obstacles);
-    let mut required = vec![0_i64; model.sites.len()];
-    for cell in &movables {
-        required[cell.site] = required[cell.site].saturating_add(cell.sites);
-    }
-    let mut available = vec![0_i64; model.sites.len()];
-    for interval in &intervals {
-        let site = model.rows[interval.row].site;
-        available[site] = available[site].saturating_add(interval.sites);
-    }
-    if let Some(site) = (0..model.sites.len()).find(|&site| required[site] > available[site]) {
-        return Err(LegalizeError::InsufficientCapacity {
-            site: model.site_names[site].to_owned(),
-            required: required[site],
-            available: available[site],
-        });
-    }
+    // The free sites, split where the regions' ownership changes: a cell
+    // confined to a region only takes its own intervals, and an unconfined
+    // one none that a fence owns.
+    let owned = carve(&free_intervals(&model, &obstacles), design);
+    check_capacity(
+        design,
+        &model,
+        &confinement,
+        &movables
+            .iter()
+            .map(|cell| Demand {
+                component: cell.component,
+                site: cell.site,
+                sites: cell.sites,
+            })
+            .collect::<Vec<_>>(),
+        &owned,
+    )?;
+    let intervals: Vec<SiteInterval> = owned.iter().map(|piece| piece.interval).collect();
+    let owners: Vec<&[usize]> = owned.iter().map(|piece| piece.owners.as_slice()).collect();
 
     let key = |cell: &Movable| design.components[cell.component].name.as_str();
+    // The members of a region go first, so that a cell an inclusive region
+    // does not confine does not take the sites its members still need.
+    let confined = |cell: &Movable| confinement.confined[cell.component].is_none();
     movables.sort_by(|a, b| {
-        a.x.cmp(&b.x)
-            .then(a.y.cmp(&b.y))
+        confined(a)
+            .cmp(&confined(b))
+            .then_with(|| a.x.cmp(&b.x))
+            .then_with(|| a.y.cmp(&b.y))
             .then_with(|| key(a).cmp(key(b)))
     });
 
@@ -298,6 +308,7 @@ pub fn legalize(
                         || cell.sites > interval.sites - state.used
                         || orientation_in(interval.orientation, info, &model.sites[row.site])
                             .is_none()
+                        || !confinement.admits(cell.component, owners[segment])
                     {
                         return true;
                     }
@@ -313,8 +324,14 @@ pub fn legalize(
             },
         );
         let Some((_, segment, appended)) = best else {
-            return Err(LegalizeError::Unassigned {
-                component: name(cell.component),
+            return Err(match confinement.confined[cell.component] {
+                Some(region) => LegalizeError::UnassignedInRegion {
+                    component: name(cell.component),
+                    region: design.regions[region].name.clone(),
+                },
+                None => LegalizeError::Unassigned {
+                    component: name(cell.component),
+                },
             });
         };
         let state = &mut segments[segment];
@@ -535,7 +552,7 @@ impl Segment {
 
 /// The runs of sites of each row that lie inside the die and meet no
 /// obstacle, in increasing `(y, x)`.
-fn free_intervals(model: &Model<'_>, obstacles: &[Rect]) -> Vec<SiteInterval> {
+pub(super) fn free_intervals(model: &Model<'_>, obstacles: &[Rect]) -> Vec<SiteInterval> {
     let rects: Vec<Rect> = (0..model.rows.len())
         .map(|row| model.row_rect(row))
         .collect();
