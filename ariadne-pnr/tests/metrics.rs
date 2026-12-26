@@ -2613,7 +2613,7 @@ fn vacant_sites_join_along_staggered_edges_and_stay_separate_at_corners() {
 }
 
 #[test]
-fn placement_blockages_take_vacant_sites_and_leave_partial_ones_undefined() {
+fn placement_blockages_take_vacant_sites_and_partial_ones_cap_them() {
     let library = site_library();
     let mut design = grouped_design("GROUPS 1 ; - ga a b ; END GROUPS");
     let options = grid(1, 1);
@@ -2660,9 +2660,22 @@ fn placement_blockages_take_vacant_sites_and_leave_partial_ones_undefined() {
         check_json(&json);
     }
 
-    // A partial blockage, whose occupancy cap the legalizer does not
-    // support, leaves the sites and the keep-outs undefined.
+    // A partial blockage caps the movable area inside it and removes no
+    // site: the ten sites are as vacant as without it, it is no keep-out,
+    // and the schema is unchanged.
     design.blockages = blockage("PLACEMENT + PARTIAL 50");
+    let report = evaluate(&library, &design, &options, None).unwrap();
+    assert_eq!(report.empty_sites, baseline.empty_sites);
+    assert_eq!(report.keep_outs, baseline.keep_outs);
+    assert!(report
+        .to_json()
+        .contains("\"schema\":\"ariadne-pnr/metrics/4\""));
+    let mut cap = blockage("PLACEMENT + PARTIAL 50 + PUSHDOWN");
+    if let [def::Blockage::Placement(blockage)] = cap.as_mut_slice() {
+        assert!(blockage.pushdown);
+    }
+    // The option the legalizer cannot honour still leaves them undefined.
+    design.blockages = cap;
     let report = evaluate(&library, &design, &options, None).unwrap();
     assert_eq!(report.empty_sites, None);
     assert_eq!(report.keep_outs, None);

@@ -149,22 +149,56 @@ margins of a `HALO` are the macro's own and follow the component's
 orientation; `openroad_agrees_on_the_halo_of_every_orientation` in
 `tests/legalize.rs` checks all eight against OpenROAD's transformed halo
 as a black-box oracle (skipped without an `openroad` on `PATH`).
-`+ PARTIAL`, `+ PUSHDOWN`, `+ COMPONENT` on a placement blockage and a
-`HALO` on a movable component are refused by every placement entry point
-with a typed error. `legalize::keep_outs` lists the keep-out rectangles
-with the free row-site area they remove, by kind, and the placed cells
-they hit; the metrics report repeats this as its `keep_outs` object
-(schema `ariadne-pnr/metrics/4`), and `empty_sites` now excludes
-keep-out sites instead of being `null` for a design with a blockage.
-`tests/legalize.rs` hand-counts a fixture with overlapping halos,
-overlapping blockages and an exclusion that clips a row,
-`tests/global_place.rs` places the smallest benchmark under a hard and a
-soft blockage and two halos and holds a design without keep-outs to its
-former placement, and `tests/metrics.rs` checks the `keep_outs` object on
-a hand-counted design. Run them with:
+`+ PUSHDOWN`, `+ COMPONENT` on a placement blockage and a `HALO` on a
+movable component are refused by every placement entry point with a typed
+error. `legalize::keep_outs` lists the keep-out rectangles with the free
+row-site area they remove, by kind, and the placed cells they hit; the
+metrics report repeats this as its `keep_outs` object (schema
+`ariadne-pnr/metrics/4`), and `empty_sites` excludes keep-out sites
+instead of being `null` for a design with a blockage.
+
+A `PLACEMENT + PARTIAL maxDensity` blockage is no keep-out but a cap on
+the movable area inside each of its `RECT` rectangles: `maxDensity`
+percent of the area the rectangle shares with the free row sites (sites
+under a fixed footprint, a keep-out or outside the die do not count), per
+rectangle, rounded down to whole square DBU. A placed cell is charged the
+area its footprint shares with the rectangle, so one that straddles the
+boundary counts for its part inside only, and overlapping rectangles are
+each charged the same cell and checked one against the other.
+`legalize::partial_occupancy` lists every rectangle with its usable
+area, its capacity and the area the placed cells fill, and
+`legalize::verify` reports a `PartialDensity` violation for every placed
+cell inside a rectangle over its cap. The legalizer charges each trial's
+final on-site footprint intersections, including those of cells shifted
+by a cluster merge. If assignment exceeds a cap, it reports
+`LegalizeError::PartialCapacity` with the blockage, the required area
+inside it and its capacity. A rectangle of 100 percent leaves placement
+unchanged, and one of 0 percent permits zero overlap. Each density bin
+loses capacity over the portions covered by caps, using the strictest
+cap where rectangles overlap and excluding fixed coverage. The solver
+uses the same reduction to compute fixed charge and filler area. It
+raises the requested target only when the modeled capacity at that
+target falls short. The feasibility check compares cells’ demand with
+the sites their region, site type and row orientations admit. A site whose
+overlap alone exceeds a rectangle’s entire budget separates placement
+runs. Overlapping exclusions therefore remove that site once. Other cap
+boundaries can lie inside a legal cell footprint.
+`tests/legalize.rs` hand-counts a four-site rectangle at 50 percent on a
+row, with a straddling footprint, a rectangle off the site grid,
+overlapping and repeated rectangles beside a hard exclusion and a cap
+that cannot be met, `tests/density.rs` hand-counts the bin capacity a
+capped rectangle takes across a bin edge, and `tests/global_place.rs`
+places the smallest benchmark under a cap on the right of the die and
+holds a design without one to its former placement, byte for byte.
+
+The keep-out fixtures: `tests/legalize.rs` hand-counts a design with
+overlapping halos, overlapping blockages and an exclusion that clips a
+row, `tests/global_place.rs` places the smallest benchmark under a hard
+and a soft blockage and two halos, and `tests/metrics.rs` checks the
+`keep_outs` object on a hand-counted design. Run them with:
 
 ```
-cargo test -p ariadne-pnr --test legalize --test global_place --test metrics
+cargo test -p ariadne-pnr --test legalize --test density --test global_place --test metrics
 ```
 
 ## Floorplanner

@@ -354,7 +354,7 @@ struct Cluster {
 /// precision to cancellation. `None` if no length adds any delay.
 fn lengthened(delay: f64, c: f64, load: f64) -> Option<f64> {
     let denominator = load + load.hypot((2.0 * c).sqrt() * delay.sqrt());
-    (denominator > 0.0).then(|| 2.0 * (delay / denominator))
+    (denominator > 0.0).then_some(2.0 * (delay / denominator))
 }
 
 /// The edge lengths from a merge point to the subtrees `a` and `b`.

@@ -27,15 +27,31 @@
 //!
 //! Overflow measures physical movable area over capacity. In each bin, let M
 //! and F be the sums of the unsmoothed movable and fixed overlap areas. The
-//! excess is `max(0, M - target * max(0, A - F))`. Divide total excess by
-//! total movable area, returning zero for an empty movable slice. Overlapping
-//! fixed rectangles contribute additively, with blocked capacity capped at A.
-//! Fillers affect the solve only. The target is in (0, 1] and affects only
-//! overflow.
+//! capacity is `max(0, target * max(0, A - F) - L)`, where L is what the capped
+//! rectangles take from the bin ([`reduction`]) and zero without any, and
+//! the excess is `max(0, M - capacity)`.
+//! Divide total excess by total movable area, returning zero for an empty
+//! movable slice. Overlapping fixed rectangles contribute additively, with
+//! blocked capacity capped at A. Fillers affect the solve only. The target
+//! is in (0, 1] and sets both the overflow capacity and the scale of the
+//! fixed charge from caps.
+//!
+//! A [`Capped`] rectangle, one of a `PARTIAL` placement blockage, limits the
+//! movable area inside it to its `density`: over the points it covers and no
+//! fixed rectangle does, the capacity is `min(target, density)` per unit
+//! area, the least density where capped rectangles overlap. What that takes
+//! from the target is L. The same share carries a fixed charge
+//! `(target - min(target, density)) / target` in the electrostatic field, so
+//! that the cells and fillers spread as if it were blocked, and the energy
+//! moves the cells out of a crowded rectangle; the charge deposits into the
+//! density grid only, never into the physical overflow. Without a capped
+//! rectangle every number is that of the plain kernel.
 //!
 //! Accumulation follows slice order and row-major bin order. For B bins and R
-//! rectangles the time is O(B log B + B + R + K), where K counts rectangle/bin
-//! intersections (O(R B) in the worst case). Storage including outputs is O(B + R).
+//! rectangles the uncapped time is O(B log B + B + R + K), where K counts
+//! rectangle/bin intersections (O(R B) in the worst case). For a capped
+//! bin, the capacity calculation also sweeps the edges of the local
+//! cap and fixed rectangles. Storage including outputs is O(B + R).
 //!
 //! # Periphery potential
 //!
@@ -90,12 +106,22 @@ pub struct Periphery {
     pub gradient: Vec<(f64, f64)>,
 }
 
+/// A rectangle whose movable area is capped at a fraction of its own: a
+/// rectangle of a `PARTIAL` placement blockage, in common length units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Capped {
+    pub rect: Rect,
+    /// The fraction of its area the movable cells may fill, in `[0, 1]`.
+    pub density: f64,
+}
+
 /// Identifies the input slice in a rectangle diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RectKind {
     Movable,
     Fixed,
     Filler,
+    Capped,
 }
 
 /// Why a density evaluation could not be completed.
@@ -110,6 +136,11 @@ pub enum DensityError {
     },
     OutsideRegion {
         kind: RectKind,
+        index: usize,
+    },
+    /// The density of the capped rectangle at this index is not a finite
+    /// number in `[0, 1]`.
+    InvalidCap {
         index: usize,
     },
     /// The softness of the periphery potential is not a positive finite
@@ -134,6 +165,9 @@ impl fmt::Display for DensityError {
             }
             Self::OutsideRegion { kind, index } => {
                 write!(f, "{kind:?} rectangle {index} lies outside the region")
+            }
+            Self::InvalidCap { index } => {
+                write!(f, "capped rectangle {index} has a density outside [0, 1]")
             }
             Self::InvalidSoftness => f.write_str("softness must be a positive finite number"),
             Self::NonFinitePoint { index } => {
@@ -198,14 +232,15 @@ impl Grid {
         if !rect.valid() {
             return Err(DensityError::InvalidRectangle { kind, index });
         }
-        let x = rect.x - self.region.x;
-        let y = rect.y - self.region.y;
-        // Subtract the larger operand so a very small size or offset cannot
-        // round away and make an out-of-region rectangle appear to fit.
-        let fits = |pos: f64, size: f64, extent: f64| {
-            pos >= 0.0 && pos.min(size) <= extent - pos.max(size)
+        // Compare the exact endpoints in the input coordinate system. A
+        // translation to the region origin can round an interior point all
+        // the way to the far wall.
+        let fits = |start, size, origin, extent| {
+            start >= origin && sum_edge(start, size) <= sum_edge(origin, extent)
         };
-        if !fits(x, rect.width, self.region.width) || !fits(y, rect.height, self.region.height) {
+        if !fits(rect.x, rect.width, self.region.x, self.region.width)
+            || !fits(rect.y, rect.height, self.region.y, self.region.height)
+        {
             return Err(DensityError::OutsideRegion { kind, index });
         }
         if !positive(rect.width * rect.height)
@@ -214,6 +249,45 @@ impl Grid {
             return Err(DensityError::NumericalRange);
         }
         Ok(())
+    }
+
+    /// Bin edges in the input coordinate system, retaining the residual
+    /// when adding a bin offset to a large region origin.
+    fn bin(&self, index: usize) -> Bounds {
+        let span = |origin: f64, step: f64, bin: usize| {
+            let edge = |index: usize| {
+                let index = index as f64;
+                let offset = index * step;
+                let (at, rest) = sum_edge(origin, offset);
+                // Cancellation with the origin can expose the bits lost in
+                // the multiplication (e.g. at the third of four bins).
+                sum_edge(at, rest + index.mul_add(step, -offset))
+            };
+            (edge(bin), edge(bin + 1))
+        };
+        Bounds {
+            x: span(self.region.x, self.dx, index % self.nx),
+            y: span(self.region.y, self.dy, index / self.nx),
+        }
+    }
+
+    /// Adds the share of each bin that `r` covers, from the unrounded bin
+    /// edges. The footprint names the bins near enough to look at.
+    fn intersect(&self, r: Rect, into: &mut [f64]) {
+        let near = self.footprint(r, false);
+        let rect = bounds(r);
+        let overlap = |a: (Edge, Edge), b: (Edge, Edge)| {
+            let (low, high) = (within(a.0, b.0, b.1), within(a.1, b.0, b.1));
+            length(low, high)
+        };
+        for j in near.y.bins.clone() {
+            for i in near.x.bins.clone() {
+                let index = j * self.nx + i;
+                let bin = self.bin(index);
+                into[index] +=
+                    (overlap(rect.x, bin.x) / self.dx) * (overlap(rect.y, bin.y) / self.dy);
+            }
+        }
     }
 
     fn footprint(&self, r: Rect, smooth: bool) -> Footprint {
@@ -379,6 +453,22 @@ pub fn evaluate(
     fillers: &[Rect],
     target: f64,
 ) -> Result<Density, DensityError> {
+    evaluate_capped(region, bins, movable, fixed, fillers, &[], target)
+}
+
+/// [`evaluate`] with capped rectangles; see the module documentation. A
+/// capped rectangle is validated like a fixed one, and its density must be
+/// a finite number in `[0, 1]`, or the result is
+/// [`DensityError::InvalidCap`].
+pub fn evaluate_capped(
+    region: Rect,
+    bins: (usize, usize),
+    movable: &[Rect],
+    fixed: &[Rect],
+    fillers: &[Rect],
+    capped: &[Capped],
+    target: f64,
+) -> Result<Density, DensityError> {
     let grid = Grid::new(region, bins)?;
     if !(target > 0.0 && target <= 1.0) {
         return Err(DensityError::InvalidTarget);
@@ -386,16 +476,31 @@ pub fn evaluate(
     let count = grid.nx * grid.ny;
     let mut physical = vec![0.0; count];
     let mut density = vec![0.0; count];
+    // With a cap, footprints meet the same bin edges as the cap does.
+    let has_caps = capped.iter().any(|cap| cap.density < target);
+    let deposit = |r: Rect, into: &mut [f64]| {
+        if has_caps {
+            grid.intersect(r, into);
+        } else {
+            grid.footprint(r, false).deposit(grid.nx, into);
+        }
+    };
     for (index, &r) in fixed.iter().enumerate() {
         grid.validate(r, RectKind::Fixed, index)?;
-        grid.footprint(r, false).deposit(grid.nx, &mut density);
+        deposit(r, &mut density);
     }
     let fixed_density = density.clone();
+    for (index, cap) in capped.iter().enumerate() {
+        if !(cap.density.is_finite() && (0.0..=1.0).contains(&cap.density)) {
+            return Err(DensityError::InvalidCap { index });
+        }
+        grid.validate(cap.rect, RectKind::Capped, index)?;
+    }
     let mut movable_area = 0.0;
     for (index, &r) in movable.iter().enumerate() {
         grid.validate(r, RectKind::Movable, index)?;
         movable_area += r.width * r.height;
-        grid.footprint(r, false).deposit(grid.nx, &mut physical);
+        deposit(r, &mut physical);
         grid.footprint(r, true).deposit(grid.nx, &mut density);
     }
     for (index, &r) in fillers.iter().enumerate() {
@@ -403,11 +508,29 @@ pub fn evaluate(
         grid.footprint(r, true).deposit(grid.nx, &mut density);
     }
     let area = grid.dx * grid.dy;
-    let excess: f64 = physical
-        .into_iter()
-        .zip(fixed_density)
-        .map(|(m, f)| (m - target * (1.0 - f).max(0.0)).max(0.0))
-        .sum();
+    let mut excess = 0.0;
+    for (bin, (&movable, &fixed_share)) in physical.iter().zip(&fixed_density).enumerate() {
+        // The shares of the bin that caps cover, keep and take away. What
+        // is kept is summed itself: one less the loss can round to zero.
+        let (mut covered, mut kept, mut charge) = (0.0, 0.0, 0.0);
+        if has_caps {
+            sweep_caps(
+                grid.bin(bin),
+                fixed,
+                capped,
+                target,
+                |least, width, height| {
+                    let share = (width / grid.dx) * (height / grid.dy);
+                    covered += share;
+                    kept += least * share;
+                    charge += ((target - least) / target) * share;
+                },
+            );
+        }
+        density[bin] += charge;
+        let capacity = target * (1.0 - fixed_share - covered).max(0.0) + kept;
+        excess += (movable - capacity).max(0.0);
+    }
     let overflow = if movable.is_empty() {
         0.0
     } else {
@@ -438,6 +561,184 @@ pub fn evaluate(
         energy,
         overflow,
     })
+}
+
+/// What the capped rectangles take from the movable capacity of `region`
+/// under `target`, in area units: over every point of `region` that a
+/// capped rectangle covers and no fixed rectangle does,
+/// `target - min(target, density)`, the least density where capped
+/// rectangles overlap. Overlapping capped rectangles therefore take once,
+/// and no more than the strictest of them asks, and a capped rectangle over
+/// a fixed one takes nothing. Zero without a capped rectangle that reaches
+/// `region`.
+///
+/// The rectangles are taken as [`evaluate_capped`] validates them; none is
+/// checked here.
+pub fn reduction(region: Rect, fixed: &[Rect], capped: &[Capped], target: f64) -> f64 {
+    let mut total = 0.0;
+    sweep_caps(
+        bounds(region),
+        fixed,
+        capped,
+        target,
+        |least, width, height| total += product([target - least, width, height]),
+    );
+    total
+}
+
+/// `target * free` less [`reduction`], summing what the caps keep instead
+/// of subtracting what they take, which can round a small remainder away.
+pub(super) fn capacity(
+    region: Rect,
+    fixed: &[Rect],
+    capped: &[Capped],
+    target: f64,
+    free: f64,
+) -> f64 {
+    let (mut covered, mut kept) = (0.0, 0.0);
+    sweep_caps(
+        bounds(region),
+        fixed,
+        capped,
+        target,
+        |least, width, height| {
+            covered += width * height;
+            kept += product([least, width, height]);
+        },
+    );
+    target * (free - covered).max(0.0) + kept
+}
+
+fn bounds(region: Rect) -> Bounds {
+    Bounds {
+        x: ends(region.x, region.width),
+        y: ends(region.y, region.height),
+    }
+}
+
+/// The product of three nonnegative factors, smallest by largest first so
+/// that no intermediate leaves the range before the result does.
+fn product(mut factors: [f64; 3]) -> f64 {
+    factors.sort_by(f64::total_cmp);
+    factors[0] * factors[2] * factors[1]
+}
+
+/// Visits each piece of `region` that a cap below `target` covers and no
+/// fixed rectangle does, with its least density, width and height.
+fn sweep_caps(
+    region: Bounds,
+    fixed: &[Rect],
+    capped: &[Capped],
+    target: f64,
+    mut visit: impl FnMut(f64, f64, f64),
+) {
+    let (left, right) = region.x;
+    let (bottom, top) = region.y;
+    let reaches = |r: Rect| {
+        let ((x0, x1), (y0, y1)) = (ends(r.x, r.width), ends(r.y, r.height));
+        y0 < top && bottom < y1 && x0 < right && left < x1
+    };
+    let capped: Vec<Capped> = capped
+        .iter()
+        .copied()
+        .filter(|cap| cap.density < target && reaches(cap.rect))
+        .collect();
+    if capped.is_empty() {
+        return;
+    }
+    let fixed: Vec<Rect> = fixed.iter().copied().filter(|&r| reaches(r)).collect();
+    // Slabs between the y edges the rectangles cut into the region.
+    let mut edges = vec![bottom, top];
+    for r in fixed
+        .iter()
+        .copied()
+        .chain(capped.iter().map(|cap| cap.rect))
+    {
+        let (low, high) = ends(r.y, r.height);
+        edges.extend([low, high].map(|edge| within(edge, bottom, top)));
+    }
+    sort_edges(&mut edges);
+    // The x span of a rectangle that covers the slab, clipped to the region.
+    let span = |r: Rect, low: Edge, high: Edge| {
+        let (y0, y1) = ends(r.y, r.height);
+        let (x0, x1) = ends(r.x, r.width);
+        let (a, b) = (within(x0, left, right), within(x1, left, right));
+        (y0 <= low && high <= y1 && a < b).then_some((a, b))
+    };
+    for slab in edges.windows(2) {
+        let (low, high) = (slab[0], slab[1]);
+        let caps: Vec<(Edge, Edge, f64)> = capped
+            .iter()
+            .filter_map(|cap| span(cap.rect, low, high).map(|(a, b)| (a, b, cap.density)))
+            .collect();
+        if caps.is_empty() {
+            continue;
+        }
+        let blocked: Vec<(Edge, Edge)> = fixed.iter().filter_map(|&r| span(r, low, high)).collect();
+        let mut points: Vec<Edge> = blocked
+            .iter()
+            .copied()
+            .chain(caps.iter().map(|&(a, b, _)| (a, b)))
+            .flat_map(|(a, b)| [a, b])
+            .collect();
+        sort_edges(&mut points);
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if blocked.iter().any(|&(x0, x1)| x0 <= a && b <= x1) {
+                continue;
+            }
+            let least = caps
+                .iter()
+                .filter(|&&(x0, x1, _)| x0 <= a && b <= x1)
+                .map(|&(_, _, density)| density)
+                .fold(f64::INFINITY, f64::min);
+            // A gap no cap covers takes nothing.
+            if least.is_finite() {
+                visit(least.min(target), length(a, b), length(low, high));
+            }
+        }
+    }
+}
+
+/// A coordinate as an unevaluated sum: the nearest `f64` and what rounding
+/// left over. Such pairs order like the exact values they stand for.
+type Edge = (f64, f64);
+
+struct Bounds {
+    x: (Edge, Edge),
+    y: (Edge, Edge),
+}
+
+/// Both ends of the span of `size` from `start`. The far end is exact, so
+/// that a width below the spacing of `f64` there is neither lost nor grown.
+fn ends(start: f64, size: f64) -> (Edge, Edge) {
+    ((start, 0.0), sum_edge(start, size))
+}
+
+fn sum_edge(a: f64, b: f64) -> Edge {
+    let sum = a + b;
+    let rounded = sum - a;
+    let rest = (a - (sum - rounded)) + (b - rounded);
+    (sum, rest)
+}
+
+fn within(edge: Edge, low: Edge, high: Edge) -> Edge {
+    if edge < low {
+        low
+    } else if edge > high {
+        high
+    } else {
+        edge
+    }
+}
+
+fn length(a: Edge, b: Edge) -> f64 {
+    (b.0 - a.0) + (b.1 - a.1)
+}
+
+fn sort_edges(edges: &mut Vec<Edge>) {
+    edges.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    edges.dedup();
 }
 
 /// The smooth periphery potential of `points` in `region`, and its

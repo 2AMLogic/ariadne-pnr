@@ -1,4 +1,4 @@
-use ariadne_pnr::place::density::{evaluate, Rect};
+use ariadne_pnr::place::density::{evaluate, evaluate_capped, reduction, Capped, Rect};
 
 fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
     Rect {
@@ -291,4 +291,277 @@ fn invalid_inputs_have_typed_errors() {
             Err(err)
         );
     }
+}
+
+/// Eight unit sites in a row, one bin per site, with a 50 percent cap over
+/// the middle four, sites 1 to 4: two sites of capacity inside and the four
+/// outside unchanged, which a full row of eight cells shows as two sites of
+/// excess.
+#[test]
+fn capped_rectangles_lower_capacity_once_and_only_where_they_reach() {
+    use ariadne_pnr::place::density::{reduction, DensityError, RectKind};
+
+    let region = rect(0.0, 0.0, 8.0, 1.0);
+    let cap = |x: f64, width: f64, density: f64| Capped {
+        rect: rect(x, 0.0, width, 1.0),
+        density,
+    };
+    let half = cap(1.0, 4.0, 0.5);
+    // The capacity the cap takes: half of its four sites.
+    assert_eq!(reduction(region, &[], &[half], 1.0), 2.0);
+    assert_eq!(reduction(region, &[], &[], 1.0), 0.0);
+    // A cap no stricter than the target takes nothing; a stricter one
+    // takes the difference.
+    assert_eq!(reduction(region, &[], &[half], 0.4), 0.0);
+    assert_eq!(reduction(region, &[], &[cap(1.0, 4.0, 0.2)], 0.4), 0.8);
+    // Zero percent is a keep-out's share and 100 percent nothing.
+    assert_eq!(reduction(region, &[], &[cap(1.0, 4.0, 0.0)], 1.0), 4.0);
+    assert_eq!(reduction(region, &[], &[cap(1.0, 4.0, 1.0)], 1.0), 0.0);
+    // A repeated rectangle takes once, and where two overlap the stricter
+    // one alone sets the capacity: site 1 loses 1/2, sites 2 and 3 3/4.
+    assert_eq!(reduction(region, &[], &[half, half], 1.0), 2.0);
+    assert_eq!(
+        reduction(region, &[], &[cap(1.0, 2.0, 0.5), cap(2.0, 2.0, 0.25)], 1.0),
+        2.0
+    );
+    // Over a fixed rectangle the cap takes nothing: site 2 blocked leaves
+    // sites 1, 3 and 4 under the cap, one and a half sites.
+    let blocked = [rect(2.0, 0.0, 1.0, 1.0)];
+    assert_eq!(reduction(region, &[], &[half], 1.0) - 0.5, 1.5);
+    assert_eq!(reduction(region, &blocked, &[half], 1.0), 1.5);
+
+    // One bin per site: a cell filling a capped site exceeds its half, so
+    // a full row of eight has two sites of movable area over the capacity,
+    // which is the overflow in full.
+    let cells: Vec<_> = (0..8).map(|i| rect(i as f64, 0.0, 1.0, 1.0)).collect();
+    let full = evaluate_capped(region, (8, 1), &cells, &[], &[], &[half], 1.0).unwrap();
+    assert_eq!(full.overflow, 0.25);
+
+    // Two bins of four sites: the rectangle crosses their edge and takes
+    // one and a half sites from the left bin and half a site from the
+    // right, no more. A full bin of four cells has that much excess on
+    // either side.
+    let left = rect(0.0, 0.0, 4.0, 1.0);
+    let right = rect(4.0, 0.0, 4.0, 1.0);
+    for (cells, excess) in [
+        (vec![left], 0.375),
+        (vec![right], 0.125),
+        (vec![left, right], 0.25),
+    ] {
+        let r = evaluate_capped(region, (2, 1), &cells, &[], &[], &[half], 1.0).unwrap();
+        assert_eq!(r.overflow, excess);
+    }
+    // Two sites of cells inside the cap and three outside it fit: no
+    // overflow. A third site inside is half a site over its bin.
+    let fit = [rect(1.0, 0.0, 2.0, 1.0), rect(5.0, 0.0, 3.0, 1.0)];
+    let ok = evaluate_capped(region, (2, 1), &fit, &[], &[], &[half], 1.0).unwrap();
+    assert_eq!(ok.overflow, 0.0);
+    let over = [
+        rect(1.0, 0.0, 2.0, 1.0),
+        rect(3.0, 0.0, 1.0, 1.0),
+        rect(5.0, 0.0, 3.0, 1.0),
+    ];
+    let over = evaluate_capped(region, (2, 1), &over, &[], &[], &[half], 1.0).unwrap();
+    assert_eq!(over.overflow, 0.5 / 6.0);
+    // The charge the cap carries for the field is its share of the target,
+    // two sites in all.
+    let bare = evaluate_capped(region, (2, 1), &[], &[], &[], &[half], 1.0).unwrap();
+    assert_eq!(bare.density, [0.375, 0.125]);
+    close(bare.density.iter().sum::<f64>() * 4.0, 2.0, 1e-15);
+    // With a target of one half the cap of one half takes nothing and
+    // carries no charge: the result is the plain kernel's.
+    let plain = evaluate_capped(region, (2, 1), &[left, right], &[], &[], &[half], 0.5).unwrap();
+    assert_eq!(plain.overflow, 0.5);
+    assert_eq!(
+        plain,
+        evaluate(region, (2, 1), &[left, right], &[], &[], 0.5).unwrap()
+    );
+
+    // Without a cap the result is the plain kernel's, byte for byte.
+    for grid in [(1, 1), (2, 1), (4, 2)] {
+        let a = evaluate(region, grid, &cells, &[], &cells, 0.8).unwrap();
+        let b = evaluate_capped(region, grid, &cells, &[], &cells, &[], 0.8).unwrap();
+        assert_eq!(a, b);
+    }
+    // The density must be a fraction; the rectangle must lie inside.
+    assert_eq!(
+        evaluate_capped(region, (2, 1), &[], &[], &[], &[cap(1.0, 4.0, 1.5)], 1.0),
+        Err(DensityError::InvalidCap { index: 0 })
+    );
+    assert_eq!(
+        evaluate_capped(
+            region,
+            (2, 1),
+            &[],
+            &[],
+            &[],
+            &[half, cap(1.5, 4.0, f64::NAN)],
+            1.0
+        ),
+        Err(DensityError::InvalidCap { index: 1 })
+    );
+    assert_eq!(
+        evaluate_capped(region, (2, 1), &[], &[], &[], &[cap(7.0, 2.0, 0.5)], 1.0),
+        Err(DensityError::OutsideRegion {
+            kind: RectKind::Capped,
+            index: 0
+        })
+    );
+}
+
+#[test]
+fn capped_widths_below_the_spacing_of_their_position_are_kept() {
+    use ariadne_pnr::place::density::reduction;
+
+    let zero = |x: f64, width: f64| Capped {
+        rect: rect(x, 0.0, width, 1.0),
+        density: 0.0,
+    };
+    // At 1e16 the far end of a width of 1.5 is not a float of its own.
+    let region = rect(1e16, 0.0, 4.0, 1.0);
+    let wide = zero(1e16, 1.5);
+    assert_eq!(reduction(region, &[], &[wide], 1.0), 1.5);
+    let out = evaluate_capped(region, (4, 1), &[], &[], &[], &[wide], 1.0).unwrap();
+    assert_eq!(out.density, [1.0, 0.5, 0.0, 0.0]);
+    // And a width of 1e-18 at 2.125 rounds away altogether.
+    let region = rect(0.0, 0.0, 8.0, 1.0);
+    let sliver = zero(2.125, 1e-18);
+    assert_eq!(reduction(region, &[], &[sliver], 1.0), 1e-18);
+    let out = evaluate_capped(region, (8, 1), &[], &[], &[], &[sliver], 1.0).unwrap();
+    assert_eq!(out.density[2], 1e-18);
+}
+
+#[test]
+fn cap_charge_excludes_fixed_coverage_and_counts_overlaps_once() {
+    let region = rect(0.0, 0.0, 2.0, 1.0);
+    let left = rect(0.0, 0.0, 1.0, 1.0);
+    let cap = Capped {
+        rect: left,
+        density: 0.5,
+    };
+    let single = evaluate_capped(region, (2, 1), &[], &[], &[], &[cap], 1.0).unwrap();
+    let repeated = evaluate_capped(region, (2, 1), &[], &[], &[], &[cap, cap], 1.0).unwrap();
+    assert_eq!(single.density, [0.5, 0.0]);
+    assert_eq!(single, repeated);
+    let stricter = Capped {
+        rect: left,
+        density: 0.25,
+    };
+    let overlap = evaluate_capped(region, (2, 1), &[], &[], &[], &[cap, stricter], 1.0).unwrap();
+    assert_eq!(overlap.density, [0.75, 0.0]);
+    let fixed = evaluate_capped(region, (2, 1), &[], &[left], &[], &[cap], 1.0).unwrap();
+    assert_eq!(
+        fixed,
+        evaluate(region, (2, 1), &[], &[left], &[], 1.0).unwrap()
+    );
+}
+
+#[test]
+fn an_empty_bin_contributes_no_overflow_with_overlapping_fixed_shapes() {
+    let region = rect(0.0, 0.0, 2.0, 1.0);
+    let fixed = rect(0.0, 0.0, 0.5, 1.0);
+    let movable = rect(1.0, 0.0, 1.0, 1.0);
+    let cap = Capped {
+        rect: rect(0.5, 0.0, 0.5, 1.0),
+        density: 0.0,
+    };
+    let result = evaluate_capped(
+        region,
+        (2, 1),
+        &[movable],
+        &[fixed, fixed],
+        &[],
+        &[cap],
+        1.0,
+    )
+    .unwrap();
+    assert_eq!(result.overflow, 0.0);
+}
+
+#[test]
+fn cap_charge_is_stable_at_large_origins_and_tiny_targets() {
+    let target = f64::from_bits(1);
+    for x in [0.0, 1e16] {
+        let region = rect(x, 0.0, 4.0, 1.0);
+        let cap = Capped {
+            rect: rect(x, 0.0, 1.5, 1.0),
+            density: 0.0,
+        };
+        let result = evaluate_capped(region, (4, 1), &[], &[], &[], &[cap], target).unwrap();
+        assert_eq!(result.density, [1.0, 0.5, 0.0, 0.0]);
+    }
+}
+
+#[test]
+fn adjacent_caps_stay_distinct_far_from_the_grid_origin() {
+    use ariadne_pnr::place::density::reduction;
+
+    let width = 10_000_000_000_000_004.0;
+    let region = rect(-1e16, 0.0, width, 1.0);
+    let caps = [0.0, 1.0].map(|x| Capped {
+        rect: rect(x, 0.0, 1.0, 1.0),
+        density: 0.0,
+    });
+    for fixed in [vec![], vec![caps[1].rect]] {
+        let loss = reduction(region, &fixed, &caps, 1.0);
+        assert_eq!(loss, 2.0 - fixed.len() as f64);
+        for nx in [1, 2, 4] {
+            let field = evaluate_capped(region, (nx, 1), &[], &fixed, &[], &caps, 1.0).unwrap();
+            let charge: f64 = field.density.iter().sum::<f64>() * (width / nx as f64);
+            assert!((charge - 2.0).abs() < 1e-12, "{charge}");
+        }
+    }
+}
+
+#[test]
+fn a_cap_crosses_the_unrounded_interior_bin_edge() {
+    // In world coordinates the third bin ends at 0.75. Multiplying the
+    // bin width by three in isolation rounds the offset up by 0.25.
+    let bin = (1_u64 << 50) as f64;
+    let region = rect(-3.0 * bin, 0.0, 4.0 * bin + 1.0, 1.0);
+    let cap = Capped {
+        rect: rect(0.5, 0.0, 0.5, 1.0),
+        density: 0.0,
+    };
+    let field = evaluate_capped(region, (4, 1), &[], &[], &[], &[cap], 1.0).unwrap();
+    let quarter = 0.25 / (region.width / 4.0);
+    assert_eq!(field.density, [0.0, 0.0, quarter, quarter]);
+}
+
+#[test]
+fn fixed_footprints_and_caps_share_the_bin_edges() {
+    let bin = (1_u64 << 50) as f64;
+    let region = rect(-3.0 * bin, 0.0, 4.0 * bin + 1.0, 1.0);
+    let at = rect(0.5, 0.0, 0.5, 1.0);
+    let cap = Capped {
+        rect: at,
+        density: 0.0,
+    };
+    let fixed = evaluate_capped(region, (4, 1), &[], &[at], &[], &[cap], 1.0).unwrap();
+    let alone = evaluate_capped(region, (4, 1), &[], &[], &[], &[cap], 1.0).unwrap();
+    assert_eq!(fixed.density, alone.density);
+}
+
+#[test]
+fn a_bin_at_exactly_its_cap_does_not_overflow() {
+    let width = (1_u64 << 54) as f64;
+    let region = rect(0.0, 0.0, width, 1.0);
+    let cap = Capped {
+        rect: region,
+        density: 1.0 / width,
+    };
+    let cell = rect(0.0, 0.0, 1.0, 1.0);
+    let field = evaluate_capped(region, (1, 1), &[cell], &[], &[], &[cap], 1.0).unwrap();
+    assert_eq!(field.overflow, 0.0);
+}
+
+#[test]
+fn the_least_target_is_not_lost_to_the_order_of_multiplication() {
+    let region = rect(0.0, 0.0, 0.125, 8.0);
+    let cap = Capped {
+        rect: region,
+        density: 0.0,
+    };
+    let least = f64::from_bits(1);
+    assert_eq!(reduction(region, &[], &[cap], least), least);
 }

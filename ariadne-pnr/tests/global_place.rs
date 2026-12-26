@@ -23,7 +23,7 @@ use ariadne_pnr::def::{
 };
 use ariadne_pnr::lef::{self, Technology};
 use ariadne_pnr::legalize::{
-    keep_outs, legalize, site_intervals, verify, BlockageOption, LegalizeError,
+    keep_outs, legalize, partial_occupancy, site_intervals, verify, BlockageOption, LegalizeError,
 };
 use ariadne_pnr::metrics::{self, MetricsOptions};
 use ariadne_pnr::place::global::{
@@ -205,8 +205,10 @@ fn unsupported_and_invalid_inputs_are_typed_errors() {
     }
 
     // A hard blockage and the halos of the fixed macros are honoured; a
-    // partial blockage, a blockage bound to a component, a halo on a
-    // movable cell are refused with the legalizer's typed errors.
+    // partial blockage with `+ PUSHDOWN`, a blockage bound to a component,
+    // a halo on a movable cell are refused with the legalizer's typed
+    // errors. A partial blockage alone is a cap, which `place` honours
+    // below.
     let mut partial = small();
     partial.blockages = vec![
         Blockage::Placement(placement_blockage(None, [(0, 0), (1000, 1000)])),
@@ -215,11 +217,14 @@ fn unsupported_and_invalid_inputs_are_typed_errors() {
             [(0, 0), (1000, 1000)],
         )),
     ];
+    if let Blockage::Placement(blockage) = &mut partial.blockages[1] {
+        blockage.pushdown = true;
+    }
     assert_eq!(
         refused(&partial, &options()),
         GlobalPlaceError::Legalize(LegalizeError::UnsupportedBlockageOption {
             blockage: 1,
-            option: BlockageOption::Partial,
+            option: BlockageOption::Pushdown,
         })
     );
     let mut bound = small();
@@ -729,6 +734,252 @@ fn the_density_target_is_raised_against_the_area_the_keep_outs_leave() {
     );
 }
 
+/// The smallest benchmark under a `PARTIAL` blockage of `density` over
+/// the last 8,000 DBU of the die: forty sites of every row, under the cap,
+/// and the rest of each row outside it.
+fn partial_benchmark(density: &str) -> Design {
+    let mut design = small();
+    let side = design.die_area.as_ref().unwrap().points[1].0;
+    design.blockages = vec![Blockage::Placement(placement_blockage(
+        Some(PlacementLimit::Partial(density.into())),
+        [(26_000, 0), (side, 17 * ROW)],
+    ))];
+    design
+}
+
+/// The movable area inside `region`, from the footprints of `design` read
+/// here from the LEF, apart from the engine's geometry.
+fn movable_area_inside(design: &Design, region: [i64; 4]) -> i128 {
+    design
+        .components
+        .iter()
+        .filter(|c| matches!(c.placement, Placement::Placed(_)))
+        .map(|c| box_of(c, &library()))
+        .map(|[x0, y0, x1, y1]| {
+            i128::from((x1.min(region[2]) - x0.max(region[0])).max(0))
+                * i128::from((y1.min(region[3]) - y0.max(region[1])).max(0))
+        })
+        .sum()
+}
+
+#[test]
+fn partial_blockages_are_honoured_by_place() {
+    let design = partial_benchmark("50");
+    let library = library();
+    let region = [26_000, 0, 34_000, 17 * ROW];
+    let before = partial_occupancy(&design, &library).unwrap();
+    assert_eq!(before.len(), 1);
+    // Eight sites of every one of the seventeen rows are under the cap,
+    // less what the two fixed macros and the halos take; the cap is half.
+    let free = |design: &Design| -> i128 {
+        site_intervals(design, &library)
+            .unwrap()
+            .iter()
+            .map(|i| i128::from(i.sites) * i128::from(i.site_width) * i128::from(i.site_height))
+            .sum()
+    };
+    assert_eq!(free(&small()), free(&design), "a cap removes no site");
+    // Forty sites of each row less the fixed macros' and their halos';
+    // the cap is their half. Nothing is placed yet.
+    assert!(before[0].usable_area > 0);
+    assert_eq!(before[0].capacity, before[0].usable_area / 2);
+    assert_eq!(before[0].occupied_area, 0);
+
+    let placed = place(&design, &library, &options()).unwrap();
+    let legal = &placed.legalized.design;
+    let after = partial_occupancy(legal, &library).unwrap();
+    // Positive movable area inside the region, no more than the cap,
+    // counted the same way from the footprints.
+    assert!(
+        after[0].occupied_area > 0 && after[0].occupied_area <= after[0].capacity,
+        "{after:?}"
+    );
+    assert_eq!(after[0].usable_area, before[0].usable_area);
+    assert_eq!(after[0].capacity, before[0].capacity);
+    assert_eq!(after[0].occupied_area, movable_area_inside(legal, region));
+    assert!(!after[0].is_exceeded());
+    let verification = verify(legal, &library).unwrap();
+    assert!(verification.is_legal(), "{verification:?}");
+    // The empty sites and the keep-outs are defined for a design with a cap.
+    let report = metrics::evaluate(legal, &library, &MetricsOptions::default(), None).unwrap();
+    assert!(report.empty_sites.is_some() && report.keep_outs.is_some());
+    // The written DEF keeps the cap and reads back the same.
+    let written = def::write(legal).unwrap();
+    assert!(written.contains("+ PARTIAL 50"), "{written}");
+    let read = def::parse(&written).unwrap();
+    assert_eq!(&read, legal);
+
+    // Equal inputs give the same bytes.
+    let again = place(&design, &library, &options()).unwrap();
+    assert_eq!(def::write(&again.legalized.design).unwrap(), written);
+    assert_eq!(
+        again.global.telemetry.to_json(),
+        placed.global.telemetry.to_json()
+    );
+
+    // A cap of zero empties the region and one of 100 percent leaves every
+    // site: the latter is the plain benchmark's placement, byte for byte.
+    let empty = place(&partial_benchmark("0"), &library, &options()).unwrap();
+    let after = partial_occupancy(&empty.legalized.design, &library).unwrap();
+    assert_eq!((after[0].capacity, after[0].occupied_area), (0, 0));
+    assert!(verify(&empty.legalized.design, &library)
+        .unwrap()
+        .is_legal());
+    let full = place(&partial_benchmark("100"), &library, &options()).unwrap();
+    let after = partial_occupancy(&full.legalized.design, &library).unwrap();
+    assert_eq!(after[0].capacity, after[0].usable_area);
+    assert!(!after[0].is_exceeded());
+    let plain = place(&small(), &library, &options()).unwrap();
+    assert_eq!(
+        (
+            full.legalized.design.components.clone(),
+            full.global.telemetry.to_json()
+        ),
+        (
+            plain.legalized.design.components,
+            plain.global.telemetry.to_json()
+        ),
+        "a cap of 100 percent changes nothing"
+    );
+
+    // A cap the cells cannot fit under is refused with the blockage and
+    // the excess, before any iteration and the same way twice.
+    let mut whole = small();
+    let side = whole.die_area.as_ref().unwrap().points[1].0;
+    whole.blockages = vec![Blockage::Placement(placement_blockage(
+        Some(PlacementLimit::Partial("10".into())),
+        [(0, 0), (side, side)],
+    ))];
+    let occupancy = partial_occupancy(&whole, &library).unwrap();
+    let required: i128 = whole
+        .components
+        .iter()
+        .filter(|c| c.placement == Placement::Unplaced)
+        .map(|c| {
+            let size = library
+                .macros
+                .iter()
+                .find(|m| m.name == c.model)
+                .unwrap()
+                .size
+                .unwrap();
+            i128::from(size.0) * i128::from(size.1)
+        })
+        .sum();
+    assert!(occupancy[0].capacity < required);
+    let error = LegalizeError::PartialCapacity {
+        blockage: 0,
+        required,
+        available: occupancy[0].capacity,
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            global_place(&whole, &library, &options()),
+            Err(GlobalPlaceError::Legalize(error.clone()))
+        );
+        assert_eq!(
+            place(&whole, &library, &options()),
+            Err(GlobalPlaceError::Legalize(error.clone()))
+        );
+    }
+    let text = error.to_string();
+    assert!(
+        text.contains("partial blockage 0")
+            && text.contains("472800000")
+            && text.contains("90000000"),
+        "{text}"
+    );
+}
+
+fn partial_row(sites: u32, cells: u32) -> (Design, Technology) {
+    let (mut design, technology) = narrow("0.001", 2, sites);
+    let template = design.components.pop().unwrap();
+    design.components = (0..cells)
+        .map(|i| Component {
+            name: format!("c{i}"),
+            ..template.clone()
+        })
+        .collect();
+    (design, technology)
+}
+
+fn row_cap(density: &str, from: i64, until: i64, top: i64) -> Blockage {
+    Blockage::Placement(placement_blockage(
+        Some(PlacementLimit::Partial(density.into())),
+        [(from, 0), (until, top)],
+    ))
+}
+
+#[test]
+fn global_placement_uses_independent_exact_partial_budgets() {
+    let (mut design, technology) = partial_row(2, 1);
+    design.blockages = vec![row_cap("50", 0, 2, 1000)];
+    let options = GlobalPlaceOptions {
+        max_iterations: 20,
+        ..options()
+    };
+    assert!(global_place(&design, &technology, &options).is_ok());
+    let placed = place(&design, &technology, &options).unwrap();
+    let occupied = partial_occupancy(&placed.legalized.design, &technology).unwrap();
+    assert_eq!(
+        (occupied[0].occupied_area, occupied[0].capacity),
+        (1000, 1000)
+    );
+    assert!(verify(&placed.legalized.design, &technology)
+        .unwrap()
+        .is_legal());
+
+    let (mut design, technology) = partial_row(3, 2);
+    design.blockages = vec![row_cap("50", 0, 2, ROW), row_cap("50", 1, 3, ROW)];
+    assert!(global_place(&design, &technology, &options).is_ok());
+    let placed = place(&design, &technology, &options).unwrap();
+    let occupied = partial_occupancy(&placed.legalized.design, &technology).unwrap();
+    for cap in occupied {
+        assert_eq!((cap.occupied_area, cap.capacity), (2000, 2000));
+    }
+    assert!(verify(&placed.legalized.design, &technology)
+        .unwrap()
+        .is_legal());
+
+    let (mut design, technology) = partial_row(2, 2);
+    let duplicate = row_cap("50", 0, 2, ROW);
+    design.blockages = vec![duplicate.clone(), duplicate];
+    let error = GlobalPlaceError::Legalize(LegalizeError::PartialCapacity {
+        blockage: 0,
+        required: 4000,
+        available: 2000,
+    });
+    assert_eq!(
+        global_place(&design, &technology, &options),
+        Err(error.clone())
+    );
+    assert_eq!(place(&design, &technology, &options), Err(error));
+}
+
+#[test]
+fn global_target_and_filler_budget_come_from_capacity_at_the_requested_target() {
+    let (mut design, technology) = partial_row(8, 4);
+    let options = GlobalPlaceOptions {
+        target_density: 0.5,
+        max_iterations: 20,
+        ..options()
+    };
+    let no_cap = global_place(&design, &technology, &options)
+        .unwrap()
+        .telemetry;
+    design.blockages = vec![row_cap("75", 0, 8, ROW)];
+    let nonbinding = global_place(&design, &technology, &options)
+        .unwrap()
+        .telemetry;
+    assert_eq!((nonbinding.target_density, nonbinding.fillers), (0.5, 0));
+    assert_eq!(nonbinding, no_cap);
+    design.blockages = vec![row_cap("25", 0, 4, ROW)];
+    let binding = global_place(&design, &technology, &options)
+        .unwrap()
+        .telemetry;
+    assert_eq!((binding.target_density, binding.fillers), (0.75, 0));
+}
+
 /// The placement of the smallest benchmark before keep-outs were honoured:
 /// the HPWL and overflow, six positions and a checksum over every position.
 ///
@@ -930,4 +1181,85 @@ fn without_guidance_both_entry_points_place_as_at_0559d10() {
             .unwrap()
             .is_legal());
     }
+}
+
+#[test]
+fn partial_feasibility_respects_fence_membership() {
+    let options = GlobalPlaceOptions {
+        max_iterations: 2,
+        ..options()
+    };
+    let (mut fenced, mut tech) = partial_row(4, 2);
+    // These two site-compatible macros allow different row orientations.
+    // Their combined demand still has to fit in the same fence.
+    let mut mirrored = tech.macros[0].clone();
+    mirrored.name = "MIRRORED".into();
+    mirrored.symmetry.push(lef::Symmetry::X);
+    tech.macros.push(mirrored);
+    fenced.components[1].model = "MIRRORED".into();
+    fenced.regions.push(def::Region {
+        name: "left".into(),
+        rects: vec![[(0, 0), (2, ROW)]],
+        kind: Some(def::RegionKind::Fence),
+    });
+    for cell in &mut fenced.components {
+        cell.options.region = Some("left".into());
+    }
+    // The whole rectangle's budget is shared, even when only part of it
+    // lies in the fence. Here the budget admits the two members.
+    fenced.blockages = vec![row_cap("50", 0, 4, ROW)];
+    assert!(global_place(&fenced, &tech, &options).is_ok());
+    // Shrinking the rectangle to the fence halves its budget.
+    fenced.blockages = vec![row_cap("50", 0, 2, ROW)];
+    let error = GlobalPlaceError::Legalize(LegalizeError::PartialCapacity {
+        blockage: 0,
+        required: i128::from(2 * ROW),
+        available: i128::from(ROW),
+    });
+    assert_eq!(global_place(&fenced, &tech, &options), Err(error.clone()));
+    assert_eq!(place(&fenced, &tech, &options), Err(error));
+}
+
+#[test]
+fn overlapping_zero_caps_exclude_the_union_of_their_sites() {
+    let (mut covered, tech) = partial_row(3, 1);
+    covered.blockages = vec![row_cap("0", 0, 2, ROW), row_cap("0", 1, 3, ROW)];
+    // Honouring the first cap leaves only site two, inside the second.
+    let error = GlobalPlaceError::Legalize(LegalizeError::PartialCapacity {
+        blockage: 1,
+        required: i128::from(ROW),
+        available: 0,
+    });
+    assert_eq!(
+        global_place(&covered, &tech, &options()),
+        Err(error.clone())
+    );
+    assert_eq!(place(&covered, &tech, &options()), Err(error));
+}
+
+#[test]
+fn what_each_fence_must_put_inside_a_shared_cap_adds_up() {
+    let options = GlobalPlaceOptions {
+        max_iterations: 2,
+        ..options()
+    };
+    let (mut design, tech) = partial_row(4, 3);
+    for (site, cell) in [(0, 0), (1, 1)] {
+        let name = format!("fence{site}");
+        design.regions.push(def::Region {
+            name: name.clone(),
+            rects: vec![[(site, 0), (site + 1, ROW)]],
+            kind: Some(def::RegionKind::Fence),
+        });
+        design.components[cell].options.region = Some(name);
+    }
+    // The third cell is unconfined and has room outside the cap.
+    design.blockages = vec![row_cap("50", 0, 2, ROW)];
+    let error = GlobalPlaceError::Legalize(LegalizeError::PartialCapacity {
+        blockage: 0,
+        required: i128::from(2 * ROW),
+        available: i128::from(ROW),
+    });
+    assert_eq!(global_place(&design, &tech, &options), Err(error.clone()));
+    assert_eq!(place(&design, &tech, &options), Err(error));
 }
