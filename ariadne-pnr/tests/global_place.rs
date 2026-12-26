@@ -788,11 +788,43 @@ fn a_design_without_keep_outs_places_as_before() {
 /// telemetry JSON of each entry point, the targets of `global_place`
 /// serialized in name order as `name x y` lines, and the legalized DEF of
 /// `place`. A placement without guidance repeats them byte for byte.
-const BASELINE_GLOBAL: &str =
-    include_str!("fixtures/place_baseline/grid_hundreds.global_place.json");
-const BASELINE_PLACE: &str = include_str!("fixtures/place_baseline/grid_hundreds.place.json");
-const BASELINE_TARGETS: &str = include_str!("fixtures/place_baseline/grid_hundreds.targets");
+///
+/// The telemetry and the targets are kept per architecture, as
+/// `grid_hundreds.<arch>.<output>`, because the placer's transcendental
+/// functions come from the platform's libm and the last digits of a float
+/// differ between x86_64 and aarch64; the legalized DEF, whose coordinates
+/// are on the site grid, is one file: both architectures wrote the same
+/// bytes. On a Linux GNU target of one of the two architectures the
+/// comparison is byte for byte; elsewhere the telemetry and the targets
+/// agree with the x86_64 baseline within a relative tolerance, and the
+/// legalized DEF is checked for what it holds.
+#[cfg(target_arch = "aarch64")]
+mod baseline {
+    pub const GLOBAL: &str =
+        include_str!("fixtures/place_baseline/grid_hundreds.aarch64.global_place.json");
+    pub const PLACE: &str =
+        include_str!("fixtures/place_baseline/grid_hundreds.aarch64.place.json");
+    pub const TARGETS: &str = include_str!("fixtures/place_baseline/grid_hundreds.aarch64.targets");
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+mod baseline {
+    pub const GLOBAL: &str =
+        include_str!("fixtures/place_baseline/grid_hundreds.x86_64.global_place.json");
+    pub const PLACE: &str = include_str!("fixtures/place_baseline/grid_hundreds.x86_64.place.json");
+    pub const TARGETS: &str = include_str!("fixtures/place_baseline/grid_hundreds.x86_64.targets");
+}
+
+/// The legalized DEF of `place` at `0559d10`, the same on x86_64 and on
+/// aarch64.
 const BASELINE_DEF: &str = include_str!("fixtures/place_baseline/grid_hundreds.place.def");
+
+/// Whether the baselines were written on this target.
+const BASELINE_EXACT: bool = cfg!(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+));
 
 /// The global targets in name order, one `name x y` line per cell, the
 /// coordinates in DEF DBU as Rust prints them.
@@ -805,23 +837,97 @@ fn targets_in_name_order(targets: &HashMap<String, (f64, f64)>) -> String {
     lines.concat()
 }
 
+/// The tokens of a JSON document or a target listing: strings, numbers,
+/// names and the one-character delimiters.
+fn tokens(text: &str) -> Vec<&str> {
+    const DELIMITERS: [char; 6] = ['{', '}', '[', ']', ',', ':'];
+    let mut tokens = Vec::new();
+    let mut rest = text;
+    loop {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            return tokens;
+        }
+        let first = trimmed.chars().next().unwrap();
+        let end = if first == '"' {
+            trimmed[1..].find('"').map_or(trimmed.len(), |end| end + 2)
+        } else if DELIMITERS.contains(&first) {
+            first.len_utf8()
+        } else {
+            trimmed
+                .find(|c: char| c.is_whitespace() || DELIMITERS.contains(&c))
+                .unwrap_or(trimmed.len())
+        };
+        tokens.push(&trimmed[..end]);
+        rest = &trimmed[end..];
+    }
+}
+
+/// Whether `actual` and `baseline` tokenize alike: every token but a
+/// number equal, and every number within a relative tolerance.
+fn within_tolerance(actual: &str, baseline: &str) -> Result<(), String> {
+    let (actual, baseline) = (tokens(actual), tokens(baseline));
+    for (index, (a, b)) in actual.iter().zip(&baseline).enumerate() {
+        if a == b {
+            continue;
+        }
+        let (Ok(a), Ok(b)) = (a.parse::<f64>(), b.parse::<f64>()) else {
+            return Err(format!("token {index}: {a} against {b}"));
+        };
+        let scale = a.abs().max(b.abs()).max(1.0);
+        let within = (a - b).abs() <= 1e-9 * scale;
+        if !within {
+            return Err(format!("token {index}: {a} against {b}"));
+        }
+    }
+    if actual.len() != baseline.len() {
+        return Err(format!(
+            "{} tokens against {}",
+            actual.len(),
+            baseline.len()
+        ));
+    }
+    Ok(())
+}
+
 #[test]
 fn without_guidance_both_entry_points_place_as_at_0559d10() {
     let design = small();
     let global = global_place(&design, &library(), &options()).unwrap();
     let placed = place(&design, &library(), &options()).unwrap();
-    assert_eq!(global.telemetry.to_json(), BASELINE_GLOBAL);
-    assert_eq!(placed.global.telemetry.to_json(), BASELINE_PLACE);
-    assert_eq!(targets_in_name_order(&global.targets), BASELINE_TARGETS);
-    assert_eq!(
-        def::write(&placed.legalized.design).unwrap(),
-        BASELINE_DEF,
-        "the legalized DEF"
-    );
+    let written = def::write(&placed.legalized.design).unwrap();
     // The two entry points share the placement, and without guidance every
     // net weighs one.
     assert_eq!(placed.global.targets, global.targets);
     assert_eq!(placed.global.net_weights.len(), 440);
     assert!(global.net_weights.iter().all(|(_, w)| *w == 1.0));
     assert!(placed.global.net_weights.iter().all(|(_, w)| *w == 1.0));
+    if BASELINE_EXACT {
+        assert_eq!(global.telemetry.to_json(), baseline::GLOBAL);
+        assert_eq!(placed.global.telemetry.to_json(), baseline::PLACE);
+        assert_eq!(targets_in_name_order(&global.targets), baseline::TARGETS);
+        assert_eq!(written, BASELINE_DEF, "the legalized DEF");
+    } else {
+        for (actual, baseline) in [
+            (global.telemetry.to_json(), baseline::GLOBAL),
+            (placed.global.telemetry.to_json(), baseline::PLACE),
+            (targets_in_name_order(&global.targets), baseline::TARGETS),
+        ] {
+            within_tolerance(&actual, baseline).unwrap();
+        }
+        assert_eq!(def::parse(&written).unwrap(), placed.legalized.design);
+        assert_eq!(
+            placed
+                .legalized
+                .design
+                .components
+                .iter()
+                .filter(|c| matches!(c.placement, Placement::Placed(_)))
+                .count(),
+            400
+        );
+        assert!(verify(&placed.legalized.design, &library())
+            .unwrap()
+            .is_legal());
+    }
 }
