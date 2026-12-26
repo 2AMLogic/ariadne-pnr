@@ -3,7 +3,7 @@
 //!
 //! [`global_place`] moves the standard cells of a [`Design`] to overlapping
 //! but evenly spread positions of short wirelength. [`place`] does the same
-//! and then legalizes the result with [`legalize()`].
+//! and then legalizes the result with [`legalize()`](crate::legalize::legalize).
 //!
 //! # Sources
 //!
@@ -79,16 +79,18 @@
 //! - **`GUIDE` attraction**, [`GlobalPlaceOptions::guide_weight`], 3 by
 //!   default. A region with `+ TYPE GUIDE` adds nothing confining; its
 //!   members feel a penalty on the exterior distance of their centres to
-//!   the union of its rectangles, `s^2 (d/s - ln(1 + d/s))` for the softness
-//!   `s`, the mean bin size, times the weight: zero inside, a spring within
-//!   a bin, and beyond it a force that approaches the weight times `s`, the
-//!   pull of a net, so no member is thrown across the die. The force is
+//!   each of its rectangles, `s (d/s - ln(1 + d/s))` for the softness `s`,
+//!   the mean bin size, joined by a smooth minimum, times the weight: zero
+//!   inside the union, a spring within a bin, and beyond it a force that
+//!   approaches the weight, the pull of that many nets, so no member is thrown across the die. The force is
 //!   bounded in the preconditioner like a net's. On the cones benchmark of
 //!   seed 7 with forty members of a guide across the die, the median member
 //!   distance to the guide is 23,710 DBU without the guide and 5,502 DBU
-//!   with the default weight, at a legalized HPWL of 2.17M against 3.4M DBU
+//!   with the default weight, at a global-placement HPWL
+//!   ([`Telemetry::final_hpwl`]) of 3.53M against 2.17M DBU
 //!   (`tests/regions.rs::a_guide_attracts_its_members`, debug build on an
-//!   8-vCPU AWS dispatch worker); weights of 2 and below move no member.
+//!   8-vCPU AWS dispatch worker); at weights of 1 and 2 the median stays
+//!   above 21,000 DBU.
 //!
 //! # Regions
 //!
@@ -104,7 +106,7 @@
 //!
 //! The free site intervals are cut where the ownership of their sites
 //! changes ([`legalize::owned_site_intervals`]): a site lies in a region
-//! when a rectangle of the region contains it, and a site a fence only
+//! when the union of the region's rectangles contains it, and a site a fence only
 //! partly covers, or a row it cuts across, takes no cell at all. The members
 //! of a `FENCE` or inclusive region are one density partition of their own
 //! over the region's free sites, with its bins, its target, its fixed
@@ -193,11 +195,11 @@
 //! Every sum runs in a fixed order and the only randomness is the seeded
 //! generator, so equal inputs give identical results on one platform.
 
-use crate::def::RegionType;
 use crate::def::{Connection, Design, Orientation, Placement};
+use crate::def::{RegionMembership, RegionType};
 use crate::lef::Technology;
 use crate::legalize::{
-    self, legalize, owned_site_intervals, LegalizeError, Legalized, OwnedInterval, Regions,
+    self, legalize_with, owned_site_intervals, LegalizeError, Legalized, OwnedInterval, Regions,
 };
 use crate::metrics::json::Writer;
 use crate::metrics::{macro_library, pin_bounds, MetricsError};
@@ -211,6 +213,8 @@ use std::ops::Range;
 pub const SCHEMA: &str = "ariadne-pnr/global-place/2";
 /// The largest permitted [`GlobalPlaceOptions::max_records`].
 pub const MAX_RECORDS: usize = 10_000;
+/// How sharply the penalties of a `GUIDE`'s rectangles are joined.
+const GUIDE_SHARPNESS: i32 = 4;
 /// The largest number of fillers a placement may need. A design that needs
 /// more is refused with [`GlobalPlaceError::TooManyFillers`].
 pub const MAX_FILLERS: usize = 1 << 22;
@@ -411,7 +415,7 @@ impl Telemetry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlobalPlacement {
     /// The wanted lower left corner of each movable component in DEF
-    /// database units, as [`legalize()`] takes them.
+    /// database units, as [`legalize()`](crate::legalize::legalize) takes them.
     pub targets: HashMap<String, (f64, f64)>,
     pub telemetry: Telemetry,
 }
@@ -496,16 +500,32 @@ pub fn place(
     technology: &Technology,
     options: &GlobalPlaceOptions,
 ) -> Result<Placed, GlobalPlaceError> {
-    let mut global = global_place(design, technology, options)?;
-    let legalized = legalize(design, technology, &global.targets)?;
+    // The membership is resolved once, for every step.
+    check_options(options)?;
+    check_constraints(design)?;
+    let membership = membership_of(design)?;
+    let mut global = place_globally(design, technology, options, &membership)?;
+    let legalized = legalize_with(design, technology, &global.targets, &membership)?;
     if global.telemetry.regions.is_none() && !design.regions.is_empty() {
-        global.telemetry.regions = Some(regions_of(&legalized.design, technology)?);
+        // Legalization moves cells and leaves the membership as it was.
+        global.telemetry.regions = Some(regions_of(&legalized.design, technology, &membership)?);
     }
     Ok(Placed { global, legalized })
 }
 
-fn regions_of(design: &Design, technology: &Technology) -> Result<Regions, GlobalPlaceError> {
-    legalize::region_compliance(design, technology).map_err(GlobalPlaceError::Legalize)
+fn membership_of(design: &Design) -> Result<RegionMembership, GlobalPlaceError> {
+    design
+        .region_membership()
+        .map_err(|error| GlobalPlaceError::Legalize(error.into()))
+}
+
+fn regions_of(
+    design: &Design,
+    technology: &Technology,
+    membership: &RegionMembership,
+) -> Result<Regions, GlobalPlaceError> {
+    legalize::region_compliance_with(design, technology, membership)
+        .map_err(GlobalPlaceError::Legalize)
 }
 
 /// Places the movable components of `design` without regard to overlap.
@@ -525,8 +545,18 @@ pub fn global_place(
 ) -> Result<GlobalPlacement, GlobalPlaceError> {
     check_options(options)?;
     check_constraints(design)?;
+    place_globally(design, technology, options, &membership_of(design)?)
+}
+
+/// [`global_place`] on checked options, with the membership resolved.
+fn place_globally(
+    design: &Design,
+    technology: &Technology,
+    options: &GlobalPlaceOptions,
+    membership: &RegionMembership,
+) -> Result<GlobalPlacement, GlobalPlaceError> {
     // Rejects multi-row movable cells and every other unreadable input.
-    legalize::verify(design, technology)?;
+    legalize::verify_with(design, technology, membership)?;
 
     let mut telemetry = Telemetry {
         design: design.name.clone(),
@@ -560,8 +590,19 @@ pub fn global_place(
     // The rows carved by the regions, and the capacity of each region for
     // its members, checked before any iteration.
     let owned = owned_site_intervals(design, technology)?;
-    let model = Model::build(design, technology, &owned, options)?;
-    legalize::check_region_capacity(design, technology)?;
+    // Where regions constrain the rows, a shortfall is named before the
+    // model is built over them.
+    let constrained = design
+        .regions
+        .iter()
+        .any(|region| region.region_type() != RegionType::Guide);
+    if constrained {
+        legalize::check_region_capacity_with(design, technology, membership)?;
+    }
+    let model = Model::build(design, technology, &owned, membership, options)?;
+    if !constrained {
+        legalize::check_region_capacity_with(design, technology, membership)?;
+    }
     telemetry.target_density = model.target;
     telemetry.movable = model.names.len();
     telemetry.fillers = model.sizes.len() - model.names.len();
@@ -695,7 +736,7 @@ struct Model<'a> {
     sizes: Vec<(f64, f64)>,
     /// Pins per movable cell.
     degrees: Vec<f64>,
-    /// Per movable cell, the bound `guide_weight * softness` of its
+    /// Per movable cell, the bound `guide_weight * max(softness, 1)` of its
     /// `GUIDE` force, zero for a cell no guide names.
     guide_bounds: Vec<f64>,
     /// The partition of every cell and filler.
@@ -766,6 +807,7 @@ impl<'a> Model<'a> {
         design: &'a Design,
         technology: &'a Technology,
         owned: &[OwnedInterval],
+        membership: &RegionMembership,
         options: &GlobalPlaceOptions,
     ) -> Result<Self, GlobalPlaceError> {
         if owned.is_empty() {
@@ -777,10 +819,7 @@ impl<'a> Model<'a> {
             .dbu_per_micron();
         let library =
             macro_library(design, technology, def_dbu).map_err(GlobalPlaceError::Library)?;
-        let membership = design
-            .region_membership()
-            .map_err(|error| GlobalPlaceError::Legalize(error.into()))?;
-        let confinement = legalize::confinement(design, &membership);
+        let confinement = legalize::confinement(design, membership);
 
         let right = |i: &OwnedInterval| i.interval.x + i.interval.sites * i.interval.site_width;
         let x0 = owned.iter().map(|i| i.interval.x).min().unwrap_or(0);
@@ -956,27 +995,18 @@ impl<'a> Model<'a> {
         let mut partition_of: Vec<usize> = partition_of.iter().map(|&p| p - shift).collect();
         let mut free: Vec<Vec<Rect>> = Vec::new();
         let mut members: Vec<Vec<usize>> = Vec::new();
+        let admitted = |class: Option<usize>| -> Vec<Rect> {
+            pieces
+                .iter()
+                .filter(|(_, owners)| confinement.admits_class(class, owners))
+                .map(|(rect, _)| *rect)
+                .collect()
+        };
         if has_open {
-            free.push(
-                pieces
-                    .iter()
-                    .filter(|(_, owners)| {
-                        !owners
-                            .iter()
-                            .any(|&r| design.regions[r].region_type() == RegionType::Fence)
-                    })
-                    .map(|(rect, _)| *rect)
-                    .collect(),
-            );
+            free.push(admitted(None));
         }
         for &region in &confining {
-            free.push(
-                pieces
-                    .iter()
-                    .filter(|(_, owners)| owners.contains(&region))
-                    .map(|(rect, _)| *rect)
-                    .collect(),
-            );
+            free.push(admitted(Some(region)));
         }
         for partition in 0..free.len() {
             members.push(
@@ -1030,7 +1060,7 @@ impl<'a> Model<'a> {
             let filler_area = target * free_area - area;
             let count = (filler_area / (width * height)).floor().max(0.0);
             // Judged before the conversion and the allocation.
-            if count > MAX_FILLERS as f64 {
+            if count > (MAX_FILLERS - (fillers - movable)) as f64 {
                 return Err(GlobalPlaceError::TooManyFillers);
             }
             let free: Vec<Rect> = free
@@ -1128,7 +1158,7 @@ impl<'a> Model<'a> {
         let mut guide_bounds = vec![0.0; movable];
         for guide in &guides {
             for &cell in &guide.members {
-                guide_bounds[cell] = options.guide_weight * softness;
+                guide_bounds[cell] = options.guide_weight * softness.max(1.0);
             }
         }
         Ok(Self {
@@ -1268,18 +1298,21 @@ impl<'a> Model<'a> {
     /// its gradient: for each member, `guide_weight` times the penalty
     ///
     /// ```text
-    /// s^2 * (d / s - ln(1 + d / s))
+    /// s * (d / s - ln(1 + d / s))
     /// ```
     ///
-    /// of the exterior distance `d` from its centre to the union of its
-    /// guide's rectangles, which the nearest rectangle measures, with the
-    /// softness `s`. The penalty is zero inside the union and smooth
-    /// outside it; its derivative `d / (1 + d / s)` is the distance near
-    /// the rectangle and approaches the softness far away, so the force is
-    /// that of a spring within a bin and never more than `guide_weight`
-    /// times the softness, the pull of a net. The gradient points away from
-    /// the rectangle, so descent draws the member to it. Without guides
-    /// every gradient is zero.
+    /// of the exterior distance `d` from its centre to each rectangle of its
+    /// guide, with the softness `s`, joined by the smooth minimum
+    /// `(sum p^-k)^(-1/k)` with `k` = [`GUIDE_SHARPNESS`]. One rectangle
+    /// gives its own penalty. The result is zero inside the union and has a
+    /// continuous gradient everywhere, also between disjoint rectangles,
+    /// where it is at most the nearest one's penalty. The derivative of one
+    /// penalty, `(d / s) / (1 + d / s)`, grows with the distance near the
+    /// rectangle and approaches one far away, so the force is that of a
+    /// spring within a bin and at most `guide_weight` beyond, the pull of
+    /// that many nets. The gradient points away from the rectangles, so
+    /// descent draws the member to them. Without guides every gradient is
+    /// zero.
     fn guide(&self, at: &[(f64, f64)]) -> wirelength::Objective {
         let mut gradient = vec![(0.0, 0.0); at.len()];
         let mut value = 0.0;
@@ -1288,28 +1321,42 @@ impl<'a> Model<'a> {
             for &cell in &guide.members {
                 let (width, height) = self.sizes[cell];
                 let (cx, cy) = (at[cell].0 + width / 2.0, at[cell].1 + height / 2.0);
-                // The signed offsets of the centre beyond the nearest
-                // rectangle's edges, pointing away from it.
-                let (dx, dy, distance) =
-                    guide
-                        .rects
-                        .iter()
-                        .fold((0.0, 0.0, f64::INFINITY), |best, rect| {
-                            let sx = cx - cx.clamp(rect.x, rect.x + rect.width);
-                            let sy = cy - cy.clamp(rect.y, rect.y + rect.height);
-                            let distance = sx.hypot(sy);
-                            if distance < best.2 {
-                                (sx, sy, distance)
-                            } else {
-                                best
-                            }
-                        });
-                let ratio = distance / softness;
-                value += self.guide_weight * softness * softness * (ratio - (1.0 + ratio).ln());
-                if distance > 0.0 {
-                    // The force grows toward the rectangle, against the gradient.
-                    let pull = self.guide_weight * ratio / (1.0 + ratio);
-                    gradient[cell] = (pull * dx / distance, pull * dy / distance);
+                // Per rectangle, its penalty without the weight, and that
+                // penalty's gradient: the derivative in the distance is
+                // `s * r / (1 + r)` for `r = d / s`, along the offsets of
+                // the centre beyond the rectangle's edges.
+                let terms: Vec<(f64, f64, f64)> = guide
+                    .rects
+                    .iter()
+                    .map(|rect| {
+                        let dx = cx - cx.clamp(rect.x, rect.x + rect.width);
+                        let dy = cy - cy.clamp(rect.y, rect.y + rect.height);
+                        let distance = dx.hypot(dy);
+                        if distance == 0.0 {
+                            return (0.0, 0.0, 0.0);
+                        }
+                        let ratio = distance / softness;
+                        let slope = ratio / (1.0 + ratio) / distance;
+                        (softness * (ratio - ratio.ln_1p()), slope * dx, slope * dy)
+                    })
+                    .collect();
+                let least = terms.iter().map(|t| t.0).fold(f64::INFINITY, f64::min);
+                // In some rectangle, or the guide has none.
+                if !(least > 0.0 && least.is_finite()) {
+                    continue;
+                }
+                // The smooth minimum `(sum p^-k)^(-1/k)` of the penalties,
+                // scaled by the least one so that no power overflows.
+                let sum: f64 = terms
+                    .iter()
+                    .map(|t| (least / t.0).powi(GUIDE_SHARPNESS))
+                    .sum();
+                let joint = least * sum.powf(-f64::from(GUIDE_SHARPNESS).recip());
+                value += self.guide_weight * joint;
+                for (penalty, gx, gy) in terms {
+                    let share = self.guide_weight * (joint / penalty).powi(GUIDE_SHARPNESS + 1);
+                    gradient[cell].0 += share * gx;
+                    gradient[cell].1 += share * gy;
                 }
             }
         }
@@ -2020,6 +2067,43 @@ mod tests {
             members: vec![0],
         }];
         model
+    }
+
+    /// The gradient stays that of the penalty at another softness, and with
+    /// disjoint rectangles, also midway between them.
+    #[test]
+    fn guide_gradient_holds_for_any_softness_and_disjoint_rectangles() {
+        let rect = |x| Rect {
+            x,
+            y: 4.0,
+            width: 2.0,
+            height: 2.0,
+        };
+        for softness in [1.0, 2.0, 3.5] {
+            let mut model = guided(rect(0.0));
+            model.softness = softness;
+            model.guides[0].rects.push(rect(8.0));
+            // Centres midway between the boxes, then off the middle and off
+            // the axis; the other cells of the model stay where they are.
+            for (cx, cy) in [(5.0, 5.0), (4.0, 5.0), (6.5, 7.0), (12.0, 5.0)] {
+                let at = |dx: f64, dy: f64| {
+                    let mut at = vec![(1.0, 1.0); model.sizes.len()];
+                    at[0] = (cx - 1.0 + dx, cy - 1.0 + dy);
+                    at
+                };
+                let h = 1e-6;
+                let value = |dx, dy| model.guide(&at(dx, dy)).value;
+                let numeric = (
+                    (value(h, 0.0) - value(-h, 0.0)) / (2.0 * h),
+                    (value(0.0, h) - value(0.0, -h)) / (2.0 * h),
+                );
+                let gradient = model.guide(&at(0.0, 0.0)).gradient[0];
+                assert!(
+                    (gradient.0 - numeric.0).abs() < 1e-6 && (gradient.1 - numeric.1).abs() < 1e-6,
+                    "softness {softness} at ({cx}, {cy}): {gradient:?} vs {numeric:?}"
+                );
+            }
+        }
     }
 
     /// The `GUIDE` penalty is zero inside the rectangle, grows smoothly

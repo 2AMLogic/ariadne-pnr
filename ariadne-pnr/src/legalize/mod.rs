@@ -113,13 +113,16 @@
 //! movable cells assigned to it, by the `+ REGION` of the component or of a
 //! group that names them ([`Design::region_membership`](crate::Design::region_membership)).
 //! The free site intervals are cut where their ownership changes
-//! ([`owned_site_intervals`]): a site lies in a region when one of its
-//! rectangles contains it whole, a site that a fence only partly covers or a
-//! row it cuts across takes no cell, a confined cell is assigned only inside
-//! its own region, and no other cell inside a fence. The members of a region
-//! are assigned before the cells it does not confine, and the rows must have
-//! the sites the members need, or the result is
-//! [`LegalizeError::InsufficientRegionCapacity`]. Rectangles are half-open,
+//! ([`owned_site_intervals`]): a site lies in a region when the union of its
+//! rectangles contains it, a site that a fence only partly covers or a row it
+//! cuts across takes no cell, a confined cell is assigned only inside its own
+//! region, and no cell inside a fence that is not its own. A footprint may
+//! span a change of ownership when every site it takes admits it. The members
+//! of each region are assigned in turn, in `REGIONS` order, before the cells
+//! no region confines, which then take the sites left over. The rows must
+//! have the sites the members need, or the result is
+//! [`LegalizeError::InsufficientRegionCapacity`], and a run of them as wide as
+//! each member, or it is [`LegalizeError::RegionTooNarrow`]. Rectangles are half-open,
 //! so a cell that only shares an edge with a fence lies outside it. A
 //! `GUIDE` region changes nothing here. [`verify`] checks a placement
 //! against the regions' rectangles alone, and [`region_compliance`] measures
@@ -182,11 +185,14 @@ mod abacus;
 mod regions;
 mod verify;
 
+pub(crate) use abacus::legalize_with;
 pub use abacus::{empty_site_intervals, legalize, site_intervals, Legalized, SiteInterval, Stats};
 pub use regions::{
     check_region_capacity, confinement, owned_site_intervals, region_compliance, Confinement,
     OwnedInterval, RegionCompliance, Regions, MAX_REGIONS,
 };
+pub(crate) use regions::{check_region_capacity_with, region_compliance_with};
+pub(crate) use verify::verify_with;
 pub use verify::{verify, Verification, Violation, ViolationKind, MAX_VIOLATIONS};
 
 /// A half-open rectangle in DEF database units: the points with
@@ -337,6 +343,17 @@ pub enum LegalizeError {
         required: i64,
         available: i64,
     },
+    /// No run of free sites that the component may take in its region is as
+    /// wide as the component.
+    RegionTooNarrow {
+        component: String,
+        region: String,
+        site: String,
+        /// The width of the component, in sites.
+        required: i64,
+        /// The width of the widest run, in sites.
+        available: i64,
+    },
     /// No free interval has room left for the component.
     Unassigned {
         component: String,
@@ -436,6 +453,16 @@ impl fmt::Display for LegalizeError {
             } => write!(
                 f,
                 "the members of region {region} need {required} sites of {site} and {available} are free inside it"
+            ),
+            Self::RegionTooNarrow {
+                component,
+                region,
+                site,
+                required,
+                available,
+            } => write!(
+                f,
+                "component {component} of region {region} needs {required} abutting sites of {site} and the widest run inside it has {available}"
             ),
             Self::Unassigned { component } => {
                 write!(f, "no free interval has room for component {component}")

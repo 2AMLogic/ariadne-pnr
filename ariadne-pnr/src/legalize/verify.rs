@@ -93,16 +93,25 @@ impl Verification {
 /// paired with the one that reaches farthest right before it.
 ///
 /// A movable cell that is a member of a `FENCE` or inclusive region lies
-/// inside the union of its rectangles, and a movable cell that is no member
-/// of a `FENCE` shares no area with it; rectangles are half-open. `GUIDE`
+/// inside the union of its rectangles, and a movable cell shares no area with
+/// a `FENCE` it is no member of; rectangles are half-open. `GUIDE`
 /// regions require nothing. The membership is [`Design::region_membership`],
 /// and a membership that does not resolve is an error.
 ///
 /// A design that the legalizer cannot read is an error here too, including
 /// a movable component that is taller than its site.
 pub fn verify(design: &Design, technology: &Technology) -> Result<Verification, LegalizeError> {
+    verify_with(design, technology, &design.region_membership()?)
+}
+
+/// [`verify`] with the region membership already resolved.
+pub(crate) fn verify_with(
+    design: &Design,
+    technology: &Technology,
+    membership: &crate::def::RegionMembership,
+) -> Result<Verification, LegalizeError> {
     let model = Model::build(design, technology)?;
-    let confinement = Confinement::with(design, &design.region_membership()?);
+    let confinement = Confinement::with(design, membership);
     let regions: Vec<Vec<Rect>> = design.regions.iter().map(rects).collect();
     let mut rows: Vec<(Rect, usize)> = (0..model.rows.len())
         .map(|row| (model.row_rect(row), row))
@@ -136,26 +145,23 @@ pub fn verify(design: &Design, technology: &Technology) -> Result<Verification, 
         let footprint = model.footprint(index, position)?;
         footprints.push(footprint);
         owners.push(index);
-        match confinement.confined[index] {
-            Some(region) => {
-                if !contains(&regions[region], &footprint) {
-                    result.record(
-                        ViolationKind::OutsideRegion,
-                        name,
-                        Some(&design.regions[region].name),
-                    );
-                }
+        let own = confinement.confined[index];
+        if let Some(region) = own {
+            if !contains(&regions[region], &footprint) {
+                result.record(
+                    ViolationKind::OutsideRegion,
+                    name,
+                    Some(&design.regions[region].name),
+                );
             }
-            None => {
-                for fence in (0..regions.len()).filter(|&r| confinement.exclusive[r]) {
-                    if regions[fence].iter().any(|rect| overlaps(rect, &footprint)) {
-                        result.record(
-                            ViolationKind::InsideFence,
-                            name,
-                            Some(&design.regions[fence].name),
-                        );
-                    }
-                }
+        }
+        for fence in (0..regions.len()).filter(|&r| confinement.exclusive[r] && own != Some(r)) {
+            if regions[fence].iter().any(|rect| overlaps(rect, &footprint)) {
+                result.record(
+                    ViolationKind::InsideFence,
+                    name,
+                    Some(&design.regions[fence].name),
+                );
             }
         }
         if !model.die.contains(&footprint) {

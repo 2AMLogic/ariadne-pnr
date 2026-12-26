@@ -501,9 +501,12 @@ fn a_member_too_wide_for_its_fence_is_named_with_it() {
     let error = legalize(&design, &technology, &all_targets(&design)).unwrap_err();
     assert_eq!(
         error,
-        LegalizeError::UnassignedInRegion {
+        LegalizeError::RegionTooNarrow {
             component: name,
-            region: "core".into()
+            region: "core".into(),
+            site: "unit".into(),
+            required: 2,
+            available: 1
         }
     );
 }
@@ -809,4 +812,154 @@ fn partial_sites_and_cut_rows_take_no_cell() {
         i128::from(9 * SITE * ROW)
     );
     assert_eq!((report.items[0].inside, report.items[0].outside), (3, 0));
+}
+
+fn unit_library() -> Technology {
+    lef::parse(LIBRARY).unwrap()
+}
+
+fn location(design: &Design, name: &str) -> (i64, i64) {
+    let component = design.components.iter().find(|c| c.name == name).unwrap();
+    match component.placement {
+        Placement::Placed(position) => position.location,
+        _ => panic!("{name} is not placed"),
+    }
+}
+
+#[test]
+fn a_member_keeps_out_of_a_fence_that_is_not_its_own() {
+    let technology = unit_library();
+    let mut design = design(
+        4,
+        vec![
+            region("a", &[rect(0, 0, 800, ROW)], Some(RegionKind::Fence)),
+            region("b", &[rect(200, 0, 600, ROW)], Some(RegionKind::Fence)),
+        ],
+        vec![movable("m", "W1")],
+    );
+    assign(&[("m", "a")], &mut design);
+    let placed = place(&design, &technology, &options()).unwrap();
+    let (x, y) = location(&placed.legalized.design, "m");
+    assert!(y == 0 && (x == 0 || x == 600), "({x}, {y})");
+    assert!(verify(&placed.legalized.design, &technology)
+        .unwrap()
+        .is_legal());
+
+    design.components[0] = placed_member("m", 400);
+    let report = verify(&design, &technology).unwrap();
+    assert_eq!(report.violations.len(), 1);
+    assert_eq!(report.violations[0].kind, ViolationKind::InsideFence);
+    assert_eq!(report.violations[0].other.as_deref(), Some("b"));
+}
+
+fn placed_member(name: &str, x: i64) -> Component {
+    let mut component = placed(name, "W1", x, 0);
+    component.options.region = Some("a".into());
+    component
+}
+
+#[test]
+fn an_infeasible_fence_is_a_typed_error_before_placement() {
+    let technology = unit_library();
+    let fenced_w2 = |fence| {
+        let mut design = design(
+            4,
+            vec![region("a", &[fence], Some(RegionKind::Fence))],
+            vec![movable("m", "W2")],
+        );
+        assign(&[("m", "a")], &mut design);
+        place(&design, &technology, &options()).unwrap_err()
+    };
+    // One site wide over two rows: two sites, never two abutting.
+    assert_eq!(
+        fenced_w2(rect(0, 0, SITE, 2 * ROW)),
+        GlobalPlaceError::Legalize(LegalizeError::RegionTooNarrow {
+            component: "m".into(),
+            region: "a".into(),
+            site: "unit".into(),
+            required: 2,
+            available: 1,
+        })
+    );
+    // Half a row high: no site at all.
+    assert_eq!(
+        fenced_w2(rect(0, 0, 4 * SITE, ROW / 2)),
+        GlobalPlaceError::Legalize(LegalizeError::InsufficientRegionCapacity {
+            region: "a".into(),
+            site: "unit".into(),
+            required: 2,
+            available: 0,
+        })
+    );
+}
+
+#[test]
+fn footprints_span_the_rectangles_of_a_union_and_region_boundaries() {
+    let technology = unit_library();
+    // Two half-row rectangles make one whole site.
+    let halves = [rect(0, 0, SITE, ROW / 2), rect(0, ROW / 2, SITE, ROW)];
+    let mut fenced = design(
+        2,
+        vec![region("a", &halves, Some(RegionKind::Fence))],
+        vec![movable("m", "W1")],
+    );
+    assign(&[("m", "a")], &mut fenced);
+    let legal = legalize(&fenced, &technology, &all_targets(&fenced))
+        .unwrap()
+        .design;
+    assert_eq!(location(&legal, "m"), (0, 0));
+
+    // A memberless inclusive region does not split the row for others.
+    let inclusive = design(
+        2,
+        vec![region("a", &[rect(0, 0, SITE, 2 * ROW)], None)],
+        vec![movable("w", "W2")],
+    );
+    let legal = legalize(&inclusive, &technology, &all_targets(&inclusive))
+        .unwrap()
+        .design;
+    assert_eq!(location(&legal, "w"), (0, 0));
+    assert!(verify(&legal, &technology).unwrap().is_legal());
+}
+
+#[test]
+fn a_guide_counts_the_sites_it_covers_in_a_longer_interval() {
+    let technology = unit_library();
+    let design = design(
+        4,
+        vec![region(
+            "g",
+            &[rect(SITE, 0, 3 * SITE, ROW)],
+            Some(RegionKind::Guide),
+        )],
+        vec![],
+    );
+    let report = region_compliance(&design, &technology).unwrap();
+    assert_eq!(report.items[0].available_site_area, 800_000);
+}
+
+#[test]
+fn the_filler_bound_covers_all_partitions_together() {
+    let technology = unit_library();
+    // Two partitions of 2.5 million sites each: either alone is within the
+    // bound on fillers, both are not.
+    let sites = 2_500_000;
+    let mut design = design(
+        sites,
+        vec![region(
+            "a",
+            &[rect(0, 0, sites * SITE, ROW)],
+            Some(RegionKind::Fence),
+        )],
+        vec![movable("m", "W1"), movable("n", "W1")],
+    );
+    assign(&[("m", "a")], &mut design);
+    let options = GlobalPlaceOptions {
+        target_density: 1.0,
+        ..options()
+    };
+    assert_eq!(
+        global_place(&design, &technology, &options).unwrap_err(),
+        GlobalPlaceError::TooManyFillers
+    );
 }
