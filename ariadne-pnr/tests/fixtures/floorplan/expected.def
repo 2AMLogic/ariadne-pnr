@@ -1,0 +1,76 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN FloorplanFixture ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 14000 30000 ) ;
+ROW ROW_0 unit 1600 4000 N DO 60 BY 1 STEP 200 0 ;
+ROW ROW_1 unit 1600 6000 FS DO 60 BY 1 STEP 200 0 ;
+ROW ROW_2 unit 1600 8000 N DO 60 BY 1 STEP 200 0 ;
+ROW ROW_3 unit 1600 10000 FS DO 34 BY 1 STEP 200 0 ;
+ROW ROW_4 unit 1600 12000 N DO 60 BY 1 STEP 200 0 ;
+ROW ROW_5 unit 1600 14000 FS DO 60 BY 1 STEP 200 0 ;
+ROW ROW_6 unit 1600 16000 N DO 60 BY 1 STEP 200 0 ;
+ROW ROW_8 unit 1600 20000 N DO 60 BY 1 STEP 200 0 ;
+ROW ROW_9 unit 1600 22000 FS DO 60 BY 1 STEP 200 0 ;
+ROW ROW_10 unit 1600 24000 N DO 60 BY 1 STEP 200 0 ;
+ROW ROW_11 unit 1600 26000 FS DO 60 BY 1 STEP 200 0 ;
+TRACKS X 1700 DO 66 STEP 200 LAYER M1 ;
+TRACKS Y 4100 DO 130 STEP 200 LAYER M2 ;
+REGIONS 2 ;
+    - mod_a ( 3800 10000 ) ( 5000 18000 ) + TYPE FENCE ;
+    - mod_b ( 5200 12000 ) ( 6000 18000 ) + TYPE FENCE ;
+END REGIONS
+COMPONENTS 22 ;
+    - u_ram RAM + FIXED ( 6400 10000 ) FN + HALO 400 800 200 0 ;
+    - u_soc SOC + FIXED ( 6000 14000 ) W ;
+    - u_ram2 RAM + FIXED ( 6000 16000 ) FN ;
+    - a0 G2 ;
+    - a1 G3 ;
+    - a2 G2 ;
+    - a3 G3 ;
+    - a4 G2 ;
+    - a5 G3 ;
+    - b0 G2 ;
+    - b1 G3 ;
+    - b2 G2 ;
+    - f0 G2 ;
+    - f1 G3 ;
+    - f2 G3 ;
+    - f3 G2 ;
+    - f4 G2 ;
+    - f5 G3 ;
+    - f6 G2 ;
+    - f7 G3 ;
+    - f8 G2 ;
+    - f9 G3 ;
+END COMPONENTS
+PINS 5 ;
+    - clk + NET n2 + DIRECTION INPUT + USE SIGNAL + LAYER M2 ( -200 -500 ) ( 200 500 ) + FIXED ( 6800 30000 ) N ;
+    - a_out + NET n6 + DIRECTION INPUT + USE SIGNAL + LAYER M2 ( -200 -500 ) ( 200 500 ) + FIXED ( 0 16000 ) N ;
+    - b_in + NET n7 + DIRECTION INPUT + USE SIGNAL + LAYER M2 ( -200 -500 ) ( 200 500 ) + FIXED ( 13800 16000 ) N ;
+    - f_out0 + NET n9 + DIRECTION INPUT + USE SIGNAL + LAYER M2 ( -200 -500 ) ( 200 500 ) + FIXED ( 6800 0 ) N ;
+    - f_out1 + NET n13 + DIRECTION INPUT + USE SIGNAL + LAYER M2 ( -200 -500 ) ( 200 500 ) + FIXED ( 0 6000 ) N ;
+END PINS
+NETS 14 ;
+    - n0 ( u_ram Q ) ( u_soc IN ) + USE SIGNAL ;
+    - n1 ( u_soc OUT ) ( u_ram2 D ) + USE SIGNAL ;
+    - n2 ( u_ram2 CLK ) ( PIN clk ) + USE SIGNAL ;
+    - n3 ( u_ram Q ) ( a1 A ) + USE SIGNAL ;
+    - n4 ( u_soc OUT ) ( b1 B ) + USE SIGNAL ;
+    - n5 ( u_soc OUT ) ( u_ram D ) + USE SIGNAL ;
+    - n6 ( a0 Y ) ( PIN a_out ) + USE SIGNAL ;
+    - n7 ( PIN b_in ) ( b0 A ) + USE SIGNAL ;
+    - n8 ( f0 Y ) ( f1 A ) ( f2 B ) + USE SIGNAL ;
+    - n9 ( f1 Y ) ( PIN f_out0 ) + USE SIGNAL ;
+    - n10 ( f2 Y ) ( a2 A ) ( a3 B ) + USE SIGNAL ;
+    - n11 ( a4 Y ) ( a5 A ) ( b2 B ) + USE SIGNAL ;
+    - n12 ( f3 Y ) ( u_ram2 D ) + USE SIGNAL ;
+    - n13 ( f4 Y ) ( PIN f_out1 ) + USE SIGNAL ;
+END NETS
+GROUPS 2 ;
+    - mod_a a0 a1 a2 a3 a4 a5 + REGION mod_a ;
+    - mod_b b0 b1 b2 + REGION mod_b ;
+END GROUPS
+END DESIGN
+

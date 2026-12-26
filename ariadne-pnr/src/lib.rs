@@ -4,6 +4,7 @@ pub mod check;
 pub mod cts;
 pub mod def;
 pub mod diagnostic;
+pub mod floorplan;
 pub mod geometry;
 pub mod lef;
 pub mod legalize;

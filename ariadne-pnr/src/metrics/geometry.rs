@@ -140,7 +140,10 @@ impl Scale {
     }
 
     /// The geometry of `macro_`, or the first value that does not convert.
-    fn macro_geometry<'a>(&self, macro_: &'a Macro) -> Result<MacroGeometry<'a>, MetricDiagnostic> {
+    pub(crate) fn macro_geometry<'a>(
+        &self,
+        macro_: &'a Macro,
+    ) -> Result<MacroGeometry<'a>, MetricDiagnostic> {
         let name = macro_.name.as_str();
         let origin = (
             self.convert(macro_.origin.0, name)?,

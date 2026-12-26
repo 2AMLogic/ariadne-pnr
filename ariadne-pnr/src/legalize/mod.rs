@@ -649,15 +649,21 @@ impl Cell {
     /// Whether the macro's `SYMMETRY` allows the orientation: whether the
     /// mirror images and the quarter turn it names generate it from `N`.
     fn allows(&self, orientation: Orientation) -> bool {
-        let [x, y, r90] = self.symmetry;
-        match orientation {
-            Orientation::N => true,
-            Orientation::FS => x || (r90 && y),
-            Orientation::FN => y || (r90 && x),
-            Orientation::S => (x && y) || r90,
-            Orientation::W | Orientation::E => r90,
-            Orientation::FW | Orientation::FE => r90 && (x || y),
-        }
+        orientation_allowed(self.symmetry, orientation)
+    }
+}
+
+/// Whether the `SYMMETRY` flags `[x, y, r90]` of a macro allow the
+/// orientation: whether the mirror images and the quarter turn they name
+/// generate it from `N`.
+pub(crate) fn orientation_allowed([x, y, r90]: [bool; 3], orientation: Orientation) -> bool {
+    match orientation {
+        Orientation::N => true,
+        Orientation::FS => x || (r90 && y),
+        Orientation::FN => y || (r90 && x),
+        Orientation::S => (x && y) || r90,
+        Orientation::W | Orientation::E => r90,
+        Orientation::FW | Orientation::FE => r90 && (x || y),
     }
 }
 
@@ -1197,7 +1203,7 @@ pub fn keep_outs(design: &Design, technology: &Technology) -> Result<KeepOuts, L
 ///
 /// `tests/legalize.rs` checks the eight against OpenROAD as a black-box
 /// oracle.
-fn halo_rect(
+pub(crate) fn halo_rect(
     rect: Rect,
     orientation: Orientation,
     halo: &Halo,

@@ -1,0 +1,151 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+
+# An original placement site of 200 by 2000 DBU, two standard cells built
+# on it, and two hard macros with pins away from their centres.
+SITE unit
+  CLASS CORE ;
+  SYMMETRY Y ;
+  SIZE 0.2 BY 2 ;
+END unit
+
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END M1
+
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.2 ;
+  WIDTH 0.1 ;
+END M2
+
+MACRO G2
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 0.4 BY 2 ;
+  SYMMETRY X Y ;
+  SITE unit ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 0.05 0.45 0.15 0.55 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 0.05 1.25 0.15 1.35 ;
+    END
+  END B
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 0.25 0.85 0.35 0.95 ;
+    END
+  END Y
+END G2
+
+MACRO G3
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 0.6 BY 2 ;
+  SYMMETRY X Y ;
+  SITE unit ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 0.05 0.45 0.15 0.55 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 0.05 1.25 0.15 1.35 ;
+    END
+  END B
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 0.45 0.85 0.55 0.95 ;
+    END
+  END Y
+END G3
+
+MACRO RAM
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 3.2 BY 4 ;
+  PIN Q
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.8 0.2 2.2 ;
+    END
+  END Q
+  PIN D
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M2 ;
+        RECT 3 1.8 3.2 2.2 ;
+    END
+  END D
+  PIN CLK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT
+      LAYER M2 ;
+        RECT 1.5 3.8 1.7 4 ;
+    END
+  END CLK
+  OBS
+    LAYER M1 ;
+      RECT 0 0 3.2 4 ;
+  END
+END RAM
+
+MACRO SOC
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 2 BY 6 ;
+  PIN IN
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 0.2 0.2 ;
+    END
+  END IN
+  PIN OUT
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M2 ;
+        RECT 1.8 5.8 2 6 ;
+    END
+  END OUT
+  OBS
+    LAYER M1 ;
+      RECT 0 0 2 6 ;
+  END
+END SOC
+END LIBRARY

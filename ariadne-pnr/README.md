@@ -134,3 +134,62 @@ a hand-counted design. Run them with:
 ```
 cargo test -p ariadne-pnr --test legalize --test global_place --test metrics
 ```
+
+## Floorplanner
+
+`ariadne_pnr::floorplan::floorplan` places the hard macros of a DEF design
+and fences its soft modules before any standard cell is placed, from an
+`ariadne-pnr/floorplan-request/1` document; the module documentation gives
+the model, the objective, the search and the error classes. The result is
+the input design with each named macro `FIXED` at a chosen location and
+orientation, a hard `+ HALO` where the request asks for one, and one
+rectangular `+ TYPE FENCE` region per soft module with the `GROUPS` entry
+that binds its members to it; every other record is kept, so the result is
+what `place` and `legalize` take. `ariadne-floorplan` is the command:
+
+```
+cargo run -p ariadne-pnr --bin ariadne-floorplan -- \
+    tests/fixtures/floorplan/technology.lef tests/fixtures/floorplan/design.def \
+    tests/fixtures/floorplan/request.json --def-out floorplan.def --output floorplan.json
+```
+
+The request names the core, a rectangle of the site/row grid of the
+design's rows, the hard blocks with their allowed orientations, optional
+asymmetric `halo` margins and per-axis `strap` pitch and phase, and the
+soft modules with their `members`, a target `density`, the finite `shapes`
+to choose from in sites and rows, optional `min_sites` and `min_rows`, and
+an optional declared `area` that must equal the members' cell area. The
+`weights` scale the three terms of the objective and the `budget` bounds
+the candidate evaluations; `seed` is only used by the heuristic search.
+
+The report is the `ariadne-pnr/floorplan/1` schema: the `search` that ran
+and whether it is `optimal`; the `objective`; each block's `orientation`
+or `shape`, `location`, `footprint`, `halo` and, for a fence, the
+`available_sites` its rows actually offer against the `required_sites` its
+members need at the density; the `envelope` of the footprints with the
+blocks that attain each limit; the `metrics`, where `packing_efficiency`
+is the block area over the envelope area and `dead_space_fraction` is the
+core area less the block area over the core area; and the `hpwl`, in half
+DEF DBU since a pin center may lie on a half DBU, with the inter-block and
+block-to-IO totals and the heaviest nets. The `blocks` and `hpwl.items`
+lists and the four envelope contributor lists are bounded, and each
+reports what it omits. A failure is JSON of the same schema with an
+`error` whose `class` is `input`, `infeasible` or `budget_exhausted`, and
+no DEF is written.
+
+The fixture under `tests/fixtures/floorplan` has a core of 60 by 12 sites
+at a nonzero grid origin, three macros of two non-square sizes, an
+asymmetric halo, a strap on each axis, two modules with three shapes each,
+a shortened row and a missing row. `tests/floorplan.rs` checks it against
+the grid, the straps and the keep-outs; enumerates two tiny fixtures
+independently and holds the search to their optimum, including a pin case
+where scoring the macro centre would choose another orientation; checks
+that a fence over a missing row counts the sites that exist; checks every
+error class; runs the command's DEF through `def::validate`, `place` and
+`verify`; and holds the command's DEF and report to the committed
+`expected.def` and `expected.json` byte for byte on both CI runners. Run
+it with:
+
+```
+cargo test -p ariadne-pnr --test floorplan
+```
