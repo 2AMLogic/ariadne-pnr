@@ -3472,3 +3472,89 @@ fn a_placed_macro_reports_an_unresolved_obstruction_layer() {
         }
     }
 }
+
+#[test]
+fn coincident_path_points_draw_their_width_and_extensions() {
+    let base = format!("{HEADER}{ONE_CROSSING}{HV_PINS}");
+    let regular = |path: &str| {
+        base.replace("NETS 1", "NETS 2").replace(
+            " ; END NETS",
+            &format!(" ; - pwr + USE POWER + ROUTED H {path} ; END NETS"),
+        )
+    };
+    let special = |path: &str| {
+        base.replace(
+            "END DESIGN",
+            &format!(
+                "SPECIALNETS 1 ; - pwr + USE POWER + ROUTED H 10 {path} ;
+                 END SPECIALNETS END DESIGN"
+            ),
+        )
+    };
+    let ends = "( 100 100 4 ) ( 100 100 7 )";
+    for (design, drawn, approximate) in [
+        (
+            regular("( 100 100 ) ( 100 100 )"),
+            Some(r(95, 95, 105, 105)),
+            false,
+        ),
+        (regular(ends), Some(r(93, 95, 107, 105)), true),
+        (special(ends), Some(r(93, 95, 107, 105)), true),
+        (regular("( 100 100 0 ) ( 100 100 0 )"), None, false),
+        (special("( 100 100 ) ( 100 100 )"), None, false),
+    ] {
+        let inputs = derive_from(&design, SPARSE).unwrap();
+        let wiring = inputs.obstacles.iter().find(|o| o.source == Source::Wiring);
+        assert_eq!(wiring.map(|o| o.rect), drawn, "{design}");
+        assert_eq!(blocked(&inputs, via(0, 100, 100)), drawn.is_some());
+        assert_eq!(inputs.nets.is_empty(), drawn.is_some(), "{design}");
+        assert_eq!(
+            !findings(&inputs, Status::Unverified, "zero_length_wire_unverified").is_empty(),
+            approximate
+        );
+    }
+}
+
+#[test]
+fn the_cuts_of_one_via_keep_their_spacing() {
+    let fixed = |x: i64| {
+        format!(
+            "+ RECT H ( -10 -10 ) ( 40 10 ) + RECT C ( -5 -5 ) ( 5 5 )
+             + RECT C ( {x} -5 ) ( {} 5 ) + RECT V ( -10 -10 ) ( 40 10 )",
+            x + 10
+        )
+    };
+    // A 9 DBU edge gap breaks the 10 DBU rule; 10 DBU and abutting cuts do not.
+    for (x, same_net, legal) in [
+        (14, "", false),
+        (15, "", true),
+        (5, "", true),
+        (14, "SPACING 0.009 SAMENET ;", true),
+        (15, "SPACING 0.011 SAMENET ;", false),
+    ] {
+        let tech = SPARSE.replace("ENCLOSURE", &format!("{same_net} ENCLOSURE"));
+        let design = format!(
+            "{HEADER}{ONE_CROSSING}VIAS 1 ; - two {} ; END VIAS {HV_PINS}",
+            fixed(x)
+        );
+        let inputs = derive_from(&design, &tech).unwrap();
+        let reported = findings(&inputs, Status::Illegal, "via_cut_spacing");
+        assert_eq!(reported.is_empty(), legal, "{x} {same_net}: {reported:?}");
+    }
+}
+
+#[test]
+fn an_on_track_stub_continues_past_a_dead_end_on_the_nets_own_wire() {
+    let tracks = ONE_CROSSING.replace("X 100 DO 1 STEP 1000", "X 100 DO 2 STEP 200");
+    let pins = HV_PINS.replace("( 100 50 )", "( 300 50 )").replace(
+        "( PIN b ) ;",
+        "( PIN b ) + ROUTED H ( 190 100 ) ( 210 100 ) ;",
+    );
+    let design = format!("{HEADER}{tracks} {pins}");
+    let inputs = derive_from(&design, SPARSE).unwrap();
+    let routed = inputs.route(&Options::default()).unwrap();
+    assert!(routed.success, "{:?}", routed.findings);
+    assert_eq!((routed.vias, routed.wirelength), (1, 290));
+    let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+    assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+}

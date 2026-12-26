@@ -81,7 +81,9 @@
 //! their edge gap is less than the layer's edge-to-edge `SPACING` on both
 //! axes, or their centre gap less than its `CENTERTOCENTER` `SPACING` on
 //! both. Every slab of a polygonal cut uses the center of its original
-//! bounding box. `SAMENET` rules apply within a net and are not checked here.
+//! bounding box. The distinct cuts of one via definition must keep the same
+//! spacings, or the `SAMENET` ones when the layer has any; cuts that share
+//! area or an edge are one cut. `SAMENET` rules are not otherwise checked.
 //! The enclosure of a cut by the metal of a via definition is checked against the
 //! cut layer's unconditional `ENCLOSURE` entries, on the pad of the side each
 //! names: the pad covers the cut by the first overhang on two opposite sides
@@ -101,7 +103,10 @@
 //! Obstacles include macro `OBS`, macro and top-level pin shapes on routing
 //! and cut layers, routing blockages, and existing regular and special wiring.
 //! The latter includes end extensions, square same-layer joins at bends and
-//! reversals in special paths, via pads and cuts, and `RECT` patches. At a
+//! reversals in special paths, via pads and cuts, and `RECT` patches. Two
+//! coincident path points draw their width and end extensions; the points
+//! give no direction, so extensions other than half the width are blocked on
+//! both axes and reported as unverified. At a
 //! right-angle bend with an arm shorter than half the width, the square
 //! join is a conservative envelope and is reported as unverified.
 //! An unavailable array pattern still supplies the conductor transition for
@@ -141,7 +146,9 @@
 //! - *On track*: draw a wire from the shape's edge to the first stop with
 //!   an unblocked move, keeping earlier stops where a via can be reserved.
 //!   The nearest clear stop also qualifies when another terminal can attach
-//!   there on the same net. The distance from the edge is the wire length
+//!   there on the same net. Farther stops qualify where the ordinary wire
+//!   from the stop before is blocked but the access wire is clear, as past
+//!   the net's own metal. The distance from the edge is the wire length
 //!   and cost.
 //! - *Jog*: also try the nearest noncrossing track on either side within
 //!   one local track interval. Beyond the outermost track, use the adjacent
@@ -2336,6 +2343,9 @@ impl<'a> Derive<'a> {
             } else if let Some(problem) = self.check_enclosure(&def, &outlines, &pads, reported)? {
                 self.add(Status::Illegal, "via_enclosure", name, problem);
                 def.stack = None;
+            } else if let Some(problem) = self.check_cut_spacing(&def, &outlines)? {
+                self.add(Status::Illegal, "via_cut_spacing", name, problem);
+                def.stack = None;
             } else {
                 for (&layer, pad) in def.conductors.iter().zip(&pads) {
                     if !connected_landing(pad, &mut self.pad_budget)? {
@@ -2442,6 +2452,65 @@ impl<'a> Derive<'a> {
                         "the metal {sides} a cut of via {} on {} covers it by less than {first} \
                          and {second} database units",
                         def.name, self.tech.layers[cut_layer].name
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the distinct cuts of `def` keep their spacing from each
+    /// other; the first failure, as a message. The cuts of one via are on one
+    /// net, so the `SAMENET` entries of a layer that has any replace its
+    /// others. Outlines that share area or an edge are one cut.
+    fn check_cut_spacing(
+        &mut self,
+        def: &ViaDef,
+        outlines: &[Range<usize>],
+    ) -> Result<Option<String>, Error> {
+        let mut pieces: Vec<(usize, LayerRect)> = outlines
+            .iter()
+            .enumerate()
+            .flat_map(|(cut, range)| def.shapes[range.clone()].iter().map(move |&s| (cut, s)))
+            .filter(|(_, s)| matches!(self.info[s.layer], Info::Cut { .. }))
+            .collect();
+        pieces.sort_unstable_by_key(|(_, s)| (s.layer, s.extent().1[0]));
+        for (i, (cut, shape)) in pieces.iter().enumerate() {
+            let layer = &self.tech.layers[shape.layer];
+            let LayerKind::Cut(rules) = &layer.kind else {
+                continue;
+            };
+            let same_net = rules.spacing.iter().any(|r| r.same_net);
+            let largest = |center| {
+                rules
+                    .spacing
+                    .iter()
+                    .filter(|r| r.same_net == same_net && r.center_to_center == center)
+                    .map(|r| 2 * i128::from(r.distance))
+                    .max()
+            };
+            let (edge, center) = (largest(false), largest(true));
+            let reach = edge.max(center).unwrap_or(0);
+            let end = shape.extent().1[2];
+            for (other_cut, other) in &pieces[i + 1..] {
+                // Sorted by layer and low edge: the rest are farther still.
+                if other.layer != shape.layer || other.extent().1[0] - end >= reach {
+                    break;
+                }
+                self.pad_budget = self
+                    .pad_budget
+                    .checked_sub(1)
+                    .ok_or(Error::WorkLimit("via pad comparisons"))?;
+                if cut == other_cut || conducts(&shape.rect, &other.rect) {
+                    continue;
+                }
+                let (dx, dy) = gap(&shape.rect, &other.rect);
+                if edge.is_some_and(|s| dx < s && dy < s)
+                    || center.is_some_and(|s| centres_close(shape, other, s))
+                {
+                    return Ok(Some(format!(
+                        "two cuts of via {} on {} are closer than its SPACING",
+                        def.name, layer.name
                     )));
                 }
             }
@@ -2835,7 +2904,9 @@ impl<'a> Derive<'a> {
         let mut incoming = None;
         for point in &segment.points {
             let here = doubled(point.location);
-            if let Some(from) = previous.filter(|from| from.location != point.location) {
+            if let Some(from) = previous.filter(|from| from.location == point.location) {
+                self.zero_length_wire(record, special, segment, layer, [from, point], net)?;
+            } else if let Some(from) = previous {
                 let previous_delta = incoming
                     .filter(|(previous_layer, _)| *previous_layer == layer)
                     .map(|(_, delta)| delta);
@@ -2891,6 +2962,56 @@ impl<'a> Derive<'a> {
                 self.push(LayerRect::new(layer, patch), Source::Wiring, net)?;
             }
             previous = Some(point);
+        }
+        Ok(())
+    }
+
+    /// The metal of two coincident path points. They give the extensions
+    /// no direction, so the longer one is blocked both ways along both axes.
+    fn zero_length_wire(
+        &mut self,
+        record: &'a DefNet,
+        special: bool,
+        segment: &RouteSegment,
+        layer: usize,
+        ends: [&RoutePoint; 2],
+        net: Option<&'a str>,
+    ) -> Result<(), Error> {
+        let (width, rule_extension) = match self.wire_size(record, special, segment, layer) {
+            Ok(size) => size,
+            Err(problem) => {
+                self.add(
+                    Status::Unsupported,
+                    problem.code,
+                    &record.name,
+                    problem.message,
+                );
+                return Ok(());
+            }
+        };
+        let half = i128::from(width);
+        let [a, b] = ends.map(|p| end_reach(p, width, special, rule_extension));
+        let reach = a.max(b);
+        if reach <= 0 {
+            return Ok(());
+        }
+        let (x, y) = doubled(ends[0].location);
+        let along_x = [x - reach, y - half, x + reach, y + half];
+        self.push(LayerRect::new(layer, along_x), Source::Wiring, net)?;
+        // With both extensions at half the width the metal is that square.
+        if a != half || b != half {
+            let along_y = [x - half, y - reach, x + half, y + reach];
+            self.push(LayerRect::new(layer, along_y), Source::Wiring, net)?;
+            self.add(
+                Status::Unverified,
+                "zero_length_wire_unverified",
+                &record.name,
+                format!(
+                    "a zero-length wire on {} has no direction; its extensions are blocked on \
+                     both axes",
+                    self.tech.layers[layer].name
+                ),
+            );
         }
         Ok(())
     }
@@ -3066,6 +3187,14 @@ impl<'a> Derive<'a> {
             }
         };
         let free = |at| ctx.exits_at(at).any(|m| !ctx.blocked[m]);
+        // Whether an ordinary wire of this track can run between two nodes.
+        let joined = |a: Node, b: Node| {
+            ctx.exits_at(b).any(|m| {
+                !ctx.blocked[m]
+                    && matches!(ctx.graph.get(m), Some(Move::Wire { from, to })
+                        if (from, to) == (a, b) || (from, to) == (b, a))
+            })
+        };
         let crosses = |r| self.shape_blocked(ctx.bins, &LayerRect::new(tech, r), Some(net));
         let stops = &ctx.graph.layers()[routing].stops;
         // Wires that share an edge with the pin may make contact at the stop.
@@ -3119,16 +3248,27 @@ impl<'a> Derive<'a> {
         for &track in &grid.tracks[crossing.clone()] {
             let across = [2 * i128::from(track) - half, 2 * i128::from(track) + half];
             for (edge, stops, reverse) in sides {
+                // How far the stub is known to be clear, the last node passed,
+                // and whether any node so far has an unblocked move.
+                let (mut clear, mut previous, mut left) = (edge, None, false);
                 for i in 0..stops.len() {
                     let stop = stops[if reverse { stops.len() - 1 - i } else { i }];
                     let s = 2 * i128::from(stop);
-                    let access = wire(across, [edge.min(s), edge.max(s)]);
-                    if crosses(access) {
+                    let node = node(track, stop);
+                    let walked = previous.replace(node).is_some_and(|p| joined(p, node));
+                    // A wire reaches this node from one already open to it.
+                    if walked && left {
+                        clear = s;
+                        continue;
+                    }
+                    if crosses(wire(across, [clear.min(s), clear.max(s)])) {
                         break;
                     }
-                    let node = node(track, stop);
+                    clear = s;
+                    let access = wire(across, [edge.min(s), edge.max(s)]);
                     let has_via = self.reserve_stub_vias(ctx, net, node, &access, opened);
                     let free = free(node);
+                    left |= free;
                     // The nearest stub can also join a second attachment at this node.
                     if i == 0 || has_via || free {
                         charge_access(remaining, 1)?;
@@ -3139,9 +3279,6 @@ impl<'a> Derive<'a> {
                             kind: AccessKind::Track,
                             shapes: vec![access],
                         });
-                    }
-                    if free {
-                        break;
                     }
                 }
             }
@@ -3377,6 +3514,18 @@ struct Stroke {
     delta: (i128, i128),
 }
 
+/// How far wire metal reaches beyond a path point, in doubled DBU: the
+/// stated extension, else none on a special wire, else the rule's extension
+/// or half the width.
+fn end_reach(point: &RoutePoint, width: i64, special: bool, rule_extension: Option<i64>) -> i128 {
+    let default = if special {
+        0
+    } else {
+        rule_extension.map_or(i128::from(width), |v| 2 * i128::from(v))
+    };
+    point.extension.map_or(default, |v| 2 * i128::from(v))
+}
+
 /// Rectangles for one nonzero Manhattan stroke, including its path join.
 fn existing_wire(
     from: &RoutePoint,
@@ -3394,12 +3543,7 @@ fn existing_wire(
         return None;
     };
     let half = i128::from(width);
-    let default_reach = if special {
-        0
-    } else {
-        rule_extension.map_or(half, |v| 2 * i128::from(v))
-    };
-    let reach = |p: &RoutePoint| p.extension.map_or(default_reach, |v| 2 * i128::from(v));
+    let reach = |p: &RoutePoint| end_reach(p, width, special, rule_extension);
     let forward = start < end;
     // Resolve the previous stroke onto the current axes. No join is needed
     // at a path end, an explicit extension, or an ordinary regular wire.
