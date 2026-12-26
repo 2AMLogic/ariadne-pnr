@@ -27,11 +27,24 @@
 //!
 //! Overflow measures physical movable area over capacity. In each bin, let M
 //! and F be the sums of the unsmoothed movable and fixed overlap areas. The
-//! excess is `max(0, M - target * max(0, A - F))`. Divide total excess by
-//! total movable area, returning zero for an empty movable slice. Overlapping
-//! fixed rectangles contribute additively, with blocked capacity capped at A.
-//! Fillers affect the solve only. The target is in (0, 1] and affects only
-//! overflow.
+//! capacity is `target * max(0, A - F) - L`, where L is what the capped
+//! rectangles take from the bin ([`reduction`]) and zero without any, and
+//! the excess is `max(0, M - capacity)`.
+//! Divide total excess by total movable area, returning zero for an empty
+//! movable slice. Overlapping fixed rectangles contribute additively, with
+//! blocked capacity capped at A. Fillers affect the solve only. The target
+//! is in (0, 1] and affects only overflow.
+//!
+//! A [`Capped`] rectangle, one of a `PARTIAL` placement blockage, limits the
+//! movable area inside it to its `density`: over the points it covers and no
+//! fixed rectangle does, the capacity is `min(target, density)` per unit
+//! area, the least density where capped rectangles overlap. What that takes
+//! from the target is L. The same share carries a fixed charge
+//! `(target - min(target, density)) / target` in the electrostatic field, so
+//! that the cells and fillers spread as if it were blocked, and the energy
+//! moves the cells out of a crowded rectangle; the charge deposits into the
+//! density grid only, never into the physical overflow. Without a capped
+//! rectangle every number is that of the plain kernel.
 //!
 //! Accumulation follows slice order and row-major bin order. For B bins and R
 //! rectangles the time is O(B log B + B + R + K), where K counts rectangle/bin
@@ -90,12 +103,22 @@ pub struct Periphery {
     pub gradient: Vec<(f64, f64)>,
 }
 
+/// A rectangle whose movable area is capped at a fraction of its own: a
+/// rectangle of a `PARTIAL` placement blockage, in common length units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Capped {
+    pub rect: Rect,
+    /// The fraction of its area the movable cells may fill, in `[0, 1]`.
+    pub density: f64,
+}
+
 /// Identifies the input slice in a rectangle diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RectKind {
     Movable,
     Fixed,
     Filler,
+    Capped,
 }
 
 /// Why a density evaluation could not be completed.
@@ -110,6 +133,11 @@ pub enum DensityError {
     },
     OutsideRegion {
         kind: RectKind,
+        index: usize,
+    },
+    /// The density of the capped rectangle at this index is not a finite
+    /// number in `[0, 1]`.
+    InvalidCap {
         index: usize,
     },
     /// The softness of the periphery potential is not a positive finite
@@ -134,6 +162,9 @@ impl fmt::Display for DensityError {
             }
             Self::OutsideRegion { kind, index } => {
                 write!(f, "{kind:?} rectangle {index} lies outside the region")
+            }
+            Self::InvalidCap { index } => {
+                write!(f, "capped rectangle {index} has a density outside [0, 1]")
             }
             Self::InvalidSoftness => f.write_str("softness must be a positive finite number"),
             Self::NonFinitePoint { index } => {
@@ -214,6 +245,17 @@ impl Grid {
             return Err(DensityError::NumericalRange);
         }
         Ok(())
+    }
+
+    /// The rectangle of the bin at `index`, in the region's coordinates.
+    fn bin(&self, index: usize) -> Rect {
+        let (x, y) = (index % self.nx, index / self.nx);
+        Rect {
+            x: self.region.x + x as f64 * self.dx,
+            y: self.region.y + y as f64 * self.dy,
+            width: self.dx,
+            height: self.dy,
+        }
     }
 
     fn footprint(&self, r: Rect, smooth: bool) -> Footprint {
@@ -318,7 +360,12 @@ struct Footprint {
 
 impl Footprint {
     fn deposit(&self, nx: usize, density: &mut [f64]) {
-        let scale = self.x.scale * self.y.scale;
+        self.deposit_weighted(nx, density, 1.0);
+    }
+
+    /// Deposits the overlaps times `weight`: a fixed charge of that share.
+    fn deposit_weighted(&self, nx: usize, density: &mut [f64], weight: f64) {
+        let scale = self.x.scale * self.y.scale * weight;
         for j in self.y.bins.clone() {
             let row_weight = self.y.overlap(j) * scale;
             for i in self.x.bins.clone() {
@@ -379,6 +426,22 @@ pub fn evaluate(
     fillers: &[Rect],
     target: f64,
 ) -> Result<Density, DensityError> {
+    evaluate_capped(region, bins, movable, fixed, fillers, &[], target)
+}
+
+/// [`evaluate`] with capped rectangles; see the module documentation. A
+/// capped rectangle is validated like a fixed one, and its density must be
+/// a finite number in `[0, 1]`, or the result is
+/// [`DensityError::InvalidCap`].
+pub fn evaluate_capped(
+    region: Rect,
+    bins: (usize, usize),
+    movable: &[Rect],
+    fixed: &[Rect],
+    fillers: &[Rect],
+    capped: &[Capped],
+    target: f64,
+) -> Result<Density, DensityError> {
     let grid = Grid::new(region, bins)?;
     if !(target > 0.0 && target <= 1.0) {
         return Err(DensityError::InvalidTarget);
@@ -391,6 +454,17 @@ pub fn evaluate(
         grid.footprint(r, false).deposit(grid.nx, &mut density);
     }
     let fixed_density = density.clone();
+    for (index, cap) in capped.iter().enumerate() {
+        if !(cap.density.is_finite() && (0.0..=1.0).contains(&cap.density)) {
+            return Err(DensityError::InvalidCap { index });
+        }
+        grid.validate(cap.rect, RectKind::Capped, index)?;
+        // The share of the target the cap takes from the cells and the
+        // fillers, as a fixed charge.
+        let charge = (target - target.min(cap.density)) / target;
+        grid.footprint(cap.rect, false)
+            .deposit_weighted(grid.nx, &mut density, charge);
+    }
     let mut movable_area = 0.0;
     for (index, &r) in movable.iter().enumerate() {
         grid.validate(r, RectKind::Movable, index)?;
@@ -403,11 +477,41 @@ pub fn evaluate(
         grid.footprint(r, true).deposit(grid.nx, &mut density);
     }
     let area = grid.dx * grid.dy;
-    let excess: f64 = physical
-        .into_iter()
-        .zip(fixed_density)
-        .map(|(m, f)| (m - target * (1.0 - f).max(0.0)).max(0.0))
-        .sum();
+    let excess: f64 = if capped.is_empty() {
+        physical
+            .into_iter()
+            .zip(fixed_density)
+            .map(|(m, f)| (m - target * (1.0 - f).max(0.0)).max(0.0))
+            .sum()
+    } else {
+        // Only a bin that a capped rectangle reaches loses capacity.
+        let (mut x0, mut y0, mut x1, mut y1) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for cap in capped {
+            let r = cap.rect;
+            x0 = x0.min(r.x);
+            y0 = y0.min(r.y);
+            x1 = x1.max(r.x + r.width);
+            y1 = y1.max(r.y + r.height);
+        }
+        let mut excess = 0.0;
+        for (bin, (&m, &f)) in physical.iter().zip(&fixed_density).enumerate() {
+            let cell = grid.bin(bin);
+            let reached =
+                cell.x < x1 && x0 < cell.x + cell.width && cell.y < y1 && y0 < cell.y + cell.height;
+            let lost = if reached {
+                reduction(cell, fixed, capped, target) / area
+            } else {
+                0.0
+            };
+            excess += (m - (target * (1.0 - f).max(0.0) - lost)).max(0.0);
+        }
+        excess
+    };
     let overflow = if movable.is_empty() {
         0.0
     } else {
@@ -438,6 +542,91 @@ pub fn evaluate(
         energy,
         overflow,
     })
+}
+
+/// What the capped rectangles take from the movable capacity of `region`
+/// under `target`, in area units: over every point of `region` that a
+/// capped rectangle covers and no fixed rectangle does,
+/// `target - min(target, density)`, the least density where capped
+/// rectangles overlap. Overlapping capped rectangles therefore take once,
+/// and no more than the strictest of them asks, and a capped rectangle over
+/// a fixed one takes nothing. Zero without a capped rectangle that reaches
+/// `region`.
+///
+/// The rectangles are taken as [`evaluate_capped`] validates them; none is
+/// checked here.
+pub fn reduction(region: Rect, fixed: &[Rect], capped: &[Capped], target: f64) -> f64 {
+    let (right, top) = (region.x + region.width, region.y + region.height);
+    let reaches =
+        |r: Rect| r.y < top && region.y < r.y + r.height && r.x < right && region.x < r.x + r.width;
+    // Slabs between the y edges the rectangles cut into the region.
+    let mut edges = vec![region.y, top];
+    for r in fixed
+        .iter()
+        .copied()
+        .chain(capped.iter().map(|cap| cap.rect))
+    {
+        if reaches(r) {
+            edges.push(r.y.max(region.y));
+            edges.push((r.y + r.height).min(top));
+        }
+    }
+    edges.sort_by(f64::total_cmp);
+    edges.dedup();
+    let mut total = 0.0;
+    for slab in edges.windows(2) {
+        let (low, high) = (slab[0], slab[1]);
+        if low >= high {
+            continue;
+        }
+        let spans = |rects: &[Rect]| -> Vec<(f64, f64)> {
+            rects
+                .iter()
+                .copied()
+                .filter(|r| r.y <= low && high <= r.y + r.height)
+                .map(|r| (r.x.max(region.x), (r.x + r.width).min(right)))
+                .filter(|&(a, b)| a < b)
+                .collect()
+        };
+        let caps: Vec<(f64, f64, f64)> = capped
+            .iter()
+            .filter(|cap| cap.rect.y <= low && high <= cap.rect.y + cap.rect.height)
+            .map(|cap| {
+                let r = cap.rect;
+                (r.x.max(region.x), (r.x + r.width).min(right), cap.density)
+            })
+            .filter(|&(a, b, _)| a < b)
+            .collect();
+        if caps.is_empty() {
+            continue;
+        }
+        let blocked = spans(fixed);
+        let mut points: Vec<f64> = blocked
+            .iter()
+            .copied()
+            .chain(caps.iter().map(|&(a, b, _)| (a, b)))
+            .flat_map(|(a, b)| [a, b])
+            .collect();
+        points.sort_by(f64::total_cmp);
+        points.dedup();
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if a >= b {
+                continue;
+            }
+            let blocked = blocked.iter().any(|&(x0, x1)| x0 <= a && b <= x1);
+            if blocked {
+                continue;
+            }
+            let least = caps
+                .iter()
+                .filter(|&&(x0, x1, _)| x0 <= a && b <= x1)
+                .map(|&(_, _, density)| density)
+                .fold(f64::INFINITY, f64::min);
+            total += (target - target.min(least)).max(0.0) * (b - a) * (high - low);
+        }
+    }
+    total
 }
 
 /// The smooth periphery potential of `points` in `region`, and its

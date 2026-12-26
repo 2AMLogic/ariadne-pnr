@@ -292,3 +292,119 @@ fn invalid_inputs_have_typed_errors() {
         );
     }
 }
+
+/// Eight unit sites in a row, one bin per site, with a 50 percent cap over
+/// the middle four, sites 1 to 4: two sites of capacity inside and the four
+/// outside unchanged, which a full row of eight cells shows as two sites of
+/// excess.
+#[test]
+fn capped_rectangles_lower_capacity_once_and_only_where_they_reach() {
+    use ariadne_pnr::place::density::{evaluate_capped, reduction, Capped, DensityError, RectKind};
+
+    let region = rect(0.0, 0.0, 8.0, 1.0);
+    let cap = |x: f64, width: f64, density: f64| Capped {
+        rect: rect(x, 0.0, width, 1.0),
+        density,
+    };
+    let half = cap(1.0, 4.0, 0.5);
+    // The capacity the cap takes: half of its four sites.
+    assert_eq!(reduction(region, &[], &[half], 1.0), 2.0);
+    assert_eq!(reduction(region, &[], &[], 1.0), 0.0);
+    // A cap no stricter than the target takes nothing; a stricter one
+    // takes the difference.
+    assert_eq!(reduction(region, &[], &[half], 0.4), 0.0);
+    assert_eq!(reduction(region, &[], &[cap(1.0, 4.0, 0.2)], 0.4), 0.8);
+    // Zero percent is a keep-out's share and 100 percent nothing.
+    assert_eq!(reduction(region, &[], &[cap(1.0, 4.0, 0.0)], 1.0), 4.0);
+    assert_eq!(reduction(region, &[], &[cap(1.0, 4.0, 1.0)], 1.0), 0.0);
+    // A repeated rectangle takes once, and where two overlap the stricter
+    // one alone sets the capacity: site 1 loses 1/2, sites 2 and 3 3/4.
+    assert_eq!(reduction(region, &[], &[half, half], 1.0), 2.0);
+    assert_eq!(
+        reduction(region, &[], &[cap(1.0, 2.0, 0.5), cap(2.0, 2.0, 0.25)], 1.0),
+        2.0
+    );
+    // Over a fixed rectangle the cap takes nothing: site 2 blocked leaves
+    // sites 1, 3 and 4 under the cap, one and a half sites.
+    let blocked = [rect(2.0, 0.0, 1.0, 1.0)];
+    assert_eq!(reduction(region, &[], &[half], 1.0) - 0.5, 1.5);
+    assert_eq!(reduction(region, &blocked, &[half], 1.0), 1.5);
+
+    // One bin per site: a cell filling a capped site exceeds its half, so
+    // a full row of eight has two sites of movable area over the capacity,
+    // which is the overflow in full.
+    let cells: Vec<_> = (0..8).map(|i| rect(i as f64, 0.0, 1.0, 1.0)).collect();
+    let full = evaluate_capped(region, (8, 1), &cells, &[], &[], &[half], 1.0).unwrap();
+    assert_eq!(full.overflow, 0.25);
+
+    // Two bins of four sites: the rectangle crosses their edge and takes
+    // one and a half sites from the left bin and half a site from the
+    // right, no more. A full bin of four cells has that much excess on
+    // either side.
+    let left = rect(0.0, 0.0, 4.0, 1.0);
+    let right = rect(4.0, 0.0, 4.0, 1.0);
+    for (cells, excess) in [
+        (vec![left], 0.375),
+        (vec![right], 0.125),
+        (vec![left, right], 0.25),
+    ] {
+        let r = evaluate_capped(region, (2, 1), &cells, &[], &[], &[half], 1.0).unwrap();
+        assert_eq!(r.overflow, excess);
+    }
+    // Two sites of cells inside the cap and three outside it fit: no
+    // overflow. A third site inside is half a site over its bin.
+    let fit = [rect(1.0, 0.0, 2.0, 1.0), rect(5.0, 0.0, 3.0, 1.0)];
+    let ok = evaluate_capped(region, (2, 1), &fit, &[], &[], &[half], 1.0).unwrap();
+    assert_eq!(ok.overflow, 0.0);
+    let over = [
+        rect(1.0, 0.0, 2.0, 1.0),
+        rect(3.0, 0.0, 1.0, 1.0),
+        rect(5.0, 0.0, 3.0, 1.0),
+    ];
+    let over = evaluate_capped(region, (2, 1), &over, &[], &[], &[half], 1.0).unwrap();
+    assert_eq!(over.overflow, 0.5 / 6.0);
+    // The charge the cap carries for the field is its share of the target,
+    // two sites in all.
+    let bare = evaluate_capped(region, (2, 1), &[], &[], &[], &[half], 1.0).unwrap();
+    assert_eq!(bare.density, [0.375, 0.125]);
+    close(bare.density.iter().sum::<f64>() * 4.0, 2.0, 1e-15);
+    // With a target of one half the cap of one half takes nothing and
+    // carries no charge: the result is the plain kernel's.
+    let plain = evaluate_capped(region, (2, 1), &[left, right], &[], &[], &[half], 0.5).unwrap();
+    assert_eq!(plain.overflow, 0.5);
+    assert_eq!(
+        plain,
+        evaluate(region, (2, 1), &[left, right], &[], &[], 0.5).unwrap()
+    );
+
+    // Without a cap the result is the plain kernel's, byte for byte.
+    for grid in [(1, 1), (2, 1), (4, 2)] {
+        let a = evaluate(region, grid, &cells, &[], &cells, 0.8).unwrap();
+        let b = evaluate_capped(region, grid, &cells, &[], &cells, &[], 0.8).unwrap();
+        assert_eq!(a, b);
+    }
+    // The density must be a fraction; the rectangle must lie inside.
+    assert_eq!(
+        evaluate_capped(region, (2, 1), &[], &[], &[], &[cap(1.0, 4.0, 1.5)], 1.0),
+        Err(DensityError::InvalidCap { index: 0 })
+    );
+    assert_eq!(
+        evaluate_capped(
+            region,
+            (2, 1),
+            &[],
+            &[],
+            &[],
+            &[half, cap(1.5, 4.0, f64::NAN)],
+            1.0
+        ),
+        Err(DensityError::InvalidCap { index: 1 })
+    );
+    assert_eq!(
+        evaluate_capped(region, (2, 1), &[], &[], &[], &[cap(7.0, 2.0, 0.5)], 1.0),
+        Err(DensityError::OutsideRegion {
+            kind: RectKind::Capped,
+            index: 0
+        })
+    );
+}

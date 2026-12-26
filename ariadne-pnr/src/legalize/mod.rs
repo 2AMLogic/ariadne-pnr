@@ -60,8 +60,9 @@
 //!
 //! - A `PLACEMENT` blockage keeps out each of its `RECT` rectangles, hard
 //!   and `SOFT` alike: the flag is kept and reported, but nothing relaxes
-//!   a soft keep-out yet. `+ PARTIAL`, `+ PUSHDOWN` and `+ COMPONENT` are
-//!   [`LegalizeError::UnsupportedBlockageOption`].
+//!   a soft keep-out yet. `+ PUSHDOWN` and `+ COMPONENT` are
+//!   [`LegalizeError::UnsupportedBlockageOption`]; a `+ PARTIAL` blockage
+//!   is no keep-out but a cap, the subject of the next section.
 //! - The `HALO` of a `FIXED` or `COVER` component keeps out its footprint
 //!   grown by the four margins. The margins are the macro's own, so each
 //!   follows its side as the footprint is turned and mirrored; the table
@@ -72,6 +73,42 @@
 //!   halo that reaches over a neighbouring macro removes nothing more, and
 //!   the sites under two keep-outs count once. Only two immutable
 //!   footprints that share area are an error.
+//!
+//! # Partial blockages
+//!
+//! A `PLACEMENT + PARTIAL maxDensity` blockage caps the movable area
+//! inside each of its `RECT` rectangles; every rectangle is a region of
+//! its own. A region's *usable area* is the area it shares with the free
+//! row sites, those inside the die under no immutable footprint and no
+//! keep-out, and its *capacity* is `maxDensity` percent of that, rounded
+//! down to a whole squared DBU. A hard exclusion, a halo or a fixed
+//! footprint inside the rectangle therefore lowers the capacity and is
+//! never charged against it, and a rectangle over nothing but blocked
+//! sites has no capacity. A `PLACED` movable footprint is charged the
+//! area it shares with the rectangle, so one that straddles the boundary
+//! counts for its part inside only, and two rectangles that overlap are
+//! each charged the same area and checked one against the other.
+//! [`partial_occupancy`] lists every rectangle with its usable area, its
+//! capacity and the area the placed cells fill; [`verify`] reports a
+//! [`ViolationKind::PartialDensity`] violation for every placed movable
+//! component that shares area with a rectangle whose capacity the cells
+//! exceed.
+//!
+//! The legalizer keeps a cell from straddling the boundary of a capped
+//! rectangle. The free sites that share area with the rectangle, its
+//! zone, are cut off the intervals where the zone begins and ends, and
+//! again where the rectangle starts and stops covering whole sites, so
+//! that every site of a piece shares the same area with it; a cell of a
+//! piece is charged the shared area of its sites, which is the area of
+//! its footprint inside the rectangle. The cells take from the budget of
+//! every rectangle they lie in as they are assigned, in target order, and
+//! a trial that would exceed a budget is skipped. A rectangle of 100
+//! percent caps nothing and cuts nothing. Before any assignment the whole
+//! movable area is checked against the free sites no cap holds plus every
+//! cap, and when a cell then finds no interval because of a budget, the
+//! result is [`LegalizeError::PartialCapacity`] with the blockage, the
+//! area the cells need inside it and the capacity; a placement that cannot
+//! meet a cap is never returned as legal.
 //!
 //! A component names its macro, and a row or a macro names its site. The
 //! LEF reader refuses a second declaration of either name, but a library
@@ -174,6 +211,9 @@
 //!   `HALO` like them.
 //! - A soft blockage or halo is enforced like a hard one; the flag is kept
 //!   for the reports.
+//! - A cell lies either wholly outside a capped rectangle or inside it:
+//!   the legalizer never straddles the boundary, where the exact area
+//!   would admit a footprint that partly crosses it.
 //!
 //! # Complexity
 //!
@@ -216,6 +256,7 @@ use crate::geometry::{Dbu, DbuScale};
 use crate::lef::{Macro, Symmetry, Technology};
 use crate::metrics::geometry::footprint;
 use crate::metrics::{is_rectangle, Envelope};
+use dashu_ratio::RBig;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -228,7 +269,7 @@ pub(crate) use abacus::legalize_with;
 pub use abacus::{empty_site_intervals, legalize, site_intervals, Legalized, SiteInterval, Stats};
 pub use regions::{
     check_region_capacity, confinement, owned_site_intervals, region_compliance, Confinement,
-    OwnedInterval, RegionCompliance, Regions, MAX_REGIONS,
+    OwnedInterval, RegionCompliance, Regions, Zone, MAX_REGIONS,
 };
 pub(crate) use regions::{region_compliance_with, RegionSites};
 pub(crate) use verify::verify_with;
@@ -267,6 +308,28 @@ impl Rect {
             x1: ax.max(bx),
             y1: ay.max(by),
         }
+    }
+
+    /// The area the rectangle shares with `other`, in squared DBU.
+    fn shared_area(&self, other: &Rect) -> i128 {
+        (i128::from(self.x1.min(other.x1)) - i128::from(self.x0.max(other.x0))).max(0)
+            * (i128::from(self.y1.min(other.y1)) - i128::from(self.y0.max(other.y0))).max(0)
+    }
+
+    /// The area the rectangle shares with the sites of `intervals`: every
+    /// site of an interval shares the row's height, so the shared area of
+    /// an interval is its overlap in x times the row's overlap in y.
+    /// `None` where the sum leaves the signed 128-bit range.
+    fn usable_area(&self, intervals: &[SiteInterval]) -> Option<i128> {
+        intervals.iter().try_fold(0_i128, |sum, interval| {
+            let row = Rect {
+                x0: interval.x,
+                y0: interval.y,
+                x1: interval.x + interval.sites * interval.site_width,
+                y1: interval.y + interval.site_height,
+            };
+            sum.checked_add(self.shared_area(&row))
+        })
     }
 }
 
@@ -307,11 +370,42 @@ pub struct KeepOuts {
     pub overlapping: usize,
 }
 
+/// One rectangle of a `PARTIAL` placement blockage, its capacity and how
+/// much of it the placed cells fill; see [`partial_occupancy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialOccupancy {
+    /// The blockage, zero-based in `BLOCKAGES`.
+    pub blockage: usize,
+    /// The rectangle, zero-based among the blockage's `RECT`s.
+    pub nth: usize,
+    pub rect: Rect,
+    /// `maxDensity` as written.
+    pub max_density: String,
+    /// The area the rectangle shares with the free row sites, in squared
+    /// DEF database units.
+    pub usable_area: i128,
+    /// `maxDensity` percent of the usable area, rounded down.
+    pub capacity: i128,
+    /// The area the `PLACED` movable footprints share with the rectangle,
+    /// in the placement the design holds.
+    pub occupied_area: i128,
+}
+
+impl PartialOccupancy {
+    /// The occupied area over the capacity; zero within the cap.
+    pub fn excess(&self) -> i128 {
+        self.occupied_area.saturating_sub(self.capacity)
+    }
+
+    /// Whether the placed cells fill more than the capacity.
+    pub fn is_exceeded(&self) -> bool {
+        self.occupied_area > self.capacity
+    }
+}
+
 /// An option of a `PLACEMENT` blockage that the legalizer cannot honour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockageOption {
-    /// `+ PARTIAL`: a cap on the occupancy of the region.
-    Partial,
     /// `+ PUSHDOWN`.
     Pushdown,
     /// `+ COMPONENT`: the blockage applies to one component only.
@@ -322,7 +416,6 @@ impl BlockageOption {
     /// The uppercase keyword of the option.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Partial => "PARTIAL",
             Self::Pushdown => "PUSHDOWN",
             Self::Component => "COMPONENT",
         }
@@ -358,6 +451,15 @@ pub enum LegalizeError {
     UnsupportedBlockageOption {
         blockage: usize,
         option: BlockageOption,
+    },
+    /// A movable cell fits nowhere without exceeding the capacity of a
+    /// `PARTIAL` blockage. `required` is the area the cells already inside
+    /// its rectangles and this one need, `available` their capacity, both
+    /// in squared DEF database units.
+    PartialCapacity {
+        blockage: usize,
+        required: i128,
+        available: i128,
     },
     /// A movable component carries a `HALO`, which only `FIXED` and `COVER`
     /// components may keep out.
@@ -504,6 +606,14 @@ impl fmt::Display for LegalizeError {
                 f,
                 "placement blockage {blockage} has + {}, which is not supported",
                 option.as_str()
+            ),
+            Self::PartialCapacity {
+                blockage,
+                required,
+                available,
+            } => write!(
+                f,
+                "movable cells need {required} square DBU inside partial blockage {blockage}, whose capacity is {available}"
             ),
             Self::UnsupportedHalo { component } => write!(
                 f,
@@ -693,7 +803,7 @@ impl Scale {
 }
 
 /// The inputs as both the legalizer and the verifier read them.
-struct Model<'a> {
+pub(super) struct Model<'a> {
     design: &'a Design,
     die: Rect,
     /// The sites that a row or a macro uses, in order of first use.
@@ -710,6 +820,30 @@ struct Model<'a> {
     keep_out_order: Vec<usize>,
     /// The greatest height of a keep-out, for `keep_out_hits`.
     tallest_keep_out: i128,
+    /// The rectangles of the `PARTIAL` blockages, in `BLOCKAGES` then
+    /// `RECT` order.
+    partials: Vec<Partial>,
+    /// The indices in `partials` of those with area, in increasing
+    /// `(y0, x0)` of their rectangles.
+    partial_order: Vec<usize>,
+    /// The greatest height of such a rectangle.
+    tallest_partial: i128,
+}
+
+/// A rectangle of a `PARTIAL` placement blockage and the capacity the
+/// legalizer enforces in it; see the module documentation.
+struct Partial {
+    blockage: usize,
+    nth: usize,
+    rect: Rect,
+    /// `maxDensity` as written.
+    text: String,
+    /// `maxDensity` as a fraction of one.
+    fraction: RBig,
+    /// The area the rectangle shares with the free row sites.
+    usable: i128,
+    /// The fraction of the usable area, rounded down.
+    capacity: i128,
 }
 
 impl<'a> Model<'a> {
@@ -734,6 +868,9 @@ impl<'a> Model<'a> {
             keep_outs: Vec::new(),
             keep_out_order: Vec::new(),
             tallest_keep_out: 0,
+            partials: partial_rects(design),
+            partial_order: Vec::new(),
+            tallest_partial: 0,
         };
         for row in &design.rows {
             let sites = model.row(row, technology, scale)?;
@@ -794,6 +931,36 @@ impl<'a> Model<'a> {
             })
             .max()
             .unwrap_or(0);
+        if !model.partials.is_empty() {
+            // The capacity of each rectangle, over the free sites.
+            let (obstacles, _) = model.placed_footprints(false)?;
+            let free = free_intervals(&model, model.takes_sites(&obstacles));
+            for partial in &mut model.partials {
+                let subject = || format!("partial blockage {}", partial.blockage);
+                partial.usable = partial
+                    .rect
+                    .usable_area(&free)
+                    .ok_or_else(|| LegalizeError::Overflow { subject: subject() })?;
+                let scaled = partial.fraction.clone() * RBig::from(partial.usable);
+                partial.capacity = i128::try_from(scaled.floor())
+                    .map_err(|_| LegalizeError::Overflow { subject: subject() })?;
+            }
+            model.partial_order = (0..model.partials.len())
+                .filter(|&p| !model.partials[p].rect.is_empty())
+                .collect();
+            model
+                .partial_order
+                .sort_unstable_by_key(|&p| (model.partials[p].rect.y0, model.partials[p].rect.x0));
+            model.tallest_partial = model
+                .partial_order
+                .iter()
+                .map(|&p| {
+                    let rect = model.partials[p].rect;
+                    i128::from(rect.y1) - i128::from(rect.y0)
+                })
+                .max()
+                .unwrap_or(0);
+        }
         Ok(model)
     }
 
@@ -810,18 +977,20 @@ impl<'a> Model<'a> {
                 blockage: index,
                 option,
             };
+            let partial = matches!(&blockage.limit, Some(PlacementLimit::Partial(_)));
             let soft = match &blockage.limit {
-                None => false,
+                None | Some(PlacementLimit::Partial(_)) => false,
                 Some(PlacementLimit::Soft) => true,
-                Some(PlacementLimit::Partial(_)) => {
-                    return Err(unsupported(BlockageOption::Partial));
-                }
             };
             if blockage.pushdown {
                 return Err(unsupported(BlockageOption::Pushdown));
             }
             if blockage.component.is_some() {
                 return Err(unsupported(BlockageOption::Component));
+            }
+            if partial {
+                // A cap, which [`Model::partials`] holds; no keep-out.
+                continue;
             }
             keep_outs.extend(blockage.rects.iter().map(|&corners| KeepOut {
                 rect: Rect::of_corners(corners),
@@ -885,26 +1054,24 @@ impl<'a> Model<'a> {
     /// Leaves in `hits` the indices in `keep_outs` of the keep-outs that
     /// share area with `rect`, in that order: none if `rect` has no area.
     fn keep_out_hits(&self, rect: Rect, hits: &mut Vec<usize>) {
-        hits.clear();
-        if rect.is_empty() {
-            return;
-        }
-        // A keep-out that starts the tallest height or more below the
-        // footprint ends at or below it.
-        let lowest = i128::from(rect.y0) - self.tallest_keep_out;
-        let first = self
-            .keep_out_order
-            .partition_point(|&k| i128::from(self.keep_outs[k].rect.y0) <= lowest);
-        for &k in &self.keep_out_order[first..] {
-            let other = self.keep_outs[k].rect;
-            if other.y0 >= rect.y1 {
-                break;
-            }
-            if rect.overlaps(&other) {
-                hits.push(k);
-            }
-        }
-        hits.sort_unstable();
+        hits_in(
+            rect,
+            &self.keep_out_order,
+            |k| self.keep_outs[k].rect,
+            self.tallest_keep_out,
+            hits,
+        );
+    }
+
+    /// The same for the indices in `partials` of the `PARTIAL` rectangles.
+    fn partial_hits(&self, rect: Rect, hits: &mut Vec<usize>) {
+        hits_in(
+            rect,
+            &self.partial_order,
+            |p| self.partials[p].rect,
+            self.tallest_partial,
+            hits,
+        );
     }
 
     /// The index of site `name`, converted on first use, if the library has
@@ -1109,6 +1276,212 @@ fn die_rect(die: &DieArea) -> Result<Rect, LegalizeError> {
         return Err(LegalizeError::UnsupportedDieArea);
     }
     Ok(Rect { x0, y0, x1, y1 })
+}
+
+/// Leaves in `hits` the indices, in `order`, of the rectangles that share
+/// area with `rect`, in that order: none if `rect` has no area. `order`
+/// sorts them by increasing `(y0, x0)` and `tallest` is the greatest
+/// height among them.
+fn hits_in(
+    rect: Rect,
+    order: &[usize],
+    rectangle: impl Fn(usize) -> Rect,
+    tallest: i128,
+    hits: &mut Vec<usize>,
+) {
+    hits.clear();
+    if rect.is_empty() {
+        return;
+    }
+    // A rectangle that starts the tallest height or more below the
+    // footprint ends at or below it.
+    let lowest = i128::from(rect.y0) - tallest;
+    let first = order.partition_point(|&k| i128::from(rectangle(k).y0) <= lowest);
+    for &k in &order[first..] {
+        let other = rectangle(k);
+        if other.y0 >= rect.y1 {
+            break;
+        }
+        if rect.overlaps(&other) {
+            hits.push(k);
+        }
+    }
+    hits.sort_unstable();
+}
+
+/// The rectangles of the `PARTIAL` placement blockages of `design`, in
+/// `BLOCKAGES` then `RECT` order, each with `maxDensity` as a fraction
+/// of one.
+fn partial_rects(design: &Design) -> Vec<Partial> {
+    let mut partials = Vec::new();
+    for (blockage, entry) in design.blockages.iter().enumerate() {
+        let Blockage::Placement(entry) = entry else {
+            continue;
+        };
+        let Some(PlacementLimit::Partial(text)) = &entry.limit else {
+            continue;
+        };
+        for (nth, &corners) in entry.rects.iter().enumerate() {
+            partials.push(Partial {
+                blockage,
+                nth,
+                rect: Rect::of_corners(corners),
+                text: text.clone(),
+                fraction: fraction(text),
+                usable: 0,
+                capacity: 0,
+            });
+        }
+    }
+    partials
+}
+
+/// `maxDensity` as a fraction of one. A plain decimal, with an optional
+/// exponent, is exact; any other spelling the DEF reader accepts is the
+/// exact value of the double it parses to.
+fn fraction(text: &str) -> RBig {
+    let text = text.trim();
+    let (negative, rest) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let decimal = || -> Option<(i128, i128)> {
+        let (mantissa, exponent) = match rest.find(['e', 'E']) {
+            Some(at) => (&rest[..at], rest[at + 1..].parse::<i32>().ok()?),
+            None => (rest, 0),
+        };
+        let (whole, fractional) = match mantissa.find('.') {
+            Some(at) => (&mantissa[..at], &mantissa[at + 1..]),
+            None => (mantissa, ""),
+        };
+        if whole.is_empty() && fractional.is_empty() {
+            return None;
+        }
+        let digits = format!("{whole}{fractional}");
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut numerator: i128 = digits.parse().ok()?;
+        let mut denominator = 10_i128.checked_pow(fractional.len() as u32)?;
+        if exponent >= 0 {
+            numerator = numerator.checked_mul(10_i128.checked_pow(exponent.unsigned_abs())?)?;
+        } else {
+            denominator = denominator.checked_mul(10_i128.checked_pow(exponent.unsigned_abs())?)?;
+        }
+        Some((if negative { -numerator } else { numerator }, denominator))
+    };
+    let exact = decimal()
+        .map(|(numerator, denominator)| RBig::from(numerator) / RBig::from(denominator))
+        .or_else(|| crate::def::density(text).and_then(|value| RBig::try_from(value).ok()))
+        .expect("the DEF reader validated the density");
+    exact / RBig::from(100)
+}
+
+/// Whether the movable cells of `design` fit under the caps of its
+/// `PARTIAL` blockages: their whole area against the free sites no cap
+/// holds plus every cap. A shortfall is
+/// [`LegalizeError::PartialCapacity`] for the first capped blockage; a
+/// design whose caps are looser than the cells need still may fail the
+/// assignment, which names the blockage the same way.
+pub(crate) fn check_partial_capacity(
+    design: &Design,
+    technology: &Technology,
+) -> Result<(), LegalizeError> {
+    check_with(&Model::build(design, technology)?)
+}
+
+pub(super) fn check_with(model: &Model<'_>) -> Result<(), LegalizeError> {
+    let capped = |partial: &Partial| partial.fraction < RBig::from(1);
+    let Some(first) = model
+        .partials
+        .iter()
+        .position(|partial| capped(partial) && partial.usable > 0)
+    else {
+        return Ok(());
+    };
+    let overflow = || LegalizeError::Overflow {
+        subject: format!("partial blockage {}", model.partials[first].blockage),
+    };
+    let (obstacles, _) = model.placed_footprints(false)?;
+    let free = free_intervals(model, model.takes_sites(&obstacles));
+    let mut available = 0_i128;
+    // The free sites outside every zone, in the pieces the carving leaves.
+    for piece in regions::carve(&free, model.design) {
+        if piece.capped.is_empty() {
+            let interval = piece.interval;
+            available = available
+                .checked_add(
+                    i128::from(interval.sites)
+                        * i128::from(interval.site_width)
+                        * i128::from(interval.site_height),
+                )
+                .ok_or_else(overflow)?;
+        }
+    }
+    for partial in model.partials.iter().filter(|p| capped(p)) {
+        available = available
+            .checked_add(partial.capacity)
+            .ok_or_else(overflow)?;
+    }
+    let mut required = 0_i128;
+    for (component, cell) in model.design.components.iter().zip(&model.cells) {
+        if matches!(
+            component.placement,
+            Placement::Placed(_) | Placement::Unplaced
+        ) {
+            required = required
+                .checked_add(i128::from(cell.size.0) * i128::from(cell.size.1))
+                .ok_or_else(overflow)?;
+        }
+    }
+    if required > available {
+        return Err(LegalizeError::PartialCapacity {
+            blockage: model.partials[first].blockage,
+            required,
+            available,
+        });
+    }
+    Ok(())
+}
+
+/// What the `PARTIAL` placement blockages of `design` cap, and how much
+/// of it the placed cells fill: one item per `RECT`, in `BLOCKAGES` then
+/// `RECT` order; see the module documentation.
+///
+/// # Errors
+///
+/// Whatever [`site_intervals`] returns.
+pub fn partial_occupancy(
+    design: &Design,
+    technology: &Technology,
+) -> Result<Vec<PartialOccupancy>, LegalizeError> {
+    let model = Model::build(design, technology)?;
+    let mut occupied = vec![0_i128; model.partials.len()];
+    let mut hits = Vec::new();
+    for (index, component) in design.components.iter().enumerate() {
+        if let Placement::Placed(position) = component.placement {
+            let footprint = model.footprint(index, position)?;
+            model.partial_hits(footprint, &mut hits);
+            for &p in &hits {
+                occupied[p] += footprint.shared_area(&model.partials[p].rect);
+            }
+        }
+    }
+    Ok(model
+        .partials
+        .into_iter()
+        .zip(occupied)
+        .map(|(partial, occupied_area)| PartialOccupancy {
+            blockage: partial.blockage,
+            nth: partial.nth,
+            rect: partial.rect,
+            max_density: partial.text,
+            usable_area: partial.usable,
+            capacity: partial.capacity,
+            occupied_area,
+        })
+        .collect())
 }
 
 /// What the placement keep-outs of `design` remove from its rows and which

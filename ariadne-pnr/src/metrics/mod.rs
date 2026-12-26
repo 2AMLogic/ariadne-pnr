@@ -79,11 +79,11 @@
 //!   largest connected set of them. Two vacant sites connect through a
 //!   shared horizontal or vertical edge of positive length, within or
 //!   across rows. Sites under a `PLACED` footprint, under an immutable
-//!   one, under a keep-out or outside the die separate. The object is
-//!   `null` when the legalizer cannot read the rows, the die, the
-//!   components or a keep-out (for example, an unsupported or overlapping
-//!   row, or a `PARTIAL` placement blockage). With no vacant site the
-//!   areas are 0.
+//!   one, under a keep-out or outside the die separate; a site under a
+//!   `PARTIAL` blockage is vacant like any other, the cap being no
+//!   keep-out. The object is `null` when the legalizer cannot read the
+//!   rows, the die, the components or a keep-out (for example, an
+//!   unsupported or overlapping row). With no vacant site the areas are 0.
 //! - `keep_outs`: what the placement keep-outs of the design, its
 //!   `PLACEMENT` blockages and the halos of its `FIXED` and `COVER`
 //!   components, remove from the rows and which placed cells they hit, in
@@ -101,7 +101,9 @@
 //!   blockage rectangles in `BLOCKAGES` order, then the halos in
 //!   `COMPONENTS` order, each with `soft`, `component` (the halo's
 //!   component, `null` for a blockage) and `rect`
-//!   `[x0, y0, x1, y1]`. The object is `null` whenever `empty_sites` is.
+//!   `[x0, y0, x1, y1]`. A `PARTIAL` blockage is no keep-out and is not
+//!   listed; `legalize::partial_occupancy` reports its cap. The object is
+//!   `null` whenever `empty_sites` is.
 //! - `displacement`: `null` without a reference; otherwise the `count` of
 //!   movable components, their `l1_sum`, and `mean`, `p95` (nearest rank) and
 //!   `max`, each `null` when the count is zero.

@@ -1,7 +1,7 @@
 //! Free site intervals and the Abacus assignment. The documentation of
 //! [`super`] states the method and its sources.
 use super::regions::{carve, check_capacity, Confinement, Demand};
-use super::{overlap_witnesses, Cell, LegalizeError, Model, Rect, Site};
+use super::{check_with, overlap_witnesses, Cell, LegalizeError, Model, Rect, Site};
 use crate::def::{Design, Orientation, Placement, Position};
 use crate::geometry::Dbu;
 use crate::lef::Technology;
@@ -223,6 +223,7 @@ pub(crate) fn legalize_with(
             .collect::<Vec<_>>(),
         &owned,
     )?;
+    check_with(&model)?;
     let key = |cell: &Movable| design.components[cell.component].name.as_str();
     movables.sort_by(|a, b| {
         a.x.cmp(&b.x)
@@ -253,9 +254,27 @@ pub(crate) fn legalize_with(
     };
     // The immovable footprints, then those of the cells already assigned.
     let mut taken = obstacles;
+    // What each capped rectangle still admits, over every phase.
+    let mut budget: Vec<i128> = model
+        .partials
+        .iter()
+        .map(|partial| partial.capacity)
+        .collect();
     for phase in phases {
         let free = free_intervals(&model, model.takes_sites(&taken));
-        let intervals = confinement.runs(&carve(&free, design), phase);
+        let runs = confinement.runs(&carve(&free, design), phase);
+        let intervals: Vec<SiteInterval> = runs.iter().map(|run| run.interval).collect();
+        // Per interval, the area one site of it charges each capped
+        // rectangle it lies in.
+        let charges: Vec<Vec<(usize, i128)>> = runs
+            .iter()
+            .map(|run| {
+                run.capped
+                    .iter()
+                    .map(|zone| (zone.region, zone.site_area))
+                    .collect()
+            })
+            .collect();
         stats.intervals += intervals.len();
         // Intervals come in increasing (y, x). A band is the intervals of one y.
         let mut segments: Vec<Segment> = intervals.iter().map(Segment::new).collect();
@@ -274,6 +293,8 @@ pub(crate) fn legalize_with(
             }
             let info = &model.cells[cell.component];
             let mut best: Option<(RBig, usize, Appended)> = None;
+            // A capped rectangle whose budget a trial with room would exceed.
+            let mut blocked: Option<(usize, i128)> = None;
             let above = bands.partition_point(|band| cell.y > RBig::from(intervals[band.start].y));
             outward(
                 0..bands.len(),
@@ -319,6 +340,17 @@ pub(crate) fn legalize_with(
                         {
                             return true;
                         }
+                        if let Some(over) =
+                            charges[segment]
+                                .iter()
+                                .copied()
+                                .find(|&(region, site_area)| {
+                                    i128::from(cell.sites) * site_area > budget[region]
+                                })
+                        {
+                            blocked = blocked.or(Some(over));
+                            return true;
+                        }
                         let target = &cell.x - RBig::from(interval.x);
                         let appended = state.append(target, cell.sites, &mut stats.merges);
                         let cost = &vertical + &appended.increase;
@@ -331,13 +363,21 @@ pub(crate) fn legalize_with(
                 },
             );
             let Some((_, segment, appended)) = best else {
-                return Err(match confinement.confined[cell.component] {
-                    Some(region) => LegalizeError::UnassignedInRegion {
-                        component: name(cell.component),
-                        region: design.regions[region].name.clone(),
+                return Err(match blocked {
+                    Some((region, site_area)) => LegalizeError::PartialCapacity {
+                        blockage: model.partials[region].blockage,
+                        required: model.partials[region].capacity - budget[region]
+                            + i128::from(cell.sites) * site_area,
+                        available: model.partials[region].capacity,
                     },
-                    None => LegalizeError::Unassigned {
-                        component: name(cell.component),
+                    None => match confinement.confined[cell.component] {
+                        Some(region) => LegalizeError::UnassignedInRegion {
+                            component: name(cell.component),
+                            region: design.regions[region].name.clone(),
+                        },
+                        None => LegalizeError::Unassigned {
+                            component: name(cell.component),
+                        },
                     },
                 });
             };
@@ -346,6 +386,9 @@ pub(crate) fn legalize_with(
             state.clusters.push(appended.cluster);
             state.cells.push(index);
             state.used += cell.sites;
+            for &(region, site_area) in &charges[segment] {
+                budget[region] -= i128::from(cell.sites) * site_area;
+            }
         }
 
         for (segment, interval) in segments.iter().zip(&intervals) {
