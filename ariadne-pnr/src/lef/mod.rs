@@ -653,7 +653,7 @@ fn valid_polygon_edge((x1, y1): (Dbu, Dbu), (x2, y2): (Dbu, Dbu)) -> bool {
 
 // LEF/DEF 5.8, “Units”, table of LEF convert factors. DEF and the shared
 // geometry API can have their own constraints on the scale.
-fn valid_lef_scale(scale: i64) -> bool {
+pub(crate) fn valid_lef_scale(scale: i64) -> bool {
     matches!(
         scale,
         100 | 200 | 400 | 800 | 1000 | 2000 | 4000 | 8000 | 10000 | 20000

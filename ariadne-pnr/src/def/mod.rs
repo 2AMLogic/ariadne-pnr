@@ -116,7 +116,7 @@ pub struct Design {
 }
 
 /// Database units per micron that DEF 5.8 allows (“Units” table).
-const DEF_CONVERSION_FACTORS: [i64; 10] =
+pub(crate) const DEF_CONVERSION_FACTORS: [i64; 10] =
     [100, 200, 400, 800, 1000, 2000, 4000, 8000, 10000, 20000];
 
 impl Design {

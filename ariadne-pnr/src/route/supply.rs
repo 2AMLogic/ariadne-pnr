@@ -115,6 +115,9 @@
 //!
 //! Supply checks the inputs before setting capacities:
 //!
+//! - The design's and the library's units are conversion factors of their
+//!   formats. LEF layer names are unique, as are component instance names,
+//!   and the macro of each fixed or covered component is declared once.
 //! - The design needs `UNITS` and a `GCELLGRID` on each axis. Each grid
 //!   declaration needs at least two lines, a positive step and coordinates
 //!   representable in signed 64-bit database units.
@@ -156,8 +159,8 @@ use crate::def::{
     ViaGeometry,
 };
 use crate::geometry::{Dbu, DbuScale};
-use crate::lef::{self, Direction as LayerDirection, Layer, LayerKind, Shape, Technology};
-use std::collections::BTreeSet;
+use crate::lef::{self, Direction as LayerDirection, Layer, LayerKind, Macro, Shape, Technology};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 /// The most track coordinates, counted over every `TRACKS` statement and
@@ -200,6 +203,31 @@ impl BlockageOption {
 pub enum SupplyError {
     /// The design has no `UNITS` statement.
     MissingUnits,
+    /// The design's units are not a DEF conversion factor.
+    InvalidDefScale {
+        /// The database units per micron.
+        scale: i64,
+    },
+    /// The library's units are not a LEF conversion factor.
+    InvalidLefScale {
+        /// The database units per micron.
+        scale: i64,
+    },
+    /// The library declares a layer name more than once.
+    DuplicateLayer {
+        /// The layer.
+        layer: String,
+    },
+    /// The macro of a fixed component is declared more than once.
+    DuplicateMacro {
+        /// The macro.
+        model: String,
+    },
+    /// The design declares a component instance more than once.
+    DuplicateComponent {
+        /// The instance.
+        component: String,
+    },
     /// No `GCELLGRID` runs along the axis.
     MissingGcellGrid {
         /// The axis.
@@ -349,6 +377,21 @@ impl fmt::Display for SupplyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingUnits => f.write_str("the design has no UNITS statement"),
+            Self::InvalidDefScale { scale } => {
+                write!(f, "{scale} is not a DEF database unit conversion factor")
+            }
+            Self::InvalidLefScale { scale } => {
+                write!(f, "{scale} is not a LEF database unit conversion factor")
+            }
+            Self::DuplicateLayer { layer } => {
+                write!(f, "the library declares layer {layer} more than once")
+            }
+            Self::DuplicateMacro { model } => {
+                write!(f, "the library declares macro {model} more than once")
+            }
+            Self::DuplicateComponent { component } => {
+                write!(f, "the design declares component {component} more than once")
+            }
             Self::MissingGcellGrid { axis } => {
                 write!(f, "the design has no GCELLGRID along {}", axis_name(*axis))
             }
@@ -510,6 +553,7 @@ pub fn supply(
     via_cost: u32,
 ) -> Result<Supply, SupplyError> {
     let def_scale = design.scale.ok_or(SupplyError::MissingUnits)?;
+    check_scales(def_scale, technology.scale)?;
     let x_lines = lines(&design.gcell_grids, Axis::X)?;
     let y_lines = lines(&design.gcell_grids, Axis::Y)?;
     if let Some(die) = &design.die_area {
@@ -537,6 +581,20 @@ pub fn supply(
     })
 }
 
+/// Require the conversion factors the formats allow, which also bounds every
+/// unit conversion and placement transform well inside 128 bits.
+fn check_scales(def: DbuScale, lef: DbuScale) -> Result<(), SupplyError> {
+    let scale = def.dbu_per_micron();
+    if !def::DEF_CONVERSION_FACTORS.contains(&scale) {
+        return Err(SupplyError::InvalidDefScale { scale });
+    }
+    let scale = lef.dbu_per_micron();
+    if !lef::valid_lef_scale(scale) {
+        return Err(SupplyError::InvalidLefScale { scale });
+    }
+    Ok(())
+}
+
 /// A routing layer of the stack with its tracks and obstacles.
 struct StackLayer {
     name: String,
@@ -549,6 +607,16 @@ struct StackLayer {
 
 /// The routing layers of the library in declaration order, bottom first.
 fn stack_of(technology: &Technology) -> Result<Vec<StackLayer>, SupplyError> {
+    let mut names = HashSet::with_capacity(technology.layers.len());
+    if let Some(layer) = technology
+        .layers
+        .iter()
+        .find(|layer| !names.insert(layer.name.as_str()))
+    {
+        return Err(SupplyError::DuplicateLayer {
+            layer: layer.name.clone(),
+        });
+    }
     technology
         .layers
         .iter()
@@ -772,6 +840,24 @@ fn read_obstacles(
             stack[layer].obstacles.push(polygon);
         }
     }
+    let mut instances = HashSet::with_capacity(design.components.len());
+    if let Some(component) = design
+        .components
+        .iter()
+        .find(|component| !instances.insert(component.name.as_str()))
+    {
+        return Err(SupplyError::DuplicateComponent {
+            component: component.name.clone(),
+        });
+    }
+    // The one macro of each name, or `None` for a name declared again.
+    let mut macros: HashMap<&str, Option<&Macro>> = HashMap::with_capacity(technology.macros.len());
+    for macro_ in &technology.macros {
+        macros
+            .entry(macro_.name.as_str())
+            .and_modify(|unique| *unique = None)
+            .or_insert(Some(macro_));
+    }
     for component in &design.components {
         let (Placement::Fixed(position) | Placement::Cover(position)) = component.placement else {
             continue; // A placed component can move.
@@ -781,12 +867,15 @@ fn read_obstacles(
                 component: component.name.clone(),
             });
         }
-        let macro_ = technology.macro_by_name(&component.model).ok_or_else(|| {
-            SupplyError::UnknownMacro {
+        let macro_ = macros
+            .get(component.model.as_str())
+            .ok_or_else(|| SupplyError::UnknownMacro {
                 component: component.name.clone(),
                 model: component.model.clone(),
-            }
-        })?;
+            })?
+            .ok_or_else(|| SupplyError::DuplicateMacro {
+                model: component.model.clone(),
+            })?;
         let size = macro_.size.ok_or_else(|| SupplyError::MissingSize {
             model: macro_.name.clone(),
         })?;

@@ -10,7 +10,8 @@
 //! end: six `M1` edges, then four `M2` edges.
 
 use ariadne_pnr::def::{self, Axis, Blockage, Design, LayerBlockage, ViaGeometry};
-use ariadne_pnr::lef::{self, Technology};
+use ariadne_pnr::geometry::DbuScale;
+use ariadne_pnr::lef::{self, Shape, Technology};
 use ariadne_pnr::route::global::{
     route, Edge, EdgeKind, Node, RouteError, Routing, Schedule, MAX_CELLS, UNLIMITED,
 };
@@ -918,5 +919,103 @@ fn negative_macro_dimensions_are_rejected() {
                 error: lef::WriteError::NegativeMacroDimension(dimension),
             })
         );
+    }
+}
+
+/// A repeated name would let declaration order decide the physical grid.
+#[test]
+fn ambiguous_names_are_rejected() {
+    let fixed = design("COMPONENTS 1 ; - u BLOCK + FIXED ( 0 0 ) N ; END COMPONENTS ");
+
+    let mut clear = library();
+    clear.macros[0].obstructions.clear();
+    let clear = clear.macros[0].clone();
+    for first in [0, 1] {
+        let mut technology = library();
+        technology.macros.insert(first, clear.clone());
+        assert_eq!(
+            lef::write(&technology),
+            Err(lef::WriteError::DuplicateMacro("BLOCK".into()))
+        );
+        assert_eq!(
+            derive(&fixed, &technology),
+            Err(SupplyError::DuplicateMacro {
+                model: "BLOCK".into()
+            })
+        );
+    }
+
+    // A repeated routing or cut layer.
+    for index in [0, 1] {
+        let mut technology = library();
+        let again = technology.layers[index].clone();
+        let name = again.name.clone();
+        technology.layers.insert(index + 1, again);
+        assert_eq!(
+            lef::write(&technology),
+            Err(lef::WriteError::DuplicateLayer(name.clone()))
+        );
+        assert_eq!(
+            derive(&design(""), &technology),
+            Err(SupplyError::DuplicateLayer { layer: name })
+        );
+    }
+
+    for status in ["FIXED ( 0 1000 ) N", "PLACED ( 0 1000 ) N"] {
+        let twice = design(&format!(
+            "COMPONENTS 2 ; - u BLOCK + FIXED ( 0 0 ) N ; - u BLOCK + {status} ; \
+             END COMPONENTS "
+        ));
+        assert_eq!(
+            derive(&twice, &library()),
+            Err(SupplyError::DuplicateComponent {
+                component: "u".into()
+            })
+        );
+    }
+}
+
+/// Unit factors outside the formats are refused before any placement
+/// arithmetic, however large the coordinates.
+#[test]
+fn invalid_unit_factors_are_rejected_before_placement() {
+    for orientation in ["FN", "FS"] {
+        let mut def = design(&format!(
+            "COMPONENTS 1 ; - u BLOCK + FIXED ( 0 0 ) {orientation} ; END COMPONENTS "
+        ));
+        def.scale = Some(DbuScale::new(i64::MAX).unwrap());
+        let mut technology = library();
+        technology.scale = DbuScale::new(1).unwrap();
+        let block = &mut technology.macros[0];
+        block.size = Some((i64::MAX, i64::MAX));
+        block.origin = (i64::MIN, i64::MIN);
+        block.obstructions[0].shapes = vec![Shape::Rect((i64::MIN, 0), (i64::MIN + 1, 100))];
+        assert_eq!(
+            derive(&def, &technology),
+            Err(SupplyError::InvalidDefScale { scale: i64::MAX })
+        );
+        def.scale = Some(DbuScale::new(1000).unwrap());
+        assert_eq!(
+            derive(&def, &technology),
+            Err(SupplyError::InvalidLefScale { scale: 1 })
+        );
+    }
+}
+
+/// The widest supported factors and coordinates transform without overflow.
+#[test]
+fn extreme_coordinates_at_supported_factors_do_not_overflow() {
+    for orientation in ["N", "S", "W", "E", "FN", "FS", "FW", "FE"] {
+        let mut def = design(&format!(
+            "COMPONENTS 1 ; - u BLOCK + FIXED ( 0 0 ) {orientation} ; END COMPONENTS "
+        ));
+        def.scale = Some(DbuScale::new(20000).unwrap());
+        let mut technology = library();
+        technology.scale = DbuScale::new(100).unwrap();
+        let block = &mut technology.macros[0];
+        block.size = Some((i64::MAX, i64::MAX));
+        block.origin = (i64::MIN, i64::MIN);
+        block.obstructions[0].shapes = vec![Shape::Rect((i64::MIN, i64::MIN), (i64::MAX, 0))];
+        derive(&def, &technology).expect(orientation);
     }
 }
