@@ -2092,20 +2092,9 @@ impl<'a> Derive<'a> {
     }
 
     fn die_box(&mut self) -> Option<((i64, i64), (i64, i64))> {
-        let points = &self.design.die_area.as_ref()?.points;
-        let first = *points.first()?;
-        let mut lo = first;
-        let mut hi = first;
-        for &p in points {
-            lo = (lo.0.min(p.0), lo.1.min(p.1));
-            hi = (hi.0.max(p.0), hi.1.max(p.1));
-        }
-        if points.len() > 2
-            && !crate::metrics::is_rectangle(
-                points,
-                crate::metrics::Envelope::new(lo.0, lo.1, hi.0, hi.1),
-            )
-        {
+        let die = self.design.die_area.as_ref()?;
+        let bounds @ [lo, hi] = die.bounds()?;
+        if !die.is_rectangle(bounds) {
             self.add(Status::Unverified, "die_outline_unverified", "DIEAREA",
                 "the grid uses the die bounding box and does not clip moves to its polygonal outline");
         }

@@ -255,7 +255,6 @@ use crate::def::{
 use crate::geometry::{Dbu, DbuScale};
 use crate::lef::{Macro, Symmetry, Technology};
 use crate::metrics::geometry::footprint;
-use crate::metrics::{is_rectangle, Envelope};
 use dashu_ratio::RBig;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -1326,26 +1325,18 @@ impl<'a> Model<'a> {
 ///
 /// The order of a ring matters. The four corners of a box taken across a
 /// diagonal are a crossed outline, not that box. The ring is judged by the
-/// check the metrics use, so both read the same outlines as rectangles: a
-/// repeated point or a point inside an edge is allowed, and a ring without
-/// area is an empty rectangle, which contains no site.
+/// rule of the DEF model, which the metrics and the floorplanner read too,
+/// so all read the same outlines as rectangles: a repeated point or a point
+/// inside an edge is allowed, and a ring without area is an empty
+/// rectangle, which contains no site. Less than two points is no outline.
 fn die_rect(die: &DieArea) -> Result<Rect, LegalizeError> {
-    let xs = die.points.iter().map(|point| point.0);
-    let ys = die.points.iter().map(|point| point.1);
-    let (Some(x0), Some(x1), Some(y0), Some(y1)) =
-        (xs.clone().min(), xs.max(), ys.clone().min(), ys.max())
-    else {
-        return Err(LegalizeError::UnsupportedDieArea);
-    };
-    let rectangular = match die.points.len() {
-        0 | 1 => false,
-        2 => true,
-        _ => is_rectangle(&die.points, Envelope::new(x0, y0, x1, y1)),
-    };
-    if !rectangular {
-        return Err(LegalizeError::UnsupportedDieArea);
-    }
-    Ok(Rect { x0, y0, x1, y1 })
+    let bounds @ [(x0, y0), (x1, y1)] = die
+        .bounds()
+        .filter(|_| die.points.len() > 1)
+        .ok_or(LegalizeError::UnsupportedDieArea)?;
+    die.is_rectangle(bounds)
+        .then_some(Rect { x0, y0, x1, y1 })
+        .ok_or(LegalizeError::UnsupportedDieArea)
 }
 
 /// Leaves in `hits` the indices, in `order`, of the rectangles that share

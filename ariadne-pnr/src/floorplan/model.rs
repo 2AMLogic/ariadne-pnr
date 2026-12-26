@@ -7,15 +7,15 @@ use super::{
     MAX_BLOCKS,
 };
 use crate::def::{
-    self, Blockage, Connection, Design, DieArea, Group, Halo, Orientation, Placement,
-    PlacementLimit, Position, Region, RegionKind,
+    self, Blockage, Connection, Design, Group, Halo, Orientation, Placement, PlacementLimit,
+    Position, Region, RegionKind,
 };
 use crate::def::{is_pattern, matches};
 use crate::geometry::DbuScale;
 use crate::lef::{Symmetry, Technology};
 use crate::legalize::{self, LegalizeError, RowCapacity, Site, HORIZONTAL, ORIENTATION_MASKS};
 use crate::metrics::geometry::{footprint, MacroGeometry, Scale};
-use crate::metrics::{is_rectangle, pin_bounds, Code, Envelope};
+use crate::metrics::{pin_bounds, Code};
 use std::collections::{HashMap, HashSet};
 
 /// A half-open rectangle in DEF database units, computed in 128 bits.
@@ -1445,33 +1445,23 @@ impl<'a> Model<'a> {
     }
 }
 
-/// The die as a rectangle.
+/// The die as a rectangle: two opposite corners, or a ring that follows the
+/// perimeter of their box once in either direction, as the DEF model reads
+/// it. An outline of one point is a rectangle without area, which holds no
+/// core.
 fn die_rect(design: &Design) -> Result<Rect> {
     let die = design.die_area.as_ref().ok_or(InputError::UnsupportedDie)?;
-    let Some(envelope) = envelope_of(die) else {
-        return Err(InputError::UnsupportedDie.into());
-    };
-    let rectangular = match die.points.len() {
-        2 => true,
-        _ => is_rectangle(&die.points, envelope),
-    };
-    if !rectangular {
-        return Err(InputError::UnsupportedDie.into());
-    }
-    Ok(Rect::new(
-        i128::from(envelope.x0),
-        i128::from(envelope.y0),
-        i128::from(envelope.x1),
-        i128::from(envelope.y1),
-    ))
-}
-
-fn envelope_of(die: &DieArea) -> Option<Envelope> {
-    let x0 = die.points.iter().map(|p| p.0).min()?;
-    let x1 = die.points.iter().map(|p| p.0).max()?;
-    let y0 = die.points.iter().map(|p| p.1).min()?;
-    let y1 = die.points.iter().map(|p| p.1).max()?;
-    Some(Envelope::new(x0, y0, x1, y1))
+    let bounds @ [(x0, y0), (x1, y1)] = die.bounds().ok_or(InputError::UnsupportedDie)?;
+    die.is_rectangle(bounds)
+        .then(|| {
+            Rect::new(
+                i128::from(x0),
+                i128::from(y0),
+                i128::from(x1),
+                i128::from(y1),
+            )
+        })
+        .ok_or_else(|| InputError::UnsupportedDie.into())
 }
 
 /// The one site the rows name, in DEF database units, and the rows on the

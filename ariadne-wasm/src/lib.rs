@@ -488,13 +488,7 @@ fn extract_layout(design: &Design, library: &Technology, wa_gamma: f64) -> Extra
     let ratio = def_scale as f64 / lef_scale as f64;
 
     let die = design.die_area.as_ref().and_then(|d| {
-        if d.points.is_empty() {
-            return None;
-        }
-        let x0 = d.points.iter().map(|p| p.0).min().unwrap_or(0);
-        let x1 = d.points.iter().map(|p| p.0).max().unwrap_or(0);
-        let y0 = d.points.iter().map(|p| p.1).min().unwrap_or(0);
-        let y1 = d.points.iter().map(|p| p.1).max().unwrap_or(0);
+        let [(x0, y0), (x1, y1)] = d.bounds()?;
         Some(DieBounds {
             x0,
             y0,
@@ -1576,6 +1570,38 @@ END DESIGN
         assert_eq!(
             out,
             r#"{"wa":{"gamma":0,"objective":0,"movable_cells":2,"evaluated_nets":3,"max_force":0}}"#
+        );
+    }
+
+    #[test]
+    fn a_die_that_is_not_a_rectangle_keeps_its_bounds_and_its_vertices_in_order() {
+        let corners = "DIEAREA ( 0 0 ) ( 8000 4800 ) ;";
+        // A notch of 1200 DBU in the upper left corner.
+        let notch =
+            "DIEAREA ( 0 0 ) ( 8000 0 ) ( 8000 4800 ) ( 1200 4800 ) ( 1200 4000 ) ( 0 4000 ) ;";
+        let notched = SAMPLE_DEF.replace(corners, notch);
+        assert_ne!(notched, SAMPLE_DEF);
+        let json = evaluate_payload(&build_payload("4", "400", SAMPLE_LEF, &notched));
+        // The metrics refuse the outline; the layout still draws it.
+        assert!(json.contains("\"ok\":false"));
+        assert!(json.contains("\"stage\":\"metrics_evaluate\""));
+        assert!(json.contains("\"code\":\"polygonal_die_unsupported\""));
+        assert!(
+            json.contains(concat!(
+                "\"die\":{\"x0\":0,\"y0\":0,\"x1\":8000,\"y1\":4800,",
+                "\"points\":[[0,0],[8000,0],[8000,4800],[1200,4800],[1200,4000],[0,4000]]}"
+            )),
+            "{json}"
+        );
+
+        // The bounds are the same whichever corner comes first, and the
+        // vertices stay as written.
+        let reversed = SAMPLE_DEF.replace(corners, "DIEAREA ( 8000 4800 ) ( 0 0 ) ;");
+        let json = evaluate_payload(&build_payload("4", "400", SAMPLE_LEF, &reversed));
+        assert!(json.contains("\"ok\":true"), "{json}");
+        assert!(
+            json.contains("\"die\":{\"x0\":0,\"y0\":0,\"x1\":8000,\"y1\":4800,\"points\":[[8000,4800],[0,0]]}"),
+            "{json}"
         );
     }
 }

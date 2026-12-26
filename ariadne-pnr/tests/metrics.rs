@@ -912,6 +912,20 @@ fn the_envelope_is_the_die_or_an_option_and_never_a_polygon() {
     options.envelope = Some(Envelope::new(5, 0, 5, 5));
     let error = evaluate(&library, &design, &options, None).unwrap_err();
     assert_eq!(code_of(&error), vec![Code::InvalidEnvelope]);
+
+    // An outline without area is an envelope without area, which the grid
+    // refuses: at the origin when the outline has no point at all.
+    for (points, subject) in [
+        (vec![], "(0 0) (0 0)"),
+        (vec![(5, 7)], "(5 7) (5 7)"),
+        (vec![(5, 7), (5, 7)], "(5 7) (5 7)"),
+    ] {
+        let mut outline = design.clone();
+        outline.die_area = Some(def::DieArea { points });
+        let error = evaluate(&library, &outline, &grid(1, 1), None).unwrap_err();
+        assert_eq!(code_of(&error), vec![Code::InvalidEnvelope], "{subject}");
+        assert_eq!(error.diagnostics[0].subject, subject);
+    }
 }
 
 #[test]
