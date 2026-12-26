@@ -834,6 +834,70 @@ fn malformed_numbers_and_inexact_versions_are_refused() {
 }
 
 #[test]
+fn criticality_range_version_conflicts_and_unicode_follow_the_contract() {
+    let document = |head: &str, criticality: &str, tail: &str| {
+        format!(
+            "{{{head}\"nets\":[{{\"net_name\":\"clk\",\"criticality\":{criticality}}}],\
+             \"summary\":{{\"nets_truncated\":false}}{tail}}}"
+        )
+    };
+    // The range is judged on the number as written, not as `f64` rounds it.
+    for criticality in [
+        "1.0000000000000001",
+        "-1e-400",
+        "-0.0000001e-400",
+        "10000000000000000001e-19",
+        "0.10000000000000000001e1",
+    ] {
+        let error = Guidance::parse(&document("", criticality, "")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "1 diagnostic(s)\nclk [criticality_out_of_range]: criticality {criticality} \
+                 is outside [0, 1]"
+            )
+        );
+    }
+    for (criticality, read) in [
+        ("0", 0.0),
+        ("-0", 0.0),
+        ("-0.0e9", 0.0),
+        ("0e99999999999999999999999999999999999999999", 0.0),
+        ("1e-99999999999999999999999999999999999999999", 0.0),
+        ("1", 1.0),
+        ("1.000", 1.0),
+        ("100e-2", 1.0),
+        ("0.99999999999999999999", 1.0),
+    ] {
+        let guidance = Guidance::parse(&document("", criticality, "")).unwrap();
+        assert_eq!(guidance.nets()[0].1, Some(read), "{criticality}");
+    }
+
+    // Conflicting versions are refused in either order.
+    for (head, tail) in [
+        ("\"version\":1,\"version\":2,", ""),
+        ("\"version\":2,\"version\":1,", ""),
+        ("\"version\":1,", ",\"version\":2"),
+    ] {
+        let error = Guidance::parse(&document(head, "0", tail)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "1 diagnostic(s)\nversion [unsupported_version]: the guidance states version 2; \
+             this crate reads version 1",
+            "{head}{tail}"
+        );
+    }
+
+    // U+0085 needs no escape in a JSON string (RFC 8259 section 7).
+    for note in ["\"note\":\"\u{85}\",", "\"note\":\"\\u0085\","] {
+        assert!(
+            Guidance::parse(&document(note, "0", "")).is_ok(),
+            "{note:?}"
+        );
+    }
+}
+
+#[test]
 fn the_critical_net_weight_is_checked_at_both_entry_points() {
     let design = reg_to_reg();
     let technology = lef::parse(CELL_LIBRARY).unwrap();

@@ -15,8 +15,9 @@
 //!   passes the net bit, or a finite number in `[0, 1]`: the setup slack
 //!   of the worst path through the net bit against a reference slack,
 //!   clamped and taken to an exponent by Chronos, so that 1 is a failing
-//!   path and 0 one with all the slack the reference allows. A net bit is
-//!   listed once.
+//!   path and 0 one with all the slack the reference allows. The range is
+//!   judged on the number as written, before it is rounded to `f64`. A net
+//!   bit is listed once.
 //! - `summary.nets_truncated` is a boolean: whether `nets` leaves net bits
 //!   out. Chronos then keeps the most critical ones, the most critical
 //!   first.
@@ -25,7 +26,8 @@
 //!   `violations`, `cell_groups` and `buffer_cells`. A later export may add
 //!   members freely.
 //! - A document may state the contract it was written for in a top-level
-//!   `version`, which must then be the number 1. Any other value is refused
+//!   `version`, which must then be the number 1, in every `version` member
+//!   should it state several. Any other value is refused
 //!   with [`GuidanceCode::UnsupportedVersion`], so an export that changes
 //!   what this contract reads is refused once it states a later version,
 //!   never misread.
@@ -253,30 +255,61 @@ impl Found {
     }
 }
 
-/// A JSON value as a diagnostic names it: a number as `text` writes it, the
-/// rest by its kind.
-fn spell(value: &Value, text: Option<&str>) -> String {
-    match (value, text) {
-        (Value::Int(_) | Value::Float(_), Some(text)) => text.to_owned(),
-        (other, _) => other.to_string(),
+/// A JSON value as a diagnostic names it: a number as written, the rest by
+/// its kind.
+fn spell(text: &str) -> String {
+    match json::parse(text) {
+        Ok(Value::Int(_) | Value::Float(_)) | Err(_) => text.to_owned(),
+        Ok(other) => other.to_string(),
     }
 }
 
-/// Whether `text`, one well-formed JSON value, is a number equal to one
-/// exactly: rounding to `f64` would also admit its near neighbours.
-fn is_one(text: &str) -> bool {
-    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
-    let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = format!("{integer}{fraction}");
-    let significant = digits.trim_start_matches('0');
-    // One is a single `1` whose place the exponent and the point put at units.
-    let Some(zeros) = significant.strip_prefix('1') else {
-        return false;
-    };
-    zeros.bytes().all(|b| b == b'0')
-        && exponent
-            .parse::<i128>()
-            .is_ok_and(|e| e == fraction.len() as i128 - zeros.len() as i128)
+/// A JSON number as written, without rounding: its magnitude is
+/// `0.digits` times ten to the `point`. Rounding to `f64` would move the
+/// near neighbours of zero and one onto them.
+struct Decimal {
+    negative: bool,
+    /// The significant digits, with no zero at either end; empty for zero.
+    digits: String,
+    point: i128,
+}
+
+impl Decimal {
+    /// Reads `text`, or `None` when it starts no JSON number. `text` is one
+    /// well-formed JSON value.
+    fn read(text: &str) -> Option<Self> {
+        let unsigned = text.strip_prefix('-').unwrap_or(text);
+        if !unsigned.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+        let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let all = format!("{integer}{fraction}");
+        let significant = all.trim_start_matches('0');
+        let leading = all.len() - significant.len();
+        // An exponent beyond `i64` is as good as the end of its range.
+        let exponent = exponent
+            .parse::<i64>()
+            .unwrap_or(if exponent.starts_with('-') {
+                i64::MIN
+            } else {
+                i64::MAX
+            });
+        Some(Self {
+            negative: unsigned.len() < text.len(),
+            digits: significant.trim_end_matches('0').to_owned(),
+            point: i128::from(exponent) + integer.len() as i128 - leading as i128,
+        })
+    }
+
+    fn is_one(&self) -> bool {
+        !self.negative && self.digits == "1" && self.point == 1
+    }
+
+    /// Whether the number is in `[0, 1]`; a negative zero is zero.
+    fn is_in_unit_interval(&self) -> bool {
+        self.digits.is_empty() || (!self.negative && (self.point <= 0 || self.is_one()))
+    }
 }
 
 /// The wirelength weight of a net of `criticality`: see the module
@@ -329,17 +362,21 @@ impl Guidance {
                 "the guidance must be a JSON object",
             ));
         }
-        if let Some(version) = document.get("version") {
-            if !json::member_text(text, "version").is_some_and(is_one) {
-                return Err(GuidanceError::single(
-                    GuidanceCode::UnsupportedVersion,
-                    "version",
-                    format!(
-                        "the guidance states version {}; this crate reads version 1",
-                        spell(version, json::member_text(text, "version"))
-                    ),
-                ));
-            }
+        let members = json::members(text);
+        // Every `version` member is judged, not only the one a reader would
+        // pick, so that their order cannot decide what the document states.
+        let other_version = members.iter().find(|(name, stated)| {
+            name == "version" && !Decimal::read(stated).is_some_and(|d| d.is_one())
+        });
+        if let Some((_, stated)) = other_version {
+            return Err(GuidanceError::single(
+                GuidanceCode::UnsupportedVersion,
+                "version",
+                format!(
+                    "the guidance states version {}; this crate reads version 1",
+                    spell(stated)
+                ),
+            ));
         }
         let mut found = Found::default();
         let truncated = document
@@ -360,7 +397,13 @@ impl Guidance {
         let records = document.get("nets").and_then(Value::as_array);
         let mut nets: Vec<(String, Option<f64>)> = Vec::new();
         match records {
-            Some(records) => nets = Self::records(records, &mut found),
+            Some(records) => {
+                let written = members
+                    .iter()
+                    .find(|(name, _)| name == "nets")
+                    .map_or_else(Vec::new, |(_, value)| json::elements(value));
+                nets = Self::records(records, &written, &mut found);
+            }
             None => found.push(GuidanceCode::MalformedDocument, "nets", "must be an array"),
         }
         found.finish()?;
@@ -375,11 +418,16 @@ impl Guidance {
     }
 
     /// The net records of `records` in order, each defect of one pushed to
-    /// `found`. A defective record is left out.
-    fn records(records: &[Value], found: &mut Found) -> Vec<(String, Option<f64>)> {
+    /// `found`. A defective record is left out. `written` is the text of
+    /// each record, in the same order.
+    fn records(
+        records: &[Value],
+        written: &[&str],
+        found: &mut Found,
+    ) -> Vec<(String, Option<f64>)> {
         let mut nets: Vec<(String, Option<f64>)> = Vec::with_capacity(records.len());
         let mut listed: HashSet<&str> = HashSet::with_capacity(records.len());
-        for (index, record) in records.iter().enumerate() {
+        for (index, (record, text)) in records.iter().zip(written).enumerate() {
             let fields = record.as_object();
             let name = record.get("net_name").and_then(Value::as_str);
             let Some(name) = name.filter(|_| fields.is_some()) else {
@@ -404,25 +452,29 @@ impl Guidance {
             }
             let criticality = match record.get("criticality") {
                 Some(value) if value.is_null() => None,
-                Some(value @ (Value::Int(_) | Value::Float(_))) => match value.as_f64() {
-                    Some(criticality) if (0.0..=1.0).contains(&criticality) => Some(criticality),
-                    Some(criticality) => {
-                        found.push(
-                            GuidanceCode::CriticalityOutOfRange,
-                            name,
-                            format!("criticality {criticality} is outside [0, 1]"),
-                        );
-                        continue;
-                    }
-                    None => {
+                Some(value @ (Value::Int(_) | Value::Float(_))) => {
+                    let Some(criticality) = value.as_f64() else {
                         found.push(
                             GuidanceCode::NonFiniteCriticality,
                             name,
                             "criticality must be finite",
                         );
                         continue;
+                    };
+                    let stated = json::members(text)
+                        .into_iter()
+                        .find(|(member, _)| member == "criticality")
+                        .map_or("", |(_, stated)| stated);
+                    if !Decimal::read(stated).is_some_and(|d| d.is_in_unit_interval()) {
+                        found.push(
+                            GuidanceCode::CriticalityOutOfRange,
+                            name,
+                            format!("criticality {stated} is outside [0, 1]"),
+                        );
+                        continue;
                     }
-                },
+                    Some(criticality)
+                }
                 _ => {
                     found.push(
                         GuidanceCode::MalformedCriticality,
