@@ -153,7 +153,11 @@ pub struct Report {
 impl Report {
     /// The report of `solution` of `model`, whose request gives the seed
     /// and the budget.
-    pub(crate) fn of(model: &Model<'_>, solution: &Solution, design: &Design) -> Self {
+    pub(crate) fn of(
+        model: &Model<'_>,
+        solution: &Solution,
+        design: &Design,
+    ) -> Result<Self, super::FloorplanError> {
         let state = &solution.state;
         let mut blocks = Vec::with_capacity(state.len());
         let mut rects = Vec::with_capacity(state.len());
@@ -185,7 +189,7 @@ impl Report {
                 halo: model
                     .halo_rect(index, placed)
                     .map(|halo| [dbu(halo.x0), dbu(halo.y0), dbu(halo.x1), dbu(halo.y1)]),
-                available_sites: soft.map(|_| model.available_sites(index, rect)),
+                available_sites: soft.map(|_| i128::from(model.fence_sites(index, rect).available)),
                 required_sites: soft.map(|(_, need, _, _)| need),
                 widest_member_sites: soft.map(|(_, _, widest, _)| widest),
                 members: soft.map(|(_, _, _, members)| members),
@@ -195,41 +199,33 @@ impl Report {
         }
         let envelope = envelope_of(&rects, &blocks);
         let cost = solution.cost;
-        let mut nets: Vec<(usize, NetReport)> = model
-            .nets
-            .iter()
-            .enumerate()
-            .filter_map(|(index, net)| {
-                let hpwl = model.net_half_perimeter(net, state, |_| true)?;
-                let weight = if net.io {
-                    model.weights.io
-                } else {
-                    model.weights.inter_block
-                };
-                Some((
-                    index,
-                    NetReport {
-                        name: net.name.clone(),
-                        class: if net.io { "io" } else { "inter_block" },
-                        endpoints: net.ends.len(),
-                        hpwl,
-                        weighted: i128::from(weight) * hpwl,
-                    },
-                ))
-            })
-            .collect();
-        // Heaviest first, in DEF order among equals, before truncation.
-        nets.sort_by(|(a, x), (b, y)| y.weighted.cmp(&x.weighted).then(a.cmp(b)));
+        let mut nets = Vec::with_capacity(model.nets.len());
+        for net in &model.nets {
+            let Some(hpwl) = model.net_half_perimeter(net, state, |_| true)? else {
+                continue;
+            };
+            let weight = if net.io {
+                model.weights.io
+            } else {
+                model.weights.inter_block
+            };
+            // This term is bounded by the already checked, nonnegative total.
+            nets.push(NetReport {
+                name: net.name.clone(),
+                class: if net.io { "io" } else { "inter_block" },
+                endpoints: net.ends.len(),
+                hpwl,
+                weighted: i128::from(weight) * hpwl,
+            });
+        }
+        // The stable sort keeps DEF order among equal weights.
+        nets.sort_by_key(|net| std::cmp::Reverse(net.weighted));
         let hpwl = HpwlReport {
             inter_block: cost.inter,
             io: cost.io,
             nets: nets.len(),
             omitted: nets.len().saturating_sub(MAX_LISTED_NETS),
-            items: nets
-                .into_iter()
-                .take(MAX_LISTED_NETS)
-                .map(|(_, net)| net)
-                .collect(),
+            items: nets.into_iter().take(MAX_LISTED_NETS).collect(),
         };
         let core_area = model.core.area();
         let block_area: i128 = rects.iter().map(|rect| rect.area()).sum();
@@ -244,7 +240,7 @@ impl Report {
         };
         let listed = blocks.len().min(MAX_LISTED_BLOCKS);
         let omitted = blocks.split_off(listed);
-        Self {
+        Ok(Self {
             design: design.name.clone(),
             seed: model.request.seed,
             budget: model.request.budget,
@@ -255,7 +251,7 @@ impl Report {
                 Search::LocalSearch
             },
             optimal: solution.exhaustive,
-            objective: cost.total(model.weights),
+            objective: solution.total,
             weights: model.weights,
             core: Core {
                 x0: dbu(model.core.x0),
@@ -277,7 +273,7 @@ impl Report {
             envelope,
             metrics,
             hpwl,
-        }
+        })
     }
 
     /// The JSON of the module's schema.

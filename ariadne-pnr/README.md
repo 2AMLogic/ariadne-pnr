@@ -164,6 +164,12 @@ an optional declared `area` that must equal the members' cell area. The
 `weights` scale the three terms of the objective and the `budget` bounds
 the candidate evaluations; `seed` is only used by the heuristic search.
 
+A fence counts contiguous free runs wide enough for at least one member
+allowed in that row orientation. Members that can use only a subset of the
+row orientations must fit their combined capacity. A hard macro keeps its
+input DEF halo when the request omits one. When both specify margins, the
+output has a hard halo with the larger margin on each side in macro coordinates.
+
 The report is the `ariadne-pnr/floorplan/1` schema: the `search` that ran
 and whether it is `optimal`; the `objective`; each block's `orientation`
 or `shape`, `location`, `footprint`, `halo` and, for a fence, the

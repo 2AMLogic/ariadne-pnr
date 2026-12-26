@@ -13,7 +13,7 @@ use crate::def::{
 use crate::def::{is_pattern, matches};
 use crate::geometry::DbuScale;
 use crate::lef::{Symmetry, Technology};
-use crate::legalize::{self, LegalizeError, Site};
+use crate::legalize::{self, LegalizeError, RowCapacity, Site, HORIZONTAL, ORIENTATION_MASKS};
 use crate::metrics::geometry::{footprint, MacroGeometry, Scale};
 use crate::metrics::{is_rectangle, pin_bounds, Code, Envelope};
 use std::collections::{HashMap, HashSet};
@@ -77,15 +77,6 @@ impl Rect {
     }
 }
 
-/// The four orientations a horizontal row may take, the order of a
-/// module's row mask.
-const HORIZONTAL: [Orientation; 4] = [
-    Orientation::N,
-    Orientation::FN,
-    Orientation::S,
-    Orientation::FS,
-];
-
 /// The placement of one block: a choice and a grid cell. The derived order
 /// is the tie-breaking order of the module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -127,10 +118,24 @@ impl Choice {
     }
 }
 
+/// Capacity of a candidate in whole sites, and its largest observed deficit.
+#[derive(Default)]
+pub(crate) struct FenceSites {
+    pub available: i64,
+    shortfall: i128,
+}
+
+/// Site width and allowed row orientations of one fenced cell.
+pub(crate) struct MemberDemand {
+    width: i64,
+    allowed: usize,
+}
+
 pub(crate) enum Kind<'a> {
     Hard {
         component: usize,
         pins: MacroGeometry<'a>,
+        halo: Option<Halo>,
     },
     Soft {
         module: usize,
@@ -138,8 +143,9 @@ pub(crate) enum Kind<'a> {
         area: i128,
         /// The least number of available sites the fence must offer.
         need: u128,
-        /// Which of [`HORIZONTAL`] every member's macro allows.
-        row_mask: [bool; 4],
+        demands: Vec<MemberDemand>,
+        /// Width of the smallest member eligible for each row orientation.
+        min_width: [Option<i64>; 4],
     },
 }
 
@@ -147,6 +153,21 @@ pub(crate) struct Block<'a> {
     pub name: String,
     pub kind: Kind<'a>,
     pub choices: Vec<Choice>,
+}
+
+impl Block<'_> {
+    /// All cells in tie-breaking order. Skip an empty Cartesian product
+    /// before walking either axis, even when the other has billions of cells.
+    pub fn placements(&self) -> impl Iterator<Item = Placed> + '_ {
+        self.choices
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.xs.is_empty() && !c.ys.is_empty())
+            .flat_map(|(choice, c)| {
+                c.xs.iter()
+                    .flat_map(move |sx| c.ys.iter().map(move |sy| Placed { choice, sx, sy }))
+            })
+    }
 }
 
 /// A horizontal row on the grid, with the sites that pre-existing
@@ -187,10 +208,17 @@ pub(crate) struct Cost {
 }
 
 impl Cost {
-    pub fn total(&self, weights: Weights) -> i128 {
-        i128::from(weights.area) * self.area
-            + i128::from(weights.inter_block) * self.inter
-            + i128::from(weights.io) * self.io
+    pub fn total(&self, weights: Weights) -> Result<i128> {
+        [
+            (self.area, weights.area),
+            (self.inter, weights.inter_block),
+            (self.io, weights.io),
+        ]
+        .into_iter()
+        .try_fold(0_i128, |sum, (value, weight)| {
+            sum.checked_add(value.checked_mul(i128::from(weight))?)
+        })
+        .ok_or_else(|| overflow("weighted objective").into())
     }
 }
 
@@ -222,8 +250,6 @@ pub(crate) struct Model<'a> {
     /// Per soft module in request order, its widest member in sites, which
     /// every shape of the module is at least as wide as.
     pub widest: Vec<i64>,
-    /// Per block, the `HALO` to write, when it is a hard block with one.
-    pub halos: Vec<Option<Margins>>,
 }
 
 type Result<T> = std::result::Result<T, FloorplanError>;
@@ -386,32 +412,40 @@ fn dbu(value: i128) -> i64 {
     i64::try_from(value).expect("a coordinate inside the core")
 }
 
-/// The growth of the halo of `margins` around a box of `size` placed with
-/// `orientation`, on `[x0, y0, x1, y1]`, by the table of [`legalize`].
-fn halo_growth(
-    margins: Margins,
-    size: (i64, i64),
-    orientation: Orientation,
+/// Combine the input and requested keep-outs in the macro's own axes.
+fn effective_halo(
+    existing: Option<Halo>,
+    requested: Option<Margins>,
     component: &str,
-) -> std::result::Result<[i64; 4], LegalizeError> {
-    let grown = legalize::halo_rect(
-        legalize::Rect {
-            x0: 0,
-            y0: 0,
-            x1: size.0,
-            y1: size.1,
-        },
-        orientation,
-        &Halo {
+) -> Result<Option<Halo>> {
+    let requested = requested.map(|m| Halo {
+        soft: false,
+        left: m.left,
+        bottom: m.bottom,
+        right: m.right,
+        top: m.top,
+    });
+    for halo in [existing, requested].into_iter().flatten() {
+        if [halo.left, halo.bottom, halo.right, halo.top]
+            .iter()
+            .any(|&margin| margin < 0)
+        {
+            return Err(InputError::NegativeHalo {
+                component: component.to_owned(),
+            }
+            .into());
+        }
+    }
+    Ok(match (existing, requested) {
+        (Some(a), Some(b)) => Some(Halo {
             soft: false,
-            left: margins.left,
-            bottom: margins.bottom,
-            right: margins.right,
-            top: margins.top,
-        },
-        component,
-    )?;
-    Ok([-grown.x0, -grown.y0, grown.x1 - size.0, grown.y1 - size.1])
+            left: a.left.max(b.left),
+            bottom: a.bottom.max(b.bottom),
+            right: a.right.max(b.right),
+            top: a.top.max(b.top),
+        }),
+        _ => existing.or(requested),
+    })
 }
 
 impl<'a> Model<'a> {
@@ -461,6 +495,10 @@ impl<'a> Model<'a> {
         if core.x0 >= core.x1 || core.y0 >= core.y1 {
             return Err(InputError::CoreEmpty.into());
         }
+        // The objective, report and overlap penalties use areas bounded by the core.
+        (core.x1 - core.x0)
+            .checked_mul(core.y1 - core.y0)
+            .ok_or_else(|| overflow("core area"))?;
         if core.x0 < die.x0 || core.y0 < die.y0 || core.x1 > die.x1 || core.y1 > die.y1 {
             return Err(InputError::CoreOutsideDie.into());
         }
@@ -480,14 +518,14 @@ impl<'a> Model<'a> {
                 Axis::X => (grid_x, site_width),
                 Axis::Y => (grid_y, row_height),
             };
-            if (coordinate - origin).rem_euclid(pitch) != 0 {
+            if (i128::from(coordinate) - i128::from(origin)).rem_euclid(i128::from(pitch)) != 0 {
                 return Err(InputError::CoreOffGrid { axis, coordinate }.into());
             }
         }
-        let cols = floor_index(core.x1, i128::from(grid_x), i128::from(site_width))
-            - ceil_index(core.x0, i128::from(grid_x), i128::from(site_width));
-        let rows = floor_index(core.y1, i128::from(grid_y), i128::from(row_height))
-            - ceil_index(core.y0, i128::from(grid_y), i128::from(row_height));
+        let cols = i64::try_from((core.x1 - core.x0) / i128::from(site_width))
+            .map_err(|_| overflow("core columns"))?;
+        let rows = i64::try_from((core.y1 - core.y0) / i128::from(row_height))
+            .map_err(|_| overflow("core rows"))?;
         let mut model = Self {
             design,
             request,
@@ -508,7 +546,6 @@ impl<'a> Model<'a> {
             weights: request.weights,
             site_area: i128::from(site_width) * i128::from(row_height),
             widest: Vec::new(),
-            halos: Vec::new(),
         };
         model.read_fixed(design, technology, scale)?;
         Ok(model)
@@ -636,7 +673,6 @@ impl<'a> Model<'a> {
         let macros = technology.macro_index();
         // Per component, the block that names it and whether that is a module.
         let mut owner: Vec<Option<(String, bool)>> = vec![None; design.components.len()];
-        let mut halos = Vec::with_capacity(self.request.hard.len());
         let mut blocks = Vec::with_capacity(self.request.hard.len() + self.request.soft.len());
         for block in &self.request.hard {
             let component = *components.get(block.component.as_str()).ok_or_else(|| {
@@ -664,17 +700,7 @@ impl<'a> Model<'a> {
                 }
                 .into());
             }
-            if let Some(halo) = block.halo {
-                if [halo.left, halo.bottom, halo.right, halo.top]
-                    .iter()
-                    .any(|&margin| margin < 0)
-                {
-                    return Err(InputError::NegativeHalo {
-                        component: block.component.clone(),
-                    }
-                    .into());
-                }
-            }
+            let halo = effective_halo(entry.options.halo, block.halo, &block.component)?;
             for (axis, strap) in [(Axis::X, block.strap.x), (Axis::Y, block.strap.y)] {
                 if let Some(strap) = strap.filter(|strap| strap.pitch <= 0) {
                     return Err(InputError::StrapPitch {
@@ -698,13 +724,9 @@ impl<'a> Model<'a> {
                 {
                     continue;
                 }
-                let halo = match block.halo {
-                    Some(margins) => Some(
-                        halo_growth(margins, size, orientation, &block.component)
-                            .map_err(|error| halo_error(error, &block.component))?,
-                    ),
-                    None => None,
-                };
+                let growth = halo
+                    .as_ref()
+                    .map(|halo| legalize::halo_margins(orientation, halo));
                 let (width, height) = if orientation.swaps_axes() {
                     (size.1, size.0)
                 } else {
@@ -715,19 +737,25 @@ impl<'a> Model<'a> {
                     shape: None,
                     width,
                     height,
-                    halo,
+                    halo: growth,
                     xs: Positions::NONE,
                     ys: Positions::NONE,
                 });
             }
-            halos.push(block.halo);
             blocks.push(Block {
                 name: block.component.clone(),
-                kind: Kind::Hard { component, pins },
+                kind: Kind::Hard {
+                    component,
+                    pins,
+                    halo,
+                },
                 choices,
             });
         }
         for module in &self.request.soft {
+            def::checked_identifier(&module.name).map_err(|_| InputError::InvalidIdentifier {
+                name: module.name.clone(),
+            })?;
             if design.groups.iter().any(|g| g.name == module.name)
                 || blocks.iter().any(|block| block.name == module.name)
             {
@@ -776,9 +804,13 @@ impl<'a> Model<'a> {
                 }
             }
             let mut area = 0_i128;
-            let mut row_mask = [true; 4];
+            let mut demands = Vec::with_capacity(module.members.len());
+            let mut min_width = [None::<i64>; 4];
             let mut widest = 0;
             for member in &module.members {
+                def::checked_group_member(member).map_err(|_| InputError::InvalidIdentifier {
+                    name: member.clone(),
+                })?;
                 let component = *components.get(member.as_str()).ok_or_else(|| {
                     InputError::UnknownComponent {
                         component: member.clone(),
@@ -827,13 +859,22 @@ impl<'a> Model<'a> {
                 }
                 let flags =
                     [Symmetry::X, Symmetry::Y, Symmetry::R90].map(|s| macro_.symmetry.contains(&s));
-                for (index, &orientation) in HORIZONTAL.iter().enumerate() {
-                    row_mask[index] &=
-                        legalize::orientation_in_row(orientation, flags, self.site_symmetric_y)
-                            .is_some();
+                let width = i64::try_from(pins.size.0 / i128::from(self.site_width))
+                    .map_err(|_| overflow(member))?;
+                let allowed = legalize::allowed_rows(flags, self.site_symmetric_y);
+                demands.push(MemberDemand { width, allowed });
+                for (index, minimum) in min_width.iter_mut().enumerate() {
+                    if allowed & (1 << index) != 0 {
+                        *minimum = Some(minimum.unwrap_or(width).min(width));
+                    }
                 }
-                area += pins.size.0 * pins.size.1;
-                widest = widest.max(ceil_index(pins.size.0, 0, i128::from(self.site_width)));
+                area = pins
+                    .size
+                    .0
+                    .checked_mul(pins.size.1)
+                    .and_then(|cell_area| area.checked_add(cell_area))
+                    .ok_or_else(|| overflow(&module.name))?;
+                widest = widest.max(width);
             }
             let requested: HashSet<&str> = module.members.iter().map(String::as_str).collect();
             for member in module.members.iter().filter(|member| is_pattern(member)) {
@@ -895,7 +936,6 @@ impl<'a> Model<'a> {
                     ys: Positions::NONE,
                 })
                 .collect();
-            halos.push(None);
             self.widest.push(widest);
             blocks.push(Block {
                 name: module.name.clone(),
@@ -903,13 +943,13 @@ impl<'a> Model<'a> {
                     module: self.widest.len() - 1,
                     area,
                     need,
-                    row_mask,
+                    demands,
+                    min_width,
                 },
                 choices,
             });
         }
         self.blocks = blocks;
-        self.halos = halos;
         self.grid_positions()
     }
 
@@ -1060,7 +1100,7 @@ impl<'a> Model<'a> {
                         };
                         match &self.blocks[block].kind {
                             Kind::Hard { pins, .. } => {
-                                if pins.pin_center(pin, ORIGIN).is_some() {
+                                if pins.has_pin_geometry(pin) {
                                     ends.push(End::Hard {
                                         block,
                                         pin: pin.as_str(),
@@ -1124,12 +1164,17 @@ impl<'a> Model<'a> {
             .map(|growth| self.block_rect(block, placed).grown(growth))
     }
 
-    /// The whole sites the fence `rect` offers the module of `block`: those
-    /// of the rows it spans that every member allows and that no
-    /// pre-existing rectangle takes.
-    pub fn available_sites(&self, block: usize, rect: Rect) -> i128 {
-        let Kind::Soft { row_mask, .. } = &self.blocks[block].kind else {
-            return 0;
+    /// Capacity and unmet demand in sites for a candidate fence. Only free
+    /// runs wide enough for a member allowed in that orientation contribute.
+    pub fn fence_sites(&self, block: usize, rect: Rect) -> FenceSites {
+        let Kind::Soft {
+            demands,
+            min_width,
+            need,
+            ..
+        } = &self.blocks[block].kind
+        else {
+            return FenceSites::default();
         };
         let width = i128::from(self.site_width);
         let height = i128::from(self.row_height);
@@ -1137,25 +1182,46 @@ impl<'a> Model<'a> {
         let end = floor_index(rect.y1, i128::from(self.grid_y), height);
         let start = self.grid_rows.partition_point(|row| row.sy < first);
         let stop = self.grid_rows.partition_point(|row| row.sy < end);
-        let mut total = 0_i128;
+        let mut capacity = RowCapacity::default();
         for row in &self.grid_rows[start..stop] {
-            if !row_mask[row.orientation] {
+            let Some(minimum) = min_width[row.orientation] else {
                 continue;
-            }
+            };
             let x = i128::from(row.x);
-            let lo = ceil_index(rect.x0, x, width).max(0);
-            let hi = floor_index(rect.x1, x, width).min(row.sites);
-            if lo >= hi {
-                continue;
+            let mut cursor = ceil_index(rect.x0, x, width).clamp(0, row.sites);
+            let hi = floor_index(rect.x1, x, width).clamp(0, row.sites);
+            let mut add = |sites: i64| {
+                if sites >= minimum {
+                    capacity.add_run(row.orientation, sites);
+                }
+            };
+            for &(from, until) in &row.blocked {
+                if cursor >= hi || from >= hi {
+                    break;
+                }
+                add(from - cursor);
+                cursor = cursor.max(until);
             }
-            let blocked: i64 = row
-                .blocked
-                .iter()
-                .map(|&(from, until)| (until.min(hi) - from.max(lo)).max(0))
-                .sum();
-            total += i128::from(hi - lo - blocked);
+            add(hi - cursor);
         }
-        total
+        let available = capacity.available(ORIENTATION_MASKS - 1);
+        // Every retained shape's site count, and therefore its demand, fits i64.
+        let mut missing =
+            (i128::try_from(*need).expect("shape holds demand") - i128::from(available)).max(0);
+        let mut counts = [0_i64; ORIENTATION_MASKS];
+        for member in demands {
+            let mask = capacity.fitting(member.allowed, member.width);
+            counts[mask] += member.width;
+        }
+        if counts[0] > 0 {
+            missing = missing.max(i128::from(counts[0]));
+        } else if let Some((required, available)) = capacity.shortfall(&counts) {
+            missing = missing.max(i128::from(required - available));
+        }
+        FenceSites {
+            available,
+            shortfall: missing,
+        }
     }
 
     /// Whether block `block` placed at `placed` is fine on its own: away
@@ -1163,20 +1229,10 @@ impl<'a> Model<'a> {
     /// for its members.
     pub fn alone(&self, block: usize, placed: Placed) -> bool {
         let rect = self.block_rect(block, placed);
-        if self
-            .fixed
-            .iter()
-            .chain(&self.keep_outs)
-            .any(|taken| taken.overlaps(&rect))
-        {
-            return false;
-        }
-        match &self.blocks[block].kind {
-            Kind::Hard { .. } => true,
-            Kind::Soft { need, .. } => {
-                u128::try_from(self.available_sites(block, rect)).unwrap_or(u128::MAX) >= *need
-            }
-        }
+        let grown = self.halo_rect(block, placed).unwrap_or(rect);
+        self.fixed.iter().all(|taken| !taken.overlaps(&grown))
+            && self.keep_outs.iter().all(|taken| !taken.overlaps(&rect))
+            && self.fence_sites(block, rect).shortfall == 0
     }
 
     /// Whether blocks `i` and `j`, so placed, share no area and neither
@@ -1194,7 +1250,7 @@ impl<'a> Model<'a> {
     }
 
     /// The objective terms of the blocks below `upto`, and of their nets.
-    pub fn cost(&self, state: &[Placed], upto: usize) -> Cost {
+    pub fn cost(&self, state: &[Placed], upto: usize) -> Result<Cost> {
         self.cost_with(state, |block| block < upto)
     }
 
@@ -1205,7 +1261,7 @@ impl<'a> Model<'a> {
         net: &Net<'_>,
         state: &[Placed],
         included: impl Fn(usize) -> bool,
-    ) -> Option<i128> {
+    ) -> Result<Option<i128>> {
         let (mut low, mut high) = ((i128::MAX, i128::MAX), (i128::MIN, i128::MIN));
         let mut ends = 0;
         for end in &net.ends {
@@ -1217,11 +1273,8 @@ impl<'a> Model<'a> {
                     let Kind::Hard { pins, .. } = &self.blocks[*block].kind else {
                         continue;
                     };
-                    let Some(point) = pins.pin_center(pin, self.position(*block, state[*block]))
-                    else {
-                        continue;
-                    };
-                    point
+                    pins.pin_center(pin, self.position(*block, state[*block]))
+                        .map_err(|_| overflow(&net.name))?
                 }
                 End::Soft { block } => {
                     if !included(*block) {
@@ -1236,12 +1289,20 @@ impl<'a> Model<'a> {
             high = (high.0.max(point.0), high.1.max(point.1));
             ends += 1;
         }
-        (ends >= 2).then(|| high.0 - low.0 + high.1 - low.1)
+        if ends < 2 {
+            return Ok(None);
+        }
+        let span = high
+            .0
+            .checked_sub(low.0)
+            .and_then(|dx| dx.checked_add(high.1.checked_sub(low.1)?))
+            .ok_or_else(|| overflow(&net.name))?;
+        Ok(Some(span))
     }
 
     /// The objective terms of the blocks `included` names, and of their
     /// nets; an endpoint of a block left out does not count.
-    pub fn cost_with(&self, state: &[Placed], included: impl Fn(usize) -> bool) -> Cost {
+    pub fn cost_with(&self, state: &[Placed], included: impl Fn(usize) -> bool) -> Result<Cost> {
         let mut cost = Cost::default();
         let mut envelope: Option<Rect> = None;
         for (block, &placed) in state.iter().enumerate() {
@@ -1258,15 +1319,18 @@ impl<'a> Model<'a> {
             cost.area = envelope.area();
         }
         for net in &self.nets {
-            if let Some(hpwl) = self.net_half_perimeter(net, state, &included) {
-                if net.io {
-                    cost.io += hpwl;
+            if let Some(hpwl) = self.net_half_perimeter(net, state, &included)? {
+                let sum = if net.io {
+                    &mut cost.io
                 } else {
-                    cost.inter += hpwl;
-                }
+                    &mut cost.inter
+                };
+                *sum = sum
+                    .checked_add(hpwl)
+                    .ok_or_else(|| overflow("total HPWL"))?;
             }
         }
-        cost
+        Ok(cost)
     }
 
     /// The `Position` of hard block `block` placed at `placed`.
@@ -1285,7 +1349,7 @@ impl<'a> Model<'a> {
     /// another block's halo; and the site area a
     /// fence lacks for its members. Zero exactly when the placement is
     /// feasible.
-    pub fn penalty(&self, state: &[Placed]) -> i128 {
+    pub fn penalty(&self, state: &[Placed]) -> Result<i128> {
         let rects: Vec<Rect> = state
             .iter()
             .enumerate()
@@ -1298,31 +1362,32 @@ impl<'a> Model<'a> {
             .collect();
         let mut penalty = 0_i128;
         for (i, rect) in rects.iter().enumerate() {
-            penalty += self
-                .fixed
-                .iter()
-                .chain(&self.keep_outs)
-                .map(|taken| rect.shared(taken))
-                .sum::<i128>();
-            penalty += rects[..i]
-                .iter()
-                .map(|other| rect.shared(other))
-                .sum::<i128>();
-            penalty += halos
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| *j != i)
-                .map(|(_, halo)| halo.map_or(0, |halo| halo.shared(rect)))
-                .sum::<i128>();
-            if let Kind::Soft { need, .. } = &self.blocks[i].kind {
-                let available = u128::try_from(self.available_sites(i, *rect)).unwrap_or(u128::MAX);
-                let shortfall = need.saturating_sub(available).min(i128::MAX as u128);
-                penalty += i128::try_from(shortfall)
-                    .unwrap_or(i128::MAX)
-                    .saturating_mul(self.site_area);
+            let grown = halos[i].unwrap_or(*rect);
+            let mut add = |area| -> Result<()> {
+                penalty = penalty
+                    .checked_add(area)
+                    .ok_or_else(|| overflow("overlap penalty"))?;
+                Ok(())
+            };
+            for taken in &self.fixed {
+                add(grown.shared(taken))?;
             }
+            for taken in self.keep_outs.iter().chain(&rects[..i]) {
+                add(rect.shared(taken))?;
+            }
+            for (other, halo) in halos.iter().enumerate() {
+                if other != i {
+                    if let Some(halo) = halo {
+                        add(halo.shared(rect))?;
+                    }
+                }
+            }
+            let missing = self.fence_sites(i, *rect).shortfall;
+            add(missing
+                .checked_mul(self.site_area)
+                .ok_or_else(|| overflow("capacity penalty"))?)?;
         }
-        penalty
+        Ok(penalty)
     }
 
     /// The design with the placement applied; see [`super::floorplan`].
@@ -1333,16 +1398,12 @@ impl<'a> Model<'a> {
             let rect = self.block_rect(index, placed);
             let location = (dbu(rect.x0), dbu(rect.y0));
             match &block.kind {
-                Kind::Hard { component, .. } => {
+                Kind::Hard {
+                    component, halo, ..
+                } => {
                     let entry = &mut design.components[*component];
                     entry.placement = Placement::Fixed(self.position(index, placed));
-                    entry.options.halo = self.halos[index].map(|margins| Halo {
-                        soft: false,
-                        left: margins.left,
-                        bottom: margins.bottom,
-                        right: margins.right,
-                        top: margins.top,
-                    });
+                    entry.options.halo = *halo;
                 }
                 Kind::Soft { module, .. } => {
                     let name = &self.request.soft[*module].name;
@@ -1368,7 +1429,7 @@ impl<'a> Model<'a> {
             .choices
             .iter()
             .map(|choice| u128::from(choice.xs.len()) * u128::from(choice.ys.len()))
-            .sum()
+            .fold(0_u128, u128::saturating_add)
     }
 
     /// The number of prefixes of a placement over all blocks, the nodes of
@@ -1566,12 +1627,6 @@ impl Straps {
         Self { x: None, y: None }
     }
 }
-
-/// The position a pin's geometry is asked about to learn whether it has any.
-const ORIGIN: Position = Position {
-    location: (0, 0),
-    orientation: Orientation::N,
-};
 
 #[cfg(test)]
 mod tests {

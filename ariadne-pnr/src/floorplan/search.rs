@@ -4,13 +4,14 @@
 //! [`super`] states both and the order they visit candidates in.
 
 use super::model::{Choice, Cost, Model, Placed};
-use super::{FloorplanError, Infeasible, Weights};
+use super::{FloorplanError, Infeasible};
 use std::cmp::Ordering;
 
 /// What the search found.
 pub(crate) struct Solution {
     pub state: Vec<Placed>,
     pub cost: Cost,
+    pub total: i128,
     pub evaluations: u64,
     /// Whether every prefix was visited, which proves the optimum.
     pub exhaustive: bool,
@@ -49,8 +50,8 @@ fn exhaustive(model: &Model<'_>, budget: u64) -> Result<Solution, FloorplanError
     let mut state = vec![Placed::FIRST; blocks];
     let mut best: Option<(i128, Vec<Placed>)> = None;
     let mut used = 0_u64;
-    let completed = descend(model, &mut state, 0, &mut best, &mut used, budget);
-    let Some((_, state)) = best else {
+    let completed = descend(model, &mut state, 0, &mut best, &mut used, budget)?;
+    let Some((total, state)) = best else {
         // With no incumbent nothing was pruned by cost, so a completed
         // search proves that there is no placement.
         return Err(if completed {
@@ -60,7 +61,8 @@ fn exhaustive(model: &Model<'_>, budget: u64) -> Result<Solution, FloorplanError
         });
     };
     Ok(Solution {
-        cost: model.cost(&state, blocks),
+        cost: model.cost(&state, blocks)?,
+        total,
         state,
         evaluations: used,
         exhaustive: completed,
@@ -74,36 +76,31 @@ fn descend(
     best: &mut Option<(i128, Vec<Placed>)>,
     used: &mut u64,
     budget: u64,
-) -> bool {
-    for (choice, candidate) in model.blocks[depth].choices.iter().enumerate() {
-        for sx in candidate.xs.iter() {
-            for sy in candidate.ys.iter() {
-                *used += 1;
-                if *used > budget {
-                    return false;
-                }
-                state[depth] = Placed { choice, sx, sy };
-                if !model.alone(depth, state[depth]) || !model.prefix_ok(state, depth) {
-                    continue;
-                }
-                // Every block added below can only widen the envelope and
-                // the bounding box of a net, so the prefix is a lower bound.
-                let total = model.cost(state, depth + 1).total(model.weights);
-                if best
-                    .as_ref()
-                    .is_some_and(|(incumbent, _)| total >= *incumbent)
-                {
-                    continue;
-                }
-                if depth + 1 == state.len() {
-                    *best = Some((total, state.to_vec()));
-                } else if !descend(model, state, depth + 1, best, used, budget) {
-                    return false;
-                }
-            }
+) -> Result<bool, FloorplanError> {
+    for candidate in model.blocks[depth].placements() {
+        if *used == budget {
+            return Ok(false);
+        }
+        *used += 1;
+        state[depth] = candidate;
+        if !model.alone(depth, candidate) || !model.prefix_ok(state, depth) {
+            continue;
+        }
+        // Adding blocks can only widen the envelope and net bounding boxes.
+        let total = model.cost(state, depth + 1)?.total(model.weights)?;
+        if best
+            .as_ref()
+            .is_some_and(|(incumbent, _)| total >= *incumbent)
+        {
+            continue;
+        }
+        if depth + 1 == state.len() {
+            *best = Some((total, state.to_vec()));
+        } else if !descend(model, state, depth + 1, best, used, budget)? {
+            return Ok(false);
         }
     }
-    true
+    Ok(true)
 }
 
 /// The blocks at fault when no placement exists: those with no feasible
@@ -111,17 +108,8 @@ fn descend(
 fn no_placement(model: &Model<'_>) -> Infeasible {
     let alone = |block: usize| {
         model.blocks[block]
-            .choices
-            .iter()
-            .enumerate()
-            .any(|(choice, candidate)| {
-                candidate.xs.iter().any(|sx| {
-                    candidate
-                        .ys
-                        .iter()
-                        .any(|sy| model.alone(block, Placed { choice, sx, sy }))
-                })
-            })
+            .placements()
+            .any(|p| model.alone(block, p))
     };
     let mut blocks: Vec<usize> = (0..model.blocks.len()).filter(|&b| !alone(b)).collect();
     if blocks.is_empty() {
@@ -132,20 +120,6 @@ fn no_placement(model: &Model<'_>) -> Infeasible {
             .into_iter()
             .map(|block| model.blocks[block].name.clone())
             .collect(),
-    }
-}
-
-/// The first cell of the first choice that has one.
-fn fallback(model: &Model<'_>, block: usize) -> Placed {
-    let choice = model.blocks[block]
-        .choices
-        .iter()
-        .position(|choice| !choice.xs.is_empty() && !choice.ys.is_empty())
-        .expect("every block has a cell");
-    Placed {
-        choice,
-        sx: model.blocks[block].choices[choice].xs.get(0),
-        sy: model.blocks[block].choices[choice].ys.get(0),
     }
 }
 
@@ -167,49 +141,50 @@ fn construction_order(model: &Model<'_>) -> Vec<usize> {
 /// Places each block in turn where it costs least with those already
 /// placed, and returns the state with the blocks it could place. A block
 /// it could not takes its fallback cell and stays unplaced.
-fn construct(model: &Model<'_>, budget: u64, used: &mut u64) -> (Vec<Placed>, Vec<bool>) {
+fn construct(
+    model: &Model<'_>,
+    budget: u64,
+    used: &mut u64,
+) -> Result<Vec<Placed>, FloorplanError> {
     let blocks = model.blocks.len();
-    let mut state: Vec<Placed> = (0..blocks).map(|block| fallback(model, block)).collect();
+    let mut state: Vec<Placed> = model
+        .blocks
+        .iter()
+        .map(|block| block.placements().next().expect("every block has a cell"))
+        .collect();
     let mut placed = vec![false; blocks];
     for block in construction_order(model) {
         let mut best: Option<(i128, Placed)> = None;
-        let mut spent = false;
-        'trials: for (choice, candidate) in model.blocks[block].choices.iter().enumerate() {
-            for sx in candidate.xs.iter() {
-                for sy in candidate.ys.iter() {
-                    if *used >= budget {
-                        spent = true;
-                        break 'trials;
-                    }
-                    *used += 1;
-                    let trial = Placed { choice, sx, sy };
-                    if !model.alone(block, trial) {
-                        continue;
-                    }
-                    if (0..blocks).any(|other| {
-                        placed[other] && !model.pair_ok(block, trial, other, state[other])
-                    }) {
-                        continue;
-                    }
-                    state[block] = trial;
-                    let total = model
-                        .cost_with(&state, |b| b == block || placed[b])
-                        .total(model.weights);
-                    if best.as_ref().is_none_or(|(cost, _)| total < *cost) {
-                        best = Some((total, trial));
-                    }
-                }
+        for trial in model.blocks[block].placements() {
+            if *used == budget {
+                break;
+            }
+            *used += 1;
+            if !model.alone(block, trial) {
+                continue;
+            }
+            if (0..blocks)
+                .any(|other| placed[other] && !model.pair_ok(block, trial, other, state[other]))
+            {
+                continue;
+            }
+            state[block] = trial;
+            let total = model
+                .cost_with(&state, |b| b == block || placed[b])?
+                .total(model.weights)?;
+            if best.as_ref().is_none_or(|(cost, _)| total < *cost) {
+                best = Some((total, trial));
             }
         }
         if let Some((_, trial)) = best {
             state[block] = trial;
             placed[block] = true;
         }
-        if spent {
+        if *used == budget {
             break;
         }
     }
-    (state, placed)
+    Ok(state)
 }
 
 /// A splitmix64 generator of numbers in `[0, 1)` and of words below a bound.
@@ -260,8 +235,8 @@ fn propose(model: &Model<'_>, current: &[Placed], random: &mut Random) -> Option
         0 => {
             let choice = &choices[current[block].choice];
             let (sx, sy) = (
-                current[block].sx + i64::try_from(random.below(9)).unwrap() - 4,
-                current[block].sy + i64::try_from(random.below(9)).unwrap() - 4,
+                current[block].sx.checked_add(random.below(9) as i64 - 4)?,
+                current[block].sy.checked_add(random.below(9) as i64 - 4)?,
             );
             if !choice.xs.contains(sx) || !choice.ys.contains(sy) {
                 return None;
@@ -327,11 +302,24 @@ fn relocate(model: &Model<'_>, current: &[Placed], random: &mut Random) -> Vec<P
     trial
 }
 
-/// The objective plus the penalty, as the annealing sees it.
-fn objective(model: &Model<'_>, state: &[Placed], weights: Weights) -> (i128, i128, i128) {
-    let penalty = model.penalty(state);
-    let total = model.cost_with(state, |_| true).total(weights);
-    (total + penalty, total, penalty)
+/// Keep the score used for annealing distinct from the cost of a feasible incumbent.
+struct Evaluation {
+    cost: i128,
+    penalty: i128,
+}
+
+impl Evaluation {
+    fn penalized(&self) -> u128 {
+        // Both nonnegative terms fit in i128, so their sum fits in u128.
+        self.cost as u128 + self.penalty as u128
+    }
+}
+
+fn evaluate(model: &Model<'_>, state: &[Placed]) -> Result<Evaluation, FloorplanError> {
+    Ok(Evaluation {
+        cost: model.cost(state, state.len())?.total(model.weights)?,
+        penalty: model.penalty(state)?,
+    })
 }
 
 /// Improves a construction by simulated annealing and keeps the best
@@ -345,15 +333,14 @@ fn objective(model: &Model<'_>, state: &[Placed], weights: Weights) -> (i128, i1
 /// construction that failed.
 fn local(model: &Model<'_>, budget: u64, seed: u64) -> Result<Solution, FloorplanError> {
     const HALVINGS: u64 = 12;
-    let weights = model.weights;
     let mut used = 0_u64;
-    let (mut current, _) = construct(model, budget, &mut used);
-    let (_, mut current_objective, mut penalty) = objective(model, &current, weights);
+    let mut current = construct(model, budget, &mut used)?;
+    let mut current_score = evaluate(model, &current)?;
     let mut best: Option<(i128, Vec<Placed>)> = None;
-    if penalty == 0 {
-        best = Some((current_objective, current.clone()));
+    if current_score.penalty == 0 {
+        best = Some((current_score.cost, current.clone()));
     }
-    let mut temperature = (current_objective.max(1) as f64) * 0.01;
+    let mut temperature = (current_score.penalized().max(1) as f64) * 0.01;
     let every = (budget - used) / HALVINGS + 1;
     let mut since = 0_u64;
     let mut halvings = 0_u64;
@@ -364,25 +351,21 @@ fn local(model: &Model<'_>, budget: u64, seed: u64) -> Result<Solution, Floorpla
             None => relocate(model, &current, &mut random),
         };
         used += 1;
-        let (value, total, trial_penalty) = objective(model, &trial, weights);
-        let accept = if penalty == 0 && trial_penalty > 0 {
-            false
-        } else {
-            let delta = value - current_objective;
-            match delta.cmp(&0) {
-                Ordering::Less | Ordering::Equal => true,
-                Ordering::Greater => random.next() < temperature / (temperature + delta as f64),
-            }
-        };
-        if !accept {
+        let score = evaluate(model, &trial)?;
+        if score.penalty == 0 && beats(best.as_ref(), score.cost, &trial) {
+            best = Some((score.cost, trial.clone()));
+        }
+        if current_score.penalty == 0 && score.penalty > 0 {
             continue;
         }
-        if trial_penalty == 0 && beats(best.as_ref(), total, &trial) {
-            best = Some((total, trial.clone()));
+        if score.penalized() > current_score.penalized() {
+            let delta = (score.penalized() - current_score.penalized()) as f64;
+            if random.next() >= temperature / (temperature + delta) {
+                continue;
+            }
         }
         current = trial;
-        current_objective = value;
-        penalty = trial_penalty;
+        current_score = score;
         since += 1;
         if since == every {
             temperature *= 0.5;
@@ -391,15 +374,18 @@ fn local(model: &Model<'_>, budget: u64, seed: u64) -> Result<Solution, Floorpla
             if halvings.is_multiple_of(4) {
                 if let Some((total, state)) = &best {
                     current = state.clone();
-                    current_objective = *total;
-                    penalty = 0;
+                    current_score = Evaluation {
+                        cost: *total,
+                        penalty: 0,
+                    };
                 }
             }
         }
     }
     match best {
-        Some((_, state)) => Ok(Solution {
-            cost: model.cost_with(&state, |_| true),
+        Some((total, state)) => Ok(Solution {
+            cost: model.cost(&state, state.len())?,
+            total,
             state,
             evaluations: used,
             exhaustive: false,

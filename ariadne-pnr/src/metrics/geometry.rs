@@ -92,18 +92,39 @@ pub(crate) struct MacroGeometry<'a> {
 
 impl<'a> MacroGeometry<'a> {
     /// Twice the representative point of pin `pin` on a component at `position`.
-    pub fn pin_center(&self, pin: &str, position: Position) -> Option<(i128, i128)> {
-        let region = self.pins.get(pin)?;
-        let (sum_x, sum_y) = (
-            region.low.0 + region.high.0 + 2 * self.origin.0,
-            region.low.1 + region.high.1 + 2 * self.origin.1,
-        );
-        let (rx, ry) = position.orientation.rotate(sum_x, sum_y);
-        let (ax, ay) = position.orientation.anchor(self.size);
-        Some((
-            2 * (i128::from(position.location.0) + ax) + rx,
-            2 * (i128::from(position.location.1) + ay) + ry,
+    pub fn pin_center(&self, pin: &str, position: Position) -> Result<(i128, i128), Code> {
+        let region = self.pins.get(pin).ok_or(Code::UnknownPin)?;
+        let center = |low: i128, high: i128, origin: i128| {
+            low.checked_add(origin)?
+                .checked_add(high.checked_add(origin)?)
+        };
+        let x = center(region.low.0, region.high.0, self.origin.0).ok_or(Code::Overflow)?;
+        let y = center(region.low.1, region.high.1, self.origin.1).ok_or(Code::Overflow)?;
+        let orientation = position.orientation;
+        let (x, y) = if orientation.swaps_axes() {
+            (y, x)
+        } else {
+            (x, y)
+        };
+        let (sign_x, sign_y) = orientation.rotate(1, 1);
+        let (ax, ay) = orientation.anchor(self.size);
+        let translate = |location: i64, anchor: i128, offset: i128, sign| {
+            let shift = i128::from(location).checked_add(anchor)?.checked_mul(2)?;
+            if sign == 1 {
+                shift.checked_add(offset)
+            } else {
+                shift.checked_sub(offset)
+            }
+        };
+        Ok((
+            translate(position.location.0, ax, x, sign_x).ok_or(Code::Overflow)?,
+            translate(position.location.1, ay, y, sign_y).ok_or(Code::Overflow)?,
         ))
+    }
+
+    /// Whether the pin has any port geometry to score.
+    pub fn has_pin_geometry(&self, pin: &str) -> bool {
+        self.pins.contains_key(pin)
     }
 
     /// Whether the macro declares a pin of this name.
@@ -362,8 +383,17 @@ fn component_endpoint(
         return ControlFlow::Break(()); // Already reported with the macro.
     };
     match macro_.pin_center(pin, position) {
-        Some(center) => ControlFlow::Continue(center),
-        None => endpoint_defect(
+        Ok(center) => ControlFlow::Continue(center),
+        Err(Code::Overflow) => endpoint_defect(
+            collector,
+            net,
+            Code::Overflow,
+            format!(
+                "({} {pin}): pin center exceeds the half-DBU range",
+                component.name
+            ),
+        ),
+        Err(_) => endpoint_defect(
             collector,
             net,
             Code::UnknownPin,

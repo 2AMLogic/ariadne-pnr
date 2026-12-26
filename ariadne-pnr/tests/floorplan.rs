@@ -1537,3 +1537,402 @@ fn the_library_scale_does_not_change_the_floorplan() {
         floorplan(&design, &technology, &request).unwrap().design
     );
 }
+
+const AREA_ONLY: &str = r#"{"area":1,"inter_block":0,"io":0}"#;
+
+#[test]
+fn fence_needs_a_contiguous_run_for_its_widest_member() {
+    let core = core(3, 3);
+    let input = design(
+        core,
+        &[(0, 0, 2), (1, 0, 1), (2, 0, 3)],
+        vec![unplaced("g", "G3")],
+        vec![],
+        vec![],
+    );
+    let technology = library();
+    // The lower two rows offer three sites in total, but no run of three.
+    for budget in [2, 100] {
+        let req = request(
+            core,
+            &blocks(&[], &[soft("m", &["g"], "1", &[(3, 2)], "")]),
+            AREA_ONLY,
+            budget,
+        );
+        let result = floorplan(&input, &technology, &req).unwrap();
+        assert_eq!(block(&result.report, "m").location, (GRID.0, GRID.1 + ROW));
+        place(&result.design, &technology, &GlobalPlaceOptions::default()).unwrap();
+    }
+}
+
+#[test]
+fn fence_members_can_use_different_row_orientations() {
+    let core = core(3, 2);
+    let input = design(
+        core,
+        &[(0, 0, 2), (1, 0, 3)],
+        vec![unplaced("a", "G2"), unplaced("b", "G3")],
+        vec![],
+        vec![],
+    );
+    let mut technology = library();
+    technology
+        .macros
+        .iter_mut()
+        .find(|m| m.name == "G2")
+        .unwrap()
+        .symmetry = vec![lef::Symmetry::Y];
+    for budget in [1, 100] {
+        let req = request(
+            core,
+            &blocks(&[], &[soft("m", &["a", "b"], "1", &[(3, 2)], "")]),
+            AREA_ONLY,
+            budget,
+        );
+        let result = floorplan(&input, &technology, &req).unwrap();
+        assert_eq!(block(&result.report, "m").available_sites, Some(5));
+        place(&result.design, &technology, &GlobalPlaceOptions::default()).unwrap();
+    }
+}
+
+#[test]
+fn total_fence_capacity_cannot_hide_a_shortfall_on_compatible_rows() {
+    // Seven sites for seven sites of demand. The two G2 cells can use only
+    // the three N sites, while the G3 can use either row orientation.
+    let core = core(4, 2);
+    let input = design(
+        core,
+        &[(0, 0, 3), (1, 0, 4)],
+        vec![
+            unplaced("a", "G2"),
+            unplaced("b", "G2"),
+            unplaced("c", "G3"),
+        ],
+        vec![],
+        vec![],
+    );
+    let mut technology = library();
+    technology
+        .macros
+        .iter_mut()
+        .find(|m| m.name == "G2")
+        .unwrap()
+        .symmetry = vec![lef::Symmetry::Y];
+    for budget in [1, 100] {
+        let req = request(
+            core,
+            &blocks(&[], &[soft("m", &["a", "b", "c"], "1", &[(4, 2)], "")]),
+            AREA_ONLY,
+            budget,
+        );
+        let error = floorplan(&input, &technology, &req).unwrap_err();
+        assert!(matches!(
+            (budget, error),
+            (1, FloorplanError::BudgetExhausted { .. }) | (100, FloorplanError::Infeasible(_))
+        ));
+    }
+}
+
+#[test]
+fn annealing_keeps_a_feasible_repair_even_when_it_costs_more() {
+    let core = core(4, 1);
+    let input = design(
+        core,
+        &full_rows(1, 4),
+        vec![unplaced("a", "G2"), unplaced("b", "G2")],
+        vec![],
+        vec![],
+    );
+    let req_blocks = blocks(
+        &[
+            hard("a", &["N"], ""),
+            hard("b", &["N"], r#","strap":{"x":{"pitch":1000,"phase":600}}"#),
+        ],
+        &[],
+    );
+    for weight in [1, 1_000_000] {
+        let mut req = request(core, &req_blocks, AREA_ONLY, 5);
+        req.seed = 15;
+        req.weights.area = weight;
+        let result = floorplan(&input, &library(), &req).unwrap();
+        assert_eq!(
+            block(&result.report, "a").location,
+            (GRID.0 + 2 * SITE, GRID.1)
+        );
+        assert_eq!(block(&result.report, "b").location, GRID);
+    }
+}
+
+#[test]
+fn input_halo_survives_fixing_and_must_fit_the_core() {
+    let halo = def::Halo {
+        soft: true,
+        left: SITE,
+        bottom: 0,
+        right: 0,
+        top: 0,
+    };
+    let mut ram = unplaced("ram", "RAM");
+    ram.options.halo = Some(halo);
+    for sites in [16, 17] {
+        let core = core(sites, 2);
+        let input = design(
+            core,
+            &full_rows(2, sites),
+            vec![ram.clone()],
+            vec![],
+            vec![],
+        );
+        let req = request(
+            core,
+            &blocks(&[hard("ram", &["FN"], "")], &[]),
+            AREA_ONLY,
+            100,
+        );
+        let result = floorplan(&input, &library(), &req);
+        if sites == 16 {
+            assert!(matches!(
+                result,
+                Err(FloorplanError::Infeasible(Infeasible::SpanExceedsCore {
+                    axis: Axis::X,
+                    ..
+                }))
+            ));
+        } else {
+            let result = result.unwrap();
+            assert_eq!(result.design.components[0].options.halo, Some(halo));
+            assert_eq!(
+                block(&result.report, "ram").halo,
+                Some([core.0, core.1, core.2, core.3])
+            );
+        }
+    }
+}
+
+#[test]
+fn requested_halo_and_input_halo_both_constrain_the_placement() {
+    let core = core(18, 2);
+    let mut ram = unplaced("ram", "RAM");
+    ram.options.halo = Some(def::Halo {
+        soft: true,
+        left: SITE,
+        bottom: 0,
+        right: 0,
+        top: 0,
+    });
+    let input = design(core, &full_rows(2, 18), vec![ram], vec![], vec![]);
+    let req = request(
+        core,
+        &blocks(
+            &[hard(
+                "ram",
+                &["N"],
+                r#","halo":{"left":0,"bottom":0,"right":200,"top":0}"#,
+            )],
+            &[],
+        ),
+        AREA_ONLY,
+        100,
+    );
+    let result = floorplan(&input, &library(), &req).unwrap();
+    assert_eq!(
+        block(&result.report, "ram").location,
+        (core.0 + SITE, core.1)
+    );
+    assert_eq!(
+        result.design.components[0].options.halo,
+        Some(def::Halo {
+            soft: false,
+            left: SITE,
+            bottom: 0,
+            right: SITE,
+            top: 0
+        })
+    );
+}
+
+#[test]
+fn a_proposed_halo_cannot_cover_an_existing_fixed_macro() {
+    let core = core(32, 2);
+    let mut fixed = unplaced("fixed", "RAM");
+    fixed.placement = Placement::Fixed(Position {
+        location: GRID,
+        orientation: Orientation::N,
+    });
+    let input = design(
+        core,
+        &full_rows(2, 32),
+        vec![fixed, unplaced("ram", "RAM")],
+        vec![],
+        vec![],
+    );
+    for budget in [1, 100] {
+        let req = request(
+            core,
+            &blocks(
+                &[hard(
+                    "ram",
+                    &["N"],
+                    r#","halo":{"left":3200,"bottom":0,"right":0,"top":0}"#,
+                )],
+                &[],
+            ),
+            AREA_ONLY,
+            budget,
+        );
+        let error = floorplan(&input, &library(), &req).unwrap_err();
+        assert!(matches!(
+            (budget, error),
+            (1, FloorplanError::BudgetExhausted { .. }) | (100, FloorplanError::Infeasible(_))
+        ));
+    }
+}
+
+#[test]
+fn objective_overflow_is_a_typed_error_in_both_searches() {
+    let core = core(100_000_000, 1_000_000);
+    let mut technology = library();
+    technology
+        .macros
+        .iter_mut()
+        .find(|m| m.name == "RAM")
+        .unwrap()
+        .size = Some((20_000_000_000, 2_000_000_000));
+    let input = design(
+        core,
+        &[(0, 0, 1)],
+        vec![unplaced("ram", "RAM")],
+        vec![],
+        vec![],
+    );
+    for budget in [1, 100] {
+        let mut req = request(
+            core,
+            &blocks(&[hard("ram", &["N"], "")], &[]),
+            AREA_ONLY,
+            budget,
+        );
+        req.weights.area = 9_000_000_000_000_000_000;
+        assert!(matches!(
+            floorplan(&input, &technology, &req),
+            Err(FloorplanError::Input(InputError::Overflow { .. }))
+        ));
+    }
+}
+
+#[test]
+fn weighted_hpwl_overflow_is_reported_before_writing_the_report() {
+    let core = core(16, 2);
+    let edge = 6_000_000_000_000_000_000;
+    let mut input = design(
+        core,
+        &full_rows(2, 16),
+        vec![unplaced("ram", "RAM")],
+        vec![("west", "n", -edge, core.1), ("east", "n", edge, core.1)],
+        vec![("n", vec![pin("ram", "Q")])],
+    );
+    input.die_area.as_mut().unwrap().points = vec![(-edge - 1000, 0), (edge + 1000, core.3 + 1000)];
+    let mut req = request(
+        core,
+        &blocks(&[hard("ram", &["N"], "")], &[]),
+        AREA_ONLY,
+        100,
+    );
+    req.weights.io = 1;
+    let report = floorplan(&input, &library(), &req).unwrap().report;
+    assert!(report.hpwl.io >= i128::from(edge) * 4);
+    req.weights.io = i64::MAX;
+    assert!(matches!(
+        floorplan(&input, &library(), &req),
+        Err(FloorplanError::Input(InputError::Overflow { .. }))
+    ));
+}
+
+#[test]
+fn invalid_generated_identifiers_are_library_input_errors() {
+    let (design, technology, mut req) = fixture();
+    for name in ["my module", "", ")", "#comment"] {
+        req.soft[0].name = name.into();
+        let error = floorplan(&design, &technology, &req).unwrap_err();
+        assert!(matches!(error, FloorplanError::Input(_)));
+        assert!(error.to_json().contains(r#""code":"invalid_identifier""#));
+    }
+}
+
+#[test]
+fn a_choice_with_an_empty_axis_skips_the_entire_grid() {
+    let sites = 10_000_000_000;
+    let core = core(sites, 1);
+    let mut technology = library();
+    technology
+        .macros
+        .iter_mut()
+        .find(|m| m.name == "RAM")
+        .unwrap()
+        .size = Some((sites * SITE, ROW));
+    let mut input = design(
+        core,
+        &[(0, 0, 1)],
+        vec![unplaced("ram", "RAM")],
+        vec![],
+        vec![],
+    );
+    // The first orientation has billions of X positions and zero Y
+    // positions. The second has just one cell.
+    for budget in [1, 2] {
+        let req = request(
+            core,
+            &blocks(&[hard("ram", &["W", "N"], "")], &[]),
+            AREA_ONLY,
+            budget,
+        );
+        let result = floorplan(&input, &technology, &req).unwrap();
+        assert_eq!(result.report.evaluations, 1);
+        assert_eq!(
+            block(&result.report, "ram").orientation,
+            Some(Orientation::N)
+        );
+    }
+    input.blockages = vec![def::Blockage::Placement(def::PlacementBlockage {
+        limit: None,
+        pushdown: false,
+        component: None,
+        rects: vec![[GRID, (GRID.0 + SITE, GRID.1 + ROW)]],
+    })];
+    let req = request(
+        core,
+        &blocks(&[hard("ram", &["W", "N"], "")], &[]),
+        AREA_ONLY,
+        2,
+    );
+    assert_eq!(
+        floorplan(&input, &technology, &req).unwrap_err(),
+        FloorplanError::Infeasible(Infeasible::NoPlacement {
+            blocks: vec!["ram".into()]
+        })
+    );
+}
+
+#[test]
+fn cli_reports_an_invalid_module_name_as_json_without_emitting_def() {
+    let dir = scratch("name");
+    let request = dir.join("request.json");
+    std::fs::write(&request, read("request.json").replace("mod_a", "my module")).unwrap();
+    let def_out = dir.join("out.def");
+    let output = Command::new(env!("CARGO_BIN_EXE_ariadne-floorplan"))
+        .arg("--lef")
+        .arg(Path::new(FIXTURE).join("technology.lef"))
+        .arg("--def")
+        .arg(Path::new(FIXTURE).join("design.def"))
+        .arg("--request")
+        .arg(request)
+        .arg("--def-out")
+        .arg(&def_out)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains(r#""class":"input","code":"invalid_identifier""#));
+    assert!(!def_out.exists());
+}

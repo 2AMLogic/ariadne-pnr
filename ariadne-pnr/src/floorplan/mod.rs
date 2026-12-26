@@ -45,16 +45,20 @@
 //! [`legalize`](crate::legalize) places it. An optional `halo` is a hard
 //! placement keep-out around it whose four margins are the macro's own and
 //! follow its orientation; it is written as `+ HALO` and kept inside the
-//! core. An optional `strap` per axis pins the block's origin to
-//! `origin = phase + k * pitch` on that axis, the way a power strap does.
+//! core. Existing DEF halo margins are preserved. A request for a halo
+//! makes it hard and takes the larger margin on each side. An optional
+//! `strap` pins the block's origin to `origin = phase + k * pitch` on
+//! that axis.
 //!
 //! A soft module is a set of movable standard cells, all of the grid's
 //! site, with a target density and a finite list of shapes, each a width in
 //! sites and a height in rows. Its footprint is the fence of the chosen
 //! shape, whose corners lie on the grid. The fence must offer, in the rows
-//! it spans that every member's `SYMMETRY` allows and that no pre-existing
-//! footprint or keep-out touches, at least the number of whole sites
-//! `n` for which `n * site area * density >= member cell area`. The cell
+//! it spans, free runs of compatible sites long enough to hold individual
+//! members. Members restricted to a subset of row orientations must fit
+//! its combined capacity, as checked by the legalizer. Runs usable by at
+//! least one member must together offer at least the number of sites `n`
+//! for which `n * site area * density >= member cell area`. The cell
 //! area is the sum of the members' `SIZE` areas, or must equal a declared
 //! `area`. A shape narrower than the widest member is not a choice.
 //!
@@ -126,17 +130,6 @@
 //! completes without a placement establishes it
 //! ([`Infeasible::NoPlacement`]). A failure returns no design.
 //! [`FloorplanError::to_json`] writes the error in the report's schema.
-
-//! # Errors
-//!
-//! An invalid request or a design the model cannot read is
-//! [`FloorplanError::Input`], a constraint that the model proves no
-//! placement satisfies is [`FloorplanError::Infeasible`], which names the
-//! blocks and the limiting axis, and a search that spends its budget
-//! without a feasible placement, where infeasibility was not established,
-//! is [`FloorplanError::BudgetExhausted`]. An exhaustive search that
-//! completes without a placement establishes it
-//! ([`Infeasible::NoPlacement`]). A failure returns no design.
 
 mod model;
 mod report;
@@ -325,7 +318,7 @@ pub enum InputError {
     MacroWithoutSize { model: String },
     /// A LEF dimension has no exact value in DEF database units.
     InexactScale { subject: String },
-    /// Geometry leaves the signed 64-bit range.
+    /// A coordinate, area or objective exceeds its integer representation.
     Overflow { subject: String },
     /// The rows do not all name one site.
     MixedRowSites,
@@ -344,6 +337,8 @@ pub enum InputError {
     MovableHalo { component: String },
     /// The design already has `REGIONS` or a group bound to one.
     ExistingRegions,
+    /// The generated region or group would contain an invalid DEF identifier.
+    InvalidIdentifier { name: String },
     /// A module's name is already a group's name.
     NameCollision { name: String },
     /// Two modules share the name.
@@ -501,7 +496,7 @@ impl fmt::Display for InputError {
                 "a LEF dimension of {subject} has no exact value in DEF database units"
             ),
             Self::Overflow { subject } => {
-                write!(f, "geometry of {subject} leaves the signed 64-bit range")
+                write!(f, "{subject} exceeds the supported integer range")
             }
             Self::MixedRowSites => f.write_str("the rows do not all name one site"),
             Self::RowUnsupported { row } => write!(
@@ -521,6 +516,7 @@ impl fmt::Display for InputError {
             Self::ExistingRegions => f.write_str(
                 "the design already has REGIONS or a group bound to one; floorplan first",
             ),
+            Self::InvalidIdentifier { name } => write!(f, "invalid DEF identifier {name:?}"),
             Self::NameCollision { name } => {
                 write!(f, "a group is already named {name}")
             }
@@ -611,6 +607,7 @@ impl InputError {
             Self::EmptySite { .. } => "empty_site",
             Self::MovableHalo { .. } => "movable_halo",
             Self::ExistingRegions => "existing_regions",
+            Self::InvalidIdentifier { .. } => "invalid_identifier",
             Self::NameCollision { .. } => "name_collision",
             Self::DuplicateModule { .. } => "duplicate_module",
             Self::NoMembers { .. } => "no_members",
@@ -732,7 +729,7 @@ pub fn floorplan(
 ) -> Result<Floorplan, FloorplanError> {
     let model = model::Model::build(design, technology, request)?;
     let solution = search::search(&model, request.budget, request.seed)?;
-    let report = Report::of(&model, &solution, design);
+    let report = Report::of(&model, &solution, design)?;
     Ok(Floorplan {
         design: model.apply(&solution.state),
         report,

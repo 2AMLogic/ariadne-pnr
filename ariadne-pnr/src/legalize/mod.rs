@@ -226,11 +226,13 @@ mod verify;
 use abacus::free_intervals;
 pub(crate) use abacus::legalize_with;
 pub use abacus::{empty_site_intervals, legalize, site_intervals, Legalized, SiteInterval, Stats};
+pub(crate) use regions::{
+    allowed_rows, region_compliance_with, RegionSites, RowCapacity, HORIZONTAL, ORIENTATION_MASKS,
+};
 pub use regions::{
     check_region_capacity, confinement, owned_site_intervals, region_compliance, Confinement,
     OwnedInterval, RegionCompliance, Regions, MAX_REGIONS,
 };
-pub(crate) use regions::{region_compliance_with, RegionSites};
 pub(crate) use verify::verify_with;
 pub use verify::{verify, Verification, Violation, ViolationKind, MAX_VIOLATIONS};
 
@@ -1239,7 +1241,7 @@ pub fn keep_outs(design: &Design, technology: &Technology) -> Result<KeepOuts, L
     })
 }
 
-/// The halo `halo` around a footprint `rect` placed with `orientation`.
+/// The growth on each side of a halo placed with `orientation`.
 ///
 /// The margins are the macro's own, so each follows its side as the
 /// footprint is turned and mirrored. The table gives the growth of the box
@@ -1261,12 +1263,7 @@ pub fn keep_outs(design: &Design, technology: &Technology) -> Result<KeepOuts, L
 ///
 /// `tests/legalize.rs` checks the eight against OpenROAD as a black-box
 /// oracle.
-pub(crate) fn halo_rect(
-    rect: Rect,
-    orientation: Orientation,
-    halo: &Halo,
-    component: &str,
-) -> Result<Rect, LegalizeError> {
+pub(crate) fn halo_margins(orientation: Orientation, halo: &Halo) -> [Dbu; 4] {
     let Halo {
         left,
         bottom,
@@ -1274,7 +1271,7 @@ pub(crate) fn halo_rect(
         top,
         ..
     } = *halo;
-    let margins = match orientation {
+    match orientation {
         Orientation::N => [left, bottom, right, top],
         Orientation::S => [right, top, left, bottom],
         Orientation::W => [top, left, bottom, right],
@@ -1283,7 +1280,16 @@ pub(crate) fn halo_rect(
         Orientation::FS => [left, top, right, bottom],
         Orientation::FW => [bottom, left, top, right],
         Orientation::FE => [top, right, bottom, left],
-    };
+    }
+}
+
+pub(crate) fn halo_rect(
+    rect: Rect,
+    orientation: Orientation,
+    halo: &Halo,
+    component: &str,
+) -> Result<Rect, LegalizeError> {
+    let margins = halo_margins(orientation, halo);
     if margins.iter().any(|&margin| margin < 0) {
         return Err(LegalizeError::NegativeHalo {
             component: component.to_owned(),

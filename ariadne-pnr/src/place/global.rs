@@ -925,7 +925,13 @@ impl<'a> Model<'a> {
                 };
                 let (x, y) = library.macros[component.model.as_str()]
                     .pin_center(pin, at)
-                    .ok_or_else(|| fail(format!("pin {pin} of {name} has no geometry")))?;
+                    .map_err(|code| {
+                        if code == crate::metrics::Code::Overflow {
+                            fail(format!("pin {pin} of {name} exceeds the half-DBU range"))
+                        } else {
+                            fail(format!("pin {pin} of {name} has no geometry"))
+                        }
+                    })?;
                 let (x, y) = (x as f64 / 2.0, y as f64 / 2.0);
                 Ok(match movable {
                     Some(cell) => Pin::Movable {
