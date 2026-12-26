@@ -79,3 +79,25 @@ cargo test -p ariadne-pnr --test global_place -- --nocapture --test-threads 2
 Each benchmark then prints one line with its cell count, iterations, final
 overflow, global-placement HPWL, legalized HPWL, baseline HPWL and the ratio
 of legalized to baseline; lengths are DEF database units.
+
+Two optional terms, both off by default and byte-for-byte neutral at zero,
+compact a design with room to spare: a periphery bias on the fillers and a
+cohesion term over the movable members of `GROUPS` entries without a
+`REGION`; the module documentation gives each. `compact_placement_and_cohesion_on_an_under_utilized_die`
+places the cones benchmark of seed 7 on a 56,000 by 56,000 DBU die, where
+the 576 cells fill 23.76% of the free row area, in six groups of 96 cells,
+with both terms off and with a periphery bias of 0.003 and a cohesion
+weight of 5, and prints the effective density target, the stop reason, the
+final overflow, the legalized HPWL, the six group fill factors, their mean
+and the largest connected empty-site area of each run, with a sweep around
+those weights. With the default target of 1.0 and the overflow threshold of
+0.10 on the host that ran it, the disabled run stopped at overflow 0.098968
+with a legalized HPWL of 2,365,212 DBU and a mean group fill of 0.622283,
+and the enabled run at 0.099455 with 2,291,428 DBU and 0.671951; both are
+legal with no violation. The gain is the cohesion term's: at a bias of
+0.003 the periphery potential is a perturbation, and from about 0.03 upward
+it packs the fillers into a ring that pushes the cells away from the
+boundary pins and costs wirelength (0.3 gives 7,960,832 DBU), so treat it
+as a knob to tune per floorplan rather than as a default. The metrics of
+each run come from `ariadne_pnr::metrics`, whose `tightness`, `empty_sites`
+and `groups` objects report those quantities on any placed design.

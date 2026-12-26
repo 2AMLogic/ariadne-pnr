@@ -20,12 +20,12 @@ use ariadne_pnr::def::{
     self, Blockage, ComponentOptions, Design, Halo, Placement, PlacementBlockage,
 };
 use ariadne_pnr::lef::{self, Technology};
-use ariadne_pnr::legalize::{legalize, verify, LegalizeError};
+use ariadne_pnr::legalize::{legalize, site_intervals, verify, LegalizeError};
 use ariadne_pnr::metrics::{self, MetricsOptions};
 use ariadne_pnr::place::global::{
     global_place, place, GlobalPlaceError, GlobalPlaceOptions, StopReason, MAX_RECORDS,
 };
-use generate::{benchmark, library, Kind, Random, Size};
+use generate::{benchmark, library, under_utilized_of, Kind, Random, Size};
 use std::collections::HashMap;
 
 /// The seed of the netlists, the placer and the random baseline.
@@ -300,4 +300,169 @@ fn cells_that_would_need_unbounded_fillers_are_typed_errors() {
             Err(GlobalPlaceError::TooManyFillers)
         );
     }
+}
+
+/// The weights of the compact-placement comparison on the under-utilized
+/// die: a group weighs like five nets, and the periphery bias is 0.003, in
+/// the units of the density gradient. The sweep the test prints shows the
+/// trend around them: the cohesion term carries the gain, and a periphery
+/// bias from about 0.03 upward packs the fillers into a ring that squeezes
+/// the cells away from the boundary pins and costs wirelength.
+const COMPACT_BIAS: f64 = 0.003;
+const COMPACT_COHESION: f64 = 5.0;
+
+/// What one placement of the under-utilized die measures.
+struct Measured {
+    target: f64,
+    stop: StopReason,
+    overflow: f64,
+    hpwl: f64,
+    fills: Vec<f64>,
+    mean_fill: f64,
+    largest_empty: i128,
+    design: Design,
+}
+
+fn measure(design: &Design, technology: &Technology, options: &GlobalPlaceOptions) -> Measured {
+    let placed = place(design, technology, options).unwrap();
+    let legal = placed.legalized.design;
+    let report = metrics::evaluate(&legal, technology, &MetricsOptions::default(), None).unwrap();
+    let fills = report
+        .groups
+        .items
+        .iter()
+        .map(|group| group.fill.unwrap())
+        .collect();
+    Measured {
+        target: placed.global.telemetry.target_density,
+        stop: placed.global.telemetry.stop,
+        overflow: placed.global.telemetry.final_overflow,
+        hpwl: report.total_hpwl().to_f64(),
+        mean_fill: report.groups.mean_fill.unwrap(),
+        largest_empty: report.empty_sites.unwrap().largest_area,
+        fills,
+        design: legal,
+    }
+}
+
+/// Compact placement and group cohesion on a die whose cells fill about a
+/// quarter of the free row area, against the analytical placer with both
+/// terms off: the same floorplan, netlist, seed, density target, overflow
+/// threshold and iteration budget. The table the test prints has the
+/// effective density target, the utilization, the stop reason, the final
+/// overflow, the legalized HPWL, the six group fill factors and their mean,
+/// and the largest connected empty-site area of each run.
+#[test]
+fn compact_placement_and_cohesion_on_an_under_utilized_die() {
+    let design = under_utilized_of(Kind::Cones, SEED);
+    let technology = library();
+    let free: i128 = site_intervals(&design, &technology)
+        .unwrap()
+        .iter()
+        .map(|i| i128::from(i.sites) * i128::from(i.site_width) * i128::from(i.site_height))
+        .sum();
+    let movable: i128 = design
+        .components
+        .iter()
+        .filter(|c| c.placement == Placement::Unplaced)
+        .map(|c| {
+            let size = technology
+                .macros
+                .iter()
+                .find(|m| m.name == c.model)
+                .unwrap()
+                .size
+                .unwrap();
+            i128::from(size.0) * i128::from(size.1)
+        })
+        .sum();
+    let utilization = movable as f64 / free as f64;
+    assert!(utilization <= 0.35, "{utilization}");
+    assert_eq!(design.groups.len(), 6);
+
+    let enabled_options = GlobalPlaceOptions {
+        periphery_bias: COMPACT_BIAS,
+        cohesion_weight: COMPACT_COHESION,
+        ..options()
+    };
+    let disabled = measure(&design, &technology, &options());
+    let enabled = measure(&design, &technology, &enabled_options);
+    println!(
+        "under-utilized die: movable {movable} DBU^2, free {free} DBU^2, utilization {utilization:.6}");
+    for (name, run) in [("disabled", &disabled), ("enabled", &enabled)] {
+        println!(
+            "{name}: target {:.4}, {:?}, overflow {:.6}, legal HPWL {:.0}, group fills {:?}, \
+             mean fill {:.6}, largest empty-site area {} DBU^2",
+            run.target,
+            run.stop,
+            run.overflow,
+            run.hpwl,
+            run.fills,
+            run.mean_fill,
+            run.largest_empty
+        );
+    }
+    // The sweep around the comparison weights, for the record.
+    for (bias, cohesion) in [
+        (0.0, COMPACT_COHESION),
+        (0.03, COMPACT_COHESION),
+        (0.3, COMPACT_COHESION),
+        (COMPACT_BIAS, 0.0),
+    ] {
+        let run = measure(
+            &design,
+            &technology,
+            &GlobalPlaceOptions {
+                periphery_bias: bias,
+                cohesion_weight: cohesion,
+                ..options()
+            },
+        );
+        println!(
+            "sweep bias {bias} cohesion {cohesion}: {:?}, overflow {:.6}, legal HPWL {:.0}, \
+             mean fill {:.6}, largest empty-site area {} DBU^2",
+            run.stop, run.overflow, run.hpwl, run.mean_fill, run.largest_empty
+        );
+    }
+
+    for run in [&disabled, &enabled] {
+        assert_eq!(run.stop, StopReason::OverflowReached);
+        assert!(run.overflow <= options().overflow_threshold);
+        assert_eq!(run.fills.len(), 6);
+    }
+    assert!(
+        enabled.hpwl < disabled.hpwl,
+        "{} against {}",
+        enabled.hpwl,
+        disabled.hpwl
+    );
+    assert!(
+        enabled.mean_fill > disabled.mean_fill,
+        "{} against {}",
+        enabled.mean_fill,
+        disabled.mean_fill
+    );
+    let verification = verify(&enabled.design, &technology).unwrap();
+    assert!(verification.is_legal(), "{verification:?}");
+    assert_eq!(verification.violation_count, 0, "no overlap, no violation");
+
+    // The fixed macros stay, and an equal second run gives the same bytes.
+    for (before, after) in design.components.iter().zip(&enabled.design.components) {
+        if matches!(before.placement, Placement::Fixed(_)) {
+            assert_eq!(before, after);
+        }
+    }
+    let again = place(&design, &technology, &enabled_options).unwrap();
+    assert_eq!(
+        def::write(&again.legalized.design).unwrap(),
+        def::write(&enabled.design).unwrap()
+    );
+    assert_eq!(
+        again.global.telemetry.to_json(),
+        place(&design, &technology, &enabled_options)
+            .unwrap()
+            .global
+            .telemetry
+            .to_json()
+    );
 }
