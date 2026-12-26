@@ -101,3 +101,36 @@ boundary pins and costs wirelength (0.3 gives 7,960,832 DBU), so treat it
 as a knob to tune per floorplan rather than as a default. The metrics of
 each run come from `ariadne_pnr::metrics`, whose `tightness`, `empty_sites`
 and `groups` objects report those quantities on any placed design.
+
+### Placement keep-outs
+
+A `PLACEMENT` blockage and the `HALO` of a `FIXED` or `COVER` component
+are keep-outs: `legalize::site_intervals` leaves out every site a keep-out
+shares area with, `legalize::legalize` therefore never places a cell in
+one, `legalize::verify` reports a `KeepOut` violation for a placed cell
+that is in one, and `place` builds its density on the sites that remain,
+so a cell that starts inside an exclusion is moved out. A keep-out takes a
+site it only partly covers, a footprint that merely touches one is legal,
+a halo may reach over another fixed footprint, and a soft blockage or
+halo is enforced like a hard one, its flag kept for the reports. The
+margins of a `HALO` are the macro's own and follow the component's
+orientation; `openroad_agrees_on_the_halo_of_every_orientation` in
+`tests/legalize.rs` checks all eight against OpenROAD's transformed halo
+as a black-box oracle (skipped without an `openroad` on `PATH`).
+`+ PARTIAL`, `+ PUSHDOWN`, `+ COMPONENT` on a placement blockage and a
+`HALO` on a movable component are refused by every placement entry point
+with a typed error. `legalize::keep_outs` lists the keep-out rectangles
+with the free row-site area they remove, by kind, and the placed cells
+they hit; the metrics report repeats this as its `keep_outs` object
+(schema `ariadne-pnr/metrics/4`), and `empty_sites` now excludes
+keep-out sites instead of being `null` for a design with a blockage.
+`tests/legalize.rs` hand-counts a fixture with overlapping halos,
+overlapping blockages and an exclusion that clips a row,
+`tests/global_place.rs` places the smallest benchmark under a hard and a
+soft blockage and two halos and holds a design without keep-outs to its
+former placement, and `tests/metrics.rs` checks the `keep_outs` object on
+a hand-counted design. Run them with:
+
+```
+cargo test -p ariadne-pnr --test legalize --test global_place --test metrics
+```

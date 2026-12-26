@@ -24,8 +24,10 @@
 //! emits `REGIONS` before the components, `BLOCKAGES` after the pins and
 //! `GROUPS` last. Groups without a `REGION` carry the placer's cohesion
 //! term and the metrics' group fill and net split ([`Design::unbound_groups`]);
-//! blockages, regions and halos are not used by the placer, the density
-//! surfaces, the metrics or the legalizer.
+//! placement blockages and component halos are the keep-outs of
+//! [`crate::legalize`], which the placer honours and the metrics report.
+//! Regions, layer blockages and routing halos are not used by the placer,
+//! the density surfaces, the metrics or the legalizer.
 //!
 //! A g-cell grid keeps its axis, start, `DO` count and `STEP`. The writer
 //! emits the statements after the tracks, in declaration order.

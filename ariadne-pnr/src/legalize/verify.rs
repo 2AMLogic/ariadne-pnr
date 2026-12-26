@@ -1,6 +1,7 @@
 //! The placement verifier shares the input geometry and overlap sweep with
 //! the legalizer. It checks the placements independently of the free
-//! intervals and row assignment.
+//! intervals and row assignment, and a footprint's keep-out hits by
+//! comparing rectangles rather than through the blocked sites.
 use super::{flipped, overlap_witnesses, LegalizeError, Model, Rect};
 use crate::def::{Design, Placement};
 use crate::lef::Technology;
@@ -26,6 +27,10 @@ pub enum ViolationKind {
     WrongOrientation,
     /// The footprint shares area with that of another component.
     Overlap,
+    /// The footprint of a movable component shares area with a placement
+    /// blockage or with the halo of an immutable component. `other` names
+    /// the component of the halo, and is absent for a blockage.
+    KeepOut,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +38,8 @@ pub struct Violation {
     pub kind: ViolationKind,
     /// The component at fault. For an overlap, the one declared first.
     pub component: String,
-    /// The other component of an overlap.
+    /// The other component of an overlap, or the component whose halo the
+    /// footprint is in.
     pub other: Option<String>,
 }
 
@@ -45,7 +51,8 @@ pub struct Verification {
     /// Every violation found, listed or not.
     pub violation_count: u64,
     /// The first [`MAX_VIOLATIONS`] violations: those of single components
-    /// in declaration order, then the overlaps in order of their pair.
+    /// in declaration order, a component's keep-outs in `BLOCKAGES` then
+    /// `COMPONENTS` order, then the overlaps in order of their pair.
     pub violations: Vec<Violation>,
     /// Footprint comparisons made by the overlap check.
     pub overlap_tests: u64,
@@ -69,15 +76,18 @@ impl Verification {
     }
 }
 
-/// Checks the placement of `design` against its rows and its library.
+/// Checks the placement of `design` against its rows, its keep-outs and
+/// its library.
 ///
 /// A movable component, one that is `PLACED` or has no location, must lie
 /// inside the die and inside one row of its macro's site, start on a site
 /// of that row, and take an orientation that keeps its power rails on the
 /// row's and that its macro and the site allow. No two footprints may share
 /// area, whether `PLACED`, `FIXED` or `COVER`. Footprints that share only
-/// an edge are legal. `FIXED` and `COVER` components are otherwise taken as
-/// they are.
+/// an edge are legal. A placed movable footprint must share area with no
+/// placement blockage and no halo of a `FIXED` or `COVER` component; each
+/// keep-out it meets is one violation. `FIXED` and `COVER` components are
+/// otherwise taken as they are, and may lie in a keep-out.
 ///
 /// An overlap is reported as a pair. Every component whose footprint
 /// overlaps another is named in at least one pair, but not every
@@ -85,7 +95,8 @@ impl Verification {
 /// paired with the one that reaches farthest right before it.
 ///
 /// A design that the legalizer cannot read is an error here too, including
-/// a movable component that is taller than its site.
+/// a movable component that is taller than its site and a keep-out the
+/// legalizer cannot honour.
 pub fn verify(design: &Design, technology: &Technology) -> Result<Verification, LegalizeError> {
     let model = Model::build(design, technology)?;
     let mut rows: Vec<(Rect, usize)> = (0..model.rows.len())
@@ -101,6 +112,7 @@ pub fn verify(design: &Design, technology: &Technology) -> Result<Verification, 
     };
     let mut footprints = Vec::with_capacity(design.components.len());
     let mut owners = Vec::with_capacity(design.components.len());
+    let mut hits = Vec::new();
     for (index, component) in design.components.iter().enumerate() {
         let name = component.name.as_str();
         let position = match component.placement {
@@ -120,6 +132,14 @@ pub fn verify(design: &Design, technology: &Technology) -> Result<Verification, 
         let footprint = model.footprint(index, position)?;
         footprints.push(footprint);
         owners.push(index);
+        model.keep_out_hits(footprint, &mut hits);
+        for &keep_out in &hits {
+            result.record(
+                ViolationKind::KeepOut,
+                name,
+                model.keep_outs[keep_out].halo.as_deref(),
+            );
+        }
         if !model.die.contains(&footprint) {
             result.record(ViolationKind::OutsideDie, name, None);
         }

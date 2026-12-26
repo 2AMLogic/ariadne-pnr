@@ -16,11 +16,15 @@
 #[path = "global_place/generate.rs"]
 mod generate;
 
+use ariadne_pnr::def::Orientation;
 use ariadne_pnr::def::{
-    self, Blockage, ComponentOptions, Design, Halo, Placement, PlacementBlockage,
+    self, Blockage, Component, ComponentOptions, Design, Halo, Placement, PlacementBlockage,
+    PlacementLimit, Position,
 };
 use ariadne_pnr::lef::{self, Technology};
-use ariadne_pnr::legalize::{legalize, site_intervals, verify, LegalizeError};
+use ariadne_pnr::legalize::{
+    keep_outs, legalize, site_intervals, verify, BlockageOption, LegalizeError,
+};
 use ariadne_pnr::metrics::{self, MetricsOptions};
 use ariadne_pnr::place::global::{
     global_place, place, GlobalPlaceError, GlobalPlaceOptions, StopReason, MAX_RECORDS,
@@ -30,6 +34,8 @@ use std::collections::HashMap;
 
 /// The seed of the netlists, the placer and the random baseline.
 const SEED: u64 = 7;
+/// The row height of the benchmarks, in DBU.
+const ROW: i64 = 2000;
 
 fn options() -> GlobalPlaceOptions {
     GlobalPlaceOptions {
@@ -197,20 +203,40 @@ fn unsupported_and_invalid_inputs_are_typed_errors() {
         );
     }
 
-    let mut blocked = small();
-    blocked
-        .blockages
-        .push(Blockage::Placement(PlacementBlockage {
-            limit: None,
-            pushdown: false,
-            component: None,
-            rects: vec![[(0, 0), (1000, 1000)]],
-        }));
-    assert!(matches!(
-        refused(&blocked, &options()),
-        GlobalPlaceError::Unsupported(_)
-    ));
-
+    // A hard blockage and the halos of the fixed macros are honoured; a
+    // partial blockage, a blockage bound to a component, a halo on a
+    // movable cell and a region are refused, by the legalizer's typed
+    // errors where it is the legalizer that cannot honour them.
+    let mut partial = small();
+    partial.blockages = vec![
+        Blockage::Placement(placement_blockage(None, [(0, 0), (1000, 1000)])),
+        Blockage::Placement(placement_blockage(
+            Some(PlacementLimit::Partial("50".into())),
+            [(0, 0), (1000, 1000)],
+        )),
+    ];
+    assert_eq!(
+        refused(&partial, &options()),
+        GlobalPlaceError::Legalize(LegalizeError::UnsupportedBlockageOption {
+            blockage: 1,
+            option: BlockageOption::Partial,
+        })
+    );
+    let mut bound = small();
+    bound.blockages = vec![Blockage::Placement(placement_blockage(
+        None,
+        [(0, 0), (1000, 1000)],
+    ))];
+    if let Blockage::Placement(blockage) = &mut bound.blockages[0] {
+        blockage.component = Some("c0".into());
+    }
+    assert_eq!(
+        refused(&bound, &options()),
+        GlobalPlaceError::Legalize(LegalizeError::UnsupportedBlockageOption {
+            blockage: 0,
+            option: BlockageOption::Component,
+        })
+    );
     let mut halo = small();
     halo.components[0].options = ComponentOptions {
         halo: Some(Halo {
@@ -222,8 +248,16 @@ fn unsupported_and_invalid_inputs_are_typed_errors() {
         }),
         ..ComponentOptions::default()
     };
-    assert!(matches!(
+    assert_eq!(
         refused(&halo, &options()),
+        GlobalPlaceError::Legalize(LegalizeError::UnsupportedHalo {
+            component: small().components[0].name.clone()
+        })
+    );
+    let mut region = small();
+    region.components[0].options.region = Some("r".into());
+    assert!(matches!(
+        refused(&region, &options()),
         GlobalPlaceError::Unsupported(_)
     ));
 
@@ -259,6 +293,89 @@ fn unsupported_and_invalid_inputs_are_typed_errors() {
         refused(&full, &options()),
         GlobalPlaceError::InsufficientArea
     );
+}
+
+/// A placement blockage of `limit` over one rectangle.
+fn placement_blockage(limit: Option<PlacementLimit>, rect: [(i64, i64); 2]) -> PlacementBlockage {
+    PlacementBlockage {
+        limit,
+        pushdown: false,
+        component: None,
+        rects: vec![rect],
+    }
+}
+
+/// The lower left and upper right corner of a placed component's footprint:
+/// the `SIZE` box of its macro, turned, with its lower left corner at the
+/// location. Read here from the LEF, apart from the engine's geometry.
+fn box_of(component: &Component, library: &Technology) -> [i64; 4] {
+    let Position {
+        location: (x, y),
+        orientation,
+    } = match component.placement {
+        Placement::Placed(position) | Placement::Fixed(position) | Placement::Cover(position) => {
+            position
+        }
+        Placement::Unplaced => panic!("{} has no location", component.name),
+    };
+    let size = library
+        .macros
+        .iter()
+        .find(|m| m.name == component.model)
+        .unwrap()
+        .size
+        .unwrap();
+    // The library and the designs are at 1000 DBU per micron.
+    let (width, height) = (size.0, size.1);
+    let (width, height) = if orientation.swaps_axes() {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    [x, y, x + width, y + height]
+}
+
+fn share_area(a: &[i64; 4], b: &[i64; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// `small()`, a die of 34,000 by 34,000 DBU in 17 rows, with a hard
+/// blockage over two whole rows, a soft one over the left of two others, a
+/// hard halo on `m0` and a soft halo on `m1`, and three cells placed inside
+/// the hard blockage. The cells fill about 53% of the free row area
+/// without the keep-outs and about 70% of what is left of them.
+fn keep_out_benchmark() -> Design {
+    let mut design = small();
+    let side = design.die_area.as_ref().unwrap().points[1].0;
+    assert_eq!((side, design.rows.len()), (34_000, 17));
+    design.blockages = vec![
+        Blockage::Placement(placement_blockage(None, [(0, 4 * ROW), (side, 6 * ROW)])),
+        Blockage::Placement(placement_blockage(
+            Some(PlacementLimit::Soft),
+            [(0, 12 * ROW), (8000, 14 * ROW)],
+        )),
+    ];
+    for (name, soft, margin) in [("m0", false, 1000), ("m1", true, 2000)] {
+        let component = design
+            .components
+            .iter_mut()
+            .find(|c| c.name == name)
+            .unwrap();
+        component.options.halo = Some(Halo {
+            soft,
+            left: margin,
+            bottom: margin / 2,
+            right: margin,
+            top: margin / 2,
+        });
+    }
+    for (index, row) in [5, 4, 5].into_iter().enumerate() {
+        design.components[index].placement = Placement::Placed(Position {
+            location: (index as i64 * 600, row * ROW),
+            orientation: Orientation::N,
+        });
+    }
+    design
 }
 
 /// One cell of `width` microns, the site width, on one long row.
@@ -465,4 +582,198 @@ fn compact_placement_and_cohesion_on_an_under_utilized_die() {
             .telemetry
             .to_json()
     );
+}
+
+/// The movable cells in a keep-out, by an independent footprint check:
+/// every `PLACED` footprint of `design` against the rectangles of `found`.
+fn movable_cells_in(design: &Design, found: &ariadne_pnr::legalize::KeepOuts) -> usize {
+    design
+        .components
+        .iter()
+        .filter(|c| matches!(c.placement, Placement::Placed(_)))
+        .filter(|c| {
+            let cell = box_of(c, &library());
+            found.items.iter().any(|k| {
+                let r = k.rect;
+                share_area(&cell, &[r.x0, r.y0, r.x1, r.y1])
+            })
+        })
+        .count()
+}
+
+#[test]
+fn keep_outs_are_honoured_by_place() {
+    let design = keep_out_benchmark();
+    let library = library();
+    let before = keep_outs(&design, &library).unwrap();
+    assert_eq!(before.items.len(), 4, "two blockages and two halos");
+    assert_eq!(before.overlapping, 3, "the three cells in the blockage");
+    assert_eq!(movable_cells_in(&design, &before), 3);
+    assert!(before.halo_area > 0 && before.blockage_area > 0);
+    assert_eq!(
+        keep_outs(&small(), &library).unwrap().removed_area,
+        0,
+        "the benchmark itself has no keep-out"
+    );
+
+    let placed = place(&design, &library, &options()).unwrap();
+    let legal = &placed.legalized.design;
+    let telemetry = &placed.global.telemetry;
+    let after = keep_outs(legal, &library).unwrap();
+    assert_eq!(after.items, before.items);
+    assert_eq!((after.overlapping, movable_cells_in(legal, &after)), (0, 0));
+    assert_eq!(
+        after.removed_area,
+        keep_outs(&design, &library).unwrap().removed_area
+    );
+    let verification = verify(legal, &library).unwrap();
+    assert!(verification.is_legal(), "{verification:?}");
+    assert_eq!(telemetry.stop, StopReason::OverflowReached);
+    assert!(telemetry.final_overflow <= 0.10);
+    // The hard blockage leaves no free site in its two rows, so no cell
+    // can be legalized there; the three that began in it have left it.
+    let intervals = site_intervals(&design, &library).unwrap();
+    assert!(!intervals.iter().any(|i| (4 * ROW..6 * ROW).contains(&i.y)));
+    for (index, component) in legal.components.iter().take(3).enumerate() {
+        let Placement::Placed(position) = component.placement else {
+            panic!("cell {index} is not placed")
+        };
+        assert!(
+            !(4 * ROW..6 * ROW).contains(&position.location.1),
+            "cell {index} is still in the blockage"
+        );
+    }
+
+    // The written DEF reads back with its keep-outs and their SOFT flags.
+    let written = def::write(legal).unwrap();
+    let read = def::parse(&written).unwrap();
+    assert_eq!(&read, legal);
+    assert_eq!(read.blockages.len(), 2);
+    assert!(matches!(
+        &read.blockages[0],
+        Blockage::Placement(b) if b.limit.is_none()
+    ));
+    assert!(matches!(
+        &read.blockages[1],
+        Blockage::Placement(b) if b.limit == Some(PlacementLimit::Soft)
+    ));
+    let halo_of = |design: &Design, name: &str| {
+        design
+            .components
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap()
+            .options
+            .halo
+            .unwrap()
+    };
+    assert_eq!(halo_of(&read, "m0"), halo_of(&design, "m0"));
+    assert_eq!(halo_of(&read, "m1"), halo_of(&design, "m1"));
+    assert!(halo_of(&read, "m1").soft);
+    assert!(!halo_of(&read, "m0").soft);
+
+    // Equal inputs give the same bytes.
+    let again = place(&design, &library, &options()).unwrap();
+    assert_eq!(def::write(&again.legalized.design).unwrap(), written);
+    assert_eq!(again.global.telemetry.to_json(), telemetry.to_json());
+}
+
+#[test]
+fn the_density_target_is_raised_against_the_area_the_keep_outs_leave() {
+    let design = keep_out_benchmark();
+    let library = library();
+    let free = |design: &Design| -> i128 {
+        site_intervals(design, &library)
+            .unwrap()
+            .iter()
+            .map(|i| i128::from(i.sites) * i128::from(i.site_width) * i128::from(i.site_height))
+            .sum()
+    };
+    let movable: i128 = design
+        .components
+        .iter()
+        .filter(|c| !matches!(c.placement, Placement::Fixed(_)))
+        .map(|c| {
+            // The library and the design are both at 1000 DBU per micron.
+            let size = library
+                .macros
+                .iter()
+                .find(|m| m.name == c.model)
+                .unwrap()
+                .size
+                .unwrap();
+            assert_eq!(
+                (
+                    library.scale.dbu_per_micron(),
+                    design.scale.unwrap().dbu_per_micron()
+                ),
+                (1000, 1000)
+            );
+            i128::from(size.0) * i128::from(size.1)
+        })
+        .sum();
+    let (with, without) = (free(&design), free(&small()));
+    assert_eq!(
+        without - with,
+        keep_outs(&design, &library).unwrap().removed_area
+    );
+    assert_eq!(keep_outs(&small(), &library).unwrap().removed_area, 0);
+    // A target below the movable-to-free ratio is raised to it.
+    let low = GlobalPlaceOptions {
+        target_density: 0.5,
+        ..options()
+    };
+    let telemetry = global_place(&design, &library, &low).unwrap().telemetry;
+    let ratio = movable as f64 / with as f64;
+    assert!(ratio > 0.5, "{ratio}");
+    assert!((telemetry.target_density - ratio).abs() <= 1e-12 * ratio);
+    let plain = global_place(&small(), &library, &low).unwrap().telemetry;
+    assert!(plain.target_density < telemetry.target_density);
+    assert!(
+        (plain.target_density - movable as f64 / without as f64).abs()
+            <= 1e-12 * plain.target_density
+    );
+}
+
+/// The placement of the smallest benchmark before keep-outs were honoured,
+/// on the host that ran it: the iterations, the final overflow and HPWL,
+/// six positions and a checksum over every position.
+#[test]
+fn a_design_without_keep_outs_places_as_before() {
+    let placed = place(&small(), &library(), &options()).unwrap();
+    let telemetry = &placed.global.telemetry;
+    assert_eq!(
+        (telemetry.iterations, telemetry.movable, telemetry.fillers),
+        (193, 400, 361)
+    );
+    assert!((telemetry.final_hpwl - 1_640_705.884_802_586_9).abs() <= 1e-6);
+    assert!((telemetry.final_overflow - 0.097_990_285_935_541_27).abs() <= 1e-15);
+    let legal = &placed.legalized.design;
+    for (name, x, y, orientation) in [
+        ("c64", 30600, 16000, Orientation::N),
+        ("c58", 3400, 20000, Orientation::N),
+        ("c341", 15000, 14000, Orientation::FS),
+        ("c394", 14600, 0, Orientation::N),
+        ("c170", 13400, 20000, Orientation::N),
+        ("c362", 16800, 10000, Orientation::FS),
+    ] {
+        let component = legal.components.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(
+            component.placement,
+            Placement::Placed(Position {
+                location: (x, y),
+                orientation
+            }),
+            "{name}"
+        );
+    }
+    let checksum: i64 = legal
+        .components
+        .iter()
+        .map(|c| match c.placement {
+            Placement::Placed(p) => p.location.0 * 3 + p.location.1,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(checksum, 24_307_600);
 }

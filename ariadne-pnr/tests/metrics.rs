@@ -7,10 +7,12 @@
 //! the same conventions as a black-box oracle below.
 use ariadne_pnr::def::{self, Orientation, Placement};
 use ariadne_pnr::lef::{self, Technology};
+use ariadne_pnr::legalize::{KeepOut, Rect};
 use ariadne_pnr::metrics::steiner::Method;
 use ariadne_pnr::metrics::{
-    self, Code, Direction, EmptySites, Envelope, GroupSplit, HalfDbu, MetricsError, MetricsOptions,
-    NetClass, Reference, Tightness, HISTOGRAM_BUCKETS, MAX_DETAIL_LIMIT,
+    self, Code, Direction, EmptySites, Envelope, GroupSplit, HalfDbu, KeepOuts, MetricsError,
+    MetricsOptions, NetClass, Reference, Tightness, HISTOGRAM_BUCKETS, MAX_DETAIL_LIMIT,
+    MAX_KEEP_OUTS,
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -1756,7 +1758,8 @@ fn json_is_stable_valid_and_bounded() {
         assert_eq!(first, again, "repeated input, byte for byte");
     }
     check_json(&first);
-    assert!(first.starts_with("{\"schema\":\"ariadne-pnr/metrics/3\",\"design\":\"test\""));
+    assert!(first.starts_with("{\"schema\":\"ariadne-pnr/metrics/4\",\"design\":\"test\""));
+    assert!(first.contains("\"keep_outs\":{\"removed_area\":0,\"blockage_area\":0,\"halo_area\":0,\"overlapping_cells\":0,\"detail\":{\"total\":0,\"returned\":0,\"omitted\":0,\"items\":[]}}"), "{first}");
     assert!(first.contains("\"units\":{\"distance\":\"DEF DBU\",\"area\":\"DEF DBU^2\""));
     assert!(first.contains("\"bin_width\":[4,3,3],\"bin_height\":[10,10]"));
     assert!(first.contains("\"population\":{\"components\":{\"total\":0,\"movable\":0,\"fixed\":0,\"cover\":0,\"unplaced\":0}"));
@@ -2587,32 +2590,68 @@ fn vacant_sites_join_along_staggered_edges_and_stay_separate_at_corners() {
 }
 
 #[test]
-fn placement_blockages_leave_only_empty_sites_undefined() {
+fn placement_blockages_take_vacant_sites_and_leave_partial_ones_undefined() {
     let library = site_library();
     let mut design = grouped_design("GROUPS 1 ; - ga a b ; END GROUPS");
     let options = grid(1, 1);
     let baseline = evaluate(&library, &design, &options, None).unwrap();
-    for blockage in ["PLACEMENT", "PLACEMENT + SOFT", "PLACEMENT + PARTIAL 50"] {
-        design.blockages = parse_design(
+    let blockage = |spelling: &str| {
+        parse_design(
             1000,
-            &format!("BLOCKAGES 1 ; - {blockage} RECT ( 0 0 ) ( 6000 2000 ) ; END BLOCKAGES"),
+            &format!("BLOCKAGES 1 ; - {spelling} RECT ( 0 0 ) ( 6000 2000 ) ; END BLOCKAGES"),
         )
-        .blockages;
+        .blockages
+    };
+    // A hard or soft blockage over the whole die takes every one of the
+    // ten sites that are free, hits every placed cell and leaves no
+    // vacant site; nothing else changes.
+    for spelling in ["PLACEMENT", "PLACEMENT + SOFT"] {
+        design.blockages = blockage(spelling);
         let report = evaluate(&library, &design, &options, None).unwrap();
-        assert_eq!(report.empty_sites, None, "{blockage}");
+        assert_eq!(
+            report.empty_sites,
+            Some(EmptySites::default()),
+            "{spelling}"
+        );
         assert_eq!(report.tightness, baseline.tightness);
         assert_eq!(report.wirelength, baseline.wirelength);
         assert_eq!(report.groups, baseline.groups);
-        assert!(report.to_json().contains("\"empty_sites\":null"));
+        let keep_outs = report.keep_outs.as_ref().unwrap();
+        assert_eq!((keep_outs.total, keep_outs.overlapping_cells), (1, 5));
+        assert_eq!(keep_outs.removed_area, 10_000_000);
+        assert_eq!(keep_outs.blockage_area, 10_000_000);
+        assert_eq!(keep_outs.halo_area, 0);
+        assert_eq!(
+            keep_outs.items[0],
+            KeepOut {
+                soft: spelling.contains("SOFT"),
+                halo: None,
+                rect: rect(0, 0, 6000, 2000),
+            }
+        );
+        let json = report.to_json();
+        assert!(
+            json.contains("\"empty_sites\":{\"vacant_area\":0,\"largest_area\":0}"),
+            "{json}"
+        );
+        check_json(&json);
     }
 
-    design.blockages = parse_design(
-        1000,
-        "BLOCKAGES 1 ; - LAYER m1 RECT ( 0 0 ) ( 6000 2000 ) ; END BLOCKAGES",
-    )
-    .blockages;
+    // A partial blockage, whose occupancy cap the legalizer does not
+    // support, leaves the sites and the keep-outs undefined.
+    design.blockages = blockage("PLACEMENT + PARTIAL 50");
+    let report = evaluate(&library, &design, &options, None).unwrap();
+    assert_eq!(report.empty_sites, None);
+    assert_eq!(report.keep_outs, None);
+    assert!(report
+        .to_json()
+        .contains("\"empty_sites\":null,\"keep_outs\":null"));
+
+    // A layer blockage keeps no cell out.
+    design.blockages = blockage("LAYER m1");
     let report = evaluate(&library, &design, &options, None).unwrap();
     assert_eq!(report.empty_sites, baseline.empty_sites);
+    assert_eq!(report.keep_outs, baseline.keep_outs);
 }
 
 #[test]
@@ -2700,7 +2739,7 @@ fn empty_group_and_site_inputs_stay_defined() {
     assert_eq!(report.empty_sites, None);
     assert!(report
         .to_json()
-        .contains("\"empty_sites\":null,\"displacement\":null"));
+        .contains("\"empty_sites\":null,\"keep_outs\":null,\"displacement\":null"));
 
     // Without rows there is no vacant site at all.
     let mut rowless = grouped_design("GROUPS 0 ; END GROUPS");
@@ -2733,4 +2772,152 @@ fn empty_group_and_site_inputs_stay_defined() {
     let error = evaluate(&library, &design, &over, None).unwrap_err();
     assert_eq!(code_of(&error), [Code::LimitOutOfRange]);
     assert_eq!(error.diagnostics[0].subject, "--top_groups");
+}
+
+fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Rect {
+    Rect { x0, y0, x1, y1 }
+}
+
+/// The `keep_outs` object of the grouped design with a hard blockage over
+/// `d`, a soft one over column 5 and a soft halo around the block.
+fn design_with_keep_outs() -> def::Design {
+    let mut design = grouped_design("GROUPS 1 ; - ga a b ; END GROUPS");
+    design.blockages = parse_design(
+        1000,
+        "BLOCKAGES 2 ;\n\
+         - PLACEMENT RECT ( 0 1000 ) ( 1000 2000 ) ;\n\
+         - PLACEMENT + SOFT RECT ( 5000 0 ) ( 6000 2000 ) ;\n\
+         END BLOCKAGES",
+    )
+    .blockages;
+    design.components[5].options.halo = Some(def::Halo {
+        soft: true,
+        left: 500,
+        bottom: 1000,
+        right: 1500,
+        top: 500,
+    });
+    design
+}
+
+#[test]
+fn keep_outs_are_hand_computable_stable_and_bounded() {
+    let library = site_library();
+    let options = grid(1, 1);
+    let design = design_with_keep_outs();
+    let report = evaluate(&library, &design, &options, None).unwrap();
+
+    // The sites free of the block are the ten others, placed or not. The
+    // halo of the block, [1500, -1000] to [4500, 2500], takes columns 1
+    // to 4 of both rows, six free sites: 6,000,000 DBU^2. The hard
+    // blockage takes the site of `d` and the soft one column 5 of both
+    // rows: 3,000,000. Together they leave free only the site of `a`,
+    // which is placed, so no site is vacant: 9,000,000. Four placed cells
+    // are in a keep-out: `b` and `c` in the halo, `d` and `e` in the
+    // blockages.
+    let keep_outs = KeepOuts {
+        removed_area: 9_000_000,
+        blockage_area: 3_000_000,
+        halo_area: 6_000_000,
+        overlapping_cells: 4,
+        total: 3,
+        items: vec![
+            KeepOut {
+                rect: rect(0, 1000, 1000, 2000),
+                soft: false,
+                halo: None,
+            },
+            KeepOut {
+                rect: rect(5000, 0, 6000, 2000),
+                soft: true,
+                halo: None,
+            },
+            KeepOut {
+                rect: rect(1500, -1000, 4500, 2500),
+                soft: true,
+                halo: Some("m".into()),
+            },
+        ],
+    };
+    assert_eq!(report.keep_outs, Some(keep_outs.clone()));
+    assert_eq!(report.empty_sites, Some(EmptySites::default()));
+    let json = report.to_json();
+    assert!(
+        json.contains("\"keep_outs\":{\"removed_area\":9000000,\"blockage_area\":3000000,\"halo_area\":6000000,\"overlapping_cells\":4,\"detail\":{\"total\":3,\"returned\":3,\"omitted\":0,\"items\":[{\"soft\":false,\"component\":null,\"rect\":[0,1000,1000,2000]},{\"soft\":true,\"component\":null,\"rect\":[5000,0,6000,2000]},{\"soft\":true,\"component\":\"m\",\"rect\":[1500,-1000,4500,2500]}]}}"),
+        "{json}"
+    );
+    check_json(&json);
+    for _ in 0..3 {
+        assert_eq!(
+            json,
+            evaluate(&library, &design, &options, None)
+                .unwrap()
+                .to_json()
+        );
+    }
+
+    // The count describes the placement the design holds: after a
+    // legalization that moves three cells out of a blockage it is 0, and
+    // the rectangles are the same.
+    let mut repair = grouped_design("GROUPS 0 ; END GROUPS");
+    repair.blockages = parse_design(
+        1000,
+        "BLOCKAGES 1 ; - PLACEMENT RECT ( 0 0 ) ( 2000 2000 ) ; END BLOCKAGES",
+    )
+    .blockages;
+    let before = evaluate(&library, &repair, &options, None).unwrap();
+    assert_eq!(
+        (
+            before.keep_outs.as_ref().unwrap().overlapping_cells,
+            before.keep_outs.as_ref().unwrap().removed_area
+        ),
+        (3, 4_000_000)
+    );
+    let legal =
+        ariadne_pnr::legalize::legalize(&repair, &library, &std::collections::HashMap::new())
+            .unwrap()
+            .design;
+    let report = evaluate(&library, &legal, &options, None).unwrap();
+    let after = report.keep_outs.as_ref().unwrap();
+    assert_eq!(
+        (after.overlapping_cells, after.removed_area),
+        (0, 4_000_000)
+    );
+    assert_eq!(
+        report.empty_sites,
+        Some(EmptySites {
+            vacant_area: 1_000_000,
+            largest_area: 1_000_000
+        })
+    );
+
+    // The detail is bounded; the counts and the areas take every keep-out.
+    let mut many = grouped_design("GROUPS 0 ; END GROUPS");
+    many.blockages = parse_design(
+        1000,
+        &format!(
+            "BLOCKAGES {} ;{}END BLOCKAGES",
+            MAX_KEEP_OUTS + 10,
+            (0..MAX_KEEP_OUTS + 10)
+                .map(|i| format!("- PLACEMENT RECT ( {i} 3000 ) ( {} 3001 ) ;", i + 1))
+                .collect::<String>()
+        ),
+    )
+    .blockages;
+    let report = evaluate(&library, &many, &options, None).unwrap();
+    let found = report.keep_outs.as_ref().unwrap();
+    assert_eq!(
+        (found.total, found.items.len()),
+        (MAX_KEEP_OUTS + 10, MAX_KEEP_OUTS)
+    );
+    assert_eq!(
+        found.removed_area, 0,
+        "a blockage above the rows takes no site"
+    );
+    let json = report.to_json();
+    assert!(json.contains(&format!(
+        "\"detail\":{{\"total\":{},\"returned\":{MAX_KEEP_OUTS},\"omitted\":10,\"items\":[",
+        MAX_KEEP_OUTS + 10
+    )));
+    check_json(&json);
 }
