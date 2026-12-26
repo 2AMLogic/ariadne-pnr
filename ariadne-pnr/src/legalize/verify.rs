@@ -3,7 +3,7 @@
 //! intervals and row assignment, and a footprint's keep-out hits by
 //! comparing rectangles rather than through the blocked sites.
 use super::regions::{contains, rects, Confinement};
-use super::{flipped, overlap_witnesses, LegalizeError, Model, Rect};
+use super::{flipped, occupy, overlap_witnesses, LegalizeError, Model, Rect};
 use crate::def::{Design, Placement};
 use crate::lef::Technology;
 
@@ -188,7 +188,7 @@ pub(crate) fn verify_with(
             let mut inside = Vec::new();
             model.partial_hits(footprint, &mut inside);
             for &partial in &inside {
-                occupied[partial] += footprint.shared_area(&model.partials[partial].rect);
+                occupy(&mut occupied[partial], &model.partials[partial], footprint)?;
             }
             capped.push((index, inside));
         }

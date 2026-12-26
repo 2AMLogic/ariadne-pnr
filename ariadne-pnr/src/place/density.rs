@@ -564,9 +564,12 @@ fn integrate_loss(
     target: f64,
     contribution: impl Fn(f64, f64, f64) -> f64,
 ) -> f64 {
-    let (right, top) = (region.x + region.width, region.y + region.height);
-    let reaches =
-        |r: Rect| r.y < top && region.y < r.y + r.height && r.x < right && region.x < r.x + r.width;
+    let (left, right) = ends(region.x, region.width);
+    let (bottom, top) = ends(region.y, region.height);
+    let reaches = |r: Rect| {
+        let ((x0, x1), (y0, y1)) = (ends(r.x, r.width), ends(r.y, r.height));
+        y0 < top && bottom < y1 && x0 < right && left < x1
+    };
     let capped: Vec<Capped> = capped
         .iter()
         .copied()
@@ -577,60 +580,44 @@ fn integrate_loss(
     }
     let fixed: Vec<Rect> = fixed.iter().copied().filter(|&r| reaches(r)).collect();
     // Slabs between the y edges the rectangles cut into the region.
-    let mut edges = vec![region.y, top];
+    let mut edges = vec![bottom, top];
     for r in fixed
         .iter()
         .copied()
         .chain(capped.iter().map(|cap| cap.rect))
     {
-        edges.push(r.y.max(region.y));
-        edges.push((r.y + r.height).min(top));
+        let (low, high) = ends(r.y, r.height);
+        edges.extend([low, high].map(|edge| within(edge, bottom, top)));
     }
-    edges.sort_by(f64::total_cmp);
-    edges.dedup();
+    sort_edges(&mut edges);
+    // The x span of a rectangle that covers the slab, clipped to the region.
+    let span = |r: Rect, low: Edge, high: Edge| {
+        let (y0, y1) = ends(r.y, r.height);
+        let (x0, x1) = ends(r.x, r.width);
+        let (a, b) = (within(x0, left, right), within(x1, left, right));
+        (y0 <= low && high <= y1 && a < b).then_some((a, b))
+    };
     let mut total = 0.0;
     for slab in edges.windows(2) {
         let (low, high) = (slab[0], slab[1]);
-        if low >= high {
-            continue;
-        }
-        let spans = |rects: &[Rect]| -> Vec<(f64, f64)> {
-            rects
-                .iter()
-                .copied()
-                .filter(|r| r.y <= low && high <= r.y + r.height)
-                .map(|r| (r.x.max(region.x), (r.x + r.width).min(right)))
-                .filter(|&(a, b)| a < b)
-                .collect()
-        };
-        let caps: Vec<(f64, f64, f64)> = capped
+        let caps: Vec<(Edge, Edge, f64)> = capped
             .iter()
-            .filter(|cap| cap.rect.y <= low && high <= cap.rect.y + cap.rect.height)
-            .map(|cap| {
-                let r = cap.rect;
-                (r.x.max(region.x), (r.x + r.width).min(right), cap.density)
-            })
-            .filter(|&(a, b, _)| a < b)
+            .filter_map(|cap| span(cap.rect, low, high).map(|(a, b)| (a, b, cap.density)))
             .collect();
         if caps.is_empty() {
             continue;
         }
-        let blocked = spans(&fixed);
-        let mut points: Vec<f64> = blocked
+        let blocked: Vec<(Edge, Edge)> = fixed.iter().filter_map(|&r| span(r, low, high)).collect();
+        let mut points: Vec<Edge> = blocked
             .iter()
             .copied()
             .chain(caps.iter().map(|&(a, b, _)| (a, b)))
             .flat_map(|(a, b)| [a, b])
             .collect();
-        points.sort_by(f64::total_cmp);
-        points.dedup();
+        sort_edges(&mut points);
         for pair in points.windows(2) {
             let (a, b) = (pair[0], pair[1]);
-            if a >= b {
-                continue;
-            }
-            let blocked = blocked.iter().any(|&(x0, x1)| x0 <= a && b <= x1);
-            if blocked {
+            if blocked.iter().any(|&(x0, x1)| x0 <= a && b <= x1) {
                 continue;
             }
             let least = caps
@@ -638,10 +625,45 @@ fn integrate_loss(
                 .filter(|&&(x0, x1, _)| x0 <= a && b <= x1)
                 .map(|&(_, _, density)| density)
                 .fold(f64::INFINITY, f64::min);
-            total += contribution(target - target.min(least), b - a, high - low);
+            // A gap no cap covers takes nothing.
+            if least.is_finite() {
+                total += contribution(target - target.min(least), length(a, b), length(low, high));
+            }
         }
     }
     total
+}
+
+/// A coordinate as an unevaluated sum: the nearest `f64` and what rounding
+/// left over. Such pairs order like the exact values they stand for.
+type Edge = (f64, f64);
+
+/// Both ends of the span of `size` from `start`. The far end is exact, so
+/// that a width below the spacing of `f64` there is neither lost nor grown.
+fn ends(start: f64, size: f64) -> (Edge, Edge) {
+    let sum = start + size;
+    let rounded = sum - start;
+    let rest = (start - (sum - rounded)) + (size - rounded);
+    ((start, 0.0), (sum, rest))
+}
+
+fn within(edge: Edge, low: Edge, high: Edge) -> Edge {
+    if edge < low {
+        low
+    } else if edge > high {
+        high
+    } else {
+        edge
+    }
+}
+
+fn length(a: Edge, b: Edge) -> f64 {
+    (b.0 - a.0) + (b.1 - a.1)
+}
+
+fn sort_edges(edges: &mut Vec<Edge>) {
+    edges.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    edges.dedup();
 }
 
 /// The smooth periphery potential of `points` in `region`, and its

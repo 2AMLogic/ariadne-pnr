@@ -2572,3 +2572,104 @@ fn partial_budget_tracks_clusters_that_move_and_gaps_they_leave() {
     assert_eq!(location(&legal.design, "b").location.0, 0);
     assert!(verify(&legal.design, &library).unwrap().is_legal());
 }
+
+#[test]
+fn a_cap_that_moves_a_merged_cluster_is_compared_with_leaving_a_gap() {
+    let library = library();
+    let mut input = design(
+        (5 * SITE, ROW),
+        rows(1, 5),
+        vec![
+            placed("a", "W1", 0, 0, N),
+            placed("b", "W1", 0, 0, N),
+            placed("c", "W2", 3 * SITE, 0, N),
+        ],
+    );
+    input.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("50".into())),
+        [(SITE, 0), (2 * SITE, ROW)],
+    )];
+    // Moving the merged pair past the cap would leave no room for `c`.
+    let legal = legalize(&input, &library, &Targets::new()).unwrap();
+    for (name, x) in [("a", 0), ("b", 2 * SITE), ("c", 3 * SITE)] {
+        assert_eq!(location(&legal.design, name).location.0, x, "{name}");
+    }
+    assert!(verify(&legal.design, &library).unwrap().is_legal());
+}
+
+#[test]
+fn disjoint_caps_add_up_to_a_shortfall() {
+    let (mut input, tech) = unit_grid(
+        0,
+        0,
+        4,
+        1,
+        (0..3)
+            .map(|i| placed(&format!("u{i}"), "W1", 0, 0, N))
+            .collect(),
+    );
+    let cap = |from, until| {
+        blockage(
+            Some(PlacementLimit::Partial("50".into())),
+            [(from, 0), (until, 1)],
+        )
+    };
+    input.blockages = vec![cap(0, 2), cap(2, 4)];
+    assert_eq!(
+        legalize(&input, &tech, &Targets::new()),
+        Err(LegalizeError::PartialCapacity {
+            blockage: 0,
+            required: 2,
+            available: 1,
+        })
+    );
+}
+
+#[test]
+fn occupied_area_past_the_integer_range_is_a_typed_error() {
+    let tech = lef::parse(
+        "UNITS DATABASE MICRONS 1000 ; END UNITS
+        SITE huge CLASS CORE ; SIZE 9223372036854775.807 BY 9223372036854775.807 ; END huge
+        MACRO BIG CLASS CORE ; SIZE 9223372036854775.807 BY 9223372036854775.807 ;
+        SITE huge ; END BIG END LIBRARY",
+    )
+    .unwrap();
+    let mut only = row("r0", 0, 1, N);
+    only.site = "huge".into();
+    only.repeat.as_mut().unwrap().step = Some((i64::MAX, 0));
+    let cells = (0..3)
+        .map(|i| placed(&format!("u{i}"), "BIG", 0, 0, N))
+        .collect();
+    let mut input = design((i64::MAX, i64::MAX), vec![only], cells);
+    input.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("50".into())),
+        [(0, 0), (i64::MAX, i64::MAX)],
+    )];
+    let error = LegalizeError::Overflow {
+        subject: "partial blockage 0".into(),
+    };
+    assert_eq!(partial_occupancy(&input, &tech), Err(error.clone()));
+    assert_eq!(verify(&input, &tech), Err(error));
+}
+
+#[test]
+fn a_local_cap_leaves_the_other_rows_pruned() {
+    let (mut input, targets) = crowded(5000, 54, 360);
+    let library = library();
+    let open = legalize(&input, &library, &targets).unwrap().stats;
+    let row = input.rows[0].origin;
+    input.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("50".into())),
+        [(row.0 + 4 * SITE, row.1), (row.0 + 5 * SITE, row.1 + ROW)],
+    )];
+    let capped = legalize(&input, &library, &targets).unwrap().stats;
+    // At most the capped row is visited in addition, once per cell.
+    assert!(
+        capped.row_trials <= open.row_trials + 5000,
+        "{capped:?} {open:?}"
+    );
+    assert!(
+        capped.interval_trials <= open.interval_trials + 2 * 5000,
+        "{capped:?} {open:?}"
+    );
+}

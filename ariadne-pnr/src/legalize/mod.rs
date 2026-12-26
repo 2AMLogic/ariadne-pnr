@@ -96,13 +96,14 @@
 //!
 //! The legalizer keeps free runs contiguous through cap boundaries. Each
 //! trial charges the overlap of the final on-site footprints, including the
-//! cells moved by a cluster merge. If its preferred start exceeds a cap,
-//! it tries the nearest permitted start or a gap between existing clusters.
-//! A rectangle of 100 percent leaves the assignment unchanged. Before
-//! assignment, filling all free area outside each rectangle gives a lower
-//! bound on the area needed inside it. If a bound or an assignment exceeds
-//! the cap, the error is [`LegalizeError::PartialCapacity`] with the
-//! blockage, the required area inside it and its capacity.
+//! cells moved by a cluster merge. If a cap rejects or moves the appended
+//! cluster, the trial also tries the gaps between existing clusters and
+//! keeps the cheapest. A rectangle of 100 percent leaves the assignment
+//! unchanged. Before assignment, filling all free area outside a rectangle,
+//! or outside a greedily picked set of disjoint rectangles, gives a lower
+//! bound on the area needed inside. If a bound or an assignment exceeds the
+//! cap, the error is [`LegalizeError::PartialCapacity`] with the blockage,
+//! the required area inside it and its capacity.
 //!
 //! The percentage uses its exact decimal spelling for the capacity. An
 //! invalid in-memory value is [`LegalizeError::InvalidPartialDensity`].
@@ -226,7 +227,8 @@
 //! uses `O(n log r + R log i + T + C)` arithmetic operations and
 //! comparisons. The cost per rational operation depends on the bit lengths
 //! of its numerators and denominators. A cell tries rows outward until a
-//! row's distance alone rules it out, so `R` is `O(n r)` and `T` is
+//! row's distance alone rules it out (a row under a cap is still visited,
+//! and its capped intervals are not ruled out by distance), so `R` is `O(n r)` and `T` is
 //! `O(n i)` in the worst case, which a design with many full intervals near
 //! the targets approaches. A trial walks back only through the clusters it
 //! merges, and a trial that is not committed leaves them in place, so `C`
@@ -1346,8 +1348,10 @@ fn partial_rects(design: &Design) -> Result<Vec<Partial>, LegalizeError> {
     Ok(partials)
 }
 
-/// Proves a shortfall when even filling all free area outside a rectangle
-/// leaves more demand inside it than its cap allows.
+/// Proves a shortfall when even filling all free area outside a rectangle,
+/// or outside a set of disjoint rectangles, leaves more demand inside than
+/// the caps allow. The sets are picked greedily, so this is a sufficient
+/// proof of infeasibility, not a complete one.
 fn check_partial_capacity(model: &Model<'_>, free: &[SiteInterval]) -> Result<(), LegalizeError> {
     let capped = |partial: &&Partial| partial.capacity < partial.usable;
     let mut caps = model.partials.iter().filter(capped);
@@ -1379,6 +1383,55 @@ fn check_partial_capacity(model: &Model<'_>, free: &[SiteInterval]) -> Result<()
             });
         }
     }
+    // Disjoint rectangles share no cell area, so their shortfalls add up.
+    // Try the largest reductions first, then the leftmost right edges.
+    let mut by_reduction: Vec<usize> = (0..model.partials.len())
+        .filter(|&p| capped(&&model.partials[p]))
+        .collect();
+    let mut by_edge = by_reduction.clone();
+    by_reduction
+        .sort_by_key(|&p| std::cmp::Reverse(model.partials[p].usable - model.partials[p].capacity));
+    by_edge.sort_by_key(|&p| (model.partials[p].rect.x1, model.partials[p].rect.y1));
+    for order in [by_reduction, by_edge] {
+        let mut chosen: Vec<usize> = Vec::new();
+        for p in order {
+            let rect = &model.partials[p].rect;
+            if chosen
+                .iter()
+                .all(|&c| !model.partials[c].rect.overlaps(rect))
+            {
+                chosen.push(p);
+            }
+        }
+        // Disjoint usable areas sum to no more than the free area.
+        let reduction: i128 = chosen
+            .iter()
+            .map(|&p| model.partials[p].usable - model.partials[p].capacity)
+            .sum();
+        let shortfall = movable_area - (free_area - reduction);
+        if shortfall > 0 {
+            if let Some(&p) = chosen.iter().min() {
+                let partial = &model.partials[p];
+                // What it must hold with every other chosen cap full.
+                return Err(LegalizeError::PartialCapacity {
+                    blockage: partial.blockage,
+                    required: partial.capacity + shortfall,
+                    available: partial.capacity,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Adds the area `footprint` shares with `partial` to `occupied`. Placed
+/// cells may overlap each other, so the sum has no geometric bound.
+fn occupy(occupied: &mut i128, partial: &Partial, footprint: Rect) -> Result<(), LegalizeError> {
+    *occupied = occupied
+        .checked_add(footprint.shared_area(&partial.rect))
+        .ok_or_else(|| LegalizeError::Overflow {
+            subject: format!("partial blockage {}", partial.blockage),
+        })?;
     Ok(())
 }
 
@@ -1401,7 +1454,7 @@ pub fn partial_occupancy(
             let footprint = model.footprint(index, position)?;
             model.partial_hits(footprint, &mut hits);
             for &p in &hits {
-                occupied[p] += footprint.shared_area(&model.partials[p].rect);
+                occupy(&mut occupied[p], &model.partials[p], footprint)?;
             }
         }
     }

@@ -290,6 +290,12 @@ pub(crate) fn legalize_with(
             }
         }
         let band_y = |band: usize| intervals[bands[band].start].y;
+        // Cap snapping can leave a cluster away from its optimum, so only
+        // an interval without a cap has the displacement as a lower bound.
+        let capped_bands: Vec<bool> = bands
+            .iter()
+            .map(|band| caps[band.clone()].iter().any(|hits| !hits.is_empty()))
+            .collect();
 
         for (index, cell) in movables.iter().enumerate() {
             if class(cell) != phase {
@@ -306,8 +312,10 @@ pub(crate) fn legalize_with(
                 |band| (&cell.y - RBig::from(band_y(band))).abs(),
                 |band, dy| {
                     let vertical = &dy * &dy;
-                    if !has_caps && best.as_ref().is_some_and(|trial| vertical >= trial.cost) {
-                        return false;
+                    let capped = capped_bands[band];
+                    if !capped && best.as_ref().is_some_and(|trial| vertical >= trial.cost) {
+                        // A capped band farther out may still be cheaper.
+                        return has_caps;
                     }
                     stats.row_trials += 1;
                     let band = bands[band].clone();
@@ -327,12 +335,12 @@ pub(crate) fn legalize_with(
                         }
                     };
                     outward(band, right, reach, |segment, dx| {
-                        if !has_caps
+                        if caps[segment].is_empty()
                             && best
                                 .as_ref()
                                 .is_some_and(|trial| &vertical + &dx * &dx >= trial.cost)
                         {
-                            return false;
+                            return capped;
                         }
                         stats.interval_trials += 1;
                         let interval = &intervals[segment];
@@ -348,22 +356,39 @@ pub(crate) fn legalize_with(
                         let target = &cell.x - RBig::from(interval.x);
                         let appended = state.append(target.clone(), cell.sites, &mut stats.merges);
                         let fitted = budgets.fit(interval, state, &caps[segment], appended);
-                        let Fitted {
-                            appended,
-                            occupancy,
-                        } = match fitted {
-                            Ok(trial) => trial,
+                        // Where a cap rejected or moved the appended
+                        // cluster, leaving a gap may be cheaper.
+                        let (mut chosen, gaps) = match fitted {
+                            Ok(trial) => {
+                                let relocated = trial.relocated;
+                                (Some(trial), relocated)
+                            }
                             Err(error) => {
                                 blocked = blocked.take().or(error);
-                                let gap = (0..=state.clusters.len())
-                                    .filter_map(|at| {
-                                        let trial = state.singleton(target.clone(), cell.sites, at);
-                                        budgets.fit(interval, state, &caps[segment], trial).ok()
-                                    })
-                                    .min_by(|a, b| a.appended.increase.cmp(&b.appended.increase));
-                                let Some(gap) = gap else { return true };
-                                gap
+                                (None, true)
                             }
+                        };
+                        if gaps {
+                            for at in 0..=state.clusters.len() {
+                                let trial = state.singleton(target.clone(), cell.sites, at);
+                                let Ok(gap) = budgets.fit(interval, state, &caps[segment], trial)
+                                else {
+                                    continue;
+                                };
+                                if chosen.as_ref().is_none_or(|best| {
+                                    gap.appended.increase < best.appended.increase
+                                }) {
+                                    chosen = Some(gap);
+                                }
+                            }
+                        }
+                        let Some(Fitted {
+                            appended,
+                            occupancy,
+                            ..
+                        }) = chosen
+                        else {
+                            return true;
                         };
                         let cost = &vertical + &appended.increase;
                         if best.as_ref().is_none_or(|trial| cost < trial.cost) {
@@ -680,6 +705,8 @@ struct Trial {
 struct Fitted {
     appended: Appended,
     occupancy: Vec<(usize, i128)>,
+    /// Whether the cluster left the start it would have without caps.
+    relocated: bool,
 }
 
 struct Shortfall {
@@ -707,6 +734,7 @@ impl CapBudgets<'_> {
             return Ok(Fitted {
                 appended,
                 occupancy: Vec::new(),
+                relocated: false,
             });
         }
         let cluster = &mut appended.cluster;
@@ -754,6 +782,7 @@ impl CapBudgets<'_> {
             return Ok(Fitted {
                 appended,
                 occupancy,
+                relocated: false,
             });
         }
         let mut forbidden: Vec<_> = remaining
@@ -775,6 +804,7 @@ impl CapBudgets<'_> {
         Ok(Fitted {
             appended,
             occupancy,
+            relocated: start != original,
         })
     }
 }

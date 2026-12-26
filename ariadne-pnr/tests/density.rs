@@ -410,6 +410,28 @@ fn capped_rectangles_lower_capacity_once_and_only_where_they_reach() {
 }
 
 #[test]
+fn capped_widths_below_the_spacing_of_their_position_are_kept() {
+    use ariadne_pnr::place::density::reduction;
+
+    let zero = |x: f64, width: f64| Capped {
+        rect: rect(x, 0.0, width, 1.0),
+        density: 0.0,
+    };
+    // At 1e16 the far end of a width of 1.5 is not a float of its own.
+    let region = rect(1e16, 0.0, 4.0, 1.0);
+    let wide = zero(1e16, 1.5);
+    assert_eq!(reduction(region, &[], &[wide], 1.0), 1.5);
+    let out = evaluate_capped(region, (4, 1), &[], &[], &[], &[wide], 1.0).unwrap();
+    assert_eq!(out.density, [1.0, 0.5, 0.0, 0.0]);
+    // And a width of 1e-18 at 2.125 rounds away altogether.
+    let region = rect(0.0, 0.0, 8.0, 1.0);
+    let sliver = zero(2.125, 1e-18);
+    assert_eq!(reduction(region, &[], &[sliver], 1.0), 1e-18);
+    let out = evaluate_capped(region, (8, 1), &[], &[], &[], &[sliver], 1.0).unwrap();
+    assert_eq!(out.density[2], 1e-18);
+}
+
+#[test]
 fn cap_charge_excludes_fixed_coverage_and_counts_overlaps_once() {
     let region = rect(0.0, 0.0, 2.0, 1.0);
     let left = rect(0.0, 0.0, 1.0, 1.0);
