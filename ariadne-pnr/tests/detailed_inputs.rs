@@ -150,7 +150,7 @@ fn access(layer: usize, x: i64, y: i64, cost: u32, kind: AccessKind, wire: [i128
         node: node(layer, x, y),
         cost,
         kind,
-        wire,
+        shapes: vec![wire],
     }
 }
 
@@ -1277,9 +1277,11 @@ fn physical_connectivity(
                 Move::Access(id) => {
                     let a = inputs.access(id).unwrap();
                     let mut at = point(0, 0);
-                    at.patches.push(a.wire.map(|edge| {
-                        assert_eq!(edge % 2, 0, "this fixture has integer DBU patch edges");
-                        i64::try_from(edge / 2).unwrap()
+                    at.patches.extend(a.shapes.iter().map(|r| {
+                        r.map(|edge| {
+                            assert_eq!(edge % 2, 0, "this fixture has integer DBU patch edges");
+                            i64::try_from(edge / 2).unwrap()
+                        })
                     }));
                     (a.node.layer, vec![at])
                 }
@@ -1350,13 +1352,15 @@ fn judge(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<(), &'static str> {
                         "PIN pd" => r(100, 2000, 500, 2200),
                         _ => return Err("unknown port"),
                     };
-                    let dx = a.wire[2].min(target[2]) - a.wire[0].max(target[0]);
-                    let dy = a.wire[3].min(target[3]) - a.wire[1].max(target[1]);
-                    if dx < 0 || dy < 0 || (dx == 0 && dy == 0) {
+                    if !a.shapes.iter().any(|r| {
+                        let dx = r[2].min(target[2]) - r[0].max(target[0]);
+                        let dy = r[3].min(target[3]) - r[1].max(target[1]);
+                        dx >= 0 && dy >= 0 && (dx > 0 || dy > 0)
+                    }) {
                         return Err("an attachment misses its pin");
                     }
                     ports[id.terminal] = true;
-                    shapes.push((2 * a.node.layer, a.wire));
+                    shapes.extend(a.shapes.iter().map(|&r| (2 * a.node.layer, r)));
                 }
                 Move::Wire { from, to } => {
                     let half = [170, 140, 280][from.layer];
@@ -1609,7 +1613,7 @@ fn a_reserved_via_stays_with_its_owner_when_the_owner_selects_another_access() {
     let owner_stubs: Vec<_> = route.routes[0]
         .iter()
         .filter_map(|m| match m {
-            Move::Access(id) => Some(inputs.nets[0].terminals[id.terminal].access[id.candidate]),
+            Move::Access(id) => inputs.access(*id),
             _ => None,
         })
         .collect();
@@ -2303,4 +2307,220 @@ fn polygon_decomposition_refuses_excessive_work_before_drawing_slabs() {
     );
     let inputs = derive_from(&design(3), SPARSE).unwrap();
     assert_eq!(inputs.obstacles.len(), 3);
+}
+
+#[test]
+fn a_cut_polygon_keeps_its_center_for_existing_and_candidate_vias() {
+    let tech = SPARSE
+        .replace(
+            "SPACING 0.010 ; ENCLOSURE",
+            "SPACING 0.010 ; SPACING 0.045 CENTERTOCENTER ; ENCLOSURE",
+        )
+        .replace(
+            "RECT ( -0.030 -0.030 ) ( 0.030 0.030 )",
+            "RECT ( -0.010 -0.010 ) ( 0.010 0.010 )",
+        );
+    let technology = library(&tech);
+    for cut in [
+        "RECT C ( -5 -100 ) ( 5 100 )",
+        "POLYGON C ( -5 -100 ) ( 5 -100 ) ( 5 0 ) ( 5 100 ) ( -5 100 ) ( -5 0 )",
+    ] {
+        for (step, illegal) in [(40, true), (45, false)] {
+            let x = 100 + step;
+            let design = format!(
+                "{HEADER}
+                TRACKS X 100 DO 2 STEP {step} LAYER V ;
+                TRACKS Y 200 DO 1 STEP 100 LAYER H ;
+                VIAS 1 ; - tall + RECT H ( -10 -105 ) ( 10 105 )
+                    + {cut} + RECT V ( -10 -105 ) ( 10 105 ) ; END VIAS
+                BLOCKAGES 1 ; - LAYER C RECT ( {x} 280 ) ( {} 285 ) ; END BLOCKAGES
+                SPECIALNETS 1 ; - pwr + USE POWER + ROUTED H 10 ( 100 200 ) tall ; END SPECIALNETS
+                PINS 2 ;
+                - a + NET n + LAYER H ( -5 -5 ) ( 5 5 ) + FIXED ( {x} 200 ) N ;
+                - b + NET n + LAYER V ( -5 -5 ) ( 5 5 ) + FIXED ( {x} 150 ) N ; END PINS
+                NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN",
+                x + 1
+            );
+            let parsed = def::validate(&design, &technology).unwrap();
+            let inputs = derive(&parsed, &technology).unwrap();
+            let small = via(1, x, 200);
+            assert_eq!(
+                inputs.conflicts.contains(&[via(0, 100, 200), small]),
+                illegal
+            );
+            assert_eq!(blocked(&inputs, small), illegal, "{cut} at {step} DBU");
+            if illegal {
+                assert!(inputs.nets.is_empty());
+                assert_eq!(
+                    findings(&inputs, Status::Inaccessible, "pin_inaccessible"),
+                    ["PIN a", "PIN b"]
+                );
+            } else {
+                assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+                let routed = inputs.route(&Options::default()).unwrap();
+                assert!(routed.success && routed.routes[0].contains(&small));
+                let drawn =
+                    physical_connectivity(&tech, &design, &["H", "V"], &inputs, &routed.routes);
+                assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_supply_in_either_net_section_only_contributes_obstacles() {
+    let reference = format!(
+        "{HEADER}{ONE_CROSSING}
+        PINS 4 ;
+        - a + NET n + LAYER H ( -5 -5 ) ( 5 5 ) + FIXED ( 50 100 ) N ;
+        - b + NET n + LAYER V ( -5 -5 ) ( 5 5 ) + FIXED ( 100 50 ) N ;
+        - pa + NET pwr + LAYER H ( -5 -5 ) ( 5 5 ) + FIXED ( 150 100 ) N ;
+        - pb + NET pwr + LAYER V ( -5 -5 ) ( 5 5 ) + FIXED ( 100 150 ) N ; END PINS
+        NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS
+        SPECIALNETS 1 ; - pwr ( PIN pa ) ( PIN pb ) + USE POWER
+            + ROUTED H 10 ( 200 200 ) ( 300 200 ) ; END SPECIALNETS END DESIGN"
+    );
+    let expected = derive_from(&reference, SPARSE).unwrap();
+    assert!(expected
+        .obstacles
+        .iter()
+        .any(|o| o.source == Source::Wiring));
+    for (regular, special) in [
+        ("", "+ USE POWER"),
+        ("+ USE GROUND", ""),
+        ("+ USE POWER", "+ USE POWER"),
+    ] {
+        let design = reference
+            .replace(
+                "NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS",
+                &format!("NETS 2 ; - n ( PIN a ) ( PIN b ) ; - pwr {regular} ; END NETS"),
+            )
+            .replace(
+                "+ USE POWER\n            + ROUTED",
+                &format!("{special} + ROUTED"),
+            );
+        let inputs = derive_from(&design, SPARSE).unwrap();
+        assert_eq!(inputs, expected);
+        let routed = inputs.route(&Options::default()).unwrap();
+        assert!(routed.success);
+        assert_eq!(routed.routes.len(), 1);
+        let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+        assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    }
+}
+
+#[test]
+fn a_stop_on_the_pin_edge_can_land_on_its_pad() {
+    let design = format!("{HEADER}{ONE_CROSSING}{HV_PINS}").replace(
+        "( -5 -5 ) ( 5 5 ) + FIXED ( 50 100 )",
+        "( 0 -5 ) ( 10 5 ) + FIXED ( 100 100 )",
+    );
+    let inputs = derive_from(&design, SPARSE).unwrap();
+    assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+    let routed = inputs.route(&Options::default()).unwrap();
+    assert!(routed.success && routed.routes[0].contains(&via(0, 100, 100)));
+    let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+    assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+}
+
+#[test]
+fn a_split_pad_draws_the_rectangles_from_pin_to_stop() {
+    let tech = SPARSE.replace(
+        "RECT ( -0.030 -0.030 ) ( 0.030 0.030 )",
+        "RECT ( -0.030 -0.030 ) ( 0.030 0.002 ) ; RECT ( -0.030 0.002 ) ( 0.030 0.030 )",
+    );
+    let design = format!(
+        "{HEADER}{ONE_CROSSING}
+        PINS 2 ;
+        - a + NET n + LAYER H ( 98 103 ) ( 102 104 ) + FIXED ( 0 0 ) N ;
+        - b + NET n + LAYER H ( 95 45 ) ( 105 55 ) + FIXED ( 0 0 ) N ; END PINS
+        NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN"
+    );
+    let mut inputs = derive_from(&design, &tech).unwrap();
+    assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+    let routed = inputs.route(&Options::default()).unwrap();
+    assert!(routed.success);
+    assert_eq!(routed.vias, 0);
+    assert_eq!(routed.routes[0].len(), 2);
+    assert_eq!(
+        inputs.nets[0].terminals[0].access[0].shapes,
+        [r(70, 70, 130, 102), r(70, 102, 130, 130)]
+    );
+    let drawn = physical_connectivity(&tech, &design, &["H", "V"], &inputs, &routed.routes);
+    assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    inputs.nets[0].terminals[0].access[0].shapes.pop();
+    let open = physical_connectivity(&tech, &design, &["H", "V"], &inputs, &routed.routes);
+    assert_eq!(open.status(), check::Status::Fail, "{:?}", open.findings);
+}
+
+#[test]
+fn two_stubs_can_join_at_a_node_with_no_usable_via_or_wire() {
+    let design = format!(
+        "{HEADER}{ONE_CROSSING}
+        BLOCKAGES 1 ; - LAYER C RECT ( 95 95 ) ( 105 105 ) ; END BLOCKAGES
+        PINS 2 ;
+        - a + NET n + LAYER H ( 45 95 ) ( 55 105 ) + FIXED ( 0 0 ) N ;
+        - b + NET n + LAYER H ( 145 95 ) ( 155 105 ) + FIXED ( 0 0 ) N ; END PINS
+        NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN"
+    );
+    let inputs = derive_from(&design, SPARSE).unwrap();
+    assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+    assert!(blocked(&inputs, via(0, 100, 100)));
+    let routed = inputs.route(&Options::default()).unwrap();
+    assert!(routed.success);
+    assert_eq!(routed.wirelength, 90);
+    assert_eq!(routed.routes[0].len(), 2);
+    assert!(routed.routes[0]
+        .iter()
+        .all(|m| matches!(m, Move::Access(_))));
+    let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
+    assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+}
+
+#[test]
+fn drawn_moves_and_pin_access_stay_inside_a_rectangular_die() {
+    let header = HEADER.replace("( 3080 3400 )", "( 60 60 )");
+    let edge_pins = "PINS 2 ;
+        - a + NET n + LAYER H ( 1 3 ) ( 5 5 ) + FIXED ( 0 0 ) N ;
+        - b + NET n + LAYER V ( 3 1 ) ( 5 5 ) + FIXED ( 0 0 ) N ; END PINS
+        NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN";
+    for (track, grid) in [
+        (
+            -1,
+            "TRACKS X -1 DO 1 STEP 60 LAYER V ; TRACKS Y -1 DO 1 STEP 60 LAYER H ;",
+        ),
+        (0, ""),
+    ] {
+        let design = format!("{header} {grid} {edge_pins}");
+        let inputs = derive_from(&design, SPARSE).unwrap();
+        assert!(blocked(&inputs, via(0, track, track)));
+        assert!(inputs.reserved.is_empty());
+        assert!(inputs.nets.is_empty());
+        assert_eq!(
+            findings(&inputs, Status::Inaccessible, "pin_inaccessible"),
+            ["PIN a", "PIN b"]
+        );
+    }
+    let inside = format!(
+        "{header}
+        TRACKS X 30 DO 1 STEP 60 LAYER V ; TRACKS Y 30 DO 1 STEP 60 LAYER H ;
+        PINS 2 ;
+        - a + NET n + LAYER H ( 30 28 ) ( 32 32 ) + FIXED ( 0 0 ) N ;
+        - b + NET n + LAYER V ( 28 20 ) ( 32 24 ) + FIXED ( 0 0 ) N ; END PINS
+        NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN"
+    );
+    let inputs = derive_from(&inside, SPARSE).unwrap();
+    assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+    let routed = inputs.route(&Options::default()).unwrap();
+    assert!(routed.success && routed.routes[0].contains(&via(0, 30, 30)));
+    let drawn = physical_connectivity(SPARSE, &inside, &["H", "V"], &inputs, &routed.routes);
+    assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+
+    let wires = format!(
+        "{header}
+        TRACKS X 10 DO 2 STEP 40 LAYER V ; TRACKS Y 4 DO 2 STEP 1 LAYER H ; END DESIGN"
+    );
+    let inputs = derive_from(&wires, SPARSE).unwrap();
+    assert!(blocked(&inputs, wire(0, 10, 4, 50, 4)));
+    assert!(!blocked(&inputs, wire(0, 10, 5, 50, 5)));
 }
