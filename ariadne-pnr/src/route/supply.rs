@@ -16,8 +16,8 @@
 //! *LEF/DEF 5.8 Language Reference*, DEF syntax: “Tracks”, “Gcell Grid”,
 //! “Blockages” and “Components”; LEF syntax: “Layer (Routing)”, “Macro”
 //! (`ORIGIN`, `SIZE` and `Obs`) and “Layer Geometries”. Macro geometry is
-//! placed by the convention the metrics and the checker use
-//! ([`crate::metrics::geometry`]), which OpenROAD confirms as an oracle.
+//! placed by the convention the metrics and the checker use, which OpenROAD
+//! confirms as an oracle.
 //!
 //! # Geometry
 //!
@@ -95,8 +95,10 @@
 //!   [`crate::geometry::Orientation::rotate`] and
 //!   [`crate::geometry::Orientation::anchor`] define. The sum
 //!   `p + o` is in LEF units, the rest in DEF units. A rectangle stays a
-//!   rectangle and a polygon turns vertex by vertex. A `PLACED` component
-//!   can move, so its `OBS` contributes nothing.
+//!   rectangle and a polygon turns vertex by vertex. Supply reports
+//!   `+ ROUTEHALO` on either placement status as
+//!   [`SupplyError::UnsupportedRouteHalo`]. A `PLACED` component can move,
+//!   so its `OBS` contributes nothing.
 //! - A wire blockage or an `OBS` on a declared nonrouting layer, such as
 //!   a cut layer, contributes nothing. An undeclared obstacle layer
 //!   causes [`SupplyError::UnknownObstacleLayer`].
@@ -114,10 +116,13 @@
 //!   direction, a positive count and step, and coordinates inside the grid.
 //!   The total number of track coordinates is bounded by [`MAX_TRACKS`].
 //! - Supply reports diagonal routing layers, undeclared obstacle layers,
-//!   unsupported blockage options and fixed components whose macros are
-//!   unknown or lack `SIZE`. LEF coordinates must scale exactly to DEF units.
-//!   Obstruction polygons need at least three vertices and their edges must
-//!   be horizontal, vertical or at 45 degrees.
+//!   unsupported blockage options, routing halos on fixed or covered
+//!   components, and fixed components whose macros are unknown or lack
+//!   `SIZE`. LEF coordinates must scale exactly to DEF units.
+//! - Wire blockages and LEF obstruction layers need at least one shape.
+//!   LEF obstruction shapes must have nonzero area. Obstruction polygons
+//!   need at least three vertices and their edges must be horizontal,
+//!   vertical or at 45 degrees.
 //! - [`SupplyError::Route`] reports the kernel's size and parameter limits.
 //!
 //! # Determinism and complexity
@@ -134,10 +139,11 @@
 
 use super::global::{Direction, Edge, EdgeKind, Grid, Node, RouteError, MAX_CELLS};
 use crate::def::{
-    Axis, Blockage, Design, GcellGrid, LayerBlockage, PinRule, Placement, Position, ViaGeometry,
+    self, Axis, Blockage, Design, GcellGrid, LayerBlockage, PinRule, Placement, Position,
+    ViaGeometry,
 };
 use crate::geometry::{Dbu, DbuScale};
-use crate::lef::{Direction as LayerDirection, Layer, LayerKind, Shape, Technology};
+use crate::lef::{self, Direction as LayerDirection, Layer, LayerKind, Shape, Technology};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -249,6 +255,25 @@ pub enum SupplyError {
         /// The option.
         option: BlockageOption,
     },
+    /// A fixed or covered component has a routing halo.
+    UnsupportedRouteHalo {
+        /// The component name.
+        component: String,
+    },
+    /// A wire blockage fails the DEF geometry checks.
+    InvalidBlockageGeometry {
+        /// Index of the blockage.
+        blockage: usize,
+        /// The DEF geometry error.
+        error: def::WriteError,
+    },
+    /// A macro obstruction fails the LEF geometry checks.
+    InvalidObstructionGeometry {
+        /// The component name.
+        component: String,
+        /// The LEF geometry error.
+        error: lef::WriteError,
+    },
     /// A blockage or fixed component obstruction names an undeclared layer.
     UnknownObstacleLayer {
         /// The blockage index or component name, with its kind.
@@ -340,6 +365,15 @@ impl fmt::Display for SupplyError {
                 "layer blockage {blockage} has + {}, which is not supported",
                 option.as_str()
             ),
+            Self::UnsupportedRouteHalo { component } => {
+                write!(f, "component {component} has + ROUTEHALO, which is not supported")
+            }
+            Self::InvalidBlockageGeometry { blockage, error } => {
+                write!(f, "blockage {blockage} has invalid geometry ({error})")
+            }
+            Self::InvalidObstructionGeometry { component, error } => {
+                write!(f, "component {component} has invalid obstruction geometry ({error})")
+            }
             Self::UnknownObstacleLayer { subject, layer } => {
                 write!(f, "{subject} names unknown obstacle layer {layer}")
             }
@@ -649,11 +683,19 @@ fn read_obstacles(
                 option,
             });
         }
+        blockage.validate_geometry().map_err(|error| match error {
+            def::WriteError::TooFewPolygonPoints => SupplyError::TooFewPolygonPoints { subject },
+            def::WriteError::InvalidPolygonEdge { .. } => SupplyError::InvalidPolygon { subject },
+            error => SupplyError::InvalidBlockageGeometry {
+                blockage: index,
+                error,
+            },
+        })?;
         for shape in &blockage.shapes {
             let polygon = match shape {
                 ViaGeometry::Rect(corners) => Polygon::of_rect(corners.map(widen)),
                 ViaGeometry::Polygon(points) => {
-                    Polygon::new(points.iter().map(|&p| widen(p)).collect(), &subject)?
+                    Polygon::new(points.iter().map(|&p| widen(p)).collect())
                 }
             };
             stack[layer].obstacles.push(polygon);
@@ -663,6 +705,11 @@ fn read_obstacles(
         let (Placement::Fixed(position) | Placement::Cover(position)) = component.placement else {
             continue; // A placed component can move.
         };
+        if component.options.route_halo.is_some() {
+            return Err(SupplyError::UnsupportedRouteHalo {
+                component: component.name.clone(),
+            });
+        }
         let macro_ = technology.macro_by_name(&component.model).ok_or_else(|| {
             SupplyError::UnknownMacro {
                 component: component.name.clone(),
@@ -679,26 +726,41 @@ fn read_obstacles(
         );
         let origin = widen(macro_.origin);
         let subject = format!("component {}", component.name);
+        let shape_error = |error| match error {
+            lef::WriteError::DegeneratePolygon => SupplyError::TooFewPolygonPoints {
+                subject: subject.clone(),
+            },
+            lef::WriteError::InvalidPolygonEdge => SupplyError::InvalidPolygon {
+                subject: subject.clone(),
+            },
+            error => SupplyError::InvalidObstructionGeometry {
+                component: component.name.clone(),
+                error,
+            },
+        };
+        let place = |corner| {
+            let (x, y) = widen(corner);
+            let point = (scale.convert(x + origin.0)?, scale.convert(y + origin.1)?);
+            Ok(on_component(position, size, point))
+        };
         for geometry in &macro_.obstructions {
             let Some(layer) = obstacle_layer(technology, stack, &geometry.layer, &subject)? else {
                 continue;
             };
+            geometry.validate_nonempty().map_err(shape_error)?;
             for shape in &geometry.shapes {
-                let corners: Vec<(Dbu, Dbu)> = match shape {
-                    Shape::Rect(first, second) => vec![*first, *second],
-                    Shape::Polygon(points) => points.clone(),
-                };
-                let placed = corners
-                    .into_iter()
-                    .map(|corner| {
-                        let (x, y) = widen(corner);
-                        let point = (scale.convert(x + origin.0)?, scale.convert(y + origin.1)?);
-                        Ok(on_component(position, size, point))
-                    })
-                    .collect::<Result<Vec<_>, SupplyError>>()?;
+                shape.validate_geometry().map_err(shape_error)?;
                 let polygon = match shape {
-                    Shape::Rect(..) => Polygon::of_rect([placed[0], placed[1]]),
-                    Shape::Polygon(..) => Polygon::new(placed, &subject)?,
+                    Shape::Rect(first, second) => {
+                        Polygon::of_rect([place(*first)?, place(*second)?])
+                    }
+                    Shape::Polygon(points) => Polygon::new(
+                        points
+                            .iter()
+                            .copied()
+                            .map(place)
+                            .collect::<Result<_, SupplyError>>()?,
+                    ),
                 };
                 stack[layer].obstacles.push(polygon);
             }
@@ -843,13 +905,8 @@ struct Polygon {
 }
 
 impl Polygon {
-    /// Validate both DEF blockage polygons and placed LEF obstruction polygons.
-    fn new(points: Vec<(i128, i128)>, subject: &str) -> Result<Self, SupplyError> {
-        if points.len() < 3 {
-            return Err(SupplyError::TooFewPolygonPoints {
-                subject: subject.to_owned(),
-            });
-        }
+    /// Build the extent of a polygon whose geometry has already been checked.
+    fn new(points: Vec<(i128, i128)>) -> Self {
         let mut x_low = i128::MAX;
         let mut x_high = i128::MIN;
         let mut y_low = i128::MAX;
@@ -860,25 +917,13 @@ impl Polygon {
             y_low = y_low.min(y);
             y_high = y_high.max(y);
         }
-        let straight =
-            points
-                .iter()
-                .zip(points.iter().cycle().skip(1))
-                .all(|(&(ax, ay), &(bx, by))| {
-                    ax == bx || ay == by || (ax - bx).abs() == (ay - by).abs()
-                });
-        if !straight {
-            return Err(SupplyError::InvalidPolygon {
-                subject: subject.to_owned(),
-            });
-        }
-        Ok(Self {
+        Self {
             points,
             x_low,
             x_high,
             y_low,
             y_high,
-        })
+        }
     }
 
     /// The rectangle of two opposite corners, whichever comes first.

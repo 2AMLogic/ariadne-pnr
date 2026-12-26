@@ -336,6 +336,40 @@ fn fixed_macro_obstruction_removes_tracks_where_its_shapes_land() {
     assert_capacities(&supply, BASELINE[0], BASELINE[1]);
 }
 
+#[test]
+fn fixed_and_cover_components_report_routing_halos() {
+    let library = library();
+    let header = HEADER.replace("TRACKS Y 100 DO 5", "TRACKS Y 500 DO 1");
+    for placement in ["FIXED", "COVER"] {
+        let component = format!("COMPONENTS 1 ; - u_block BLOCK + {placement} ( 1000 1000 ) N");
+        let plain = def::validate(
+            &format!("{header}{component} ; END COMPONENTS END DESIGN"),
+            &library,
+        )
+        .unwrap();
+        // The M1 track at Y=500 is parallel to the block's bottom edge at Y=1000.
+        let supply = derive(&plain, &library).unwrap();
+        let edge = wire(1, 0, 0);
+        assert_eq!(supply.grid().capacity(edge), Some(1));
+        let route = two_pin(&supply, edge.from, node(2, 0, 0)).unwrap();
+        assert_eq!(usage(&route, edge), 1);
+
+        let halo = def::validate(
+            &format!("{header}{component} + ROUTEHALO 600 M1 M2 ; END COMPONENTS END DESIGN"),
+            &library,
+        )
+        .unwrap();
+        let error = derive(&halo, &library).unwrap_err();
+        assert_eq!(
+            error,
+            SupplyError::UnsupportedRouteHalo {
+                component: "u_block".into(),
+            }
+        );
+        assert!(error.to_string().contains("ROUTEHALO"));
+    }
+}
+
 /// A track that meets several obstacles is removed once, and a capacity
 /// never drops below zero.
 #[test]
@@ -722,6 +756,72 @@ fn short_obstruction_polygons_identify_their_source() {
             })
         );
     }
+}
+
+#[test]
+fn zero_area_macro_obstructions_are_rejected() {
+    let header = HEADER.replace("TRACKS Y 100 DO 5", "TRACKS Y 500 DO 1");
+    let fixed = designed(
+        &header,
+        "COMPONENTS 1 ; - u_block BLOCK + FIXED ( 1000 0 ) N ; END COMPONENTS ",
+    );
+    let mut library = library();
+    // The macro's Y origin adds 200 DBU, putting both shapes on the only M1 track.
+    for (shape, keyword) in [
+        (lef::Shape::Rect((0, 300), (1000, 300)), "RECT"),
+        (
+            lef::Shape::Polygon(vec![(0, 300), (500, 300), (1000, 300)]),
+            "POLYGON",
+        ),
+    ] {
+        library.macros[0].obstructions[0].shapes[0] = shape;
+        let expected = lef::WriteError::ZeroAreaShape(keyword);
+        assert_eq!(lef::write(&library), Err(expected.clone()));
+        assert_eq!(
+            derive(&fixed, &library),
+            Err(SupplyError::InvalidObstructionGeometry {
+                component: "u_block".into(),
+                error: expected,
+            })
+        );
+    }
+}
+
+#[test]
+fn empty_macro_obstruction_layers_are_rejected() {
+    let fixed = design("COMPONENTS 1 ; - u_block BLOCK + FIXED ( 0 0 ) N ; END COMPONENTS ");
+    let mut library = library();
+    library.macros[0].obstructions[0].shapes.clear();
+    let expected = lef::WriteError::EmptyLayerGeometry("M1".into());
+    assert_eq!(lef::write(&library), Err(expected.clone()));
+    assert_eq!(
+        derive(&fixed, &library),
+        Err(SupplyError::InvalidObstructionGeometry {
+            component: "u_block".into(),
+            error: expected,
+        })
+    );
+}
+
+#[test]
+fn empty_wire_blockages_are_rejected() {
+    let mut def = design(
+        "BLOCKAGES 2 ; - PLACEMENT RECT ( 0 0 ) ( 1000 1000 ) ; \
+        - LAYER M1 RECT ( 0 0 ) ( 1000 1000 ) ; END BLOCKAGES ",
+    );
+    let Blockage::Layer(blockage) = &mut def.blockages[1] else {
+        unreachable!()
+    };
+    blockage.shapes.clear();
+    let expected = def::WriteError::EmptyBlockage;
+    assert_eq!(def::write(&def), Err(expected.clone()));
+    assert_eq!(
+        derive(&def, &library()),
+        Err(SupplyError::InvalidBlockageGeometry {
+            blockage: 1,
+            error: expected,
+        })
+    );
 }
 
 /// LEF and DEF scales need not agree: a LEF value converts exactly when it

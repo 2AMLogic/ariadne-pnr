@@ -582,6 +582,15 @@ pub struct LayerGeometry {
     pub shapes: Vec<Shape>,
 }
 
+impl LayerGeometry {
+    pub(crate) fn validate_nonempty(&self) -> Result<(), WriteError> {
+        if self.shapes.is_empty() {
+            return Err(WriteError::EmptyLayerGeometry(self.layer.clone()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shape {
     Rect((Dbu, Dbu), (Dbu, Dbu)),
@@ -589,6 +598,21 @@ pub enum Shape {
 }
 
 impl Shape {
+    pub(crate) fn validate_geometry(&self) -> Result<(), WriteError> {
+        self.validate_area()?;
+        let Self::Polygon(points) = self else {
+            return Ok(());
+        };
+        if points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .any(|(&a, &b)| !valid_polygon_edge(a, b))
+        {
+            return Err(WriteError::InvalidPolygonEdge);
+        }
+        Ok(())
+    }
+
     fn validate_area(&self) -> Result<(), WriteError> {
         match self {
             Self::Rect((x1, y1), (x2, y2)) if x1 == x2 || y1 == y2 => {
