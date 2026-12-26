@@ -3,6 +3,8 @@
 //! The cell library is written for these tests; no cell comes from a PDK.
 //! The guidance documents under `fixtures/repair` are written in the shape
 //! of the Chronos guidance export and name the nets of the designs here.
+//! Each test target uses its own part of them.
+#![allow(dead_code)]
 use ariadne_pnr::def::{
     Component, Connection, Design, DieArea, Net, Orientation, Pin, PinDirection, PinShape,
     Placement, Port, Position, Row, RowRepeat,
@@ -24,9 +26,16 @@ pub const WIRE: f64 = 0.0001;
 /// The longest branch a net may have, in DBU.
 pub const MAX_WIRE: f64 = 10_000.0;
 
+/// A cell of [`CELLS`]: name, width in microns and signal pins.
+pub type CellSpec = (
+    &'static str,
+    f64,
+    &'static [(&'static str, &'static str, f64, f64)],
+);
+
 /// One cell of the fixture: its signal pins by name, direction and the
 /// centre of their rectangle, in microns, oriented `N`.
-pub const CELLS: &[(&str, f64, &[(&str, &str, f64, f64)])] = &[
+pub const CELLS: &[CellSpec] = &[
     (
         "RBUF_1",
         1.0,

@@ -23,7 +23,6 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const LIBERTY: &str = include_str!("fixtures/repair/cells.lib");
-const TOP: &str = "equiv";
 
 fn tools() -> bool {
     let ready = [("yosys", "-V"), ("klt", "--version")]

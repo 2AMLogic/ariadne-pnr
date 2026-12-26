@@ -87,7 +87,8 @@
 //!   compatible when its `footprint` and the driver cell's are the same
 //!   non-empty string, the LEF library declares its macro once with the
 //!   driver cell's `SIZE`, it declares every pin the instance connects and
-//!   gives each the same direction class, input or output, and its
+//!   gives each the same direction class, input or output, it has the same
+//!   power and ground pins, and its
 //!   `drive_ps_per_ff` is below the driver cell's, both stated. A candidate
 //!   that cannot be shown compatible is not used.
 //! - **Repeater insertion**, for a long net, and for an overloaded one that
@@ -99,7 +100,11 @@
 //!   driver's declared load, with the next repeater's input as a load
 //!   halfway to the next load, and while its longest branch stays within
 //!   the wire limit and its loads, the next repeater's input counted, stay
-//!   within the fanout limit. A segment always takes one load. The repeater
+//!   within the fanout limit. A segment with a load always takes one; when
+//!   the driver's path to the first load breaks the wire limit, or its load
+//!   breaks a limit a halfway repeater would hold, the driver's segment has
+//!   no load and drives one repeater halfway to that load. A net that needs
+//!   no repeater is not split. The repeater
 //!   is the usable `buffer_cells` cell of least drive: one whose macro the
 //!   LEF library declares once with exactly one signal input and one signal
 //!   output pin, and whose input capacitance and limit are declared. The
@@ -136,8 +141,17 @@
 //!   any other record of it changes nothing.
 //! - **`( * pin )` connections.** A net with one may stand for any number
 //!   of pins; it is never edited and is [`Code::WildcardConnection`].
-//! - **Wiring.** A net with `+ ROUTED`, `+ FIXED` or `+ COVER` wiring is
-//!   never edited, so no wire is left stale; it is [`Code::RoutedNet`].
+//! - **Wiring.** A net with `+ ROUTED`, `+ FIXED` or `+ COVER` wiring, in
+//!   `NETS` or in a `SPECIALNETS` entry of the same name, is never edited;
+//!   it is [`Code::RoutedNet`]. An instance with a signal pin on a wired net
+//!   is neither replaced nor moved by legalization. A net that is also an
+//!   unwired `SPECIALNETS` entry is [`Code::SpecialNet`] and not edited.
+//! - **Supplies.** A replacement has the same power and ground pins. A
+//!   repeater is used only when each of its supply pins is reached by a
+//!   `( * pin )` connection, or the design connects no supply pin of that
+//!   kind; otherwise [`Code::NoRepeater`].
+//! - **Incomplete nets.** A net with a connection that names no placed pin
+//!   is not edited, and its limits are `unverified`.
 //! - **Drivers.** A net with two or more output pins is never edited
 //!   ([`Code::TwoDrivers`]); one with none cannot be split
 //!   ([`Code::NoDriver`]). A record's `driver_pin` that disagrees with LEF

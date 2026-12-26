@@ -482,13 +482,9 @@ fn splits_a_long_net_into_a_chain_of_repeaters() {
     // Nothing else moved or changed.
     for (before, after) in design.components.iter().zip(&repaired.design.components) {
         assert_eq!(before.model, after.model, "{}", before.name);
-        let shift = match before.name.as_str() {
-            _ => 0,
-            _ => 0,
-        };
         assert_eq!(
             at(&repaired.design, &before.name),
-            (at(&design, &before.name).0 + shift, 0),
+            (at(&design, &before.name).0, 0),
             "{}",
             before.name
         );
@@ -651,7 +647,7 @@ fn falls_back_to_repeaters_when_no_stronger_cell_exists() {
         .kept
         .iter()
         .all(|edit| matches!(edit, Edit::Repeater { .. })));
-    assert!(repaired.report.edits.kept.len() >= 1);
+    assert!(!repaired.report.edits.kept.is_empty());
     let n1 = net_report(&repaired, "n1");
     assert_eq!((n1.origin, n1.capacitance), (Origin::Split, Standing::Pass));
     assert_eq!(
@@ -1321,15 +1317,215 @@ fn bounds_every_list_and_repeats_byte_for_byte() {
     let repaired = run(&design, UPSIZING, &options());
     assert_eq!(
         repaired.report.to_json(),
-        format!(concat!(
-            r#"{{"schema":"ariadne-pnr/repair/1","design":"upsizing","#,
-            r#""edits":{{"total":1,"returned":1,"omitted":0,"items":[{{"kind":"upsizing","component":"u1","from_cell":"RBUF_1","to_cell":"RBUF_2","net":"n1"}}]}},"#,
-            r#""nets":{{"total":2,"returned":2,"omitted":0,"items":["#,
-            r#"{{"net":"in","origin":"load_resized","capacitance":{{"load_ff":2,"limit_ff":null,"status":"unverified"}},"wire":{{"max_path_dbu":0,"status":"pass"}},"fanout":{{"sinks":1,"status":"unverified"}},"slew":{{"status":"unverified"}}}},"#,
-            r#"{{"net":"n1","origin":"resized","capacitance":{{"load_ff":7.735,"limit_ff":10,"status":"pass"}},"wire":{{"max_path_dbu":7350,"status":"pass"}},"fanout":{{"sinks":3,"status":"unverified"}},"slew":{{"status":"unverified"}}}}]}},"#,
-            r#""violations":{{"total":2,"returned":2,"omitted":0,"items":[{{"pin":"u1/Z","kind":"max_capacitance","net":"n1","status":"repaired"}},{{"pin":"u4/D","kind":"max_transition","net":"n1","status":"unverified"}}]}},"#,
-            r#""diagnostics":{{"total":2,"returned":2,"omitted":0,"items":[{{"code":"capacitance_unverified","subject":"net in","message":"no limit is declared for the net's driver"}},{{"code":"slew_unverified","subject":"u4/D","message":"a slew limit is judged only by a timing analysis of the edited design"}}]}},"#,
-            r#""legalization":{{"cells":3,"obstacles":2,"intervals":5,"row_trials":3,"interval_trials":3,"merges":0,"squared_displacement_dbu2":0,"l1_displacement_dbu":0}}}}"#
-        ))
+        concat!(
+            r#"{"schema":"ariadne-pnr/repair/1","design":"upsizing","#,
+            r#""edits":{"total":1,"returned":1,"omitted":0,"items":[{"kind":"upsizing","component":"u1","from_cell":"RBUF_1","to_cell":"RBUF_2","net":"n1"}]},"#,
+            r#""nets":{"total":2,"returned":2,"omitted":0,"items":["#,
+            r#"{"net":"in","origin":"load_resized","capacitance":{"load_ff":2,"limit_ff":null,"status":"unverified"},"wire":{"max_path_dbu":0,"status":"pass"},"fanout":{"sinks":1,"status":"unverified"},"slew":{"status":"unverified"}},"#,
+            r#"{"net":"n1","origin":"resized","capacitance":{"load_ff":7.735,"limit_ff":10,"status":"pass"},"wire":{"max_path_dbu":7350,"status":"pass"},"fanout":{"sinks":3,"status":"unverified"},"slew":{"status":"unverified"}}]},"#,
+            r#""violations":{"total":2,"returned":2,"omitted":0,"items":[{"pin":"u1/Z","kind":"max_capacitance","net":"n1","status":"repaired"},{"pin":"u4/D","kind":"max_transition","net":"n1","status":"unverified"}]},"#,
+            r#""diagnostics":{"total":2,"returned":2,"omitted":0,"items":[{"code":"capacitance_unverified","subject":"net in","message":"no limit is declared for the net's driver"},{"code":"slew_unverified","subject":"u4/D","message":"a slew limit is judged only by a timing analysis of the edited design"}]},"#,
+            r#""legalization":{"cells":3,"obstacles":2,"intervals":5,"row_trials":3,"interval_trials":3,"merges":0,"squared_displacement_dbu2":0,"l1_displacement_dbu":0}}"#
+        )
     );
+}
+
+/// A net of one short wire segment, enough to make a net a routed one.
+fn wiring() -> Route {
+    Route {
+        status: RouteStatus::Routed,
+        segments: vec![RouteSegment {
+            layer: "M1".into(),
+            width: None,
+            taper: None,
+            shape: None,
+            points: vec![RoutePoint {
+                location: (10_825, 975),
+                extension: None,
+                vias: vec![],
+                patches: vec![],
+            }],
+        }],
+    }
+}
+
+fn long_net(design: &mut Design) -> &mut def::Net {
+    design
+        .nets
+        .iter_mut()
+        .find(|net| net.name == "long")
+        .expect("the chain's long net")
+}
+
+#[test]
+fn moves_a_port_to_the_net_of_its_new_segment() {
+    let mut design = chain_design();
+    let mut far = output("far_pad", (35_000, 975));
+    far.net = "long".into();
+    design.pins.push(far);
+    long_net(&mut design).connections.push(pin("far_pad"));
+    let mut options = options();
+    options.port_capacitance_ff.insert("far_pad".into(), 2.0);
+    let repaired = run(&design, CHAIN, &options);
+    let back = def::parse(&def::write(&repaired.design).unwrap()).unwrap();
+    for port in &back.pins {
+        let listed: Vec<&str> = back
+            .nets
+            .iter()
+            .filter(|net| net.connections.contains(&pin(&port.name)))
+            .map(|net| net.name.as_str())
+            .collect();
+        assert_eq!(listed, [port.net.as_str()], "{}", port.name);
+    }
+    let far = back
+        .pins
+        .iter()
+        .find(|port| port.name == "far_pad")
+        .unwrap();
+    assert_ne!(far.net, "long");
+}
+
+#[test]
+fn keeps_a_net_wired_in_specialnets() {
+    let mut design = chain_design();
+    let mut special = net("long", vec![]);
+    special.routes.push(wiring());
+    design.special_nets.push(special);
+    let repaired = run(&design, CHAIN, &options());
+    assert!(repaired.report.edits.kept.is_empty());
+    assert!(diagnostics(&repaired).contains(&("routed_net", "net long")));
+}
+
+#[test]
+fn does_not_move_or_replace_a_wired_instance() {
+    // A buffer where the first repeater is targeted.
+    let mut design = chain_design();
+    design
+        .components
+        .push(cell("blocker", "RBUF_1", (10_000, 0)));
+    design.pins.push(input("x", (10_175, 975)));
+    design
+        .nets
+        .push(net("x", vec![pin("x"), comp("blocker", "A")]));
+    // Unwired, it makes way.
+    let moved = run(&design, CHAIN, &options());
+    assert_ne!(at(&moved.design, "blocker"), (10_000, 0));
+    design.nets.last_mut().unwrap().routes.push(wiring());
+    let repaired = run(&design, CHAIN, &options());
+    assert!(!repaired.report.edits.kept.is_empty());
+    assert_eq!(
+        location(&repaired.design, "blocker"),
+        location(&design, "blocker")
+    );
+
+    // A wire on the driver's input keeps the driver's cell.
+    let mut design = upsizing_design();
+    design.nets[0].routes.push(wiring());
+    let repaired = run(&design, UPSIZING, &options());
+    assert_eq!(model(&repaired.design, "u1"), "RBUF_1");
+}
+
+#[test]
+fn does_not_call_an_incomplete_net_repaired() {
+    let mut design = upsizing_design();
+    let mut bare = output("bare", (0, 0));
+    bare.net = "n1".into();
+    bare.ports.clear();
+    design.pins.push(bare);
+    design.nets[1].connections[3] = pin("bare");
+    let mut options = options();
+    options.port_capacitance_ff.insert("bare".into(), 3.0);
+    let repaired = run(&design, UPSIZING, &options);
+    let n1 = net_report(&repaired, "n1");
+    assert_eq!(
+        (n1.load_ff, n1.capacitance, n1.wire, n1.fanout_standing),
+        (
+            None,
+            Standing::Unverified,
+            Standing::Unverified,
+            Standing::Unverified
+        )
+    );
+    assert!(repaired
+        .report
+        .violations
+        .kept
+        .iter()
+        .all(|violation| violation.outcome != Outcome::Repaired));
+}
+
+#[test]
+fn keeps_cell_supplies_connected() {
+    // A candidate whose power pin the wildcard does not reach.
+    let text = lef_text();
+    let (before, rest) = text.split_once("MACRO RBUF_2 ").unwrap();
+    let rest = rest.replacen("VPWR", "VDD", 2);
+    let technology = ariadne_pnr::lef::parse(&format!("{before}MACRO RBUF_2 {rest}")).unwrap();
+    let mut design = upsizing_design();
+    design
+        .special_nets
+        .push(net("vdd", vec![comp("*", "VPWR")]));
+    let guidance = Guidance::parse(UPSIZING).unwrap();
+    let repaired = repair::repair(&design, &technology, &guidance, &options()).unwrap();
+    assert_ne!(model(&repaired.design, "u1"), "RBUF_2");
+
+    // Supplies listed instance by instance reach no new instance.
+    let mut design = chain_design();
+    for (supply, name) in [("VPWR", "vdd"), ("VGND", "vss")] {
+        let listed = design
+            .components
+            .iter()
+            .map(|component| comp(&component.name, supply))
+            .collect();
+        design.special_nets.push(net(name, listed));
+    }
+    let repaired = run(&design, CHAIN, &options());
+    assert!(repaired.report.edits.kept.is_empty());
+    assert!(diagnostics(&repaired).contains(&("no_repeater", "net long")));
+
+    // Wildcards reach them.
+    design.special_nets = vec![
+        net("vdd", vec![comp("*", "VPWR")]),
+        net("vss", vec![comp("*", "VGND")]),
+    ];
+    let repaired = run(&design, CHAIN, &options());
+    assert!(!repaired.report.edits.kept.is_empty());
+}
+
+#[test]
+fn extends_an_explicit_net_order() {
+    let mut design = chain_design();
+    let mut regular = net("mixed", vec![]);
+    regular.purpose = Some(def::Use::Signal);
+    let mut special = net("mixed", vec![]);
+    special.purpose = Some(def::Use::Clock);
+    design.nets.push(regular);
+    design.special_nets.push(special);
+    design.net_order = vec![def::NetKind::Regular; design.nets.len()];
+    design.net_order.push(def::NetKind::Special);
+    def::write(&design).unwrap();
+    let repaired = run(&design, CHAIN, &options());
+    assert!(!repaired.report.edits.kept.is_empty());
+    let back = def::parse(&def::write(&repaired.design).unwrap()).unwrap();
+    assert_eq!(back, repaired.design);
+}
+
+#[test]
+fn inserts_a_repeater_ahead_of_a_single_far_load() {
+    let mut design = chain_design();
+    long_net(&mut design).connections = vec![comp("drv", "Z"), comp("s4", "A")];
+    let repaired = run(&design, CHAIN, &options());
+    assert_eq!(repaired.report.edits.kept.len(), 1);
+    assert_eq!(
+        connections(&repaired.design, "long"),
+        ["drv/Z", "long_rep1/A"]
+    );
+    assert_eq!(
+        connections(&repaired.design, "long_rep1_out"),
+        ["long_rep1/Z", "s4/A"]
+    );
+    for name in ["long", "long_rep1_out"] {
+        assert_eq!(net_report(&repaired, name).wire, Standing::Pass, "{name}");
+    }
+    assert_eq!(net_report(&repaired, "long").origin, Origin::Split);
 }

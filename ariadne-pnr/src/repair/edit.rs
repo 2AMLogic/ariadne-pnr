@@ -7,7 +7,7 @@ use super::{
     Code, Diagnostic, Edit, Guidance, Items, NetReport, Origin, Outcome, RepairError,
     RepairOptions, Repaired, Report, Standing, ViolationReport,
 };
-use crate::def::{Component, Connection, Design, Net, Placement};
+use crate::def::{Component, Connection, Design, Net, NetKind, Placement};
 use crate::lef::Technology;
 use crate::legalize::{self, Stats};
 use crate::metrics::steiner::SteinerError;
@@ -270,6 +270,9 @@ fn compatible(
             None => return Err("a pin the instance connects is missing"),
         }
     }
+    if geometry.supplies(&driver.name) != geometry.supplies(&candidate.name) {
+        return Err("its supply pins differ");
+    }
     match (driver.drive_ps_per_ff, candidate.drive_ps_per_ff) {
         (Some(mine), Some(theirs)) if theirs < mine => Ok(()),
         (Some(_), Some(_)) => Err("it is not stronger"),
@@ -302,13 +305,31 @@ pub(super) fn run(
     let mut plan = Plan::new(design, guidance, options);
     plan.resolve(&geometry);
     plan.decide(&geometry);
-    let (edited, targets) = plan.apply();
+    let (mut edited, targets) = plan.apply();
     let edited_geometry = Geometry::build(&edited, technology, options)?;
     plan.check_connectivity(&edited, &edited_geometry)?;
     let membership = edited
         .region_membership()
         .map_err(|error| RepairError::Legalize(error.into()))?;
-    let legalized = legalize::legalize_with(&edited, technology, &targets, &membership)?;
+    // A wired instance is an obstacle to the legalizer, then what it was.
+    let wired = geometry.wired_components();
+    let mut held = HashSet::new();
+    for component in &mut edited.components {
+        if let Placement::Placed(at) = component.placement {
+            if wired.contains(component.name.as_str()) {
+                component.placement = Placement::Fixed(at);
+                held.insert(component.name.clone());
+            }
+        }
+    }
+    let mut legalized = legalize::legalize_with(&edited, technology, &targets, &membership)?;
+    for component in &mut legalized.design.components {
+        if let Placement::Fixed(at) = component.placement {
+            if held.contains(&component.name) {
+                component.placement = Placement::Placed(at);
+            }
+        }
+    }
     let verification = legalize::verify_with(&legalized.design, technology, &membership)?;
     if !verification.is_legal() {
         return Err(RepairError::Verify(verification));
@@ -564,6 +585,9 @@ impl<'a> Plan<'a> {
         if !geometry.declares_cell(cell) {
             return Err("the LEF library does not declare its macro once");
         }
+        if geometry.unconnected_supply(cell).is_some() {
+            return Err("a supply pin of a new instance would be unconnected");
+        }
         let Some((input, output)) = geometry.buffer_pins(cell) else {
             return Err("it does not have exactly one signal input and one signal output pin");
         };
@@ -653,6 +677,28 @@ impl<'a> Plan<'a> {
                 );
                 continue;
             }
+            let physical = &self.design.nets[index].name;
+            let special: Vec<_> = self
+                .design
+                .special_nets
+                .iter()
+                .filter(|net| net.name == *physical)
+                .collect();
+            if !special.is_empty() {
+                let (code, message) = if special.iter().any(|net| !net.routes.is_empty()) {
+                    (
+                        Code::RoutedNet,
+                        "a SPECIALNETS entry of the net carries wiring; the net is not edited",
+                    )
+                } else {
+                    (
+                        Code::SpecialNet,
+                        "the net is also a SPECIALNETS entry; the net is not edited",
+                    )
+                };
+                self.note(code, name, message);
+                continue;
+            }
             if state.unresolved > 0 {
                 continue;
             }
@@ -727,6 +773,14 @@ impl<'a> Plan<'a> {
         else {
             return (None, None);
         };
+        if geometry.wired_components().contains(instance.as_str()) {
+            return (
+                None,
+                Some(format!(
+                    "{instance} has a pin on a wired net, which a replacement would leave stale"
+                )),
+            );
+        }
         let groups: Vec<&Vec<CellDrive>> = self
             .guidance
             .groups()
@@ -913,6 +967,27 @@ impl<'a> Plan<'a> {
         // The driver of the segment being grown: where its output is taken
         // to be, and its limit.
         let (mut position, mut limit) = (positions[driver], driver_limit);
+        // A first load the driver cannot reach within its limits gets a
+        // repeater of its own halfway, ahead of any segment with a load.
+        let first = positions[sinks[0]];
+        let halfway = midway(position, first);
+        if let (Ok(direct), Ok(half)) = (
+            wire(&[position, first], position),
+            wire(&[position, halfway], position),
+        ) {
+            let over_long = threshold.is_some_and(|threshold| direct.longest_path_dbu > threshold);
+            let over_load = matches!((limit, capacitances[sinks[0]]), (Some(limit), Some(load))
+                if load + wire_capacitance * direct.length_dbu > limit
+                    && buffer.capacitance + wire_capacitance * half.length_dbu <= limit);
+            if over_long || over_load {
+                segments.push(Segment {
+                    sinks: Vec::new(),
+                    repeater: Some(self.add_repeater(index, buffer, halfway)),
+                });
+                position = halfway;
+                limit = Some(buffer.limit);
+            }
+        }
         while at < sinks.len() {
             let mut segment = Segment {
                 sinks: vec![sinks[at]],
@@ -958,20 +1033,29 @@ impl<'a> Plan<'a> {
                 // load of the next.
                 let from = *segment.sinks.last().expect("a segment has a load");
                 let target = midway(positions[from], positions[sinks[at]]);
-                let (name, net) = self.fresh_names(&self.design.nets[index].name);
-                self.repeaters.push(Repeater {
-                    name,
-                    net,
-                    cell: buffer.cell.clone(),
-                    target,
-                });
-                segment.repeater = Some(self.repeaters.len() - 1);
+                segment.repeater = Some(self.add_repeater(index, buffer, target));
                 position = target;
                 limit = Some(buffer.limit);
             }
             segments.push(segment);
         }
-        Some(Action::Split { segments })
+        segments
+            .iter()
+            .any(|segment| segment.repeater.is_some())
+            .then_some(Action::Split { segments })
+    }
+
+    /// Plans a repeater of net `index` at `target`, and returns its index
+    /// into [`Plan::repeaters`].
+    fn add_repeater(&mut self, index: usize, buffer: &Buffer, target: (i128, i128)) -> usize {
+        let (name, net) = self.fresh_names(&self.design.nets[index].name);
+        self.repeaters.push(Repeater {
+            name,
+            net,
+            cell: buffer.cell.clone(),
+            target,
+        });
+        self.repeaters.len() - 1
     }
 
     /// The names of a repeater and of the net it drives, which no
@@ -1088,6 +1172,16 @@ impl<'a> Plan<'a> {
                         component: after.name.clone(),
                         pin: buffer.input.clone(),
                     });
+                }
+                for connection in &wires {
+                    if let Connection::Pin(moved) = connection {
+                        for port in design.pins.iter_mut().filter(|port| port.name == *moved) {
+                            port.net = repeater.net.clone();
+                        }
+                    }
+                }
+                if !design.net_order.is_empty() {
+                    design.net_order.push(NetKind::Regular);
                 }
                 design.nets.push(Net {
                     name: repeater.net.clone(),
@@ -1283,8 +1377,10 @@ impl<'a> Plan<'a> {
             let limit =
                 driver.and_then(|driver| self.limit_after(Some(index), &endpoints[driver], None));
             // A `( * pin )` connection may stand for loads the endpoints
-            // do not name: nothing of the net is judged.
-            let complete = !net.names_every_component();
+            // do not name, and an unresolved connection is a load the model
+            // cannot place: nothing of such a net is judged.
+            let resolved = endpoints.len() == net.connections.len();
+            let complete = resolved && !net.names_every_component();
             let measured = if !complete {
                 measure_with(&endpoints, None, None, limit, self.options, false)
             } else {
@@ -1297,6 +1393,11 @@ impl<'a> Plan<'a> {
             let name = format!("net {}", net.name);
             // Why a load cannot be judged, where the endpoints cannot say.
             let special = match (complete, driver) {
+                (false, _) if !net.names_every_component() => Some((
+                    Code::CapacitanceUnverified,
+                    "a connection of the net names no placed pin, so its load is incomplete"
+                        .to_owned(),
+                )),
                 (false, _) => Some((
                     Code::CapacitanceUnverified,
                     "a ( * pin ) connection of the net may stand for loads it does not name"

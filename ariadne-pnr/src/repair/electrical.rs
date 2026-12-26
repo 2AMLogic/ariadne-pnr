@@ -10,7 +10,7 @@ use crate::legalize::LegalizeError;
 use crate::metrics::geometry::Library;
 use crate::metrics::steiner::{self, SteinerError};
 use crate::metrics::{macro_library, pin_bounds};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Which pin of the design an endpoint is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +140,102 @@ impl<'a> Geometry<'a> {
                 PinDirection::Output | PinDirection::OutputTristate
             )
         })
+    }
+
+    /// The supply pins of `cell`: each power or ground pin's name, and
+    /// whether it is ground.
+    pub(super) fn supplies(&self, cell: &str) -> BTreeSet<(&'a str, bool)> {
+        let macro_ = self.macros.get(cell).copied().flatten();
+        macro_
+            .into_iter()
+            .flat_map(|macro_| &macro_.pins)
+            .filter_map(|pin| match pin.purpose {
+                PinUse::Power => Some((pin.name.as_str(), false)),
+                PinUse::Ground => Some((pin.name.as_str(), true)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The component pins a connection stands for, as `(instance, cell,
+    /// pin)`: one for a named pin, and for `( * pin )` every component whose
+    /// cell declares the pin.
+    pub(super) fn component_pins<'c>(
+        &'c self,
+        connection: &'c Connection,
+    ) -> Vec<(&'a str, &'a str, &'c str)> {
+        let Connection::Component { component, pin } = connection else {
+            return Vec::new();
+        };
+        let design: &'a Design = self.design;
+        let declares = |cell: &str| {
+            let macro_ = self.macros.get(cell).copied().flatten();
+            macro_.is_some_and(|macro_| macro_.pins.iter().any(|declared| declared.name == *pin))
+        };
+        let found: Vec<_> = if connection.wildcard_pin().is_some() {
+            design
+                .components
+                .iter()
+                .filter(|component| declares(&component.model))
+                .collect()
+        } else {
+            self.components
+                .get(component.as_str())
+                .map(|&index| &design.components[index])
+                .into_iter()
+                .collect()
+        };
+        found
+            .into_iter()
+            .map(|component| {
+                (
+                    component.name.as_str(),
+                    component.model.as_str(),
+                    pin.as_str(),
+                )
+            })
+            .collect()
+    }
+
+    /// The instances with a signal pin on a physical net that carries wiring
+    /// in `NETS` or in `SPECIALNETS`: moving or replacing one would leave
+    /// that wire behind. Supply pins are left out, as a row's rail follows
+    /// its cells.
+    pub(super) fn wired_components(&self) -> HashSet<&'a str> {
+        let design: &'a Design = self.design;
+        let records = || design.nets.iter().chain(&design.special_nets);
+        let wired: HashSet<&str> = records()
+            .filter(|net| !net.routes.is_empty())
+            .map(|net| net.name.as_str())
+            .collect();
+        records()
+            .filter(|net| wired.contains(net.name.as_str()))
+            .flat_map(|net| &net.connections)
+            .flat_map(|connection| self.component_pins(connection))
+            .filter(|&(_, cell, pin)| !self.supplies(cell).iter().any(|(name, _)| *name == pin))
+            .map(|(instance, _, _)| instance)
+            .collect()
+    }
+
+    /// The first supply pin a new instance of `cell` would leave
+    /// unconnected. A `( * pin )` connection reaches a new instance; a
+    /// design that connects no pin of that supply's kind models none.
+    pub(super) fn unconnected_supply(&self, cell: &str) -> Option<&'a str> {
+        let records = || self.design.nets.iter().chain(&self.design.special_nets);
+        let connections = || records().flat_map(|net| &net.connections);
+        self.supplies(cell)
+            .into_iter()
+            .find(|&(name, ground)| {
+                !connections().any(|connection| connection.wildcard_pin() == Some(name))
+                    && connections()
+                        .flat_map(|connection| self.component_pins(connection))
+                        .any(|(_, cell, pin)| {
+                            self.supplies(cell)
+                                .iter()
+                                .any(|&(other, kind)| other == pin && kind == ground)
+                        })
+            })
+            .map(|(name, _)| name)
     }
 
     /// Whether the LEF library declares the macro `cell` exactly once.
