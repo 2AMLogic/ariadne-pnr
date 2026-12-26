@@ -133,6 +133,29 @@
 //! maximum over minima of block means, and a monotone rounding commutes with
 //! both. Displacement statistics are reported in floating point.
 //!
+//! # Regions
+//!
+//! A `FENCE` or inclusive region, one without `+ TYPE`, confines the
+//! movable cells assigned to it, by the `+ REGION` of the component or of a
+//! group that names them ([`Design::region_membership`](crate::Design::region_membership)).
+//! The free site intervals are cut where their ownership changes
+//! ([`owned_site_intervals`]): a site lies in a region when the union of its
+//! rectangles contains it, a site that a fence only partly covers or a row it
+//! cuts across takes no cell, a confined cell is assigned only inside its own
+//! region, and no cell inside a fence that is not its own. A footprint may
+//! span a change of ownership when every site it takes admits it. The members
+//! of each region are assigned in turn, in `REGIONS` order, before the cells
+//! no region confines, which then take the sites left over. The rows must
+//! have enough sites in compatible row orientations for the members, or
+//! the result is [`LegalizeError::InsufficientRegionCapacity`]. A member
+//! without a compatible run as wide as its footprint yields
+//! [`LegalizeError::RegionTooNarrow`]. Rectangles are half-open,
+//! so a cell that only shares an edge with a fence lies outside it. A
+//! `GUIDE` region changes nothing here. [`verify`] checks a placement
+//! against the regions' rectangles alone, and [`region_compliance`] measures
+//! it. With no region the intervals, the assignment and their order are as
+//! the sections above describe.
+//!
 //! # Limitations
 //!
 //! - The row assignment is greedy. A cell is appended after the cells
@@ -186,7 +209,8 @@
 //! keep-out the design has, and never more than four times.
 
 use crate::def::{
-    Blockage, Design, DieArea, Halo, Orientation, Placement, PlacementLimit, Position, Row,
+    Blockage, Design, DieArea, Halo, Orientation, Placement, PlacementLimit, Position, RegionError,
+    Row,
 };
 use crate::geometry::Dbu;
 use crate::lef::{Macro, Symmetry, Technology};
@@ -196,10 +220,18 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 mod abacus;
+mod regions;
 mod verify;
 
 use abacus::free_intervals;
+pub(crate) use abacus::legalize_with;
 pub use abacus::{empty_site_intervals, legalize, site_intervals, Legalized, SiteInterval, Stats};
+pub use regions::{
+    check_region_capacity, confinement, owned_site_intervals, region_compliance, Confinement,
+    OwnedInterval, RegionCompliance, Regions, MAX_REGIONS,
+};
+pub(crate) use regions::{region_compliance_with, RegionSites};
+pub(crate) use verify::verify_with;
 pub use verify::{verify, Verification, Violation, ViolationKind, MAX_VIOLATIONS};
 
 /// A half-open rectangle in DEF database units: the points with
@@ -219,6 +251,12 @@ impl Rect {
 
     fn contains(&self, other: &Rect) -> bool {
         self.x0 <= other.x0 && other.x1 <= self.x1 && self.y0 <= other.y0 && other.y1 <= self.y1
+    }
+
+    /// Whether the half-open rectangles share positive area.
+    fn overlaps(&self, other: &Rect) -> bool {
+        self.x0.max(other.x0) < self.x1.min(other.x1)
+            && self.y0.max(other.y0) < self.y1.min(other.y1)
     }
 
     /// The rectangle of two opposite corners, whichever corner comes first.
@@ -417,16 +455,43 @@ pub enum LegalizeError {
     InvalidTarget {
         component: String,
     },
-    /// The movable cells of a site need more sites than its rows have free.
+    /// The movable cells of a site need more sites than the rows leave
+    /// free and open to them.
     InsufficientCapacity {
         site: String,
         required: i64,
+        available: i64,
+    },
+    /// Members of the region need more sites than the rows have
+    /// available to them in compatible orientations.
+    InsufficientRegionCapacity {
+        region: String,
+        site: String,
+        required: i64,
+        available: i64,
+    },
+    /// No run of free sites that the component may take in its region is as
+    /// wide as the component.
+    RegionTooNarrow {
+        component: String,
+        region: String,
+        site: String,
+        /// The width of the component, in sites.
+        required: i64,
+        /// The width of the widest run, in sites.
         available: i64,
     },
     /// No free interval has room left for the component.
     Unassigned {
         component: String,
     },
+    /// No free interval of the component's region has room for it.
+    UnassignedInRegion {
+        component: String,
+        region: String,
+    },
+    /// The regions' membership does not resolve.
+    Region(RegionError),
 }
 
 impl fmt::Display for LegalizeError {
@@ -516,14 +581,44 @@ impl fmt::Display for LegalizeError {
                 f,
                 "movable cells need {required} sites of {site} and {available} are free"
             ),
+            Self::InsufficientRegionCapacity {
+                region,
+                site,
+                required,
+                available,
+            } => write!(
+                f,
+                "the members of region {region} need {required} sites of {site} and {available} are free inside it"
+            ),
+            Self::RegionTooNarrow {
+                component,
+                region,
+                site,
+                required,
+                available,
+            } => write!(
+                f,
+                "component {component} of region {region} needs {required} abutting sites of {site} and the widest run inside it has {available}"
+            ),
             Self::Unassigned { component } => {
                 write!(f, "no free interval has room for component {component}")
             }
+            Self::UnassignedInRegion { component, region } => write!(
+                f,
+                "no free interval of region {region} has room for component {component}"
+            ),
+            Self::Region(error) => error.fmt(f),
         }
     }
 }
 
 impl std::error::Error for LegalizeError {}
+
+impl From<RegionError> for LegalizeError {
+    fn from(error: RegionError) -> Self {
+        Self::Region(error)
+    }
+}
 
 /// A LEF site in DEF database units.
 struct Site {
@@ -817,7 +912,7 @@ impl<'a> Model<'a> {
             if other.y0 >= rect.y1 {
                 break;
             }
-            if other.y1 > rect.y0 && other.x0 < rect.x1 && rect.x0 < other.x1 {
+            if rect.overlaps(&other) {
                 hits.push(k);
             }
         }

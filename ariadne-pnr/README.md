@@ -61,7 +61,7 @@ request that does not read and 4 for a report that could not be written.
 `ariadne_pnr::place::global::place` globally places the standard cells of a
 DEF design around its fixed pins and macros and legalizes the result; the
 module documentation gives the model, the inputs it refuses and the
-convergence telemetry schema `ariadne-pnr/global-place/1`, which keeps at
+convergence telemetry schema `ariadne-pnr/global-place/2`, which keeps at
 most a bounded number of per-iteration records and reports how many it
 dropped. `tests/global_place.rs` generates three synthetic benchmarks from
 one fixed seed, 7: a mesh, a systolic array and random logic cones, each

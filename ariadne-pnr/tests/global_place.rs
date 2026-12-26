@@ -137,7 +137,8 @@ fn telemetry_reports_truncation() {
     let kept: Vec<usize> = telemetry.records.iter().map(|r| r.iteration).collect();
     assert_eq!(kept, [0, 1, 2, 17, 18, 19, 20]);
     let json = telemetry.to_json();
-    assert!(json.starts_with(r#"{"schema":"ariadne-pnr/global-place/1","design":"bench","#));
+    assert!(json.starts_with(r#"{"schema":"ariadne-pnr/global-place/2","design":"bench","#));
+    assert!(json.contains(r#""regions":null,"records":{"total":21"#));
     assert!(json.contains(r#""stop":"iteration_limit""#));
     assert!(json.contains(r#""records":{"total":21,"returned":7,"omitted":14,"items":[{"#));
 }
@@ -205,8 +206,7 @@ fn unsupported_and_invalid_inputs_are_typed_errors() {
 
     // A hard blockage and the halos of the fixed macros are honoured; a
     // partial blockage, a blockage bound to a component, a halo on a
-    // movable cell and a region are refused, by the legalizer's typed
-    // errors where it is the legalizer that cannot honour them.
+    // movable cell are refused with the legalizer's typed errors.
     let mut partial = small();
     partial.blockages = vec![
         Blockage::Placement(placement_blockage(None, [(0, 0), (1000, 1000)])),
@@ -254,12 +254,6 @@ fn unsupported_and_invalid_inputs_are_typed_errors() {
             component: small().components[0].name.clone()
         })
     );
-    let mut region = small();
-    region.components[0].options.region = Some("r".into());
-    assert!(matches!(
-        refused(&region, &options()),
-        GlobalPlaceError::Unsupported(_)
-    ));
 
     // A movable macro is many rows high.
     let mut tall = small();
