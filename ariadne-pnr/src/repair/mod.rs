@@ -1,0 +1,628 @@
+//! Post-placement repair of electrical violations: driver upsizing and
+//! repeater insertion, then legalization and verification.
+//!
+//! [`repair`] reads a placed [`Design`], its LEF library and the timing
+//! guidance a Chronos analysis exports ([`Guidance`]), and edits the design
+//! where a driver is overloaded, a pin breaks a drive limit or a Steiner
+//! branch is long: it swaps the driver for a stronger cell of the same
+//! footprint, or splits the net with non-inverting repeaters. The edited
+//! design is legalized with [`legalize::legalize`] and verified with
+//! [`legalize::verify`]; a failure of either is an error and no partial
+//! design comes back. The input is never modified, `FIXED` and `COVER`
+//! components keep their locations, and [`Repaired::report`] states, for
+//! every net it touched, what the edited design's electrical model says.
+//!
+//! # Inputs and units
+//!
+//! - Capacitance is in femtofarads (fF), slew in picoseconds (ps) and length
+//!   in DEF database units (DBU), as the guidance states them.
+//! - [`RepairOptions::wire_capacitance_ff_per_dbu`]: the capacitance of a
+//!   wire per DBU of Steiner wirelength, in fF/DBU.
+//! - [`RepairOptions::pin_capacitance_ff`]: the input capacitance of a pin,
+//!   in fF, by `(cell, pin)` of the cell's LEF `MACRO`; it covers the pins of
+//!   every instance and of every candidate cell. A top-level port's
+//!   capacitance is [`RepairOptions::port_capacitance_ff`], by port name.
+//! - [`RepairOptions::max_capacitance_ff`]: the largest load a cell's output
+//!   drives, in fF, by cell name, where the guidance states none: a
+//!   candidate cell after an upsizing or a repeater.
+//! - [`RepairOptions::max_wire_length_dbu`]: a root-to-sink path of a net's
+//!   Steiner tree longer than this is a long branch. `None` judges no wire.
+//! - [`RepairOptions::max_fanout`]: the most loads a net may have. `None`
+//!   judges no fanout.
+//! - `drive_ps_per_ff`, as the guidance states it, is a cell's drive
+//!   resistance: how much its delay grows per fF of load. A smaller value is
+//!   a stronger cell.
+//!
+//! # Guidance
+//!
+//! [`Guidance::parse`] reads the document under the compatibility contract
+//! `ariadne-pnr/chronos-guidance/1` of [`crate::place::guidance`], which
+//! judges the document, its version, `summary.nets_truncated` and the
+//! `net_name` and `criticality` of every `nets` record, and refuses it with
+//! a [`GuidanceError`] when one is malformed. The electrical members are
+//! read under this module's own contract:
+//!
+//! - A `nets` record's `driver_pin` is `null`, a port name or
+//!   `instance/pin`; `total_load_ff` and `max_cap_limit_ff` are `null` or a
+//!   finite number of at least zero.
+//! - `violations`, when present, is an array of objects whose `pin` is a
+//!   string, whose `kind` is `max_capacitance` or `max_transition` and
+//!   whose `limit` and `value` are finite numbers; `slack` is not read.
+//! - `cell_groups`, when present, is an array of objects whose `cells` is an
+//!   array of `{ name, drive_ps_per_ff, footprint }`: `name` a string, the
+//!   drive `null` or a finite number of at least zero, the footprint `null`
+//!   or a string. `buffer_cells` is such an array, and may be absent.
+//! - A member that is not what this reads is a [`Code::MalformedGuidance`]
+//!   diagnostic and is left out: the record, violation or cell it belongs
+//!   to is used without it, or not at all. Nothing is refused for it.
+//!
+//! # Load model
+//!
+//! The load a net's driver sees is the sum of its loads' pin capacitances
+//! and the capacitance of its wire, [`metrics::steiner`]'s rectilinear
+//! Steiner tree over the driver and the loads, at their representative
+//! points: the centre of a pin's LEF port shapes about its placement, or of
+//! a top-level pin's shapes. The driver's own pin is no load. A load whose
+//! capacitance is not declared makes the load of its net unknown. The
+//! longest branch of a net is the longest path of that tree from the driver
+//! to a load. A pin drives when LEF gives it `DIRECTION OUTPUT` or
+//! `OUTPUTTRISTATE`, and a top-level pin when its `DIRECTION` is `INPUT`,
+//! since it feeds the net from outside; a power or ground pin drives
+//! nothing. Every other endpoint is a load, an `OUTPUT` pin included.
+//!
+//! # What is repaired
+//!
+//! A net of `NETS` is judged when its record states a load above its limit,
+//! when a violation names a pin of it, or when its longest branch is long.
+//! The limits are the record's `max_cap_limit_ff`, then the limit of a
+//! `max_capacitance` violation on the net, then the declared limit of the
+//! driver's cell. Each judged net is taken in `NETS` order and, unless a
+//! policy below keeps it as it is, repaired by one edit:
+//!
+//! - **Upsizing**, for an overloaded net that is not long whose driver is an
+//!   instance: the driver's cell is replaced by the weakest stronger
+//!   compatible cell of its `cell_groups` group whose declared limit, when
+//!   it states one, holds the recomputed load; with no declared limit among
+//!   the stronger compatible cells, the weakest of them. A candidate is
+//!   compatible when its `footprint` and the driver cell's are the same
+//!   non-empty string, the LEF library declares its macro once with the
+//!   driver cell's `SIZE`, it declares every pin the instance connects and
+//!   gives each the same direction class, input or output, and its
+//!   `drive_ps_per_ff` is below the driver cell's, both stated. A candidate
+//!   that cannot be shown compatible is not used.
+//! - **Repeater insertion**, for a long net, and for an overloaded one that
+//!   upsizing cannot repair: the loads are taken in order of position, then
+//!   spelling, and joined into a chain of segments. The first is driven by
+//!   the driver; each later one by a repeater whose input pin is targeted
+//!   halfway between the last load of the segment before it and the first
+//!   load of its own. A segment grows while it would still hold its
+//!   driver's declared load, with the next repeater's input as a load
+//!   halfway to the next load, and while its longest branch stays within
+//!   the wire limit and its loads, the next repeater's input counted, stay
+//!   within the fanout limit. A segment always takes one load. The repeater
+//!   is the usable `buffer_cells` cell of least drive: one whose macro the
+//!   LEF library declares once with exactly one signal input and one signal
+//!   output pin, and whose input capacitance and limit are declared. The
+//!   original net keeps its name, its driver and its first segment; each
+//!   later segment is a new net `net_rep1_out`, `net_rep2_out`, ..., driven
+//!   by the repeater `net_rep1`, `net_rep2`, ..., a name taken by a
+//!   component or a net of the design skipped, never an instance's name. The
+//!   repeater's cell function is the guidance's declaration: `buffer_cells`
+//!   lists non-inverting buffers. The split needs the driver's limit or the
+//!   wire limit to place the first repeater ([`Code::InsufficientData`]).
+//! - Otherwise the net is left as it is and a diagnostic says why.
+//!
+//! A net edited by upsizing has its driver's cell replaced in place; the
+//! loads of that cell's other pins change with it, so their nets are judged
+//! too. After the edits the design is legalized, with a target for each
+//!   repeater and the locations of the other movable components as theirs,
+//!   and verified. [`RepairError::Legalize`] and [`RepairError::Verify`]
+//!   return no design.
+//!
+//! # Policies
+//!
+//! - **Connectivity.** Every load of a split net stays driven by its
+//!   driver, through the repeaters, and no net gains a second driver; the
+//!   pass checks this on the edited design and fails with
+//!   [`RepairError::Connectivity`] otherwise.
+//! - **Slew.** A `max_transition` violation is never judged here: its
+//!   outcome is `unverified` and [`Code::SlewUnverified`] names it, as
+//!   `slew` is for every judged net. Re-evaluate as the next section says.
+//! - **Fanout.** A declared fanout limit is kept by every segment and
+//!   rechecked on every judged net; a net above it is
+//!   [`Code::FanoutExceeded`].
+//! - **Special nets.** A `SPECIALNETS` entry is never edited: a record
+//!   that overloads it or a violation on its pin is [`Code::SpecialNet`];
+//!   any other record of it changes nothing.
+//! - **`( * pin )` connections.** A net with one may stand for any number
+//!   of pins; it is never edited and is [`Code::WildcardConnection`].
+//! - **Wiring.** A net with `+ ROUTED`, `+ FIXED` or `+ COVER` wiring is
+//!   never edited, so no wire is left stale; it is [`Code::RoutedNet`].
+//! - **Drivers.** A net with two or more output pins is never edited
+//!   ([`Code::TwoDrivers`]); one with none cannot be split
+//!   ([`Code::NoDriver`]). A record's `driver_pin` that disagrees with LEF
+//!   is [`Code::DriverMismatch`]; LEF decides.
+//! - **Unknown pins and nets.** A record naming no net is
+//!   [`Code::UnknownNet`]; a `driver_pin` or a violation's `pin` that names
+//!   no connection is [`Code::UnknownPin`], one that names connections of
+//!   several nets [`Code::AmbiguousPin`].
+//! - **Truncated guidance.** A net without a record is judged by its wire
+//!   and by its violations alone, and [`Code::GuidanceTruncated`] says that
+//!   the guidance leaves net bits out.
+//! - **Size.** The guidance is bounded as [`crate::place::guidance`] bounds
+//!   it; a split inserts at most one repeater per load.
+//!
+//! # Report schema `ariadne-pnr/repair/1`
+//!
+//! [`Report::to_json`] writes one object: `schema` and `design`; `edits`,
+//! `violations`, `diagnostics` and `nets`, each `{ total, returned, omitted,
+//! items }`, where at most [`MAX_ITEMS`] items are kept in a fixed order
+//! and `omitted` counts the rest; and `legalization`, the legalizer's
+//! figures. An edit is `{ kind: "upsizing", component, from_cell, to_cell,
+//! net }` or `{ kind: "repeater", component, cell, from_net, net }`. A net
+//! is `{ net, origin, capacitance: { load_ff, limit_ff, status }, wire: {
+//! max_path_dbu, status }, fanout: { sinks, status }, slew: { status } }`,
+//! its origin `untouched`, `resized`, `load_resized`, `split` or
+//! `inserted`, a status `pass`, `fail` or `unverified`, and a value the
+//! model does not state `null`. A violation is `{ pin, kind, net, status }`
+//! with status `repaired`, `remaining` or `unverified`. A diagnostic is
+//! `{ code, subject, message }`. Equal inputs give byte-identical JSON.
+//!
+//! # Re-evaluation
+//!
+//! The report judges capacitance, wire and fanout from the declared pin and
+//! wire capacitances, which are a model, and slew not at all. To settle the
+//! edited nets, run the timing analysis again on the repaired design, write
+//! its guidance and either read its `violations`, or pass it to [`repair`]
+//! once more: a net the first pass left above its limit or without data is
+//! judged again, [`Report::diagnostics`] names each with its code, and a
+//! net already repaired needs no further edit. `ariadne-check` on a
+//! submission proves the netlist unchanged by `klt equiv`.
+
+use crate::def::Design;
+use crate::legalize::{LegalizeError, Stats, Verification};
+use crate::metrics::MetricsError;
+use crate::place::guidance::GuidanceError;
+use std::collections::HashMap;
+use std::fmt;
+
+mod edit;
+mod electrical;
+mod guidance;
+mod report;
+
+pub use guidance::{CellDrive, Guidance, NetRecord, Violation, ViolationKind};
+
+/// The compatibility contract of the reports, as the JSON spells it.
+pub const SCHEMA: &str = "ariadne-pnr/repair/1";
+/// The most items each list of a report keeps; the counts stay exact.
+pub const MAX_ITEMS: usize = 256;
+
+/// The electrical data the guidance does not state, and the limits of the
+/// wire and the fanout. See the module documentation for the units.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RepairOptions {
+    /// The capacitance of a wire per DBU of Steiner wirelength, in fF/DBU:
+    /// a finite number of at least zero.
+    pub wire_capacitance_ff_per_dbu: f64,
+    /// The input capacitance of a pin, in fF, by `(cell, pin)`. Every value
+    /// is a finite number of at least zero.
+    pub pin_capacitance_ff: HashMap<(String, String), f64>,
+    /// The capacitance of a top-level port, in fF, by name.
+    pub port_capacitance_ff: HashMap<String, f64>,
+    /// The largest load a cell's output drives, in fF, by cell name: a
+    /// finite number above zero.
+    pub max_capacitance_ff: HashMap<String, f64>,
+    /// The longest root-to-sink path a net's Steiner tree may have, in DBU:
+    /// a finite number above zero.
+    pub max_wire_length_dbu: Option<f64>,
+    /// The most loads a net may have: at least one.
+    pub max_fanout: Option<usize>,
+}
+
+impl RepairOptions {
+    fn validate(&self) -> Result<(), RepairError> {
+        let invalid = RepairError::InvalidOption;
+        if !(self.wire_capacitance_ff_per_dbu.is_finite()
+            && self.wire_capacitance_ff_per_dbu >= 0.0)
+        {
+            return Err(invalid("wire_capacitance_ff_per_dbu"));
+        }
+        for value in self
+            .pin_capacitance_ff
+            .values()
+            .chain(self.port_capacitance_ff.values())
+        {
+            if !(value.is_finite() && *value >= 0.0) {
+                return Err(invalid("pin_capacitance_ff"));
+            }
+        }
+        if self
+            .max_capacitance_ff
+            .values()
+            .any(|value| !(value.is_finite() && *value > 0.0))
+        {
+            return Err(invalid("max_capacitance_ff"));
+        }
+        if self
+            .max_wire_length_dbu
+            .is_some_and(|length| !(length.is_finite() && length > 0.0))
+        {
+            return Err(invalid("max_wire_length_dbu"));
+        }
+        if self.max_fanout.is_some_and(|fanout| fanout == 0) {
+            return Err(invalid("max_fanout"));
+        }
+        Ok(())
+    }
+}
+
+/// A list of a report: the first [`MAX_ITEMS`] items, and how many more
+/// were made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Items<T> {
+    /// The items kept, in the order made.
+    pub kept: Vec<T>,
+    /// The items beyond [`MAX_ITEMS`].
+    pub omitted: usize,
+}
+
+impl<T> Default for Items<T> {
+    fn default() -> Self {
+        Self {
+            kept: Vec::new(),
+            omitted: 0,
+        }
+    }
+}
+
+impl<T> Items<T> {
+    fn push(&mut self, item: T) {
+        if self.kept.len() < MAX_ITEMS {
+            self.kept.push(item);
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    /// The items made, kept or not.
+    pub fn total(&self) -> usize {
+        self.kept.len() + self.omitted
+    }
+
+    fn extend(&mut self, other: Self) {
+        for item in other.kept {
+            self.push(item);
+        }
+        self.omitted += other.omitted;
+    }
+}
+
+/// One edit of the design.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Edit {
+    /// `component` now instantiates `to_cell` instead of `from_cell`, and
+    /// still drives `net`.
+    Upsizing {
+        component: String,
+        from_cell: String,
+        to_cell: String,
+        net: String,
+    },
+    /// The new `component` of `cell` takes its input from `from_net` and
+    /// drives the new `net`.
+    Repeater {
+        component: String,
+        cell: String,
+        from_net: String,
+        net: String,
+    },
+}
+
+/// How a net relates to the edits: its `origin` in the report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Judged and not edited.
+    Untouched,
+    /// Its driver's cell was replaced.
+    Resized,
+    /// A load of it was replaced, so its load changed.
+    LoadResized,
+    /// Repeaters were inserted; the net kept its driver and first segment.
+    Split,
+    /// Created by a split: a repeater drives it.
+    Inserted,
+}
+
+impl Origin {
+    /// The spelling in the report.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Untouched => "untouched",
+            Self::Resized => "resized",
+            Self::LoadResized => "load_resized",
+            Self::Split => "split",
+            Self::Inserted => "inserted",
+        }
+    }
+}
+
+/// Whether a limit holds in the edited design's model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The model states the value and the limit, and the value holds.
+    Pass,
+    /// The model states the value and the limit, and the value breaks it.
+    Fail,
+    /// The model does not state the value, the limit or both.
+    Unverified,
+}
+
+impl Standing {
+    /// The spelling in the report.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+/// The standing of a violation of the guidance after the repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The model of the edited design holds the limit.
+    Repaired,
+    /// The model of the edited design still breaks the limit.
+    Remaining,
+    /// The model does not judge the limit: every slew limit.
+    Unverified,
+}
+
+impl Outcome {
+    /// The spelling in the report.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Repaired => "repaired",
+            Self::Remaining => "remaining",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+/// What the model says of one judged net.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetReport {
+    pub name: String,
+    pub origin: Origin,
+    /// The recomputed load in fF, and the limit it is judged against.
+    pub load_ff: Option<f64>,
+    pub limit_ff: Option<f64>,
+    pub capacitance: Standing,
+    /// The longest root-to-sink path of the Steiner tree, in DBU.
+    pub max_path_dbu: Option<f64>,
+    pub wire: Standing,
+    /// The loads of the net in the edited design.
+    pub fanout: usize,
+    pub fanout_standing: Standing,
+    pub slew: Standing,
+}
+
+/// A violation of the guidance and its standing after the repair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViolationReport {
+    pub pin: String,
+    pub kind: ViolationKind,
+    /// The net the pin belongs to, or `None` when the pin names none.
+    pub net: Option<String>,
+    pub outcome: Outcome,
+}
+
+/// The kind of a diagnostic, as the JSON spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Code {
+    /// The guidance leaves net bits out.
+    GuidanceTruncated,
+    /// A record names no net of the design.
+    UnknownNet,
+    /// A pin names no connection of the design, or of the net it should
+    /// belong to.
+    UnknownPin,
+    /// A pin names connections of more than one net.
+    AmbiguousPin,
+    /// The net is a `SPECIALNETS` entry and is never edited.
+    SpecialNet,
+    /// The net has a `( * pin )` connection and is never edited.
+    WildcardConnection,
+    /// The net carries wiring and is never edited.
+    RoutedNet,
+    /// The net has two or more output pins and is never edited.
+    TwoDrivers,
+    /// The net has no output pin and cannot be split.
+    NoDriver,
+    /// A record's `driver_pin` disagrees with the LEF directions.
+    DriverMismatch,
+    /// No stronger compatible cell can replace the driver.
+    NoCandidate,
+    /// No buffer cell can be a repeater.
+    NoRepeater,
+    /// Neither the driver's limit nor the wire limit says where to split.
+    InsufficientData,
+    /// A member of the guidance is not what the contract reads.
+    MalformedGuidance,
+    /// The recomputed load breaks the limit.
+    CapacitanceRemaining,
+    /// A limit the guidance states for the net cannot be judged: a load or
+    /// the limit is not declared.
+    CapacitanceUnverified,
+    /// The longest branch of the net still breaks the wire limit.
+    WireRemaining,
+    /// The net has more loads than the fanout limit allows.
+    FanoutExceeded,
+    /// A slew limit is not judged here.
+    SlewUnverified,
+    /// A length leaves the range the Steiner estimate takes.
+    Overflow,
+}
+
+impl Code {
+    /// The spelling in the report.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GuidanceTruncated => "guidance_truncated",
+            Self::UnknownNet => "unknown_net",
+            Self::UnknownPin => "unknown_pin",
+            Self::AmbiguousPin => "ambiguous_pin",
+            Self::SpecialNet => "special_net",
+            Self::WildcardConnection => "wildcard_connection",
+            Self::RoutedNet => "routed_net",
+            Self::TwoDrivers => "two_drivers",
+            Self::NoDriver => "no_driver",
+            Self::DriverMismatch => "driver_mismatch",
+            Self::NoCandidate => "no_candidate",
+            Self::NoRepeater => "no_repeater",
+            Self::InsufficientData => "insufficient_data",
+            Self::MalformedGuidance => "malformed_guidance",
+            Self::CapacitanceRemaining => "capacitance_remaining",
+            Self::CapacitanceUnverified => "capacitance_unverified",
+            Self::WireRemaining => "wire_remaining",
+            Self::FanoutExceeded => "fanout_exceeded",
+            Self::SlewUnverified => "slew_unverified",
+            Self::Overflow => "overflow",
+        }
+    }
+}
+
+/// What could not be done or judged, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub code: Code,
+    /// The net, pin, cell or member it concerns.
+    pub subject: String,
+    pub message: String,
+}
+
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} [{}]: {}",
+            self.subject,
+            self.code.as_str(),
+            self.message
+        )
+    }
+}
+
+/// What the pass did and what the edited design's model says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    /// The name of the design.
+    pub design: String,
+    /// The edits in the order made: net by net in `NETS` order, the
+    /// repeaters of a split after one another.
+    pub edits: Items<Edit>,
+    /// The judged nets: those of `NETS` in order, then the inserted nets.
+    pub nets: Items<NetReport>,
+    /// The violations of the guidance, in its order.
+    pub violations: Items<ViolationReport>,
+    /// The diagnostics, in the order made.
+    pub diagnostics: Items<Diagnostic>,
+    /// The figures of the legalization of the edited design.
+    pub legalization: Stats,
+}
+
+/// An edited design and its report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Repaired {
+    /// The edited design, legalized and verified.
+    pub design: Design,
+    pub report: Report,
+}
+
+/// Why a design could not be repaired.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RepairError {
+    /// The named option is out of its range.
+    InvalidOption(&'static str),
+    /// A component of the input has no location.
+    UnplacedComponent { component: String },
+    /// The guidance cannot be read under the contract.
+    Guidance(GuidanceError),
+    /// The macro library could not be converted.
+    Library(MetricsError),
+    /// The input cannot be read, or the edited design could not be
+    /// legalized. No design comes back.
+    Legalize(LegalizeError),
+    /// The legalized design is not legal. No design comes back.
+    Verify(Verification),
+    /// An edit would break the connectivity it must keep. No design comes
+    /// back.
+    Connectivity { net: String },
+}
+
+impl fmt::Display for RepairError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidOption(name) => write!(f, "option {name} is out of range"),
+            Self::UnplacedComponent { component } => {
+                write!(f, "component {component} is not placed")
+            }
+            Self::Guidance(error) => error.fmt(f),
+            Self::Library(error) => error.fmt(f),
+            Self::Legalize(error) => error.fmt(f),
+            Self::Verify(found) => write!(
+                f,
+                "the legalized design has {} placement violation(s), {} listed",
+                found.violation_count,
+                found.violations.len()
+            ),
+            Self::Connectivity { net } => write!(
+                f,
+                "the edit of net {net} would leave a load undriven or a net with two drivers"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RepairError {}
+
+impl From<GuidanceError> for RepairError {
+    fn from(error: GuidanceError) -> Self {
+        Self::Guidance(error)
+    }
+}
+
+impl From<MetricsError> for RepairError {
+    fn from(error: MetricsError) -> Self {
+        Self::Library(error)
+    }
+}
+
+impl From<LegalizeError> for RepairError {
+    fn from(error: LegalizeError) -> Self {
+        Self::Legalize(error)
+    }
+}
+
+/// Repairs the electrical violations of a placed `design` that its
+/// `guidance` states, as the module documentation describes, and legalizes
+/// and verifies the edited design.
+///
+/// # Errors
+///
+/// [`RepairError::InvalidOption`] for an option out of range,
+/// [`RepairError::Guidance`] for a document the contract refuses,
+/// [`RepairError::Legalize`] for an input the legalizer cannot read or an
+/// edited design it cannot legalize, [`RepairError::Verify`] when the
+/// legalized design is not legal and [`RepairError::Connectivity`] when an
+/// edit would break the connectivity of a net. Each returns no design.
+pub fn repair(
+    design: &Design,
+    technology: &crate::lef::Technology,
+    guidance: &Guidance,
+    options: &RepairOptions,
+) -> Result<Repaired, RepairError> {
+    edit::run(design, technology, guidance, options)
+}
