@@ -147,8 +147,7 @@ pub(crate) fn run(command: &mut Command, timeout: Duration) -> Result<Run, ToolE
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|_| ToolError::Missing)?;
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
             if let Some(mut pipe) = pipe {
@@ -156,9 +155,10 @@ pub(crate) fn run(command: &mut Command, timeout: Duration) -> Result<Run, ToolE
             }
             bytes
         })
-    };
-    let stdout = drain(child.stdout.take().map(boxed));
-    let stderr = drain(child.stderr.take().map(boxed));
+    }
+    let mut child = command.spawn().map_err(|_| ToolError::Missing)?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -207,10 +207,6 @@ pub(crate) fn bounded(text: &str, hidden: &[(String, String)]) -> String {
             text.chars().skip(skipped).collect::<String>()
         )
     }
-}
-
-fn boxed(pipe: impl Read + Send + 'static) -> Box<dyn Read + Send> {
-    Box::new(pipe)
 }
 
 /// The characters that would end a word of a Yosys script.
@@ -722,5 +718,27 @@ mod tests {
         };
         assert_eq!(cut("/a"), cut("/a/much/longer/directory"));
         assert!(cut("/a").starts_with("(4 characters omitted) "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_fills_both_pipes_is_read_whole() {
+        let script =
+            "head -c 262144 /dev/zero | tr '\\0' a; head -c 262144 /dev/zero | tr '\\0' b >&2";
+        let run = run(
+            Command::new("sh").args(["-c", script]),
+            Duration::from_secs(60),
+        )
+        .expect("a child that ends");
+        assert!(run.status.success());
+        assert_eq!(run.stdout, vec![b'a'; 256 * 1024]);
+        assert_eq!(run.stderr, vec![b'b'; 256 * 1024]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_past_its_bound_is_killed() {
+        let run = run(Command::new("sleep").arg("30"), Duration::from_millis(30));
+        assert!(matches!(run, Err(ToolError::TimedOut)));
     }
 }
