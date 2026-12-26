@@ -168,6 +168,19 @@ class Metered(unittest.TestCase):
         self.assertEqual((report["turns"], report["sessions"], report["incomplete_turns"]), (2, 1, 0))
         self.assertAlmostEqual(report["credits"]["glm-5.4"], (200 * 4.6 + 900 * 1.1 + 30 * 16) / 10_000)
 
+    def test_a_reported_usage_counts_whatever_the_path(self):
+        self.row(1, turn=False, path="/videos/generations", usage=self.usage())
+        report = tokens.metered(self.meter, rfc(0), None)
+        self.assertEqual((report["turns"], report["in_flight"], report["tokens"]["cache_read"]), (1, 0, 900))
+        # Not a turn, so there are no bytes to bound it by: its cost is unknown.
+        self.row(2, turn=False, usage={"total_tokens": 5}, request_bytes=10, output_bytes=0)
+        report = tokens.metered(self.meter, rfc(0), None)
+        self.assertEqual((report["bounded_turns"], report["incomplete_turns"]), (0, 1))
+
+    def test_a_row_that_is_no_object_is_skipped(self):
+        (self.meter / "meter.jsonl").write_text('[1]\n"x"\nnull\n')
+        self.assertEqual(tokens.metered(self.meter, rfc(0), None)["turns"], 0)
+
     def test_an_answered_turn_without_a_readable_usage_is_incomplete(self):
         self.row(1)
         self.row(2, usage=None)

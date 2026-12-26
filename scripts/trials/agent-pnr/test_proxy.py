@@ -158,13 +158,23 @@ class Proxy(unittest.TestCase):
         self.assertEqual((row["turn"], row["status"], "usage" in row), (False, 200, False))
 
     def test_another_path_is_refused_and_recorded(self):
-        for path in ("/v1/chat/completions", PREFIX + "other/chat/completions", "/api/paas/v4/chat/completions"):
-            with self.subTest(path=path):
-                response, data = self.request("POST", path, {"model": "glm-5.4"})
+        refused = [("POST", path) for path in (
+            "/v1/chat/completions", PREFIX + "other/chat/completions", "/api/paas/v4/chat/completions",
+            # Out of the prefix again, plain or escaped, whatever the path ends in.
+            PREFIX + "/../../../v1/account/keys", PREFIX + "/..%2f..%2fv1/billing",
+            PREFIX + "/%2e%2e/%2e%2e/chat/completions", PREFIX + "/../v4/chat/completions",
+            # Under the prefix, but no endpoint the meter knows the cost of.
+            PREFIX + "/videos/generations", PREFIX + "/messages", PREFIX + "/x/chat/completions",
+            PREFIX + "/chat/completions?x=1")]
+        refused += [("GET", PREFIX + "/chat/completions"), ("POST", PREFIX + "/models")]
+        for method, path in refused:
+            with self.subTest(method=method, path=path):
+                response, data = self.request(method, path, {"model": "glm-5.4"})
                 self.assertEqual(response.status, 403)
                 self.assertEqual(json.loads(data)["error"]["type"], "proxy_refused")
         self.assertEqual(Model.seen, [])
-        self.assertEqual([(r["refused"], "turn" in r) for r in self.rows(3)], [("not under the model's path", False)] * 3)
+        self.assertEqual([(r["refused"], "turn" in r) for r in self.rows(len(refused))],
+                         [("not one of the model's endpoints", False)] * len(refused))
 
     def test_a_tunnel_is_refused(self):
         with socket.create_connection(("127.0.0.1", self.port), timeout=30) as tunnel:

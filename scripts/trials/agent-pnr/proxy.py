@@ -5,9 +5,10 @@
 
 The agent's container has no route but this proxy ([the protocol](../../../docs/trials/agent-pnr-protocol.md),
 Reaching a hosted model). The proxy runs in a container of its own, on the
-agent's network and on one with a route out. It forwards to one host and under
-one path prefix, and answers 403 to everything else, so no package index and no
-other host is reachable through it. It adds the credential from the key file,
+agent's network and on one with a route out. It forwards to one host, and only
+the endpoints in `ENDPOINTS` under one path prefix, matched exactly; it answers
+403 to everything else, so no package index, no other host and no other part of
+the host's API is reachable through it. It adds the credential from the key file,
 which the agent's container is never given, and changes nothing else in what
 passes through.
 
@@ -37,8 +38,11 @@ from urllib.parse import urlsplit
 HOP = ("connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
        "trailers", "transfer-encoding", "upgrade", "host", "content-length", "authorization",
        "accept-encoding", "content-encoding")
-# A request whose path ends in one of these is a turn: it can report `usage`.
-TURNS = ("/chat/completions", "/messages")
+# What is forwarded, by method and path under the prefix, and whether it is a
+# turn, which can report `usage`. The match is on the whole request target: no
+# `..`, escape, query or other endpoint of the host gets the credential, and
+# nothing billable goes past the meter.
+ENDPOINTS = {("POST", "/chat/completions"): True, ("GET", "/models"): False}
 MAX_BODY = 256 << 20
 TIMEOUT = 600
 
@@ -132,10 +136,10 @@ class Proxy(BaseHTTPRequestHandler):
         self.refuse("tunnels are not the model's API")
 
     def forward(self):
-        rest = self.path[len(self.prefix):] if self.path.startswith(self.prefix) else None
-        if rest is None or not (rest == "" or rest[0] in "/?"):
-            return self.refuse("not under the model's path")
-        turn = urlsplit(self.path).path.endswith(TURNS)
+        turn = next((turn for (method, path), turn in ENDPOINTS.items()
+                     if (self.command, self.path) == (method, self.prefix + path)), None)
+        if turn is None:
+            return self.refuse("not one of the model's endpoints")
         try:
             body = self.request_body()
         except TooLarge:
@@ -330,7 +334,7 @@ class Proxy(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--upstream", required=True, help="the model's API origin, as https://host")
-    parser.add_argument("--prefix", required=True, help="the only path prefix that is forwarded")
+    parser.add_argument("--prefix", required=True, help="the path prefix the forwarded endpoints are under")
     parser.add_argument("--key-file", required=True, help="the credential, read once; it never enters the agent's container")
     parser.add_argument("--meter", required=True, type=Path, help="the directory meter.jsonl is appended in")
     parser.add_argument("--bind", default="0.0.0.0")

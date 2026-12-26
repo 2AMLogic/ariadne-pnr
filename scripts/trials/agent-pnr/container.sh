@@ -31,8 +31,9 @@
 # explicit list, refused if it names the held-out design), a copy of the inputs
 # and the brief into the agent's directory. `network` makes the internal Docker
 # network of a run; `proxy` runs the reverse proxy on it, the only member with
-# a route out, forwarding to one host under one path prefix with the credential
-# of a file it alone mounts, and metering every response into `meter.jsonl`.
+# a route out, forwarding to one host its chat and model-list endpoints under
+# one path prefix with the credential of a file it alone mounts, and metering
+# every response into `meter.jsonl`.
 # `start` runs the image with `--network none`, or on that network with
 # `--network`, a read-only root, no capabilities and the mounts `/work`, `/out`
 # writable, `/reports` read-only and, with `--agent`, `/harness` for what the
@@ -402,6 +403,10 @@ start)
     [[ -n "$name" && -d "$work/workspace" && -n "$image" && "$limit" =~ ^[1-9][0-9]*$ ]] \
         || die "start needs --name, --work, --image and --limit"
     [[ "$agent" == no || "$network" != none ]] || die "--agent needs --network: the model is reached through the proxy"
+    if [[ "$network" != none ]]; then
+        [[ "$(docker network inspect --format '{{.Internal}}' "$network")" == true ]] \
+            || die "$network is not an internal network; make one with container.sh network"
+    fi
     require_unused_run "$work"
     python3 "$HERE/trial.py" check-inputs --inputs "$work/inputs" --copy "$work/workspace/inputs"
     mkdir "$work/started" || die "$work has already been started"

@@ -350,6 +350,10 @@ None: the agent made no submission. The ledger holds the stop alone, in
   before its limit. The next change is plain: the turn after a cut one
   reports the prompt the cut one was part of, which bounds its input far
   tighter, and the proxy can revise the bound once that turn ends.
+- **The pilot's proxy was looser than the protocol.** It forwarded any path
+  that began with the prefix, `..` included, and counted credits only for chat
+  turns. Review found both after the runs. It now forwards two endpoints,
+  matched exactly. The pilot's committed meters record no path but those two.
 - **The harness spends two turns of its own.** With the brief, OpenCode asks
   whether it is a command and writes the session's title. The proxy meters
   both; the store keeps only the second.

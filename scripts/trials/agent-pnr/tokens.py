@@ -118,7 +118,8 @@ def bound(row):
 
 
 def metered(meter, since, until):
-    """Tokens of the turns `proxy.py` metered in [`since`, `until`). A turn the
+    """Tokens of what `proxy.py` metered in [`since`, `until`): every turn, and
+    any other response that reported `usage`. A turn the
     model refused, or that never got an answer, spent nothing. One that was
     answered without its usage is counted at an upper bound, as `bound` says,
     and reported apart. A turn that started and has not ended is in flight: it
@@ -135,9 +136,9 @@ def metered(meter, since, until):
     by_model, turns, incomplete, failed, refused, bounded = {}, 0, 0, 0, [], 0
     started, finished = set(), set()
     for row in rows:
-        at = row.get("at")
-        if not isinstance(at, str) or not isinstance(row, dict):
+        if not isinstance(row, dict) or not isinstance(row.get("at"), str):
             continue
+        at = row["at"]
         stamp = instant(at)
         if stamp < instant(since) or (until and stamp >= instant(until)):
             continue
@@ -145,15 +146,16 @@ def metered(meter, since, until):
             refused.append({"at": at, "path": row.get("path"), "reason": row["refused"]})
         elif row.get("event") == "start":
             started.add(row.get("id"))
-        elif row.get("turn"):
-            finished.add(row.get("id"))
+        elif row.get("turn") or "usage" in row:
+            if row.get("turn"):
+                finished.add(row.get("id"))
             status = row.get("status")
             if type(status) is not int or status >= 400:
                 failed += 1
                 continue
             turn = classes(row.get("usage"))
             if turn is None:
-                if type(row.get("request_bytes")) is int and type(row.get("output_bytes")) is int:
+                if row.get("turn") and type(row.get("request_bytes")) is int and type(row.get("output_bytes")) is int:
                     bounded += 1
                     turn = bound(row)
                 else:

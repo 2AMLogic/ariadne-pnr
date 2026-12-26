@@ -602,6 +602,20 @@ class Workspace(unittest.TestCase):
         self.assertFalse((self.work / "started").exists())
         self.assertFalse(subprocess.run(["docker", "inspect", "trial"], capture_output=True).returncode == 0)
 
+    def test_a_network_with_a_route_out_is_refused(self):
+        self.workspace()
+        docker = self.work / "bin" / "docker"
+        docker.parent.mkdir()
+        docker.write_text("#!/bin/sh\necho false\n")
+        docker.chmod(0o755)
+        start = subprocess.run(["bash", self.container, "start", "--work", self.work, "--name", "trial",
+                                "--image", "fixture", "--limit", "1", "--network", "bridge", "--agent"],
+                               capture_output=True, text=True,
+                               env={**os.environ, "PATH": f"{docker.parent}{os.pathsep}{os.environ['PATH']}"})
+        self.assertEqual(start.returncode, 2)
+        self.assertIn("not an internal network", start.stderr)
+        self.assertFalse((self.work / "started").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

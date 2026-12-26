@@ -127,9 +127,11 @@ proxy. Its
 A container with `--network none` cannot reach a hosted model, so a run with
 one joins an internal Docker network whose only other member is a reverse
 proxy, `scripts/trials/agent-pnr/proxy.py`. The proxy is the container's only
-route. It forwards to the model's API host, under one path prefix, and to
-nothing else: every other path, and every tunnel, is answered 403 and
-recorded. It adds the credential itself, from a file on the host that only
+route. It forwards to the model's API host two endpoints under one path
+prefix, matched exactly, `POST /chat/completions` and `GET /models`, and
+nothing else: every other request, and every tunnel, is answered 403 and
+recorded, so no `..` or escape leaves the prefix and no billable call goes
+past the meter. It adds the credential itself, from a file on the host that only
 its container mounts, read-only, so the key never enters the agent's. The
 proxy needs a route out, and Docker attaches no container to both the default
 bridge and a network of its own, so it sits on a second network of the run as

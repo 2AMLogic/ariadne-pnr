@@ -78,9 +78,9 @@ The model's credential never enters that container. `container.sh proxy` runs
 [`proxy.py`](proxy.py) in a container of its own, on the run's network and on
 a second one with a route out, since Docker attaches no container to both the
 default bridge and a network of its own. It mounts the key file read-only,
-forwards to one host under one path prefix, adds the credential to each
-request, answers 403 to everything else and passes each response through as
-it is.
+forwards to one host only `POST /chat/completions` and `GET /models` under one
+path prefix, adds the credential to each such request, answers 403 to
+everything else and passes each response through as it is.
 
 ## Judging
 
