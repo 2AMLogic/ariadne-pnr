@@ -3,12 +3,12 @@
 //! ```text
 //! ariadne-metrics --lef FILE --def FILE [--reference FILE] [--grid COLSxROWS]
 //!                 [--envelope X0 Y0 X1 Y1] [--top-hotspots N] [--top-nets N]
-//!                 [--output FILE]
+//!                 [--top-groups N] [--output FILE]
 //! ```
 //!
 //! The report goes to standard output, or to `--output`. A failure goes to
 //! standard error as JSON, [`MetricsError::to_json`]: `{"schema":
-//! "ariadne-pnr/metrics/2", "error": {"diagnostics": [{"code", "subject",
+//! "ariadne-pnr/metrics/3", "error": {"diagnostics": [{"code", "subject",
 //! "message"}], "omitted": n}}`. The exit status is 0 for a report, 1 for a
 //! failure and 2 for a usage error.
 
@@ -31,6 +31,7 @@ Usage: ariadne-metrics --lef FILE --def FILE [options]
                          (default: a rectangular DIEAREA)
   --top-hotspots N       hotspots to list, 0 to 1000 (default 100)
   --top-nets N           nets to list, 0 to 1000 (default 100)
+  --top-groups N         groups to list, 0 to 1000 (default 100)
   --output FILE          write the report here instead of standard output
   --help                 print this text
 
@@ -144,6 +145,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--top-hotspots" => options.top_hotspots = limit(&text()?)?,
             "--top-nets" => options.top_nets = limit(&text()?)?,
+            "--top-groups" => options.top_groups = limit(&text()?)?,
             "--help" | "-h" => return Err(USAGE.to_owned()),
             other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
         }

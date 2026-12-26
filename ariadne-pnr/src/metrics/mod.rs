@@ -1,7 +1,9 @@
 //! Deterministic physical metrics for a placed DEF design: half-perimeter
-//! and rectilinear Steiner wirelength, bin density, displacement from a
-//! reference placement and directional RUDY congestion, reported as bounded
-//! JSON.
+//! and rectilinear Steiner wirelength, bin density, how tightly the movable
+//! cells sit together, the empty legal sites of the rows, the groups without
+//! a `REGION` (their fill and the classes of the nets against them),
+//! displacement from a reference placement and directional RUDY congestion,
+//! reported as bounded JSON.
 //!
 //! [`evaluate`] reads a [`Design`], its LEF [`Technology`] and
 //! [`MetricsOptions`], and returns a [`Report`] whose integers are exact.
@@ -13,13 +15,15 @@
 //! operation order, never NaN or infinite. [`Report::total_hpwl`] needs no
 //! serialization.
 //!
-//! # Report schema, version `ariadne-pnr/metrics/2`
+//! # Report schema, version `ariadne-pnr/metrics/3`
 //!
 //! Every object lists its keys in the order below. Version 2 adds the keys
 //! `total_steiner`, `steiner_methods`, `steiner`, `steiner_method` and
-//! `steiner_steps` to version 1 and changes no other key or value.
+//! `steiner_steps` to version 1; version 3 adds `top_groups` to `limits`,
+//! the `class` of a listed net, and the `tightness`, `empty_sites` and
+//! `groups` objects. Neither changes another key or value.
 //!
-//! - `schema`: `"ariadne-pnr/metrics/2"`.
+//! - `schema`: `"ariadne-pnr/metrics/3"`.
 //! - `design`: the `DESIGN` name.
 //! - `units`: `distance` `"DEF DBU"`, `area` `"DEF DBU^2"`, and the DEF and
 //!   LEF `*_dbu_per_micron`. LEF geometry is converted to DEF DBU first.
@@ -33,7 +37,7 @@
 //!   every per-bin array; and `boundary`: a bin owns `[low, high)` except the
 //!   last on an axis, which owns `[low, high]`, so a line on a shared
 //!   boundary belongs to the bin above or right of it.
-//! - `limits`: the `top_hotspots` and `top_nets` requested.
+//! - `limits`: the `top_hotspots`, `top_nets` and `top_groups` requested.
 //! - `population`: the components `total`, `movable` (`PLACED`), `fixed`,
 //!   `cover` and `unplaced`; the `regular_nets` evaluated; the
 //!   `special_nets` count, which enter no wirelength or congestion value; and
@@ -46,7 +50,9 @@
 //!   tree, which takes every larger net), and the `nets` it estimated; and
 //!   `nets` with the `total`, `returned` and `omitted` counts of its
 //!   `items`, the `top_nets` nets of highest HPWL, ties by ascending name,
-//!   each with `name`, `pins`, `hpwl`, `steiner`, `steiner_method` and `bbox`
+//!   each with `name`, `pins`, `hpwl`, `steiner`, `steiner_method`, `class`
+//!   (`"intra_group"`, `"cross_boundary"` or `"ungrouped"`; see `groups`)
+//!   and `bbox`
 //!   (`[x_low, y_low, x_high, y_high]`, `null` for a net without endpoints).
 //!   A net's `steiner` is at least its `hpwl`, equal to it up to three
 //!   distinct endpoint positions, a minimum under the `exact` method and at
@@ -58,6 +64,25 @@
 //!   `utilization` (`occupied / bin_area`); and `histogram`, the number of
 //!   bins in each utilization bucket `[k / 10, (k + 1) / 10)` for `k < 10`
 //!   and `[1, infinity)` for `k = 10`.
+//! - `tightness`: how tightly the `PLACED` movable footprints sit together:
+//!   `footprint_area`, each footprint counted in full wherever it lies and
+//!   overlaps counted; `bbox`, `[x_low, y_low, x_high, y_high]` of their
+//!   enclosing rectangle, not clipped to the envelope; and `fill`,
+//!   `footprint_area / bbox area`, the tightness. Without a placed movable
+//!   component the box and the fill are `null` and the area is 0; a box
+//!   without area has a `null` fill. Each fill is the ratio of two exact
+//!   integers as the nearest double.
+//! - `empty_sites`: the legal row sites (inside the die, under no `FIXED`
+//!   or `COVER` footprint) that no `PLACED` footprint meets, as
+//!   `vacant_area` and `largest_area`, the area of the largest connected
+//!   set of them. Two vacant sites connect through a shared edge of positive
+//!   length: neighbours in a row, and sites of rows that abut vertically
+//!   wherever their x spans overlap. Sites under a `PLACED` footprint, under
+//!   an immutable one or outside the die separate. The object is `null`
+//!   when the legalizer cannot read the rows, the die or the components: no
+//!   rectangular `DIEAREA`, an unsupported or overlapping row, an unknown
+//!   macro or a `SIZE` without an exact DEF value. With no vacant site the
+//!   areas are 0.
 //! - `displacement`: `null` without a reference; otherwise the `count` of
 //!   movable components, their `l1_sum`, and `mean`, `p95` (nearest rank) and
 //!   `max`, each `null` when the count is zero.
@@ -71,6 +96,29 @@
 //!   and axis. After clipping, distinct grids are visited in order of start,
 //!   step and count. A grid sharing coordinates with 12 or more earlier grids
 //!   returns `unsupported_track_overlap`.
+//! - `groups`: what the `GROUPS` entries without a `REGION` make of the
+//!   design. A group's members are the components it names, each once: a
+//!   member without `*` or `%` is the component of that name and a pattern
+//!   member is every component whose name matches, `*` standing for any
+//!   sequence of characters and `%` for one; a member naming nothing
+//!   contributes nothing. `hpwl` splits the regular nets' HPWL into
+//!   `intra_group`, `cross_boundary` and `ungrouped`, and `nets` counts
+//!   them; every regular net is in exactly one class, so the three sums
+//!   equal `wirelength.total_hpwl` and `population.regular_nets`. A net is
+//!   intra-group when all its endpoints are component pins whose components
+//!   share one eligible group, cross-boundary when it has an endpoint on a
+//!   member of an eligible group but no group holds all of them, as a net
+//!   to a top-level pin, and ungrouped when no endpoint is on a member.
+//!   `total` counts the eligible groups and `mean_fill` is the mean of the
+//!   defined fill factors, `null` without one. `detail` holds the
+//!   `top_groups` least compact of them with `total`, `returned` and
+//!   `omitted` counts: by `fill` ascending, a group without a fill last,
+//!   ties by ascending name. An item has `name`, `members` (resolved, any
+//!   placement), `movable` (`PLACED` members), `footprint_area`, `bbox` and
+//!   `fill`, defined as for `tightness` over the `PLACED` members; without
+//!   one the box and the fill are `null` and the areas 0. A group bound to
+//!   a `REGION` enters none of this. The aggregates take every eligible
+//!   group, whatever the detail limit.
 //! - `operations`: the bin visits made for footprints and for net boxes, and
 //!   `steiner_steps`, the steps the Steiner estimates took
 //!   ([`steiner::Tree::steps`]).
@@ -106,6 +154,7 @@ use std::fmt;
 mod density;
 pub(crate) mod geometry;
 pub mod grid;
+mod groups;
 /// The JSON writer the sibling `ariadne-wasm` crate shares. Not part of the
 /// stable API, which is why it is hidden from the documentation.
 #[doc(hidden)]
@@ -124,11 +173,11 @@ pub use grid::{Envelope, Grid};
 use geometry::{by_name, Library, Scale};
 
 /// The schema spelling of every report.
-pub const SCHEMA: &str = "ariadne-pnr/metrics/2";
+pub const SCHEMA: &str = "ariadne-pnr/metrics/3";
 
-/// The default `top_hotspots` and `top_nets`.
+/// The default `top_hotspots`, `top_nets` and `top_groups`.
 pub const DEFAULT_DETAIL_LIMIT: usize = 100;
-/// The largest permitted `top_hotspots` and `top_nets`.
+/// The largest permitted `top_hotspots`, `top_nets` and `top_groups`.
 pub const MAX_DETAIL_LIMIT: usize = 1000;
 /// The default number of bins on each axis.
 pub const DEFAULT_GRID_AXIS: usize = 16;
@@ -394,6 +443,8 @@ pub struct MetricsOptions {
     pub top_hotspots: usize,
     /// Nets to list, 0 to [`MAX_DETAIL_LIMIT`].
     pub top_nets: usize,
+    /// Groups to list, 0 to [`MAX_DETAIL_LIMIT`].
+    pub top_groups: usize,
 }
 
 impl Default for MetricsOptions {
@@ -404,6 +455,7 @@ impl Default for MetricsOptions {
             envelope: None,
             top_hotspots: DEFAULT_DETAIL_LIMIT,
             top_nets: DEFAULT_DETAIL_LIMIT,
+            top_groups: DEFAULT_DETAIL_LIMIT,
         }
     }
 }
@@ -414,6 +466,7 @@ impl MetricsOptions {
         for (name, value) in [
             ("top_hotspots", self.top_hotspots),
             ("top_nets", self.top_nets),
+            ("top_groups", self.top_groups),
         ] {
             if value > MAX_DETAIL_LIMIT {
                 return Err(MetricsError::single(
@@ -460,6 +513,40 @@ impl EnvelopeSource {
     }
 }
 
+/// How a regular net relates to the groups without a `REGION`; see the
+/// schema in the module documentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetClass {
+    /// Every endpoint is a component pin, and one eligible group holds all
+    /// of their components.
+    IntraGroup,
+    /// An endpoint is on a member of an eligible group, and no one group
+    /// holds all of the endpoints.
+    CrossBoundary,
+    /// No endpoint is on a member of an eligible group.
+    Ungrouped,
+}
+
+impl NetClass {
+    /// The stable spelling of the class.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IntraGroup => "intra_group",
+            Self::CrossBoundary => "cross_boundary",
+            Self::Ungrouped => "ungrouped",
+        }
+    }
+
+    /// The position of the class in [`GroupSplit`].
+    fn index(self) -> usize {
+        match self {
+            Self::IntraGroup => 0,
+            Self::CrossBoundary => 1,
+            Self::Ungrouped => 2,
+        }
+    }
+}
+
 /// One regular net's wirelength.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetMetrics {
@@ -468,6 +555,8 @@ pub struct NetMetrics {
     /// each component it stands for.
     pub pins: usize,
     pub hpwl: HalfDbu,
+    /// The net's relation to the groups; see the schema.
+    pub class: NetClass,
     /// The length of the rectilinear Steiner tree estimate of the endpoints.
     pub steiner: HalfDbu,
     /// How [`steiner`] built that tree.
@@ -483,8 +572,82 @@ pub struct Wirelength {
     pub total: HalfDbu,
     /// The Steiner estimates summed over the nets.
     pub total_steiner: HalfDbu,
+    /// The HPWL and the count of the regular nets per [`NetClass`], in the
+    /// order `intra_group`, `cross_boundary`, `ungrouped`.
+    pub by_class: GroupSplit,
     /// Every regular net, in `NETS` order.
     pub nets: Vec<NetMetrics>,
+}
+
+/// The regular nets of one design split by their [`NetClass`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupSplit {
+    /// The HPWL of each class, in the order `intra_group`,
+    /// `cross_boundary`, `ungrouped`.
+    pub hpwl: [HalfDbu; 3],
+    /// The nets of each class, in the same order.
+    pub nets: [usize; 3],
+}
+
+/// How tightly placed footprints sit together.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tightness {
+    /// The footprint area, each footprint counted in full.
+    pub footprint_area: i128,
+    /// `[x_low, y_low, x_high, y_high]` of the enclosing rectangle; `None`
+    /// without a footprint.
+    pub bbox: Option<[HalfDbu; 4]>,
+    /// `footprint_area / bbox area`; `None` without a box of positive area.
+    pub fill: Option<f64>,
+}
+
+impl Tightness {
+    /// The tightness without a footprint.
+    pub const EMPTY: Self = Self {
+        footprint_area: 0,
+        bbox: None,
+        fill: None,
+    };
+}
+
+/// The empty legal sites of the rows, in square DEF DBU.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EmptySites {
+    /// Every vacant legal site.
+    pub vacant_area: i128,
+    /// The largest connected set of vacant legal sites.
+    pub largest_area: i128,
+}
+
+/// One group's compactness.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupMetrics {
+    pub name: String,
+    /// The components the group names, each once.
+    pub members: usize,
+    /// The `PLACED` members.
+    pub movable: usize,
+    /// The footprint area of the `PLACED` members, each counted in full.
+    pub footprint_area: i128,
+    /// The enclosing rectangle of the `PLACED` members' footprints; `None`
+    /// without one.
+    pub bbox: Option<[HalfDbu; 4]>,
+    /// The fill factor: `footprint_area / bbox area`; `None` without a box
+    /// of positive area.
+    pub fill: Option<f64>,
+}
+
+/// The groups without a `REGION` and the regular nets' relation to them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Groups {
+    /// The eligible groups.
+    pub total: usize,
+    /// The mean of the defined fill factors; `None` without one.
+    pub mean_fill: Option<f64>,
+    /// The regular nets by [`NetClass`].
+    pub split: GroupSplit,
+    /// The listed groups; see the schema.
+    pub items: Vec<GroupMetrics>,
 }
 
 /// The footprint area in one bin, in square DEF DBU.
@@ -628,11 +791,15 @@ pub struct Report {
     pub grid: Grid,
     pub top_hotspots: usize,
     pub top_nets: usize,
+    pub top_groups: usize,
     pub population: Population,
     pub wirelength: Wirelength,
     pub density: Density,
+    pub tightness: Tightness,
+    pub empty_sites: Option<EmptySites>,
     pub displacement: Option<Displacement>,
     pub rudy: Rudy,
+    pub groups: Groups,
     pub operations: Operations,
 }
 
@@ -704,15 +871,21 @@ pub fn evaluate(
         &mut collector,
     );
     let mut operations = Operations::default();
+    let members = design.unbound_groups();
+    let membership = groups::membership(&members);
     let wirelength = geometry::wirelength(
         design,
         &index,
         &components,
         &pins,
+        &membership,
         &mut collector,
         &mut operations,
     );
     let density = density::density(design, &index, &grid, &mut operations);
+    let tightness = groups::tightness(design, &index);
+    let empty_sites = groups::empty_sites(design, library);
+    let groups = groups::groups(design, &index);
     let displacement = reference.map(|r| density::displacement(design, r, &mut collector));
     let rudy = rudy::rudy(
         &rudy::RudyInput {
@@ -729,6 +902,11 @@ pub fn evaluate(
     }
     let density = density?;
     let rudy = rudy?;
+    let tightness = tightness?;
+    let empty_sites = empty_sites?;
+    let mut groups = groups?;
+    groups.split = wirelength.by_class;
+    groups.truncate(options.top_groups);
     let population = population(design);
     Ok(Report {
         design: design.name.clone(),
@@ -739,11 +917,15 @@ pub fn evaluate(
         grid,
         top_hotspots: options.top_hotspots,
         top_nets: options.top_nets,
+        top_groups: options.top_groups,
         population,
         wirelength,
         density,
+        tightness,
+        empty_sites,
         displacement,
         rudy,
+        groups,
         operations,
     })
 }

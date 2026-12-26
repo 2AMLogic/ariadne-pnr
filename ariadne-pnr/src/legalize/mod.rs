@@ -7,6 +7,8 @@
 //! placement. [`verify`] checks any placement against the same rows. It
 //! shares the reading of the inputs with the legalizer, but neither its free
 //! intervals nor its assignment, so each can be tested against the other.
+//! [`site_intervals`] lists the free sites of the rows and
+//! [`empty_site_intervals`] those no placed footprint occupies.
 //!
 //! # Sources
 //!
@@ -160,7 +162,7 @@ use std::fmt;
 mod abacus;
 mod verify;
 
-pub use abacus::{legalize, site_intervals, Legalized, SiteInterval, Stats};
+pub use abacus::{empty_site_intervals, legalize, site_intervals, Legalized, SiteInterval, Stats};
 pub use verify::{verify, Verification, Violation, ViolationKind, MAX_VIOLATIONS};
 
 /// A half-open rectangle in DEF database units: the points with

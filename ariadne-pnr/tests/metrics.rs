@@ -9,8 +9,8 @@ use ariadne_pnr::def::{self, Orientation, Placement};
 use ariadne_pnr::lef::{self, Technology};
 use ariadne_pnr::metrics::steiner::Method;
 use ariadne_pnr::metrics::{
-    self, Code, Direction, Envelope, MetricsError, MetricsOptions, Reference, HISTOGRAM_BUCKETS,
-    MAX_DETAIL_LIMIT,
+    self, Code, Direction, EmptySites, Envelope, GroupSplit, HalfDbu, MetricsError, MetricsOptions,
+    NetClass, Reference, Tightness, HISTOGRAM_BUCKETS, MAX_DETAIL_LIMIT,
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -515,7 +515,7 @@ fn empty_singleton_and_invalid_endpoints() {
     options.top_nets = 2;
     let report = evaluate(&library, &design, &options, None).unwrap();
     let json = report.to_json();
-    assert!(json.contains("\"items\":[{\"name\":\"n_out\",\"pins\":2,\"hpwl\":1949.5,\"steiner\":1949.5,\"steiner_method\":\"exact\",\"bbox\":[1050.5,2025,3000,2025]},{\"name\":\"n_empty\",\"pins\":0,\"hpwl\":0,\"steiner\":0,\"steiner_method\":\"exact\",\"bbox\":null}]"), "{json}");
+    assert!(json.contains("\"items\":[{\"name\":\"n_out\",\"pins\":2,\"hpwl\":1949.5,\"steiner\":1949.5,\"steiner_method\":\"exact\",\"class\":\"ungrouped\",\"bbox\":[1050.5,2025,3000,2025]},{\"name\":\"n_empty\",\"pins\":0,\"hpwl\":0,\"steiner\":0,\"steiner_method\":\"exact\",\"class\":\"ungrouped\",\"bbox\":null}]"), "{json}");
 
     // An unresolved endpoint is an error, never a point at zero.
     design.nets.push(def::Net {
@@ -1466,7 +1466,7 @@ fn top_nets_are_ranked_by_wirelength_then_name() {
     let report = evaluate(&library, &design, &options, None).unwrap();
     let json = report.to_json();
     assert!(
-        json.contains("\"items\":[{\"name\":\"mid\",\"pins\":2,\"hpwl\":3,\"steiner\":3,\"steiner_method\":\"exact\",\"bbox\":[0,9,3,9]},{\"name\":\"alpha\""),
+        json.contains("\"items\":[{\"name\":\"mid\",\"pins\":2,\"hpwl\":3,\"steiner\":3,\"steiner_method\":\"exact\",\"class\":\"ungrouped\",\"bbox\":[0,9,3,9]},{\"name\":\"alpha\""),
         "{json}"
     );
     assert!(
@@ -1556,9 +1556,9 @@ fn steiner_lengths_keep_half_dbu_and_join_the_report() {
              \"spanning_tree\":{\"point_limit\":null,\"nets\":0}},\
              \"nets\":{\"total\":4,\"returned\":2,\"omitted\":2,\"items\":[\
              {\"name\":\"n_pair\",\"pins\":2,\"hpwl\":3924.5,\"steiner\":3924.5,\
-             \"steiner_method\":\"exact\",\"bbox\":[1050.5,1025,3000,3000]},\
+             \"steiner_method\":\"exact\",\"class\":\"ungrouped\",\"bbox\":[1050.5,1025,3000,3000]},\
              {\"name\":\"n_h\",\"pins\":5,\"hpwl\":2949.5,\"steiner\":3949.5,\
-             \"steiner_method\":\"exact\",\"bbox\":[1050.5,1025,3000,2025]}]}}"
+             \"steiner_method\":\"exact\",\"class\":\"ungrouped\",\"bbox\":[1050.5,1025,3000,2025]}]}}"
         ),
         "{json}"
     );
@@ -1623,7 +1623,9 @@ fn larger_nets_report_their_method_and_omitted_nets_still_count() {
         )),
         "{json}"
     );
-    assert!(json.contains("\"steiner_method\":\"spanning_tree\",\"bbox\":["));
+    assert!(
+        json.contains("\"steiner_method\":\"spanning_tree\",\"class\":\"ungrouped\",\"bbox\":[")
+    );
     assert!(!json.contains("\"steiner_method\":\"exact\""), "{json}");
     assert!(
         json.ends_with(&format!(
@@ -1754,7 +1756,7 @@ fn json_is_stable_valid_and_bounded() {
         assert_eq!(first, again, "repeated input, byte for byte");
     }
     check_json(&first);
-    assert!(first.starts_with("{\"schema\":\"ariadne-pnr/metrics/2\",\"design\":\"test\""));
+    assert!(first.starts_with("{\"schema\":\"ariadne-pnr/metrics/3\",\"design\":\"test\""));
     assert!(first.contains("\"units\":{\"distance\":\"DEF DBU\",\"area\":\"DEF DBU^2\""));
     assert!(first.contains("\"bin_width\":[4,3,3],\"bin_height\":[10,10]"));
     assert!(first.contains("\"population\":{\"components\":{\"total\":0,\"movable\":0,\"fixed\":0,\"cover\":0,\"unplaced\":0}"));
@@ -2321,4 +2323,312 @@ fn debug_supply() {
     );
     let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
     eprintln!("{}", report.to_json());
+}
+
+/// A technology of one site and two macros: `cell`, one site with pin `A`
+/// at its centre, and `block`, one site wide and two high.
+fn site_library() -> Technology {
+    lef::parse(
+        "UNITS DATABASE MICRONS 1000 ; END UNITS\n\
+         SITE s CLASS CORE ; SIZE 1 BY 1 ; END s\n\
+         MACRO cell CLASS CORE ; SIZE 1 BY 1 ; SITE s ;\n\
+           PIN A PORT LAYER m1 ; RECT 0 0 1 1 ; END END A\n\
+         END cell\n\
+         MACRO block CLASS BLOCK ; SIZE 1 BY 2 ; END block\n\
+         END LIBRARY\n",
+    )
+    .unwrap()
+}
+
+/// Two rows of six sites. A fixed block of two sites takes column 2 of
+/// both; cells sit at row 0 columns 0, 1, 3 and 5 and at row 1 column 0:
+///
+/// ```text
+/// row 1: d  .  #  .  .  .     `.` vacant, `#` the block
+/// row 0: a  b  #  c  .  e
+/// ```
+///
+/// The vacant sites are row 0 column 4 and row 1 columns 1, 3, 4 and 5.
+/// Column 4 joins the rows, so row 0 column 4 and row 1 columns 3, 4 and 5
+/// form one area of four sites; row 1 column 1 is shut in by `d`, `b` and
+/// the block and is an area of one site.
+fn grouped_design(groups: &str) -> def::Design {
+    let pins = pins_section(
+        2,
+        &format!(
+            "{}\n{}",
+            point_pin("io1", "n3", 5500, 1500),
+            point_pin("io2", "n5", 0, 2500)
+        ),
+    );
+    let nets = nets_section(
+        6,
+        "- n1 ( a A ) ( b A ) ;\n\
+         - n2 ( b A ) ( c A ) ;\n\
+         - n3 ( d A ) ( PIN io1 ) ;\n\
+         - n4 ( a A ) ( d A ) ;\n\
+         - n5 ( e A ) ( PIN io2 ) ;\n\
+         - n6 ( b A ) ( d A ) ;",
+    );
+    parse_design(
+        1000,
+        &format!(
+            "DIEAREA ( 0 0 ) ( 6000 2000 ) ;\n\
+             ROW r0 s 0 0 N DO 6 BY 1 STEP 1000 0 ;\n\
+             ROW r1 s 0 1000 N DO 6 BY 1 STEP 1000 0 ;\n\
+             REGIONS 1 ; - r ( 0 0 ) ( 6000 2000 ) ; END REGIONS\n\
+             {}\n{}\n{}\n{}",
+            components_section(
+                6,
+                "- a cell + PLACED ( 0 0 ) N ;\n\
+                 - b cell + PLACED ( 1000 0 ) N ;\n\
+                 - c cell + PLACED ( 3000 0 ) N ;\n\
+                 - d cell + PLACED ( 0 1000 ) N ;\n\
+                 - e cell + PLACED ( 5000 0 ) N ;\n\
+                 - m block + FIXED ( 2000 0 ) N ;"
+            ),
+            pins,
+            nets,
+            groups
+        ),
+    )
+}
+
+#[test]
+fn tightness_empty_sites_and_groups_are_hand_computable() {
+    let library = site_library();
+    let design = grouped_design(
+        "GROUPS 7 ;\n\
+         - ga a b ;\n\
+         - gb a d c ;\n\
+         - gc c* ;\n\
+         - gd a a c* c ;\n\
+         - ge ;\n\
+         - gf d ;\n\
+         - gr a b + REGION r ;\n\
+         END GROUPS",
+    );
+    let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
+
+    // Five cells of 1e6 DBU^2 in the box (0, 0) to (6000, 2000).
+    assert_eq!(report.tightness.footprint_area, 5_000_000);
+    assert_eq!(
+        report.tightness.bbox.map(|b| b.map(|v| v.0)),
+        Some([0, 0, 12_000, 4_000])
+    );
+    assert!(close(report.tightness.fill.unwrap(), 5.0 / 12.0));
+
+    assert_eq!(
+        report.empty_sites,
+        Some(EmptySites {
+            vacant_area: 5_000_000,
+            largest_area: 4_000_000
+        })
+    );
+
+    // n1 and n4 join members that share a group; n2 and n6 join members of
+    // different groups and n3 a member and a pin; n5 is on no member.
+    let classes: Vec<_> = report
+        .wirelength
+        .nets
+        .iter()
+        .map(|net| (net.name.as_str(), net.class))
+        .collect();
+    assert_eq!(
+        classes,
+        [
+            ("n1", NetClass::IntraGroup),
+            ("n2", NetClass::CrossBoundary),
+            ("n3", NetClass::CrossBoundary),
+            ("n4", NetClass::IntraGroup),
+            ("n5", NetClass::Ungrouped),
+            ("n6", NetClass::CrossBoundary),
+        ]
+    );
+    assert_eq!(
+        report.groups.split,
+        GroupSplit {
+            hpwl: [HalfDbu(4000), HalfDbu(18_000), HalfDbu(15_000)],
+            nets: [2, 3, 1]
+        }
+    );
+    let split: i128 = report.groups.split.hpwl.iter().map(|hpwl| hpwl.0).sum();
+    assert_eq!(split, report.total_hpwl().0);
+    assert_eq!(
+        split, 37_000,
+        "1000 + 2000 + 5000 + 1000 + 7500 + 2000, doubled"
+    );
+    assert_eq!(
+        report.groups.split.nets.iter().sum::<usize>(),
+        report.population.regular_nets
+    );
+
+    // ga: a and b fill their box; gb spans a, d and c; gc and gf are singletons;
+    // gd names a twice and c twice; ge names nothing; gr is bound to a region.
+    assert_eq!(report.groups.total, 6);
+    assert!(close(report.groups.mean_fill.unwrap(), 3.875 / 5.0));
+    let items: Vec<_> = report
+        .groups
+        .items
+        .iter()
+        .map(|g| {
+            (
+                g.name.as_str(),
+                g.members,
+                g.movable,
+                g.footprint_area,
+                g.fill,
+            )
+        })
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("gb", 3, 3, 3_000_000, Some(0.375)),
+            ("gd", 2, 2, 2_000_000, Some(0.5)),
+            ("ga", 2, 2, 2_000_000, Some(1.0)),
+            ("gc", 1, 1, 1_000_000, Some(1.0)),
+            ("gf", 1, 1, 1_000_000, Some(1.0)),
+            ("ge", 0, 0, 0, None),
+        ]
+    );
+    assert_eq!(
+        report.groups.items[0].bbox.map(|b| b.map(|v| v.0)),
+        Some([0, 0, 8000, 4000])
+    );
+
+    // The limit bounds the detail only; the aggregates take every group.
+    let mut bounded = grid(1, 1);
+    bounded.top_groups = 2;
+    let bounded = evaluate(&library, &design, &bounded, None).unwrap();
+    assert_eq!(bounded.groups.total, 6);
+    assert_eq!(bounded.groups.split, report.groups.split);
+    assert_eq!(bounded.groups.mean_fill, report.groups.mean_fill);
+    let names: Vec<_> = bounded
+        .groups
+        .items
+        .iter()
+        .map(|g| g.name.as_str())
+        .collect();
+    assert_eq!(names, ["gb", "gd"]);
+    let json = bounded.to_json();
+    assert!(json.contains("\"total\":6,\"mean_fill\":0.775,\"hpwl\":{\"intra_group\":2000,\"cross_boundary\":9000,\"ungrouped\":7500},\"nets\":{\"intra_group\":2,\"cross_boundary\":3,\"ungrouped\":1},\"detail\":{\"total\":6,\"returned\":2,\"omitted\":4,\"items\":[{\"name\":\"gb\",\"members\":3,\"movable\":3,\"footprint_area\":3000000,\"bbox\":[0,0,4000,2000],\"fill\":0.375},{\"name\":\"gd\",\"members\":2,\"movable\":2,\"footprint_area\":2000000,\"bbox\":[0,0,4000,1000],\"fill\":0.5}]}"), "{json}");
+    assert!(json.contains("\"tightness\":{\"footprint_area\":5000000,\"bbox\":[0,0,6000,2000],\"fill\":0.4166666666666667}"), "{json}");
+    assert!(
+        json.contains("\"empty_sites\":{\"vacant_area\":5000000,\"largest_area\":4000000}"),
+        "{json}"
+    );
+    assert!(
+        json.contains("\"limits\":{\"top_hotspots\":100,\"top_nets\":100,\"top_groups\":2}"),
+        "{json}"
+    );
+    assert!(json.contains("\"name\":\"n1\",\"pins\":2,\"hpwl\":1000,\"steiner\":1000,\"steiner_method\":\"exact\",\"class\":\"intra_group\""), "{json}");
+
+    let full = report.to_json();
+    for _ in 0..3 {
+        assert_eq!(
+            full,
+            evaluate(&library, &design, &grid(1, 1), None)
+                .unwrap()
+                .to_json()
+        );
+    }
+    check_json(&full);
+}
+
+#[test]
+fn empty_group_and_site_inputs_stay_defined() {
+    let library = site_library();
+    // Without groups every net is ungrouped and there is no mean fill.
+    let design = grouped_design("GROUPS 0 ; END GROUPS");
+    let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
+    assert_eq!(report.groups.total, 0);
+    assert_eq!(report.groups.mean_fill, None);
+    assert_eq!(report.groups.split.nets, [0, 0, 6]);
+    assert_eq!(
+        report.groups.split.hpwl,
+        [HalfDbu(0), HalfDbu(0), report.total_hpwl()]
+    );
+
+    // An unmatched literal and a pattern that matches nothing are no members.
+    let design = grouped_design("GROUPS 2 ; - gx nosuch ; - gy z* ; END GROUPS");
+    let report = evaluate(&library, &design, &grid(1, 1), None).unwrap();
+    assert_eq!(report.groups.total, 2);
+    assert!(report
+        .groups
+        .items
+        .iter()
+        .all(|g| g.members == 0 && g.fill.is_none()));
+
+    // Nothing placed: no tightness, no group fill, every legal site vacant;
+    // the block splits them into two areas, the larger one six sites.
+    let mut unplaced = grouped_design("GROUPS 1 ; - ga a b ; END GROUPS");
+    unplaced.nets.clear();
+    unplaced.pins.clear();
+    for component in &mut unplaced.components {
+        if component.model == "cell" {
+            component.placement = def::Placement::Unplaced;
+        }
+    }
+    let report = evaluate(&library, &unplaced, &grid(1, 1), None).unwrap();
+    assert_eq!(report.tightness, Tightness::EMPTY);
+    assert_eq!(report.groups.mean_fill, None);
+    assert_eq!(report.groups.items[0].movable, 0);
+    assert_eq!(report.groups.items[0].fill, None);
+    assert_eq!(
+        report.empty_sites,
+        Some(EmptySites {
+            vacant_area: 10_000_000,
+            largest_area: 6_000_000
+        })
+    );
+    let json = report.to_json();
+    assert!(
+        json.contains("\"tightness\":{\"footprint_area\":0,\"bbox\":null,\"fill\":null}"),
+        "{json}"
+    );
+    check_json(&json);
+
+    // No die, an envelope instead: the legalizer cannot read the rows.
+    let mut dieless = grouped_design("GROUPS 0 ; END GROUPS");
+    dieless.die_area = None;
+    let mut options = grid(1, 1);
+    options.envelope = Some(Envelope::new(0, 0, 6000, 2000));
+    let report = evaluate(&library, &dieless, &options, None).unwrap();
+    assert_eq!(report.empty_sites, None);
+    assert!(report
+        .to_json()
+        .contains("\"empty_sites\":null,\"displacement\":null"));
+
+    // Without rows there is no vacant site at all.
+    let mut rowless = grouped_design("GROUPS 0 ; END GROUPS");
+    rowless.rows.clear();
+    let report = evaluate(&library, &rowless, &grid(1, 1), None).unwrap();
+    assert_eq!(report.empty_sites, Some(EmptySites::default()));
+
+    // A row the legalizer refuses, here a vertical one, leaves the sites
+    // undefined while the rest still evaluates.
+    let mut vertical = grouped_design("GROUPS 0 ; END GROUPS");
+    vertical.die_area = Some(def::DieArea {
+        points: vec![(0, 0), (6000, 5000)],
+    });
+    vertical.rows.push(def::Row {
+        name: "rv".into(),
+        site: "s".into(),
+        origin: (0, 3000),
+        orientation: Orientation::N,
+        repeat: Some(def::RowRepeat {
+            count: (1, 2),
+            step: Some((0, 1000)),
+        }),
+    });
+    let report = evaluate(&library, &vertical, &grid(1, 1), None).unwrap();
+    assert_eq!(report.empty_sites, None);
+    assert_eq!(report.population.regular_nets, 6);
+
+    let mut over = grid(1, 1);
+    over.top_groups = MAX_DETAIL_LIMIT + 1;
+    let error = evaluate(&library, &design, &over, None).unwrap_err();
+    assert_eq!(code_of(&error), [Code::LimitOutOfRange]);
+    assert_eq!(error.diagnostics[0].subject, "--top_groups");
 }
