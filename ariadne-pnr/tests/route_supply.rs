@@ -856,6 +856,35 @@ fn lef_values_convert_exactly_or_not_at_all() {
     assert_eq!(capacities(&at_two_thousand)[1], [1, 1, 1, 0]);
 }
 
+/// An obstruction vertex is converted once its macro's `ORIGIN` is added,
+/// so two values with no exact DEF value can land on one.
+#[test]
+fn an_obstruction_vertex_converts_with_its_origin() {
+    // At 2000 units per micron a LEF DBU is half a DEF DBU. The x of the
+    // origin moves half a DEF DBU right and every x vertex of the
+    // obstructions half a DEF DBU left: alone each lies between DEF units,
+    // and added each corner is where it was at 1000.
+    let half = LIBRARY
+        .replace("DATABASE MICRONS 1000", "DATABASE MICRONS 2000")
+        .replace("ORIGIN 0.1 0.2", "ORIGIN 0.1005 0.2")
+        .replace("RECT 0.2 0.3 1.2 0.7", "RECT 0.1995 0.3 1.1995 0.7")
+        .replace("RECT 0.4 0.1 0.8 0.6", "RECT 0.3995 0.1 0.7995 0.6");
+    let half = lef::parse(&half).unwrap();
+    let block = &half.macros[0];
+    assert_eq!(block.origin.0, 201);
+    assert_eq!(
+        block.obstructions[0].shapes,
+        vec![Shape::Rect((399, 600), (2399, 1400))]
+    );
+    let body = "COMPONENTS 1 ; - u_block BLOCK + FIXED ( 1000 500 ) N ; END COMPONENTS ";
+    let shifted = derive(&design(body), &half).expect("the sums convert exactly");
+    // The `M1` rectangle takes y = 1300 from every edge of row 1, and the
+    // `M2` rectangle lies between the `M2` tracks.
+    assert_capacities(&shifted, &[3, 3, 3, 1, 1, 1], &[1, 1, 1, 1]);
+    let exact = derive(&design(body), &library()).unwrap();
+    assert_eq!(capacities(&shifted), capacities(&exact));
+}
+
 #[test]
 fn gcell_grid_must_lie_inside_the_die_outline() {
     let header = |die: &str| {

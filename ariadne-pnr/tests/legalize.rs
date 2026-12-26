@@ -1464,6 +1464,34 @@ fn defects_are_typed_errors_and_leave_the_design_as_it_was() {
     assert_eq!(legalize(&design, &flat, &wanted), Err(error));
 }
 
+/// A dimension that converts exactly, but beyond the signed 64-bit range,
+/// overflows: it is not a value between DEF units.
+#[test]
+fn an_exact_dimension_beyond_the_signed_range_overflows() {
+    // 2^62 LEF DBU at 100 per micron is 200 times as many DEF DBU at 20000
+    // per micron, more than a `Dbu` holds. The design has no row, since a
+    // row's step would have to change with the scale too.
+    let mut wide = library();
+    wide.scale = DbuScale::new(100).unwrap();
+    let macro_ = wide
+        .macros
+        .iter_mut()
+        .find(|macro_| macro_.name == "W1")
+        .unwrap();
+    macro_.size = Some((1 << 62, 200));
+    let cell = component("u", "W1", Placement::Unplaced);
+    let mut design = design((2000, 4000), Vec::new(), vec![cell]);
+    design.scale = Some(DbuScale::new(20000).unwrap());
+    let wanted = targets(&[("u", 0.0, 0.0)]);
+    let error = LegalizeError::Overflow {
+        subject: "W1".into(),
+    };
+    assert_eq!(legalize(&design, &wide, &wanted), Err(error.clone()));
+    assert_eq!(verify(&design, &wide), Err(error.clone()));
+    assert_eq!(site_intervals(&design, &wide), Err(error.clone()));
+    assert_eq!(keep_outs(&design, &wide), Err(error));
+}
+
 /// A placement blockage of `limit` over one rectangle.
 fn blockage(limit: Option<PlacementLimit>, rect: [(i64, i64); 2]) -> Blockage {
     Blockage::Placement(PlacementBlockage {

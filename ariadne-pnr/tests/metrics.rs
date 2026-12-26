@@ -1849,6 +1849,29 @@ fn a_lef_at_another_scale_gives_the_same_def_units() {
         error.diagnostics[0]
     );
 
+    // The origin converts on its own: one half a DEF DBU off the grid is
+    // refused, where supply adds it to the obstruction vertices first.
+    let half = technology(
+        2000,
+        "MACRO half CLASS CORE ; ORIGIN 0.1005 0.2 ; SIZE 2 BY 1 ; END half\n",
+    );
+    let design = parse_design(
+        1000,
+        &format!(
+            "{}\n{}",
+            die(40000, 40000),
+            components_section(1, "- h half + PLACED ( 1000 1000 ) N ;")
+        ),
+    );
+    let error = evaluate(&half, &design, &grid(2, 1), None).unwrap_err();
+    assert_eq!(code_of(&error), vec![Code::InexactScaleConversion]);
+    assert_eq!(error.diagnostics[0].subject, "half");
+    assert!(
+        error.diagnostics[0].message.contains("201 LEF DBU"),
+        "{}",
+        error.diagnostics[0]
+    );
+
     // A DEF without UNITS has no DEF DBU to report in.
     let mut unitless = parse_design(1000, "");
     unitless.scale = None;

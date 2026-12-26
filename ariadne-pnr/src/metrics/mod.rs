@@ -507,9 +507,9 @@ impl MetricsOptions {
 pub(crate) fn macro_library<'a>(
     design: &'a Design,
     technology: &'a Technology,
-    def_dbu_per_micron: i64,
+    def_scale: DbuScale,
 ) -> Result<Library<'a>, MetricsError> {
-    let scale = Scale::new(def_dbu_per_micron, technology.scale.dbu_per_micron());
+    let scale = Scale::new(def_scale, technology.scale);
     let mut collector = Collector::default();
     let library = Library::build(design, technology, &scale, &mut collector);
     match collector.finish() {
@@ -900,7 +900,7 @@ pub fn evaluate(
     };
     let grid = Grid::new(envelope, options.columns, options.rows)?;
     let mut collector = Collector::default();
-    let scale = Scale::new(def_scale.dbu_per_micron(), library.scale.dbu_per_micron());
+    let scale = Scale::new(def_scale, library.scale);
     let lef_dbu_per_micron = library.scale.dbu_per_micron();
     let index = Library::build(design, library, &scale, &mut collector);
     let components = by_name(

@@ -818,12 +818,9 @@ impl<'a> Model<'a> {
         if owned.is_empty() {
             return Err(GlobalPlaceError::InsufficientArea);
         }
-        let def_dbu = design
-            .scale
-            .ok_or(LegalizeError::MissingUnits)?
-            .dbu_per_micron();
+        let def_scale = design.scale.ok_or(LegalizeError::MissingUnits)?;
         let library =
-            macro_library(design, technology, def_dbu).map_err(GlobalPlaceError::Library)?;
+            macro_library(design, technology, def_scale).map_err(GlobalPlaceError::Library)?;
         let confinement = legalize::confinement(design, membership);
 
         let right = |i: &OwnedInterval| i.interval.x + i.interval.sites * i.interval.site_width;

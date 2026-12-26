@@ -11,6 +11,7 @@ use super::{
     Code, Collector, GroupSplit, HalfDbu, MetricDiagnostic, NetMetrics, Operations, Wirelength,
 };
 use crate::def::{Connection, Design, Orientation, Pin, PinShape, Placement, Position};
+use crate::geometry::DbuScale;
 use crate::lef::{Macro, Shape, Technology};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -113,31 +114,29 @@ impl<'a> MacroGeometry<'a> {
 
 /// Converts LEF database units into DEF database units, exactly.
 pub(crate) struct Scale {
-    lef_per_micron: i128,
-    def_per_micron: i128,
+    lef: DbuScale,
+    def: DbuScale,
 }
 
 impl Scale {
-    pub fn new(def_per_micron: i64, lef_per_micron: i64) -> Self {
-        Self {
-            lef_per_micron: i128::from(lef_per_micron),
-            def_per_micron: i128::from(def_per_micron),
-        }
+    pub fn new(def: DbuScale, lef: DbuScale) -> Self {
+        Self { lef, def }
     }
 
     fn convert(&self, value: i64, subject: &str) -> Result<i128, MetricDiagnostic> {
-        let scaled = i128::from(value) * self.def_per_micron;
-        if scaled % self.lef_per_micron != 0 {
-            return Err(MetricDiagnostic::new(
-                Code::InexactScaleConversion,
-                subject.to_owned(),
-                format!(
-                    "{value} LEF DBU has no exact value at {} LEF and {} DEF DBU per micron",
-                    self.lef_per_micron, self.def_per_micron
-                ),
-            ));
-        }
-        Ok(scaled / self.lef_per_micron)
+        self.lef
+            .convert_to(self.def, i128::from(value))
+            .ok_or_else(|| {
+                MetricDiagnostic::new(
+                    Code::InexactScaleConversion,
+                    subject.to_owned(),
+                    format!(
+                        "{value} LEF DBU has no exact value at {} LEF and {} DEF DBU per micron",
+                        self.lef.dbu_per_micron(),
+                        self.def.dbu_per_micron()
+                    ),
+                )
+            })
     }
 
     /// The geometry of `macro_`, or the first value that does not convert.
