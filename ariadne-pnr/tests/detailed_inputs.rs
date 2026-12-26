@@ -1246,85 +1246,93 @@ fn findings_are_bounded_and_the_inputs_are_deterministic() {
 /// and no drawn shape of one net meets a drawn shape of another on a layer.
 fn judge(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<(), &'static str> {
     let graph = inputs.graph().unwrap();
-    // Each via definition: its routing layers and the half-widths of its
-    // bottom pad, top pad and cut, as the fixture technology draws them.
-    let vias: [(usize, usize, i128, i128, i128); 2] = [(0, 1, 85, 85, 40), (1, 2, 85, 100, 40)];
     let layers = ["Li", "V1", "M1", "V2", "M2"];
-    let draw = |m: &Move| -> Vec<(usize, [i128; 4])> {
-        match *m {
-            Move::Wire { from, to } => {
-                let (half, layer) = match from.layer {
-                    0 => (170, 0),
-                    1 => (140, 2),
-                    _ => (280, 4),
-                };
-                let (x, y) = (i128::from(from.x), i128::from(from.y));
-                let (lo, hi) = (i128::from(from.x.min(to.x)), i128::from(from.y.min(to.y)));
-                let _ = (x, y);
-                vec![(
-                    layer,
-                    if from.layer == 1 {
-                        [
-                            2 * lo - half,
-                            2 * hi - half,
-                            2 * lo + half,
-                            2 * hi + 140 - half + 2 * (i128::from(to.y.max(from.y)) - hi),
-                        ]
-                    } else {
-                        [
-                            2 * lo,
-                            2 * hi - half,
-                            2 * lo + 2 * (i128::from(to.x.max(from.x)) - lo),
-                            2 * hi + half,
-                        ]
-                    },
-                )]
-            }
-            Move::Via { via, x, y } => {
-                let (bottom, top, half_bottom, half_top, half_cut) = vias[via];
-                let (x, y) = (2 * i128::from(x), 2 * i128::from(y));
-                let mut out = Vec::new();
-                for (layer, half) in [(bottom, half_bottom), (top, half_top)] {
-                    out.push((layer, [x - half, y - half, x + half, y + half]));
-                }
-                out.push((
-                    10 + via,
-                    [x - half_cut, y - half_cut, x + half_cut, y + half_cut],
-                ));
-                out
-            }
-        }
-    };
-    let mut all: Vec<Vec<(usize, [i128; 4])>> = Vec::new();
-    for (net, route) in inputs.nets.iter().zip(routes) {
-        let mut nodes: HashSet<Node> = HashSet::new();
+    let mut all = Vec::new();
+    for (index, (net, route)) in inputs.nets.iter().zip(routes).enumerate() {
         let mut drawn = Vec::new();
-        for m in route {
-            if inputs.blocked.contains(m) {
+        let mut branches = Vec::new();
+        let mut ports = vec![Vec::new(); net.terminals.len()];
+        for &m in route {
+            let at = graph.move_index(m).ok_or("a move is not in the graph")?;
+            if inputs.blocked.contains(&m) {
                 return Err("a blocked move is used");
             }
-            for (l, shape) in draw(m) {
-                if l < layers.len()
-                    && inputs.obstacles.iter().any(|o| {
-                        o.layer == layers[l]
-                            && o.net.as_deref() != Some(net.name.as_str())
-                            && meets(l, &shape, &o.rect)
-                    })
-                {
+            let mut shapes = Vec::new();
+            match m {
+                Move::Access(id) => {
+                    if id.net != index {
+                        return Err("another net's access");
+                    }
+                    let a = inputs.access(id).ok_or("unknown attachment")?;
+                    let target = match net.terminals[id.terminal].label.as_str() {
+                        "PIN pa" => r(1400, 200, 2400, 400),
+                        "PIN pb" => r(230, 100, 310, 500),
+                        "PIN pc" => r(1300, 2000, 1700, 2200),
+                        "PIN pd" => r(100, 2000, 500, 2200),
+                        _ => return Err("unknown port"),
+                    };
+                    let dx = a.wire[2].min(target[2]) - a.wire[0].max(target[0]);
+                    let dy = a.wire[3].min(target[3]) - a.wire[1].max(target[1]);
+                    if dx < 0 || dy < 0 || (dx == 0 && dy == 0) {
+                        return Err("an attachment misses its pin");
+                    }
+                    ports[id.terminal].push(a.node);
+                    shapes.push((2 * a.node.layer, a.wire));
+                }
+                Move::Wire { from, to } => {
+                    let half = [170, 140, 280][from.layer];
+                    let mut rect = r(
+                        from.x.min(to.x),
+                        from.y.min(to.y),
+                        from.x.max(to.x),
+                        from.y.max(to.y),
+                    );
+                    let across = usize::from(from.layer != 1);
+                    rect[across] -= half;
+                    rect[across + 2] += half;
+                    shapes.push((2 * from.layer, rect));
+                }
+                Move::Via { via, x, y } => {
+                    for (delta, half) in [85, 40, if via == 0 { 85 } else { 100 }]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        shapes.push((2 * via + delta, r(x - half, y - half, x + half, y + half)));
+                    }
+                }
+            }
+            let [a, b] = graph.ends_of(at).map(|n| graph.place(n).unwrap());
+            branches.push(vec![a, b]);
+            for (layer, shape) in shapes {
+                if inputs.obstacles.iter().any(|o| {
+                    o.layer == layers[layer]
+                        && o.net.as_deref() != Some(net.name.as_str())
+                        && meets(layer, &shape, &o.rect)
+                }) {
                     return Err("a move meets an obstacle");
                 }
-                drawn.push((l, shape));
+                drawn.push((layer, shape));
             }
-            nodes.extend(
-                graph
-                    .nodes_of(graph.move_index(*m).ok_or("a move is not in the graph")?)
-                    .iter()
-                    .map(|&i| graph.place(i).expect("a node")),
-            );
         }
-        for terminal in &net.terminals {
-            if !terminal.access.iter().any(|a| nodes.contains(&a.node)) {
-                return Err("a terminal is not in its net's tree");
+        if net.terminals.len() > 1 {
+            if ports.iter().any(Vec::is_empty) {
+                return Err("a terminal has no selected access");
+            }
+            let mut connected = HashSet::from([ports[0][0]]);
+            branches.extend(ports);
+            loop {
+                let before = connected.len();
+                for branch in &branches {
+                    if branch.iter().any(|n| connected.contains(n)) {
+                        connected.extend(branch.iter().copied());
+                    }
+                }
+                if connected.len() == before {
+                    break;
+                }
+            }
+            if branches.iter().flatten().any(|n| !connected.contains(n)) {
+                return Err("the route is open");
             }
         }
         all.push(drawn);
@@ -1343,9 +1351,9 @@ fn judge(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<(), &'static str> {
 }
 
 /// Whether two shapes on a routing layer come closer than its SPACING,
-/// in twice the database units; on a cut layer, whether they overlap.
+/// in twice the database units, using the fixture layer spacings.
 fn meets(layer: usize, a: &[i128; 4], b: &[i128; 4]) -> bool {
-    let spacing = [340, 0, 280, 0, 560].get(layer).copied().unwrap_or(0);
+    let spacing = [340, 340, 280, 400, 560].get(layer).copied().unwrap_or(0);
     let (x, y) = (
         a[0].max(b[0]) - a[2].min(b[2]),
         a[1].max(b[1]) - a[3].min(b[3]),
@@ -1415,6 +1423,12 @@ fn end_to_end_tracks_access_and_conflicts_reach_the_search_and_route_two_nets() 
         route.retain(|m| m.layer_of() != 0);
     }
     assert!(judge(&inputs, &joined).is_err());
+    let mut missing_access = routing.routes.clone();
+    missing_access[0].retain(|m| !matches!(m, Move::Access(_)));
+    assert_eq!(
+        judge(&inputs, &missing_access),
+        Err("a terminal has no selected access")
+    );
     // A short: n2 takes the access via the builder opened for n1 beside
     // its pin, which is 5 from that pin.
     let mut short = routing.routes.clone();
@@ -1433,8 +1447,400 @@ trait LayerOf {
 impl LayerOf for Move {
     fn layer_of(&self) -> usize {
         match *self {
+            Move::Access(_) => usize::MAX,
             Move::Wire { from, .. } => from.layer,
             Move::Via { via, .. } => via,
         }
     }
+}
+
+/// Sparse tracks separate access metal from the wire and via core of a path.
+const SPARSE: &str = "VERSION 5.8 ;
+UNITS DATABASE MICRONS 1000 ; END UNITS
+LAYER H TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 1 ; WIDTH 0.010 ; SPACING 0.010 ; END H
+LAYER C TYPE CUT ; SPACING 0.010 ; ENCLOSURE 0.005 0.005 ; END C
+LAYER V TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 1 ; WIDTH 0.010 ; SPACING 0.010 ; END V
+VIA HV DEFAULT
+ LAYER H ; RECT ( -0.030 -0.030 ) ( 0.030 0.030 ) ;
+ LAYER C ; RECT ( -0.005 -0.005 ) ( 0.005 0.005 ) ;
+ LAYER V ; RECT ( -0.010 -0.010 ) ( 0.010 0.010 ) ;
+END HV
+END LIBRARY";
+
+#[test]
+fn selected_access_wires_at_a_shared_node_are_routed_metal() {
+    let design = format!(
+        "{HEADER}
+        TRACKS X 1100 DO 1 STEP 1000 LAYER V ;
+        TRACKS Y 100 DO 1 STEP 1000 LAYER H ;
+        PINS 4 ;
+        - left + NET a + LAYER H ( -5 -5 ) ( 5 5 ) + PLACED ( 955 100 ) N ;
+        - right + NET a + LAYER H ( -5 -5 ) ( 5 5 ) + PLACED ( 1245 100 ) N ;
+        - bottom + NET b + LAYER H ( -5 -5 ) ( 5 5 ) + PLACED ( 1100 45 ) N ;
+        - top + NET b + LAYER H ( -5 -5 ) ( 5 5 ) + PLACED ( 1100 155 ) N ;
+        END PINS
+        NETS 2 ; - a ( PIN left ) ( PIN right ) ; - b ( PIN bottom ) ( PIN top ) ; END NETS
+        END DESIGN"
+    );
+    let both = derive_from(&design, SPARSE).unwrap();
+    assert!(both.findings.is_empty());
+    let routing = both.route(&Options::default()).unwrap();
+    assert!(!routing.success);
+    assert!(routing.findings.iter().any(|f| matches!(f,
+        ariadne_pnr::route::detailed::Finding::SharedNode { nets: [0,1], node: n, .. }
+        if *n == node(0, 1100, 100)
+    )));
+    assert_eq!(routing.wirelength, 380); // 140 + 140 + 50 + 50, all in the stubs
+    for route in &routing.routes {
+        assert_eq!(route.len(), 2);
+        assert!(route.iter().all(|m| matches!(m, Move::Access(_))));
+    }
+    // Removing the second connection leaves the first pair legally joined
+    // by its two selected stubs, with no ordinary wire or via.
+    let single = design.replace(
+        "NETS 2 ; - a ( PIN left ) ( PIN right ) ; - b ( PIN bottom ) ( PIN top ) ;",
+        "NETS 1 ; - a ( PIN left ) ( PIN right ) ;",
+    );
+    let routed = derive_from(&single, SPARSE)
+        .unwrap()
+        .route(&Options::default())
+        .unwrap();
+    assert!(routed.success);
+    assert_eq!(routed.wirelength, 280);
+}
+
+#[test]
+fn a_reserved_via_stays_with_its_owner_when_the_owner_selects_another_access() {
+    let design = format!(
+        "{HEADER}
+        TRACKS X 100 DO 2 STEP 1000 LAYER V ;
+        TRACKS Y -900 DO 4 STEP 1000 LAYER H ;
+        PINS 4 ;
+        - p + NET owner + LAYER H ( 1090 125 ) ( 1110 135 ) + PLACED ( 0 0 ) N ;
+        - q + NET owner + LAYER H ( 1090 1115 ) ( 1110 1125 ) + PLACED ( 0 0 ) N ;
+        - l + NET signal + LAYER H ( 75 95 ) ( 85 105 ) + PLACED ( 0 0 ) N ;
+        - u + NET signal + LAYER V ( 1095 585 ) ( 1105 595 ) + PLACED ( 0 0 ) N ;
+        END PINS
+        NETS 2 ; - owner ( PIN p ) ( PIN q ) ; - signal ( PIN l ) ( PIN u ) ; END NETS
+        END DESIGN"
+    );
+    let inputs = derive_from(&design, SPARSE).unwrap();
+    assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+    let crossing = via(0, 1100, 100);
+    assert!(inputs.reserved.contains(&(crossing, 0)));
+    let graph = inputs.graph().unwrap();
+    let m = graph.move_index(crossing).unwrap();
+    assert!(!graph.is_blocked_for(m, 0));
+    assert!(graph.is_blocked_for(m, 1));
+    let route = inputs.route(&Options::default()).unwrap();
+    let owner_stubs: Vec<_> = route.routes[0]
+        .iter()
+        .filter_map(|m| match m {
+            Move::Access(id) => Some(inputs.nets[0].terminals[id.terminal].access[id.candidate]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(owner_stubs.len(), 2);
+    assert!(owner_stubs.iter().all(|a| a.node == node(0, 1100, 1100)));
+    assert!(!route.routes[1].contains(&crossing));
+    // Without the reservation the shortest path for signal uses that via.
+    let clear = design
+        .replace("1090 125", "1090 150")
+        .replace("1110 135", "1110 160");
+    let control = derive_from(&clear, SPARSE)
+        .unwrap()
+        .route(&Options::default())
+        .unwrap();
+    assert!(control.success, "{:?}", control.findings);
+    assert!(control.routes[1].contains(&crossing));
+}
+
+#[test]
+fn separate_def_and_macro_ports_need_separate_connections() {
+    let sections = "TRACKS X 100 DO 3 STEP 1000 LAYER V ;
+        TRACKS Y 100 DO 3 STEP 1000 LAYER H ;
+        PINS 2 ;
+        - p + NET n + PORT + LAYER H ( -10 -10 ) ( 10 10 ) + PLACED ( 100 100 ) N
+                    + PORT + LAYER H ( -10 -10 ) ( 10 10 ) + PLACED ( 2100 2100 ) N ;
+        - q + NET n + LAYER H ( -10 -10 ) ( 10 10 ) + PLACED ( 100 100 ) N ;
+        END PINS
+        NETS 1 ; - n ( PIN p ) ( PIN q ) ; END NETS END DESIGN";
+    let design = format!("{HEADER}{sections}");
+    let inputs = derive_from(&design, SPARSE).unwrap();
+    assert!(inputs.findings.is_empty());
+    assert_eq!(inputs.nets[0].terminals.len(), 3);
+    let routing = inputs.route(&Options::default()).unwrap();
+    assert!(routing.success);
+    // The remote port must be reached, either with track moves or with stubs.
+    assert!(routing.wirelength >= 3960);
+    let tech = SPARSE.replace(
+        "END LIBRARY",
+        "MACRO Split SIZE 3 BY 3 ;
+        PIN p PORT LAYER H ; RECT 0.09 0.09 0.11 0.11 ; END
+              PORT LAYER H ; RECT 2.09 2.09 2.11 2.11 ; END END p
+        END Split END LIBRARY",
+    );
+    let design = design
+        .replace(
+            "PINS 2 ;",
+            "COMPONENTS 1 ; - c Split + PLACED ( 0 0 ) N ; END COMPONENTS PINS 2 ;",
+        )
+        .replace("n ( PIN p )", "n ( c p )");
+    let macro_inputs = derive_from(&design, &tech).unwrap();
+    assert_eq!(macro_inputs.nets[0].terminals.len(), 3);
+    assert_eq!(macro_inputs.route(&Options::default()).unwrap(), routing);
+}
+
+#[test]
+fn via_access_requires_a_landing_pad_in_contact_with_the_pin() {
+    let design = format!(
+        "{HEADER}{TRACKS}PINS 1 ;
+        - p + NET n + LAYER M2 ( 130 450 ) ( 150 460 ) + PLACED ( 0 0 ) N ; END PINS
+        NETS 1 ; - n ( PIN p ) ; END NETS END DESIGN"
+    );
+    let misses = from_def(&design);
+    let has_via = |i: &Inputs| {
+        terminal(i, "n", "PIN p")
+            .access
+            .iter()
+            .any(|a| a.kind == AccessKind::Via && a.node == node(2, 140, 340))
+    };
+    assert!(!has_via(&misses));
+    let contact = from_def(&design.replace("130 450", "130 439"));
+    assert!(has_via(&contact));
+}
+
+#[test]
+fn cut_center_spacing_applies_to_move_pairs_existing_cuts_and_pin_access() {
+    let design = format!(
+        "{HEADER}{TRACKS}SPECIALNETS 1 ;
+        - power + ROUTED Li 170 ( 140 170 ) V1_VIA ; END SPECIALNETS
+        PINS 1 ; - p + NET n + LAYER Li ( 695 165 ) ( 705 175 ) + PLACED ( 0 0 ) N ; END PINS
+        NETS 1 ; - n ( PIN p ) ; END NETS END DESIGN"
+    );
+    for (spacing, conflict) in [("0.560", false), ("0.561", true)] {
+        let tech = TECH.replace(
+            "SPACING 0.17 ; ENCLOSURE",
+            &format!("SPACING 0.17 ; SPACING {spacing} CENTERTOCENTER ; ENCLOSURE"),
+        );
+        let inputs = derive_from(&design, &tech).unwrap();
+        assert_eq!(
+            inputs
+                .conflicts
+                .contains(&[via(0, 140, 170), via(0, 700, 170)]),
+            conflict
+        );
+        assert_eq!(blocked(&inputs, via(0, 700, 170)), conflict);
+        let access = &terminal(&inputs, "n", "PIN p").access;
+        assert_eq!(
+            access
+                .iter()
+                .any(|a| a.kind == AccessKind::Via && a.node == node(0, 700, 170)),
+            !conflict
+        );
+    }
+}
+
+#[test]
+fn a_transformed_cut_obstruction_blocks_the_cut_of_a_via() {
+    let tech = TECH.replace("END LIBRARY",
+        "MACRO CutBlock SIZE 0.4 BY 0.4 ; OBS LAYER V1 ; RECT 0.21 0.12 0.23 0.14 ; END END CutBlock END LIBRARY");
+    let design = format!(
+        "{HEADER}{TRACKS}COMPONENTS 1 ;
+        - c CutBlock + FIXED ( 0 0 ) W ; END COMPONENTS END DESIGN"
+    );
+    let inputs = derive_from(&design, &tech).unwrap();
+    assert_eq!(inputs.obstacles.len(), 1);
+    let o = &inputs.obstacles[0];
+    assert_eq!(
+        (&*o.layer, o.rect, o.source),
+        ("V1", r(260, 210, 280, 230), Source::Observation)
+    );
+    assert!(blocked(&inputs, via(0, 140, 170)));
+    assert!(!blocked(&inputs, via(0, 700, 170)));
+}
+
+#[test]
+fn invalid_vias_are_excluded_but_their_placed_metal_and_transition_survive() {
+    let design = format!("{HEADER}{TRACKS}VIAS 1 ;
+        - nocut + RECT Li ( -90 -90 ) ( 90 90 ) + RECT M1 ( -90 -90 ) ( 90 90 ) ; END VIAS
+        SPECIALNETS 1 ; - supply + ROUTED Li 170 ( 140 170 ) V1_VIA ( 140 850 ) ; END SPECIALNETS END DESIGN");
+    let tech = TECH.replace(
+        "LAYER Li ; RECT ( -0.085 -0.085 ) ( 0.085 0.085 )",
+        "LAYER Li ; RECT ( -0.069 -0.069 ) ( 0.069 0.069 )",
+    );
+    let inputs = derive_from(&design, &tech).unwrap();
+    assert_eq!(
+        findings(&inputs, Status::Illegal, "via_without_cut"),
+        ["nocut"]
+    );
+    assert_eq!(
+        findings(&inputs, Status::Illegal, "via_enclosure"),
+        ["V1_VIA"]
+    );
+    assert!(inputs
+        .vias
+        .iter()
+        .all(|v| v.name != "nocut" && v.name != "V1_VIA"));
+    let metal: Vec<_> = inputs
+        .obstacles
+        .iter()
+        .map(|o| (o.layer.as_str(), o.rect))
+        .collect();
+    assert_eq!(
+        metal,
+        [
+            ("Li", r(71, 101, 209, 239)),
+            ("V1", r(100, 130, 180, 210)),
+            ("M1", r(55, 85, 225, 255)),
+            ("M1", r(55, 170, 225, 850))
+        ]
+    );
+    assert!(blocked(&inputs, wire(1, 140, 510, 140, 850)));
+}
+
+#[test]
+fn wildcard_access_uses_the_same_owners_and_explicit_pin_precedence() {
+    let design = format!(
+        "{HEADER}{TRACKS}COMPONENTS 2 ;
+        - c Cell + PLACED ( 0 0 ) N ; - d Cell + PLACED ( 1120 1020 ) N ; END COMPONENTS
+        NETS 2 ; - n ( c A ) ; - other ( d A ) ; END NETS END DESIGN"
+    );
+    let explicit = from_def(&design);
+    assert!(explicit.findings.is_empty());
+    assert_eq!(
+        from_def(&design.replace("n ( c A )", "n ( * A )")),
+        explicit
+    );
+}
+
+#[test]
+fn omitted_minimum_cut_and_other_geometric_restrictions_are_reported() {
+    let tech = TECH.replace("END Li", "MINIMUMCUT 2 WIDTH 0.1 ; AREA 0.1 ; END Li");
+    let inputs = derive_from(&format!("{HEADER}{TRACKS}END DESIGN"), &tech).unwrap();
+    assert_eq!(
+        findings(&inputs, Status::Unverified, "routing_rule_unmodelled"),
+        ["MINIMUMCUT on routing layers", "AREA on routing layers"]
+    );
+}
+
+#[test]
+fn track_extents_counts_and_early_layer_diagnostics_are_bounded() {
+    let cases = [
+        format!(
+            "{HEADER}TRACKS Y -9223372036854775808 DO 1 STEP 1 LAYER Li ;
+                         TRACKS Y 9223372036854775807 DO 1 STEP 1 LAYER Li ; END DESIGN"
+        ),
+        format!("{HEADER}TRACKS Y 0 DO 1000000000 STEP 1 LAYER Li ; END DESIGN"),
+        HEADER.replace("3080 3400", "3080 1000000000000") + "END DESIGN",
+    ];
+    for design in cases {
+        assert!(matches!(
+            derive_from(&design, TECH),
+            Err(Error::Grid { .. } | Error::Kernel(_))
+        ));
+    }
+    let extra: String = (0..101).map(|i| format!(
+        "LAYER X{i} TYPE ROUTING ; DIRECTION DIAG45 ; PITCH 1 ; WIDTH 0.1 ; SPACING 0.1 ; END X{i}\n")).collect();
+    let tech = TECH.replace("END LIBRARY", &(extra + "END LIBRARY"));
+    let inputs = derive_from(&format!("{HEADER}{TRACKS}END DESIGN"), &tech).unwrap();
+    assert_eq!(inputs.findings.len(), 100);
+    assert_eq!(inputs.dropped_findings, 1);
+    assert!(inputs
+        .findings
+        .iter()
+        .all(|f| f.code == "layer_direction_unsupported"));
+}
+
+#[test]
+fn access_shapes_conflict_across_distinct_nodes_at_the_spacing_boundary() {
+    // Each net's thin pins sit on the outside edge of its track. The pins
+    // clear the adjacent track, but the drawn access wires can be too close.
+    for (pitch, legal) in [(19, false), (20, true)] {
+        let y = 100 + pitch;
+        let design = format!(
+            "{HEADER}
+            TRACKS X 1100 DO 1 STEP 1000 LAYER V ;
+            TRACKS Y 100 DO 2 STEP {pitch} LAYER H ;
+            PINS 4 ;
+            - l + NET a + LAYER H ( -5 -6 ) ( 5 -4 ) + PLACED ( 955 100 ) N ;
+            - r + NET a + LAYER H ( -5 -6 ) ( 5 -4 ) + PLACED ( 1245 100 ) N ;
+            - s + NET b + LAYER H ( -5 4 ) ( 5 6 ) + PLACED ( 955 {y} ) N ;
+            - t + NET b + LAYER H ( -5 4 ) ( 5 6 ) + PLACED ( 1245 {y} ) N ;
+            END PINS
+            NETS 2 ; - a ( PIN l ) ( PIN r ) ; - b ( PIN s ) ( PIN t ) ; END NETS END DESIGN"
+        );
+        let inputs = derive_from(&design, SPARSE).unwrap();
+        assert!(inputs.findings.is_empty());
+        let routing = inputs.route(&Options::default()).unwrap();
+        assert_eq!(routing.success, legal);
+        assert_eq!(routing.wirelength, 560);
+        if !legal {
+            assert!(routing.findings.iter().any(|f| matches!(
+                f,
+                ariadne_pnr::route::detailed::Finding::Conflict {
+                    nets: [0, 1],
+                    moves: [Move::Access(_), Move::Access(_)]
+                }
+            )));
+        }
+        if !legal {
+            // Give each upper pin another shape in the same port on a distant
+            // track. The negotiation can select those two stubs instead.
+            let alternative = design.replace("Y 100 DO 2", "Y 100 DO 6").replace(
+                "( -5 4 ) ( 5 6 )",
+                "( -5 4 ) ( 5 6 ) + LAYER H ( -5 80 ) ( 5 82 )",
+            );
+            let inputs = derive_from(&alternative, SPARSE).unwrap();
+            let routed = inputs.route(&Options::default()).unwrap();
+            assert!(routed.success, "{:?}", routed.findings);
+            assert!(routed.routes[1].iter().all(|m| matches!(m,
+                Move::Access(id) if inputs.access(*id).unwrap().node.y == 195
+            )));
+        }
+        // With a second stop, a regular track move also occupies the metal
+        // alongside the upper net's access wire. The two share no node.
+        let longer = design.replace("X 1100 DO 1", "X 100 DO 2");
+        let inputs = derive_from(&longer, SPARSE).unwrap();
+        let b = &inputs.nets[1].terminals[0].access;
+        let candidate = b.iter().position(|a| a.node == node(0, 1100, y)).unwrap();
+        let stub = Move::Access(ariadne_pnr::route::detailed::AccessId {
+            net: 1,
+            terminal: 0,
+            candidate,
+        });
+        assert_eq!(
+            inputs
+                .conflicts
+                .contains(&[wire(0, 100, 100, 1100, 100), stub]),
+            !legal
+        );
+    }
+}
+
+#[test]
+fn a_boxed_via_pad_is_only_an_existing_obstacle() {
+    // The pin and the origin sit in the pad's bounding box, but the
+    // diagonal edge removes the upper right corner of the drawn metal.
+    let tech = SPARSE.replace(
+        "RECT ( -0.030 -0.030 ) ( 0.030 0.030 )",
+        "POLYGON ( -0.030 -0.030 ) ( 0.030 -0.030 ) ( -0.030 0.030 )",
+    );
+    let design = format!(
+        "{HEADER}
+        TRACKS X 100 DO 2 STEP 1000 LAYER V ; TRACKS Y 100 DO 2 STEP 1000 LAYER H ;
+        SPECIALNETS 1 ; - supply + ROUTED H 10 ( 100 100 ) HV ( 100 1100 ) ; END SPECIALNETS
+        END DESIGN"
+    );
+    let inputs = derive_from(&design, &tech).unwrap();
+    assert_eq!(
+        findings(&inputs, Status::Unsupported, "shape_unsupported"),
+        ["HV"]
+    );
+    assert!(inputs.vias.is_empty());
+    assert!(inputs
+        .obstacles
+        .iter()
+        .any(|o| o.layer == "H" && o.rect == r(70, 70, 130, 130)));
+    assert!(blocked(&inputs, wire(1, 100, 100, 100, 1100)));
 }

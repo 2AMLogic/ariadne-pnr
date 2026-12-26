@@ -127,6 +127,7 @@ fn has_node(spec: &Spec, n: Node) -> bool {
 /// The nodes a move occupies, or `None` if the graph has no such move.
 fn nodes_of(spec: &Spec, m: &Move) -> Option<Vec<Node>> {
     match *m {
+        Move::Access(_) => None,
         Move::Wire { from, to } => {
             let layer = spec.layers.get(from.layer)?;
             if from.layer != to.layer || !has_node(spec, from) || !has_node(spec, to) {
@@ -156,6 +157,7 @@ fn nodes_of(spec: &Spec, m: &Move) -> Option<Vec<Node>> {
 /// occupied, not reached.
 fn ends_of(spec: &Spec, m: &Move) -> Vec<Node> {
     match *m {
+        Move::Access(_) => unreachable!("abstract fixture"),
         Move::Wire { from, to } => vec![from, to],
         Move::Via { via, x, y } => {
             let def = &spec.vias[via];
@@ -378,6 +380,7 @@ fn route_cost(spec: &Spec, terminals: &[Vec<Candidate>], moves: &[Move]) -> u128
     let mut cost = u128::from(terminals[0][0].cost);
     for m in moves {
         cost += match *m {
+            Move::Access(_) => unreachable!("abstract fixture"),
             Move::Wire { from, to } => {
                 let layer = &spec.layers[from.layer];
                 let length = match layer.direction {
@@ -507,7 +510,7 @@ fn two_pin_net_takes_a_named_via_at_the_least_cost() {
         .iter()
         .filter_map(|m| match m {
             Move::Via { via, .. } => Some(spec.vias[*via].name.as_str()),
-            Move::Wire { .. } => None,
+            Move::Wire { .. } | Move::Access(_) => None,
         })
         .collect();
     assert_eq!(used, ["V1", "V1"]);
