@@ -2673,3 +2673,101 @@ fn a_local_cap_leaves_the_other_rows_pruned() {
         "{capped:?} {open:?}"
     );
 }
+
+#[test]
+fn an_unusable_site_separates_abacus_clusters() {
+    let tech = library();
+    let mut input = design(
+        (6 * SITE, ROW),
+        rows(1, 6),
+        ["W1", "W1", "W1", "W2"]
+            .iter()
+            .enumerate()
+            .map(|(i, model)| placed(&format!("u{i}"), model, 3 * SITE, 0, N))
+            .collect(),
+    );
+    let corners = [(2 * SITE, 0), (3 * SITE, ROW)];
+    input.blockages = vec![blockage(None, corners)];
+    let expected = legalize(&input, &tech, &Targets::new()).unwrap().design;
+    // Both caps forbid occupying even a single site at index two.
+    for percent in ["0", "50"] {
+        input.blockages = vec![blockage(
+            Some(PlacementLimit::Partial(percent.into())),
+            corners,
+        )];
+        let legal = legalize(&input, &tech, &Targets::new()).unwrap().design;
+        assert_eq!(legal.components, expected.components);
+        assert!(verify(&legal, &tech).unwrap().is_legal());
+    }
+}
+
+#[test]
+fn a_barrier_that_fragments_wide_cells_names_the_cap() {
+    let tech = library();
+    let mut input = design(
+        (7 * SITE, ROW),
+        rows(1, 7),
+        (0..3)
+            .map(|i| placed(&format!("w{i}"), "W2", 0, 0, N))
+            .collect(),
+    );
+    // There are six usable sites and every cell fits in either run, but
+    // each three-site run can take only one two-site cell.
+    input.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("0".into())),
+        [(3 * SITE, 0), (4 * SITE, ROW)],
+    )];
+    assert_eq!(
+        legalize(&input, &tech, &Targets::new()),
+        Err(LegalizeError::PartialCapacity {
+            blockage: 0,
+            required: i128::from(SITE * ROW),
+            available: 0,
+        })
+    );
+}
+
+#[test]
+fn only_sites_whose_own_overlap_exceeds_the_budget_separate_runs() {
+    let tech = library();
+    let mut input = design(
+        (3 * SITE, ROW),
+        rows(1, 3),
+        vec![
+            placed("left", "W1", 0, 0, N),
+            placed("right", "W1", 2 * SITE, 0, N),
+        ],
+    );
+    // The middle site alone costs 200 * ROW, over the 120 * ROW
+    // budget. Each adjacent site touches only 20 * ROW and can be used.
+    input.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("50".into())),
+        [(SITE - 20, 0), (2 * SITE + 20, ROW)],
+    )];
+    let legal = legalize(&input, &tech, &Targets::new()).unwrap().design;
+    assert_eq!(legal.components, input.components);
+    assert_eq!(
+        partial_occupancy(&legal, &tech).unwrap()[0].occupied_area,
+        i128::from(40 * ROW)
+    );
+
+    // Neither site can absorb this sliver. The excess is measured in
+    // overlap area, even though the cut removes two entire sites.
+    let mut sliver = design(
+        (2 * SITE, ROW),
+        rows(1, 2),
+        vec![placed("one", "W1", 0, 0, N)],
+    );
+    sliver.blockages = vec![blockage(
+        Some(PlacementLimit::Partial("25".into())),
+        [(SITE - 1, 0), (SITE + 1, ROW)],
+    )];
+    assert_eq!(
+        legalize(&sliver, &tech, &Targets::new()),
+        Err(LegalizeError::PartialCapacity {
+            blockage: 0,
+            required: i128::from(ROW),
+            available: i128::from(ROW / 2),
+        })
+    );
+}

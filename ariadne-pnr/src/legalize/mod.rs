@@ -94,12 +94,14 @@
 //! component that shares area with a rectangle whose capacity the cells
 //! exceed.
 //!
-//! The legalizer keeps free runs contiguous through cap boundaries. Each
+//! A site whose overlap alone exceeds a rectangle’s full budget splits the
+//! assignment run, like an obstacle. Other cap boundaries can be crossed. Each
 //! trial charges the overlap of the final on-site footprints, including the
 //! cells moved by a cluster merge. If a cap rejects or moves the appended
 //! cluster, the trial also tries the gaps between existing clusters and
 //! keeps the cheapest. A rectangle of 100 percent leaves the assignment
-//! unchanged. Before assignment, filling all free area outside a rectangle,
+//! unchanged. For the entire design and for each group of confined or
+//! site-specific cells, filling all accessible free area outside a rectangle,
 //! or outside a greedily picked set of disjoint rectangles, gives a lower
 //! bound on the area needed inside. If a bound or an assignment exceeds the
 //! cap, the error is [`LegalizeError::PartialCapacity`] with the blockage,
@@ -259,6 +261,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 mod abacus;
+mod partial;
 mod regions;
 mod verify;
 
@@ -1407,82 +1410,6 @@ fn partial_rects(design: &Design) -> Result<Vec<Partial>, LegalizeError> {
         }
     }
     Ok(partials)
-}
-
-/// Proves a shortfall when even filling all free area outside a rectangle,
-/// or outside a set of disjoint rectangles, leaves more demand inside than
-/// the caps allow. The sets are picked greedily, so this is a sufficient
-/// proof of infeasibility, not a complete one.
-fn check_partial_capacity(model: &Model<'_>, free: &[SiteInterval]) -> Result<(), LegalizeError> {
-    let capped = |partial: &&Partial| partial.capacity < partial.usable;
-    let mut caps = model.partials.iter().filter(capped);
-    let Some(first) = caps.next() else {
-        return Ok(());
-    };
-    let overflow = || LegalizeError::Overflow {
-        subject: format!("partial blockage {}", first.blockage),
-    };
-    let free_area = model.die.usable_area(free).ok_or_else(overflow)?;
-    let mut movable_area = 0_i128;
-    for (component, cell) in model.design.components.iter().zip(&model.cells) {
-        if matches!(
-            component.placement,
-            Placement::Placed(_) | Placement::Unplaced
-        ) {
-            movable_area = movable_area
-                .checked_add(i128::from(cell.size.0) * i128::from(cell.size.1))
-                .ok_or_else(overflow)?;
-        }
-    }
-    for partial in std::iter::once(first).chain(caps) {
-        let required = movable_area - (free_area - partial.usable);
-        if required > partial.capacity {
-            return Err(LegalizeError::PartialCapacity {
-                blockage: partial.blockage,
-                required,
-                available: partial.capacity,
-            });
-        }
-    }
-    // Disjoint rectangles share no cell area, so their shortfalls add up.
-    // Try the largest reductions first, then the leftmost right edges.
-    let mut by_reduction: Vec<usize> = (0..model.partials.len())
-        .filter(|&p| capped(&&model.partials[p]))
-        .collect();
-    let mut by_edge = by_reduction.clone();
-    by_reduction
-        .sort_by_key(|&p| std::cmp::Reverse(model.partials[p].usable - model.partials[p].capacity));
-    by_edge.sort_by_key(|&p| (model.partials[p].rect.x1, model.partials[p].rect.y1));
-    for order in [by_reduction, by_edge] {
-        let mut chosen: Vec<usize> = Vec::new();
-        for p in order {
-            let rect = &model.partials[p].rect;
-            if chosen
-                .iter()
-                .all(|&c| !model.partials[c].rect.overlaps(rect))
-            {
-                chosen.push(p);
-            }
-        }
-        // Disjoint usable areas sum to no more than the free area.
-        let reduction: i128 = chosen
-            .iter()
-            .map(|&p| model.partials[p].usable - model.partials[p].capacity)
-            .sum();
-        let shortfall = movable_area - (free_area - reduction);
-        if shortfall > 0 {
-            if let Some(&p) = chosen.iter().min() {
-                let partial = &model.partials[p];
-                // What it must hold with every other chosen cap full.
-                return Err(LegalizeError::PartialCapacity {
-                    blockage: partial.blockage,
-                    required: partial.capacity + shortfall,
-                    available: partial.capacity,
-                });
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Adds the area `footprint` shares with `partial` to `occupied`. Placed

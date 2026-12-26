@@ -838,16 +838,18 @@ impl<'a> RegionSites<'a> {
         Ok(Self { model, intervals })
     }
 
-    pub(crate) fn check_partial_capacity(&self) -> Result<(), LegalizeError> {
+    pub(crate) fn check_partial_capacity(
+        &self,
+        membership: &crate::def::RegionMembership,
+    ) -> Result<(), LegalizeError> {
         let model = &self.model;
-        if model
-            .partials
-            .iter()
-            .any(|partial| partial.capacity < partial.usable)
-        {
-            let (obstacles, _) = model.placed_footprints(false)?;
-            let free = super::free_intervals(model, model.takes_sites(&obstacles));
-            super::check_partial_capacity(model, &free)?;
+        if model.partials.iter().any(|cap| cap.capacity < cap.usable) {
+            super::partial::check_partial_capacity(
+                model,
+                &Confinement::with(model.design, membership),
+                &demands(model.design, model)?,
+                &self.intervals,
+            )?;
         }
         Ok(())
     }

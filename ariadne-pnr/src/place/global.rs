@@ -160,8 +160,8 @@
 //! against what is left. The same share carries fixed charge in the
 //! field. Filler area comes from the remaining capacity at the selected
 //! target. The placer raises the requested target only if that capacity
-//! falls short. Feasibility uses each rectangle's independent exact
-//! budget. A proven shortfall gives [`LegalizeError::PartialCapacity`]
+//! falls short. Feasibility checks each group's accessible sites against
+//! the exact budgets shared by all groups. A proven shortfall gives [`LegalizeError::PartialCapacity`]
 //! before any iteration, and the legalizer enforces every cap exactly.
 //!
 //! # Telemetry schema `ariadne-pnr/global-place/2`
@@ -664,7 +664,7 @@ fn place_globally(
     // The rows carved by the regions, and the capacity of each region for
     // its members, checked before any iteration.
     let rows = RegionSites::build(design, technology)?;
-    rows.check_partial_capacity()?;
+    rows.check_partial_capacity(membership)?;
     // Where regions constrain the rows, a shortfall is named before the
     // model is built over them.
     let constrained = design

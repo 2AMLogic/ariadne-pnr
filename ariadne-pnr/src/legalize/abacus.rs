@@ -1,9 +1,9 @@
 //! Free site intervals and the Abacus assignment. The documentation of
 //! [`super`] states the method and its sources.
+use super::partial::{check_partial_capacity, forbidden_starts};
 use super::regions::{carve, check_capacity, Confinement, Demand};
 use super::{
-    check_partial_capacity, orientation_in_row, overlap_witnesses, Cell, LegalizeError, Model,
-    Partial, Rect, Site,
+    orientation_in_row, overlap_witnesses, Cell, LegalizeError, Model, Partial, Rect, Site,
 };
 use crate::def::{Design, Orientation, Placement, Position};
 use crate::geometry::Dbu;
@@ -210,21 +210,16 @@ pub(crate) fn legalize_with(
     // The free sites, split where the regions' ownership changes.
     let free = free_intervals(&model, model.takes_sites(&obstacles));
     let owned = carve(&free, design);
-    check_capacity(
-        design,
-        &model,
-        &confinement,
-        &movables
-            .iter()
-            .map(|cell| Demand {
-                component: cell.component,
-                site: cell.site,
-                sites: cell.sites,
-            })
-            .collect::<Vec<_>>(),
-        &owned,
-    )?;
-    check_partial_capacity(&model, &free)?;
+    let demands: Vec<_> = movables
+        .iter()
+        .map(|cell| Demand {
+            component: cell.component,
+            site: cell.site,
+            sites: cell.sites,
+        })
+        .collect();
+    check_capacity(design, &model, &confinement, &demands, &owned)?;
+    check_partial_capacity(&model, &confinement, &demands, &owned)?;
     let key = |cell: &Movable| design.components[cell.component].name.as_str();
     movables.sort_by(|a, b| {
         a.x.cmp(&b.x)
@@ -232,17 +227,19 @@ pub(crate) fn legalize_with(
             .then_with(|| key(a).cmp(key(b)))
     });
 
-    // One phase for the members of each confining region, in `REGIONS`
-    // order, then one for the cells no region confines, so that a cell an
-    // inclusive region does not confine does not take the sites its members
-    // still need. Each phase assigns into the runs of sites that admit its
-    // cells and that the earlier phases left free.
-    let class = |cell: &Movable| confinement.confined[cell.component];
-    let mut phases: Vec<Option<usize>> = movables.iter().map(class).collect();
-    phases.sort_unstable_by_key(|&region| region.unwrap_or(usize::MAX));
-    phases.dedup();
-
-    let mut legal = design.clone();
+    // An entire site that exceeds a cap on its own is a permanent
+    // separator. Identify those sites once across all assignment phases.
+    let barriers: Vec<_> = model
+        .partials
+        .iter()
+        .filter(|cap| cap.capacity < cap.usable)
+        .flat_map(|cap| {
+            free.iter().filter_map(move |run| {
+                let (first, last) = cap.unusable_sites(run)?;
+                Some(run.footprint(first, last - first + 1))
+            })
+        })
+        .collect();
     let mut stats = Stats {
         cells: movables.len(),
         obstacles: obstacles.len(),
@@ -253,8 +250,58 @@ pub(crate) fn legalize_with(
         squared_displacement: 0.0,
         l1_displacement: 0.0,
     };
+    let mut result = assign(
+        &model,
+        &confinement,
+        &movables,
+        &obstacles,
+        &barriers,
+        &mut stats,
+    );
+    if result.is_err() && !barriers.is_empty() {
+        // Separate runs commit earlier cells to one side. A second attempt
+        // in the original runs can move a cluster across the separator or
+        // identify the rectangle and charge that prevented that move.
+        let retry = assign(&model, &confinement, &movables, &obstacles, &[], &mut stats);
+        if !matches!(
+            retry,
+            Err(LegalizeError::Unassigned { .. } | LegalizeError::UnassignedInRegion { .. })
+        ) {
+            result = retry;
+        }
+    }
+    result.map(|design| Legalized { design, stats })
+}
+
+fn assign(
+    model: &Model<'_>,
+    confinement: &Confinement,
+    movables: &[Movable],
+    obstacles: &[Rect],
+    barriers: &[Rect],
+    stats: &mut Stats,
+) -> Result<Design, LegalizeError> {
+    let design = model.design;
+    let name = |component: usize| design.components[component].name.clone();
+    // One phase for the members of each confining region, in `REGIONS`
+    // order, then one for the cells no region confines, so that a cell an
+    // inclusive region does not confine does not take the sites its members
+    // still need. Each phase assigns into the runs of sites that admit its
+    // cells and that the earlier phases left free.
+    let class = |cell: &Movable| confinement.confined[cell.component];
+    let mut phases: Vec<Option<usize>> = movables.iter().map(class).collect();
+    phases.sort_unstable_by_key(|&region| region.unwrap_or(usize::MAX));
+    phases.dedup();
+
+    // Trial counters span both attempts. Placement measurements describe
+    // the returned design alone.
+    stats.intervals = 0;
+    stats.squared_displacement = 0.0;
+    stats.l1_displacement = 0.0;
+    let mut legal = design.clone();
     // The immovable footprints, then those of the cells already assigned.
-    let mut taken = obstacles;
+    let mut taken = obstacles.to_vec();
+    taken.extend_from_slice(barriers);
     let mut budgets = CapBudgets {
         partials: &model.partials,
         occupied: vec![0; model.partials.len()],
@@ -264,7 +311,7 @@ pub(crate) fn legalize_with(
         .iter()
         .any(|partial| partial.capacity < partial.usable);
     for phase in phases {
-        let free = free_intervals(&model, model.takes_sites(&taken));
+        let free = free_intervals(model, model.takes_sites(&taken));
         let intervals = confinement.runs(&carve(&free, design), phase);
         let caps: Vec<Vec<usize>> = intervals
             .iter()
@@ -471,10 +518,7 @@ pub(crate) fn legalize_with(
             }
         }
     }
-    Ok(Legalized {
-        design: legal,
-        stats,
-    })
+    Ok(legal)
 }
 
 /// A movable component, its target and its width in sites.
@@ -675,7 +719,7 @@ impl Segment {
 }
 
 impl SiteInterval {
-    fn footprint(&self, start: i64, width: i64) -> Rect {
+    pub(super) fn footprint(&self, start: i64, width: i64) -> Rect {
         Rect {
             x0: self.x + start * self.site_width,
             y0: self.y,
@@ -797,28 +841,6 @@ impl CapBudgets<'_> {
             relocated: start != original,
         })
     }
-}
-
-/// Overlap exceeds the allowed width exactly when both ends of the cluster
-/// cross the cap's endpoints moved inwards by that width. Translate that
-/// open DBU range to an inclusive range of integer site starts.
-fn forbidden_starts(
-    interval: &SiteInterval,
-    sites: i64,
-    cap: Rect,
-    room: i128,
-) -> Option<(i128, i128)> {
-    let height = i128::from(cap.y1.min(interval.y + interval.site_height))
-        - i128::from(cap.y0.max(interval.y));
-    let pitch = i128::from(interval.site_width);
-    let width = i128::from(sites) * pitch;
-    let allowed = room / height;
-    if allowed >= width.min(i128::from(cap.x1) - i128::from(cap.x0)) {
-        return None;
-    }
-    let left = i128::from(cap.x0) + allowed - width - i128::from(interval.x);
-    let right = i128::from(cap.x1) - allowed - i128::from(interval.x);
-    Some((left.div_euclid(pitch) + 1, (right - 1).div_euclid(pitch)))
 }
 
 fn nearest_start(

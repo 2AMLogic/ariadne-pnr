@@ -491,3 +491,39 @@ fn cap_charge_is_stable_at_large_origins_and_tiny_targets() {
         assert_eq!(result.density, [1.0, 0.5, 0.0, 0.0]);
     }
 }
+
+#[test]
+fn adjacent_caps_stay_distinct_far_from_the_grid_origin() {
+    use ariadne_pnr::place::density::reduction;
+
+    let width = 10_000_000_000_000_004.0;
+    let region = rect(-1e16, 0.0, width, 1.0);
+    let caps = [0.0, 1.0].map(|x| Capped {
+        rect: rect(x, 0.0, 1.0, 1.0),
+        density: 0.0,
+    });
+    for fixed in [vec![], vec![caps[1].rect]] {
+        let loss = reduction(region, &fixed, &caps, 1.0);
+        assert_eq!(loss, 2.0 - fixed.len() as f64);
+        for nx in [1, 2, 4] {
+            let field = evaluate_capped(region, (nx, 1), &[], &fixed, &[], &caps, 1.0).unwrap();
+            let charge: f64 = field.density.iter().sum::<f64>() * (width / nx as f64);
+            assert!((charge - 2.0).abs() < 1e-12, "{charge}");
+        }
+    }
+}
+
+#[test]
+fn a_cap_crosses_the_unrounded_interior_bin_edge() {
+    // In world coordinates the third bin ends at 0.75. Multiplying the
+    // bin width by three in isolation rounds the offset up by 0.25.
+    let bin = (1_u64 << 50) as f64;
+    let region = rect(-3.0 * bin, 0.0, 4.0 * bin + 1.0, 1.0);
+    let cap = Capped {
+        rect: rect(0.5, 0.0, 0.5, 1.0),
+        density: 0.0,
+    };
+    let field = evaluate_capped(region, (4, 1), &[], &[], &[], &[cap], 1.0).unwrap();
+    let quarter = 0.25 / (region.width / 4.0);
+    assert_eq!(field.density, [0.0, 0.0, quarter, quarter]);
+}

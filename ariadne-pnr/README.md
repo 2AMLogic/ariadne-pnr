@@ -178,8 +178,11 @@ loses capacity over the portions covered by caps, using the strictest
 cap where rectangles overlap and excluding fixed coverage. The solver
 uses the same reduction to compute fixed charge and filler area. It
 raises the requested target only when the modeled capacity at that
-target falls short. Feasibility uses the independent, exact rectangle
-budgets.
+target falls short. The feasibility check compares cells’ demand with
+the sites their region, site type and row orientations admit. A site whose
+overlap alone exceeds a rectangle’s entire budget separates placement
+runs. Overlapping exclusions therefore remove that site once. Other cap
+boundaries can lie inside a legal cell footprint.
 `tests/legalize.rs` hand-counts a four-site rectangle at 50 percent on a
 row, with a straddling footprint, a rectangle off the site grid,
 overlapping and repeated rectangles beside a hard exclusion and a cap

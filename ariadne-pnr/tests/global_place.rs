@@ -1182,3 +1182,57 @@ fn without_guidance_both_entry_points_place_as_at_0559d10() {
             .is_legal());
     }
 }
+
+#[test]
+fn partial_feasibility_respects_fence_membership() {
+    let options = GlobalPlaceOptions {
+        max_iterations: 2,
+        ..options()
+    };
+    let (mut fenced, mut tech) = partial_row(4, 2);
+    // These two site-compatible macros allow different row orientations.
+    // Their combined demand still has to fit in the same fence.
+    let mut mirrored = tech.macros[0].clone();
+    mirrored.name = "MIRRORED".into();
+    mirrored.symmetry.push(lef::Symmetry::X);
+    tech.macros.push(mirrored);
+    fenced.components[1].model = "MIRRORED".into();
+    fenced.regions.push(def::Region {
+        name: "left".into(),
+        rects: vec![[(0, 0), (2, ROW)]],
+        kind: Some(def::RegionKind::Fence),
+    });
+    for cell in &mut fenced.components {
+        cell.options.region = Some("left".into());
+    }
+    // The whole rectangle's budget is shared, even when only part of it
+    // lies in the fence. Here the budget admits the two members.
+    fenced.blockages = vec![row_cap("50", 0, 4, ROW)];
+    assert!(global_place(&fenced, &tech, &options).is_ok());
+    // Shrinking the rectangle to the fence halves its budget.
+    fenced.blockages = vec![row_cap("50", 0, 2, ROW)];
+    let error = GlobalPlaceError::Legalize(LegalizeError::PartialCapacity {
+        blockage: 0,
+        required: i128::from(2 * ROW),
+        available: i128::from(ROW),
+    });
+    assert_eq!(global_place(&fenced, &tech, &options), Err(error.clone()));
+    assert_eq!(place(&fenced, &tech, &options), Err(error));
+}
+
+#[test]
+fn overlapping_zero_caps_exclude_the_union_of_their_sites() {
+    let (mut covered, tech) = partial_row(3, 1);
+    covered.blockages = vec![row_cap("0", 0, 2, ROW), row_cap("0", 1, 3, ROW)];
+    // Honouring the first cap leaves only site two, inside the second.
+    let error = GlobalPlaceError::Legalize(LegalizeError::PartialCapacity {
+        blockage: 1,
+        required: i128::from(ROW),
+        available: 0,
+    });
+    assert_eq!(
+        global_place(&covered, &tech, &options()),
+        Err(error.clone())
+    );
+    assert_eq!(place(&covered, &tech, &options()), Err(error));
+}

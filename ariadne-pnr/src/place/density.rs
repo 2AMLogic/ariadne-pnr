@@ -232,14 +232,15 @@ impl Grid {
         if !rect.valid() {
             return Err(DensityError::InvalidRectangle { kind, index });
         }
-        let x = rect.x - self.region.x;
-        let y = rect.y - self.region.y;
-        // Subtract the larger operand so a very small size or offset cannot
-        // round away and make an out-of-region rectangle appear to fit.
-        let fits = |pos: f64, size: f64, extent: f64| {
-            pos >= 0.0 && pos.min(size) <= extent - pos.max(size)
+        // Compare the exact endpoints in the input coordinate system. A
+        // translation to the region origin can round an interior point all
+        // the way to the far wall.
+        let fits = |start, size, origin, extent| {
+            start >= origin && sum_edge(start, size) <= sum_edge(origin, extent)
         };
-        if !fits(x, rect.width, self.region.width) || !fits(y, rect.height, self.region.height) {
+        if !fits(rect.x, rect.width, self.region.x, self.region.width)
+            || !fits(rect.y, rect.height, self.region.y, self.region.height)
+        {
             return Err(DensityError::OutsideRegion { kind, index });
         }
         if !positive(rect.width * rect.height)
@@ -250,14 +251,23 @@ impl Grid {
         Ok(())
     }
 
-    /// The rectangle of the bin at `index`, relative to the region origin.
-    fn bin(&self, index: usize) -> Rect {
-        let (x, y) = (index % self.nx, index / self.nx);
-        Rect {
-            x: x as f64 * self.dx,
-            y: y as f64 * self.dy,
-            width: self.dx,
-            height: self.dy,
+    /// Bin edges in the input coordinate system, retaining the residual
+    /// when adding a bin offset to a large region origin.
+    fn bin(&self, index: usize) -> Bounds {
+        let span = |origin: f64, step: f64, bin: usize| {
+            let edge = |index: usize| {
+                let index = index as f64;
+                let offset = index * step;
+                let (at, rest) = sum_edge(origin, offset);
+                // Cancellation with the origin can expose the bits lost in
+                // the multiplication (e.g. at the third of four bins).
+                sum_edge(at, rest + index.mul_add(step, -offset))
+            };
+            (edge(bin), edge(bin + 1))
+        };
+        Bounds {
+            x: span(self.region.x, self.dx, index % self.nx),
+            y: span(self.region.y, self.dy, index / self.nx),
         }
     }
 
@@ -469,34 +479,17 @@ pub fn evaluate_capped(
         grid.validate(r, RectKind::Filler, index)?;
         grid.footprint(r, true).deposit(grid.nx, &mut density);
     }
-    let relative = |rect: Rect| Rect {
-        x: rect.x - region.x,
-        y: rect.y - region.y,
-        ..rect
-    };
-    let capped: Vec<_> = capped
-        .iter()
-        .filter(|cap| cap.density < target)
-        .map(|cap| Capped {
-            rect: relative(cap.rect),
-            density: cap.density,
-        })
-        .collect();
-    let blockers: Vec<_> = if capped.is_empty() {
-        Vec::new()
-    } else {
-        fixed.iter().copied().map(relative).collect()
-    };
+    let has_caps = capped.iter().any(|cap| cap.density < target);
     let area = grid.dx * grid.dy;
     let mut excess = 0.0;
     for (bin, (&movable, &fixed_share)) in physical.iter().zip(&fixed_density).enumerate() {
-        let charge = if capped.is_empty() {
+        let charge = if !has_caps {
             0.0
         } else {
             integrate_loss(
                 grid.bin(bin),
-                &blockers,
-                &capped,
+                fixed,
+                capped,
                 target,
                 |loss, width, height| (loss / target) * (width / grid.dx) * (height / grid.dy),
             )
@@ -549,7 +542,11 @@ pub fn evaluate_capped(
 /// The rectangles are taken as [`evaluate_capped`] validates them; none is
 /// checked here.
 pub fn reduction(region: Rect, fixed: &[Rect], capped: &[Capped], target: f64) -> f64 {
-    integrate_loss(region, fixed, capped, target, |loss, width, height| {
+    let bounds = Bounds {
+        x: ends(region.x, region.width),
+        y: ends(region.y, region.height),
+    };
+    integrate_loss(bounds, fixed, capped, target, |loss, width, height| {
         loss * width * height
     })
 }
@@ -558,14 +555,14 @@ pub fn reduction(region: Rect, fixed: &[Rect], capped: &[Capped], target: f64) -
 /// charge for a bin. Normalize each contribution before multiplying the
 /// bin area by a potentially tiny target.
 fn integrate_loss(
-    region: Rect,
+    region: Bounds,
     fixed: &[Rect],
     capped: &[Capped],
     target: f64,
     contribution: impl Fn(f64, f64, f64) -> f64,
 ) -> f64 {
-    let (left, right) = ends(region.x, region.width);
-    let (bottom, top) = ends(region.y, region.height);
+    let (left, right) = region.x;
+    let (bottom, top) = region.y;
     let reaches = |r: Rect| {
         let ((x0, x1), (y0, y1)) = (ends(r.x, r.width), ends(r.y, r.height));
         y0 < top && bottom < y1 && x0 < right && left < x1
@@ -638,13 +635,22 @@ fn integrate_loss(
 /// left over. Such pairs order like the exact values they stand for.
 type Edge = (f64, f64);
 
+struct Bounds {
+    x: (Edge, Edge),
+    y: (Edge, Edge),
+}
+
 /// Both ends of the span of `size` from `start`. The far end is exact, so
 /// that a width below the spacing of `f64` there is neither lost nor grown.
 fn ends(start: f64, size: f64) -> (Edge, Edge) {
-    let sum = start + size;
-    let rounded = sum - start;
-    let rest = (start - (sum - rounded)) + (size - rounded);
-    ((start, 0.0), (sum, rest))
+    ((start, 0.0), sum_edge(start, size))
+}
+
+fn sum_edge(a: f64, b: f64) -> Edge {
+    let sum = a + b;
+    let rounded = sum - a;
+    let rest = (a - (sum - rounded)) + (b - rounded);
+    (sum, rest)
 }
 
 fn within(edge: Edge, low: Edge, high: Edge) -> Edge {
