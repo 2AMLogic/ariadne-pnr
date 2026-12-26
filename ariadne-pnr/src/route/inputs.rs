@@ -1,0 +1,2445 @@
+//! Derives the inputs of the [`super::detailed`] kernel from a placed LEF/DEF
+//! design: the track graph, its via definitions, the moves no net may use,
+//! the pairs of moves too close for two nets, and the access candidates of
+//! every terminal. Whatever the slice cannot enforce it reports as a
+//! [`Finding`]; nothing it leaves out is silently treated as legal.
+//!
+//! # Sources
+//!
+//! Clauses cited are of the *LEF/DEF 5.8 Language Reference*: “Units”, “Layer
+//! (Routing)”, “Layer (Cut)”, “Via”, “Macro” (`PIN`, `OBS`) for the LEF
+//! input; “Units (DEF)”, “Die Area”, “Tracks”, “Components”, “Pins”,
+//! “Blockages”, “Vias”, “Nets” and “Special Nets” for the DEF input. The
+//! placement convention of a macro's geometry is the one the metrics and the
+//! checker use, which OpenROAD confirms as an oracle: a LEF point, moved by
+//! the macro's `ORIGIN`, turned by the orientation about the origin and moved
+//! to where the oriented box sits.
+//!
+//! # Units
+//!
+//! LEF and DEF must state the same database units per micron, else
+//! [`Error::Units`]. Every shape is a closed rectangle in twice the database
+//! units, so that half a wire width is an integer; the public records keep
+//! that measure.
+//!
+//! # Tracks
+//!
+//! The graph holds the `TYPE ROUTING` layers whose `DIRECTION` is
+//! `HORIZONTAL` or `VERTICAL` and whose plain `SPACING` the reader kept, in
+//! declaration order. A `DIAG45` or `DIAG135` layer and a layer with no plain
+//! `SPACING` are left out and reported.
+//!
+//! A layer's tracks are the `TRACKS` statements that name it and run across
+//! its direction: `TRACKS Y` for a `HORIZONTAL` layer, giving the `y` of its
+//! tracks, `TRACKS X` for a `VERTICAL` one. Positions are exact,
+//! `start + i * step` for `i < DO`, the union of the statements, sorted and
+//! without repeats. A `STEP` that is not positive, or a run beyond the
+//! coordinate range, is [`Error::Grid`]. Statements across the other axis are
+//! not tracks of the preferred direction: they are reported and not used.
+//!
+//! A layer no statement names takes its grid from the LEF (“Layer
+//! (Routing)”): `PITCH` and `OFFSET` in its across direction, the second
+//! value of each when two are given, else the first; an absent `OFFSET` puts
+//! the first track at zero. The tracks run over the bounding box of the
+//! `DIEAREA`, from the first grid line at or after its low edge to the last
+//! at or before its high edge. A layer with no `TRACKS` and no `DIEAREA` to
+//! bound it is [`Error::Grid`].
+//!
+//! The stops of a layer, where its wires may end, are the tracks of every
+//! layer of the other direction, so every crossing of two tracks is a node
+//! and a via may stand at any crossing its layers share. A wire costs 1 per
+//! database unit; a via costs the larger track step of the layers it joins.
+//!
+//! # Shapes
+//!
+//! Supported geometry is a `RECT` and a rectilinear `POLYGON`, cut into
+//! horizontal slabs. A polygon with any other edge stands in by its bounding
+//! box and is reported; as terminal metal it gives no access. A via is a
+//! fixed LEF `VIA`, a fixed DEF `VIAS` entry or a DEF generated via without
+//! `PATTERN` and with at most 4096 cuts; it joins two routing layers of the
+//! graph, else it is drawn but is not a via of the graph.
+//!
+//! # Rules
+//!
+//! The width of a wire is the layer's `WIDTH`; the width of existing wiring
+//! is the one its `+ ROUTED` segment states, its rule states, else the
+//! layer's. Two shapes on one routing layer are too close when the gap
+//! between them is less than the layer's `SPACING` on both axes; at exactly
+//! `SPACING` they are legal. Two cuts on one cut layer are too close when
+//! their edge gap is less than the layer's edge-to-edge `SPACING` on both
+//! axes, or their centre gap less than its `CENTERTOCENTER` `SPACING` on
+//! both; `SAMENET` rules apply within a net and are not checked here. The
+//! enclosure of a cut by the metal of a via definition is checked against the
+//! cut layer's unconditional `ENCLOSURE` entries, on the pad of the side each
+//! names: the pad covers the cut by the first overhang on two opposite sides
+//! and the second on the other two, in either assignment, at exactly the
+//! overhang legal. A via definition that fails is [`Status::Illegal`] and
+//! left out of the graph. Conditional entries, cut layers without an edge
+//! spacing or an unconditional enclosure, and the spacing statements the
+//! reader omits are [`Status::Unverified`].
+//!
+//! # Obstacles
+//!
+//! Every move whose shape on a layer is too close to any of these is blocked
+//! for every net, its own included:
+//!
+//! - the `OBS` of each placed component's macro, and the pin metal of every
+//!   component, on routing layers;
+//! - the placed shapes of every top-level pin;
+//! - each routing `BLOCKAGES - LAYER` shape that is not `+ SLOTS` or
+//!   `+ FILLS`;
+//! - the wiring of every net, regular and special: wires with their ends'
+//!   reach, the shapes of their vias and their `RECT` patches.
+//!
+//! A tree therefore runs in metal that is free of every existing shape but
+//! the access vias opened for its own terminals, and reaches a terminal
+//! through an access wire that the graph does not draw and the candidate's
+//! cost pays for.
+//!
+//! # Access
+//!
+//! A terminal is one pin: all the `PORT`s of a macro pin, or of a top-level
+//! pin, together, as “Macro” calls them connected. Its own metal blocks its
+//! own tree like any other, so the builder opens one move per candidate
+//! node: the cheapest via there whose shapes come close to no metal but the
+//! terminal's own net. Every other move at that node stays blocked, so no
+//! other net can pass through it: the via is a dead end except for the net
+//! it was opened for. The candidates of a terminal come from each of its
+//! shapes on a routing layer:
+//!
+//! - *Via*: a track crosses the shape and its lowest stop inside the shape
+//!   has such a via. The route pays the via's own cost.
+//! - *On track*: the same tracks; the nearest stop beyond either end of the
+//!   shape that keeps a move no obstacle blocks, reached by a wire along the
+//!   track from the stop to the shape's edge, of length and cost the
+//!   distance between them.
+//! - *Jog*: no track's wire overlaps the shape, and the nearest track on a
+//!   side lies within one track step. The candidate is the stop, nearest the
+//!   shape's middle, whose wire of the layer's width would land inside the
+//!   shape and which has such a via, reached by a wire across the direction
+//!   from the track to the shape's edge.
+//!
+//! An access wire may not come too close to the shape of another net; the
+//! metal of the terminal's own net does not stop it. A terminal with no
+//! candidate is [`Status::Inaccessible`] and its net is not routed. At most
+//! [`MAX_CANDIDATES`] candidates are kept, the cheapest first; the rest are
+//! counted in [`Terminal::dropped`].
+//!
+//! # Not enforced
+//!
+//! Reported as [`Status::Unsupported`], and the routing over them is not
+//! verified: a component's `+ ROUTEHALO`; the `+ SPACING` or
+//! `+ DESIGNRULEWIDTH` of a layer blockage, and of a pin shape; a net under a
+//! `+ NONDEFAULTRULE`, which is not routed, and a wire under `TAPERRULE`; a
+//! wire that runs neither horizontally nor vertically; a special wire
+//! without a width; a via that is unknown, has a `PATTERN` or an array
+//! beyond the bound.
+//!
+//! # Determinism and bounds
+//!
+//! Records follow the order of the DEF and LEF; candidates are ordered by
+//! cost, then node; blocked moves by graph order. No limit depends on time
+//! or on hash order. Findings are at most [`MAX_FINDINGS`], the rest counted
+//! in [`Inputs::dropped_findings`]; the graph is bounded by the kernel, whose
+//! refusals come back as [`Error::Kernel`].
+
+use super::detailed::{
+    self, Candidate, DetailedError, Direction, Graph, Layer, Move, Net, Node, Options, Routing,
+    Via, MAX_CANDIDATES, MAX_FACTOR,
+};
+use crate::def::{
+    self, Axis, Blockage, BlockagePurpose, Component, Connection, Design, Net as DefNet, PinRule,
+    PinShape, Placement, Position, RoutePoint, RouteSegment, Taper, ViaDefinition, ViaGeometry,
+    ViaReference,
+};
+use crate::lef::{
+    self, AxisValues, LayerGeometry, LayerKind, OmissionContext, Shape, Side, Technology,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+
+/// The most findings in [`Inputs::findings`].
+pub const MAX_FINDINGS: usize = 100;
+/// The cost of a wire per database unit, on every layer.
+const WIRE_COST: u32 = 1;
+/// The most cuts a generated via is drawn with.
+const MAX_CUTS: i64 = 4096;
+
+/// `[x0, y0, x1, y2]` in twice the DEF database units, edges included.
+type Rect = [i128; 4];
+
+/// What a finding says about the routing over what it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// A construct outside the supported subset: the routing over it is
+    /// not verified.
+    Unsupported,
+    /// A rule a check needs is not modelled: the check was not done.
+    Unverified,
+    /// A via definition fails a modelled rule and is left out of the graph.
+    Illegal,
+    /// A terminal no legal access reaches; its net is not routed.
+    Inaccessible,
+}
+
+impl Status {
+    /// The lowercase name of the status.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::Unverified => "unverified",
+            Self::Illegal => "illegal",
+            Self::Inaccessible => "inaccessible",
+        }
+    }
+}
+
+/// Something the slice cannot enforce or a terminal it cannot reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub status: Status,
+    /// A stable code for the kind of finding.
+    pub code: &'static str,
+    /// What it names: a layer, a via, a component, a net or a terminal.
+    pub subject: String,
+    pub message: String,
+}
+
+/// Why a design yields no inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The LEF and the DEF state different database units per micron.
+    Units {
+        /// The LEF's units per micron.
+        lef: i64,
+        /// The DEF's units per micron, `None` when it states none.
+        def: Option<i64>,
+    },
+    /// A `TRACKS` statement, or the absence of a grid, gives no track grid.
+    Grid {
+        /// The layer.
+        layer: String,
+        /// What is wrong.
+        reason: &'static str,
+    },
+    /// The derived graph or nets break a bound of the kernel.
+    Kernel(DetailedError),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Units { lef, def } => write!(
+                f,
+                "the LEF states {lef} database units per micron and the DEF {}",
+                def.map_or("none".to_owned(), |def| def.to_string())
+            ),
+            Self::Grid { layer, reason } => {
+                write!(f, "the track grid of layer {layer}: {reason}")
+            }
+            Self::Kernel(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Where an obstacle's metal comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// A macro `OBS` of a placed component.
+    Observation,
+    /// A routing `BLOCKAGES` shape.
+    Blockage,
+    /// A component or top-level pin.
+    Pin,
+    /// The wiring of a net.
+    Wiring,
+}
+
+/// A shape the graph keeps its moves away from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Obstacle {
+    /// The LEF layer.
+    pub layer: String,
+    /// The shape, in twice the DEF database units.
+    pub rect: [i128; 4],
+    pub source: Source,
+    /// The net the metal belongs to, whose own access wires it does not
+    /// stop; `None` for metal that stops every net.
+    pub net: Option<String>,
+}
+
+/// How a candidate reaches its terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessKind {
+    /// A via from the terminal's own metal, which the builder opens for
+    /// the net at that node alone.
+    Via,
+    /// Along a track that crosses the terminal's metal, from beyond it.
+    Track,
+    /// Across the direction, from a track beside the metal.
+    Jog,
+}
+
+/// A node at which a terminal is reached, and the wire the graph does not
+/// draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Access {
+    pub node: Node,
+    /// What reaching the node costs, beyond the kernel's moves: the length
+    /// of the access wire times the wire cost.
+    pub cost: u32,
+    pub kind: AccessKind,
+    /// The access wire, on the node's layer, in twice the DEF database
+    /// units; of no length when the node lies on the terminal's edge.
+    pub wire: [i128; 4],
+}
+
+/// One terminal of a routed net and its candidates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Terminal {
+    /// `component/pin` or `PIN name`.
+    pub label: String,
+    /// The candidates, the cheapest first; at most [`MAX_CANDIDATES`].
+    pub access: Vec<Access>,
+    /// The candidates beyond [`MAX_CANDIDATES`].
+    pub dropped: usize,
+}
+
+/// A net to route, with its terminals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetInput {
+    pub name: String,
+    pub terminals: Vec<Terminal>,
+}
+
+impl NetInput {
+    /// The kernel's record of the net, without a guide.
+    pub fn net(&self) -> Net {
+        Net::new(
+            self.terminals
+                .iter()
+                .map(|terminal| {
+                    terminal
+                        .access
+                        .iter()
+                        .map(|access| Candidate {
+                            node: access.node,
+                            cost: access.cost,
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The kernel's inputs derived from a design.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inputs {
+    pub layers: Vec<Layer>,
+    pub vias: Vec<Via>,
+    /// The moves no net may use, in graph order.
+    pub blocked: Vec<Move>,
+    /// The pairs of moves too close for two nets, in graph order.
+    pub conflicts: Vec<[Move; 2]>,
+    /// Every obstacle, in the order the design declares them.
+    pub obstacles: Vec<Obstacle>,
+    /// The nets to route, in `NETS` order of first declaration. A net with
+    /// a finding that keeps it from routing is left out.
+    pub nets: Vec<NetInput>,
+    /// At most [`MAX_FINDINGS`], in declaration order.
+    pub findings: Vec<Finding>,
+    pub dropped_findings: usize,
+}
+
+impl Inputs {
+    /// The kernel's graph of these inputs.
+    pub fn graph(&self) -> Result<Graph, DetailedError> {
+        Graph::new(&self.layers, &self.vias, &self.blocked, &self.conflicts)
+    }
+
+    /// Route every net of these inputs.
+    pub fn route(&self, options: &Options) -> Result<Routing, DetailedError> {
+        let nets: Vec<Net> = self.nets.iter().map(NetInput::net).collect();
+        detailed::route(&self.graph()?, &nets, options)
+    }
+}
+
+fn rect(a: (i128, i128), b: (i128, i128)) -> Rect {
+    [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)]
+}
+
+fn has_area(r: &Rect) -> bool {
+    r[0] < r[2] && r[1] < r[3]
+}
+
+/// The gap between two shapes on each axis: negative when they overlap.
+fn gap(a: &Rect, b: &Rect) -> (i128, i128) {
+    (
+        a[0].max(b[0]) - a[2].min(b[2]),
+        a[1].max(b[1]) - a[3].min(b[3]),
+    )
+}
+
+/// Whether two shapes share an area, an edge alone not counting.
+fn overlaps(a: &Rect, b: &Rect) -> bool {
+    let (x, y) = gap(a, b);
+    x < 0 && y < 0
+}
+
+/// Whether two shapes on one layer violate `spacing`: closer than it on
+/// both axes. At exactly the spacing they are legal.
+fn too_close(a: &Rect, b: &Rect, spacing: i128) -> bool {
+    let (x, y) = gap(a, b);
+    x < spacing && y < spacing
+}
+
+/// Whether two cut shapes violate a centre-to-center spacing, in doubled
+/// units.
+fn centres_close(a: &Rect, b: &Rect, spacing: i128) -> bool {
+    let centre = |r: &Rect| (r[0] + r[2], r[1] + r[3]);
+    let (a, b) = (centre(a), centre(b));
+    (a.0 - b.0).abs() < 2 * spacing && (a.1 - b.1).abs() < 2 * spacing
+}
+
+fn doubled((x, y): (i64, i64)) -> (i128, i128) {
+    (2 * i128::from(x), 2 * i128::from(y))
+}
+
+fn bound(points: &[(i128, i128)]) -> Rect {
+    let mut out = [points[0].0, points[0].1, points[0].0, points[0].1];
+    for &(x, y) in points {
+        out = [out[0].min(x), out[1].min(y), out[2].max(x), out[3].max(y)];
+    }
+    out
+}
+
+fn extent(rects: &[Rect]) -> i128 {
+    let Some(&first) = rects.first() else {
+        return 0;
+    };
+    let (mut lo, mut hi) = ([first[0], first[1]], [first[2], first[3]]);
+    for r in rects {
+        lo = [lo[0].min(r[0]), lo[1].min(r[1])];
+        hi = [hi[0].max(r[2]), hi[1].max(r[3])];
+    }
+    (hi[0] - lo[0]).max(hi[1] - lo[1]).max(0)
+}
+
+/// The rectangles of a rectilinear polygon, one per horizontal slab and
+/// interval; `None` when an edge is neither horizontal nor vertical.
+fn slabs(points: &[(i128, i128)]) -> Option<Vec<Rect>> {
+    let edges = || points.iter().zip(points.iter().cycle().skip(1));
+    if points.len() < 4 || edges().any(|(a, b)| a.0 != b.0 && a.1 != b.1) {
+        return None;
+    }
+    let ys: BTreeSet<i128> = points.iter().map(|point| point.1).collect();
+    let ys: Vec<i128> = ys.into_iter().collect();
+    let mut found = Vec::new();
+    for slab in ys.windows(2) {
+        let mut xs: Vec<i128> = edges()
+            .filter(|(a, b)| a.0 == b.0 && a.1.min(b.1) <= slab[0] && a.1.max(b.1) >= slab[1])
+            .map(|(a, _)| a.0)
+            .collect();
+        xs.sort_unstable();
+        for pair in xs.chunks(2) {
+            if let [left, right] = *pair {
+                found.push([left, slab[0], right, slab[1]]);
+            }
+        }
+    }
+    Some(found)
+}
+
+/// A shape as the slice draws it: exactly, or by the bounding box of a
+/// polygon it cannot cut into slabs.
+enum Drawn {
+    Exact(Vec<Rect>),
+    Boxed(Vec<Rect>),
+}
+
+/// A placed polygon.
+fn polygon(points: &[(i128, i128)]) -> Drawn {
+    match slabs(points) {
+        Some(parts) => Drawn::Exact(parts),
+        None => Drawn::Boxed(vec![bound(points)]),
+    }
+}
+
+/// Geometry on the routing layers of the graph: drawn exactly, or through
+/// the bounding box of a polygon that is not rectilinear.
+#[derive(Default)]
+struct Geometry {
+    exact: Vec<(usize, Rect)>,
+    boxed: Vec<(usize, Rect)>,
+}
+
+impl Geometry {
+    fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.boxed.is_empty()
+    }
+
+    fn all(&self) -> impl Iterator<Item = (usize, Rect)> + '_ {
+        self.exact.iter().chain(&self.boxed).copied()
+    }
+}
+
+/// A uniform grid of cells over every layer, for the shapes that meet a
+/// given one.
+struct Bins {
+    size: i128,
+    origin: (i128, i128),
+    items: Vec<(usize, Rect)>,
+    cells: BTreeMap<(usize, i64, i64), Vec<usize>>,
+}
+
+impl Bins {
+    /// Cells of at least `least`, covering the extent of the items in about
+    /// sixty-four cells an axis.
+    fn new(items: Vec<(usize, Rect)>, extent: i128, least: i128) -> Self {
+        let size = ((extent + 63) / 64).max(least).max(2);
+        let origin = items
+            .iter()
+            .map(|(_, r)| (r[0], r[1]))
+            .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
+            .unwrap_or((0, 0));
+        let cell = |c: i128, origin: i128| ((c - origin).max(0) / size) as i64;
+        let mut cells: BTreeMap<(usize, i64, i64), Vec<usize>> = BTreeMap::new();
+        for (i, (layer, r)) in items.iter().enumerate() {
+            for x in cell(r[0], origin.0)..=cell(r[2], origin.0) {
+                for y in cell(r[1], origin.1)..=cell(r[3], origin.1) {
+                    cells.entry((*layer, x, y)).or_default().push(i);
+                }
+            }
+        }
+        Self {
+            size,
+            origin,
+            items,
+            cells,
+        }
+    }
+
+    fn cell(&self, c: i128, origin: i128) -> i64 {
+        ((c - origin).max(0) / self.size) as i64
+    }
+
+    /// The items on `layer` whose cell the grown `r` meets, in item order.
+    fn near(&self, layer: usize, r: &Rect, spacing: i128) -> Vec<usize> {
+        let grown = [
+            r[0] - spacing,
+            r[1] - spacing,
+            r[2] + spacing,
+            r[3] + spacing,
+        ];
+        let mut found = Vec::new();
+        for x in self.cell(grown[0], self.origin.0)..=self.cell(grown[2], self.origin.0) {
+            for y in self.cell(grown[1], self.origin.1)..=self.cell(grown[3], self.origin.1) {
+                if let Some(list) = self.cells.get(&(layer, x, y)) {
+                    found.extend_from_slice(list);
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
+/// What the slice knows of one LEF layer.
+enum Info {
+    /// A routing layer of the graph: its index there, and its width and
+    /// spacing in database units.
+    Routing {
+        index: usize,
+        direction: Direction,
+        width: i64,
+        spacing: i64,
+    },
+    Cut {
+        /// Edge-to-edge spacings between cuts of different nets.
+        edge: Vec<i64>,
+        /// Centre-to-center spacings between cuts of different nets.
+        center: Vec<i64>,
+        /// The unconditional enclosure entries, with the side each names.
+        enclosures: Vec<(Option<Side>, i64, i64)>,
+        /// The enclosure entries with a condition, which are not checked.
+        conditional: usize,
+    },
+    /// A masterslice or overlap layer, or a routing layer left out.
+    Other,
+}
+
+/// One via definition with its shapes about the origin, and the routing
+/// layers it joins when both are in the graph.
+struct ViaDef {
+    name: String,
+    stack: Option<(usize, usize)>,
+    shapes: Vec<(usize, Rect)>,
+}
+
+/// A via placed at a point: its shapes, and the conductors among their
+/// layers.
+type PlacedVia = (Vec<(usize, Rect)>, Vec<usize>);
+
+struct Shape2<'a> {
+    layer: usize,
+    rect: Rect,
+    source: Source,
+    net: Option<&'a str>,
+}
+
+/// A routing layer's grid, before the stops are known.
+struct Grid {
+    tech: usize,
+    direction: Direction,
+    width: i64,
+    tracks: Vec<i64>,
+    step: i64,
+}
+
+/// Why a terminal's pin has no shapes.
+struct PinProblem {
+    code: &'static str,
+    message: String,
+}
+
+/// What the access of a terminal is computed against.
+struct Ctx<'c> {
+    graph: &'c Graph,
+    grids: &'c [Grid],
+    blocked: &'c [bool],
+    bins: &'c Bins,
+    /// The shapes of each move, in graph order.
+    shapes: &'c [Vec<(usize, Rect)>],
+}
+
+struct Derive<'a> {
+    design: &'a Design,
+    tech: &'a Technology,
+    info: Vec<Info>,
+    by_name: HashMap<&'a str, usize>,
+    macros: HashMap<&'a str, &'a lef::Macro>,
+    components: HashMap<&'a str, &'a Component>,
+    /// The regular nets, by first declaration.
+    nets: Vec<&'a DefNet>,
+    /// The net each component pin belongs to: `None` for a special net.
+    pin_nets: BTreeMap<(&'a str, &'a str), Option<&'a str>>,
+    /// Every via a route may name: DEF entries, then the library's.
+    vias: Vec<(String, Option<ViaDef>)>,
+    shapes: Vec<Shape2<'a>>,
+    findings: Vec<Finding>,
+    dropped: usize,
+    /// The regular nets under a `+ NONDEFAULTRULE`, which are not routed.
+    unrouted: BTreeSet<&'a str>,
+}
+
+/// Derive the kernel's inputs from `design` placed under `technology`.
+pub fn derive(design: &Design, technology: &Technology) -> Result<Inputs, Error> {
+    let (lef, def) = (
+        technology.scale.dbu_per_micron(),
+        design.scale.map(|scale| scale.dbu_per_micron()),
+    );
+    if def != Some(lef) {
+        return Err(Error::Units { lef, def });
+    }
+    let mut findings = Vec::new();
+    let info = layer_info(technology, &mut findings);
+    let mut nets: Vec<&DefNet> = Vec::new();
+    let mut pin_nets = BTreeMap::new();
+    for (special, records) in [(true, &design.special_nets), (false, &design.nets)] {
+        for net in records {
+            if !special && !nets.iter().any(|known| known.name == net.name) {
+                nets.push(net);
+            }
+            for connection in &net.connections {
+                if let Connection::Component { component, pin } = connection {
+                    if component != def::EVERY_COMPONENT {
+                        pin_nets
+                            .entry((component.as_str(), pin.as_str()))
+                            .or_insert(if special {
+                                None
+                            } else {
+                                Some(net.name.as_str())
+                            });
+                    }
+                }
+            }
+        }
+    }
+    Derive {
+        design,
+        tech: technology,
+        info,
+        by_name: technology
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(at, layer)| (layer.name.as_str(), at))
+            .collect(),
+        macros: technology
+            .macros
+            .iter()
+            .map(|m| (m.name.as_str(), m))
+            .collect(),
+        components: design
+            .components
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect(),
+        nets,
+        pin_nets,
+        vias: Vec::new(),
+        shapes: Vec::new(),
+        findings,
+        dropped: 0,
+        unrouted: BTreeSet::new(),
+    }
+    .run()
+}
+
+/// What each layer of the library is to the slice, with a finding for each
+/// routing layer left out.
+fn layer_info(tech: &Technology, findings: &mut Vec<Finding>) -> Vec<Info> {
+    let mut index = 0;
+    tech.layers
+        .iter()
+        .map(|layer| match &layer.kind {
+            LayerKind::Routing(r) => {
+                let direction = match r.direction {
+                    lef::Direction::Horizontal => Some(Direction::Horizontal),
+                    lef::Direction::Vertical => Some(Direction::Vertical),
+                    lef::Direction::Diag45 | lef::Direction::Diag135 => None,
+                };
+                let Some(direction) = direction else {
+                    findings.push(Finding {
+                        status: Status::Unsupported,
+                        code: "layer_direction_unsupported",
+                        subject: layer.name.clone(),
+                        message: format!(
+                            "layer {} has a DIAG direction; a diagonal layer is not in the graph",
+                            layer.name
+                        ),
+                    });
+                    return Info::Other;
+                };
+                let Some(spacing) = r.spacing.iter().copied().max() else {
+                    findings.push(Finding {
+                        status: Status::Unverified,
+                        code: "spacing_unverified",
+                        subject: layer.name.clone(),
+                        message: format!(
+                            "layer {} declares no plain SPACING the reader keeps, so nothing on \
+                             it can be checked; it is left out of the graph",
+                            layer.name
+                        ),
+                    });
+                    return Info::Other;
+                };
+                index += 1;
+                Info::Routing {
+                    index: index - 1,
+                    direction,
+                    width: r.width,
+                    spacing,
+                }
+            }
+            LayerKind::Cut(c) => Info::Cut {
+                edge: c
+                    .spacing
+                    .iter()
+                    .filter(|s| !s.same_net && !s.center_to_center)
+                    .map(|s| s.distance)
+                    .collect(),
+                center: c
+                    .spacing
+                    .iter()
+                    .filter(|s| !s.same_net && s.center_to_center)
+                    .map(|s| s.distance)
+                    .collect(),
+                enclosures: c
+                    .enclosures
+                    .iter()
+                    .filter(|e| e.condition.is_none())
+                    .map(|e| (e.side, e.overhang.0, e.overhang.1))
+                    .collect(),
+                conditional: c
+                    .enclosures
+                    .iter()
+                    .filter(|e| e.condition.is_some())
+                    .count(),
+            },
+            LayerKind::Masterslice | LayerKind::Overlap => Info::Other,
+        })
+        .collect()
+}
+
+/// The pitch and offset of a routing layer across its direction.
+fn across(routing: &lef::RoutingLayer, direction: Direction) -> (i64, i64) {
+    let pick = |first: i64, second: Option<i64>| match direction {
+        Direction::Horizontal => second.unwrap_or(first),
+        Direction::Vertical => first,
+    };
+    match (&routing.pitch, &routing.offset) {
+        (AxisValues::One(p), None) => (*p, 0),
+        (AxisValues::One(p), Some(AxisValues::One(o))) => (*p, *o),
+        (AxisValues::One(p), Some(AxisValues::Two(a, b))) => (*p, pick(*a, Some(*b))),
+        (AxisValues::Two(a, b), None) => (pick(*a, Some(*b)), 0),
+        (AxisValues::Two(a, b), Some(AxisValues::One(o))) => (pick(*a, Some(*b)), *o),
+        (AxisValues::Two(a, b), Some(AxisValues::Two(c, d))) => {
+            (pick(*a, Some(*b)), pick(*c, Some(*d)))
+        }
+    }
+}
+
+/// The grid lines `offset + k * pitch` from `lo` to `hi`, inclusive.
+fn fallback(lo: i64, hi: i64, offset: i64, pitch: i64) -> Vec<i64> {
+    let first = ceil_div(lo.saturating_sub(offset), pitch);
+    let last = hi.saturating_sub(offset).div_euclid(pitch);
+    (first..=last)
+        .filter_map(|k| k.checked_mul(pitch).and_then(|at| offset.checked_add(at)))
+        .filter(|&at| lo <= at && at <= hi)
+        .collect()
+}
+
+/// `a / b` rounded up, for a positive `b`.
+fn ceil_div(a: i64, b: i64) -> i64 {
+    let q = a.div_euclid(b);
+    if a.rem_euclid(b) == 0 {
+        q
+    } else {
+        q + 1
+    }
+}
+
+/// The LEF point of a component's macro in the layout, twice the DEF units.
+fn on_component(
+    position: Position,
+    size: (i64, i64),
+    origin: (i64, i64),
+    point: (i128, i128),
+) -> (i128, i128) {
+    let (x, y) = (
+        point.0 + 2 * i128::from(origin.0),
+        point.1 + 2 * i128::from(origin.1),
+    );
+    let (x, y) = position.orientation.rotate(x, y);
+    let (ax, ay) = position
+        .orientation
+        .anchor((i128::from(size.0), i128::from(size.1)));
+    (
+        x + 2 * (i128::from(position.location.0) + ax),
+        y + 2 * (i128::from(position.location.1) + ay),
+    )
+}
+
+/// The pad `pad` covers the cut `cut` by `first` on two opposite sides and
+/// `second` on the other two, in either assignment, in doubled units.
+fn enclosure_ok(pad: &Rect, cut: &Rect, first: i128, second: i128) -> bool {
+    let sides = |a: i128, b: i128| {
+        cut[0] - pad[0] >= a && pad[2] - cut[2] >= a && cut[1] - pad[1] >= b && pad[3] - cut[3] >= b
+    };
+    sides(first, second) || sides(second, first)
+}
+
+fn placed(position: Placement) -> Option<Position> {
+    match position {
+        Placement::Placed(position) | Placement::Fixed(position) | Placement::Cover(position) => {
+            Some(position)
+        }
+        Placement::Unplaced => None,
+    }
+}
+
+impl<'a> Derive<'a> {
+    fn add(
+        &mut self,
+        status: Status,
+        code: &'static str,
+        subject: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        if self.findings.len() < MAX_FINDINGS {
+            self.findings.push(Finding {
+                status,
+                code,
+                subject: subject.into(),
+                message: message.into(),
+            });
+        } else {
+            self.dropped += 1;
+        }
+    }
+
+    fn layer(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name).copied()
+    }
+
+    fn routing(&self, layer: usize) -> Option<usize> {
+        match &self.info[layer] {
+            Info::Routing { index, .. } => Some(*index),
+            _ => None,
+        }
+    }
+
+    fn is_conductor(&self, layer: usize) -> bool {
+        matches!(
+            self.tech.layers[layer].kind,
+            LayerKind::Routing(_) | LayerKind::Masterslice
+        )
+    }
+
+    /// The spacing between shapes of different nets on a layer, in database
+    /// units; zero where none is modelled.
+    fn spacing(&self, layer: usize) -> i64 {
+        match &self.info[layer] {
+            Info::Routing { spacing, .. } => *spacing,
+            Info::Cut { edge, .. } => edge.iter().copied().max().unwrap_or(0),
+            Info::Other => 0,
+        }
+    }
+
+    fn push(&mut self, layer: usize, rect: Rect, source: Source, net: Option<&'a str>) {
+        if has_area(&rect) {
+            self.shapes.push(Shape2 {
+                layer,
+                rect,
+                source,
+                net,
+            });
+        }
+    }
+
+    fn push_all(&mut self, geometry: &Geometry, source: Source, net: Option<&'a str>) {
+        for (layer, rect) in geometry.all() {
+            self.push(layer, rect, source, net);
+        }
+    }
+
+    /// Report a polygon that stood in by its bounding box.
+    fn boxed(&mut self, label: &str, layer: usize) {
+        self.add(
+            Status::Unsupported,
+            "shape_unsupported",
+            label.to_owned(),
+            format!(
+                "a polygon of {label} on {} has an edge that is neither horizontal nor \
+                 vertical; its bounding box stands in and gives no access",
+                self.tech.layers[layer].name
+            ),
+        );
+    }
+
+    /// The placed geometry of a macro's entries on the routing layers of
+    /// the graph.
+    fn macro_geometry(
+        &mut self,
+        label: &str,
+        geometry: &[LayerGeometry],
+        place: impl Fn((i128, i128)) -> (i128, i128),
+    ) -> Geometry {
+        let mut out = Geometry::default();
+        for entry in geometry {
+            let Some(layer) = self.layer(&entry.layer) else {
+                continue;
+            };
+            if self.routing(layer).is_none() {
+                continue;
+            }
+            for shape in &entry.shapes {
+                match shape {
+                    Shape::Rect(a, b) => out
+                        .exact
+                        .push((layer, rect(place(doubled(*a)), place(doubled(*b))))),
+                    Shape::Polygon(points) => {
+                        let placed: Vec<_> = points.iter().map(|p| place(doubled(*p))).collect();
+                        match polygon(&placed) {
+                            Drawn::Exact(parts) => {
+                                out.exact.extend(parts.into_iter().map(|p| (layer, p)))
+                            }
+                            Drawn::Boxed(parts) => {
+                                self.boxed(label, layer);
+                                out.boxed.extend(parts.into_iter().map(|p| (layer, p)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The placed geometry of a DEF pin's shapes on the routing layers of
+    /// the graph.
+    fn def_geometry(
+        &mut self,
+        label: &str,
+        shapes: &[PinShape],
+        place: impl Fn((i128, i128)) -> (i128, i128),
+    ) -> Geometry {
+        let entries: Vec<LayerGeometry> = shapes
+            .iter()
+            .map(|shape| LayerGeometry {
+                layer: match shape {
+                    PinShape::Rect { layer, .. } | PinShape::Polygon { layer, .. } => layer.clone(),
+                },
+                shapes: vec![match shape {
+                    PinShape::Rect { corners, .. } => Shape::Rect(corners[0], corners[1]),
+                    PinShape::Polygon { points, .. } => Shape::Polygon(points.clone()),
+                }],
+            })
+            .collect();
+        self.macro_geometry(label, &entries, place)
+    }
+
+    fn run(mut self) -> Result<Inputs, Error> {
+        self.omitted_rules();
+        let grids = self.grids()?;
+        let layers: Vec<Layer> = grids
+            .iter()
+            .map(|grid| Layer {
+                direction: grid.direction,
+                tracks: grid.tracks.clone(),
+                stops: stops_of(grid, &grids),
+                wire_cost: WIRE_COST,
+            })
+            .collect();
+        self.via_defs();
+        self.pins();
+        self.blockages();
+        self.wiring();
+        let least = grids
+            .iter()
+            .map(|grid| 2 * i128::from(grid.step))
+            .max()
+            .unwrap_or(2);
+        let items: Vec<(usize, Rect)> = self
+            .shapes
+            .iter()
+            .map(|shape| (shape.layer, shape.rect))
+            .collect();
+        let rects: Vec<Rect> = items.iter().map(|(_, r)| *r).collect();
+        let bins = Bins::new(items, extent(&rects), least);
+        let defs: Vec<&ViaDef> = self
+            .vias
+            .iter()
+            .filter_map(|(_, def)| def.as_ref().filter(|def| def.stack.is_some()))
+            .collect();
+        let vias: Vec<Via> = defs
+            .iter()
+            .map(|def| Via {
+                name: def.name.clone(),
+                bottom: def.stack.map_or(0, |s| s.0),
+                top: def.stack.map_or(0, |s| s.1),
+                cost: via_cost(def, &grids),
+            })
+            .collect();
+        let graph = Graph::new(&layers, &vias, &[], &[]).map_err(Error::Kernel)?;
+        let (move_shapes, blocked) = self.moves(&graph, &grids, &defs, &bins);
+        let conflicts = self.conflicts(&graph, &move_shapes, least);
+        let flags = blocked;
+        let ctx = Ctx {
+            graph: &graph,
+            grids: &grids,
+            blocked: &flags,
+            bins: &bins,
+            shapes: &move_shapes,
+        };
+        let (nets, opened) = self.terminals(&ctx);
+        let blocked: Vec<Move> = (0..graph.move_count())
+            .filter(|&m| flags[m] && !opened.contains(&m))
+            .map(|m| graph.get(m).expect("a move of the graph"))
+            .collect();
+        Ok(Inputs {
+            obstacles: self
+                .shapes
+                .iter()
+                .map(|shape| Obstacle {
+                    layer: self.tech.layers[shape.layer].name.clone(),
+                    rect: shape.rect,
+                    source: shape.source,
+                    net: shape.net.map(str::to_owned),
+                })
+                .collect(),
+            layers,
+            vias,
+            blocked,
+            conflicts,
+            nets,
+            findings: self.findings,
+            dropped_findings: self.dropped,
+        })
+    }
+
+    /// The spacing statements the reader omits, whose layers it does not
+    /// record.
+    fn omitted_rules(&mut self) {
+        for (context, keyword, noun, layers) in [
+            (
+                OmissionContext::RoutingLayer,
+                "SPACING",
+                "qualified SPACING statements",
+                "routing layers",
+            ),
+            (
+                OmissionContext::RoutingLayer,
+                "SPACINGTABLE",
+                "SPACINGTABLE statements",
+                "routing layers",
+            ),
+            (
+                OmissionContext::CutLayer,
+                "SPACING",
+                "qualified cut SPACING statements",
+                "cut layers",
+            ),
+            (
+                OmissionContext::CutLayer,
+                "SPACINGTABLE",
+                "SPACINGTABLE statements",
+                "cut layers",
+            ),
+            (
+                OmissionContext::CutLayer,
+                "ARRAYSPACING",
+                "ARRAYSPACING statements",
+                "cut layers",
+            ),
+        ] {
+            let count: usize = self
+                .tech
+                .omitted
+                .kinds()
+                .iter()
+                .filter(|kind| kind.context == context && kind.keyword == keyword)
+                .map(|kind| kind.count)
+                .sum();
+            if count > 0 {
+                self.add(
+                    Status::Unverified,
+                    "spacing_rules_unmodelled",
+                    format!("{keyword} on {layers}"),
+                    format!(
+                        "the library holds {count} {noun} the reader counts without modelling, \
+                         on layers it does not name; only plain SPACING is checked"
+                    ),
+                );
+            }
+        }
+    }
+
+    fn die_box(&self) -> Option<((i64, i64), (i64, i64))> {
+        let points = &self.design.die_area.as_ref()?.points;
+        let first = *points.first()?;
+        let mut lo = first;
+        let mut hi = first;
+        for &p in points {
+            lo = (lo.0.min(p.0), lo.1.min(p.1));
+            hi = (hi.0.max(p.0), hi.1.max(p.1));
+        }
+        Some((lo, hi))
+    }
+
+    fn grids(&mut self) -> Result<Vec<Grid>, Error> {
+        let die = self.die_box();
+        let mut grids = Vec::new();
+        let kept: Vec<(usize, Direction, i64)> = self
+            .info
+            .iter()
+            .enumerate()
+            .filter_map(|(at, info)| match info {
+                Info::Routing {
+                    direction, width, ..
+                } => Some((at, *direction, *width)),
+                _ => None,
+            })
+            .collect();
+        for (at, direction, width) in kept {
+            let name = self.tech.layers[at].name.clone();
+            let wants = match direction {
+                Direction::Horizontal => Axis::Y,
+                Direction::Vertical => Axis::X,
+            };
+            let mut positions = Vec::new();
+            let mut stated = None;
+            let mut sideways = false;
+            for tracks in &self.design.tracks {
+                if !tracks.layers.iter().any(|layer| layer == &name) {
+                    continue;
+                }
+                if tracks.axis != wants {
+                    sideways = true;
+                    continue;
+                }
+                let grid = Error::Grid {
+                    layer: name.clone(),
+                    reason: "TRACKS STEP must be positive",
+                };
+                if tracks.step <= 0 {
+                    return Err(grid);
+                }
+                for i in 0..tracks.count {
+                    let at = i
+                        .checked_mul(tracks.step)
+                        .and_then(|offset| tracks.start.checked_add(offset))
+                        .ok_or(Error::Grid {
+                            layer: name.clone(),
+                            reason: "TRACKS run beyond the coordinate range",
+                        })?;
+                    positions.push(at);
+                }
+                stated = Some(tracks.step);
+            }
+            if sideways {
+                self.add(
+                    Status::Unsupported,
+                    "tracks_across_direction",
+                    name.clone(),
+                    format!(
+                        "layer {name} has TRACKS across its preferred direction; they are not \
+                         tracks of the graph"
+                    ),
+                );
+            }
+            let mut step = stated;
+            if positions.is_empty() {
+                let Some(((lo_x, lo_y), (hi_x, hi_y))) = die else {
+                    return Err(Error::Grid {
+                        layer: name.clone(),
+                        reason: "no TRACKS statement names the layer and the design has no \
+                                 DIEAREA to bound its LEF pitch grid",
+                    });
+                };
+                let LayerKind::Routing(routing) = &self.tech.layers[at].kind else {
+                    unreachable!("a routing layer of the graph")
+                };
+                let (pitch, offset) = across(routing, direction);
+                if pitch <= 0 {
+                    return Err(Error::Grid {
+                        layer: name.clone(),
+                        reason: "PITCH must be positive",
+                    });
+                }
+                let (lo, hi) = match direction {
+                    Direction::Horizontal => (lo_y, hi_y),
+                    Direction::Vertical => (lo_x, hi_x),
+                };
+                positions = fallback(lo, hi, offset, pitch);
+                step = Some(pitch);
+            }
+            positions.sort_unstable();
+            positions.dedup();
+            let step = positions
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .min()
+                .or(step)
+                .unwrap_or(1);
+            grids.push(Grid {
+                tech: at,
+                direction,
+                width,
+                tracks: positions,
+                step,
+            });
+        }
+        Ok(grids)
+    }
+
+    fn via_layer(&mut self, via: &str, name: &str) -> Option<usize> {
+        let layer = self.layer(name);
+        if layer.is_none() {
+            self.add(
+                Status::Unsupported,
+                "layer_unknown",
+                via.to_owned(),
+                format!("via {via} has a shape on undeclared layer {name}"),
+            );
+        }
+        layer
+    }
+
+    /// The shapes of a DEF via, about its origin.
+    fn def_via(&mut self, via: &def::Via) -> Option<Vec<(usize, Rect)>> {
+        let mut shapes = Vec::new();
+        match &via.definition {
+            ViaDefinition::Fixed(list) => {
+                for shape in list {
+                    let layer = self.via_layer(&via.name, &shape.layer)?;
+                    match &shape.geometry {
+                        ViaGeometry::Rect([a, b]) => {
+                            shapes.push((layer, rect(doubled(*a), doubled(*b))))
+                        }
+                        ViaGeometry::Polygon(points) => {
+                            let points: Vec<_> = points.iter().map(|p| doubled(*p)).collect();
+                            match polygon(&points) {
+                                Drawn::Exact(parts) => {
+                                    shapes.extend(parts.into_iter().map(|p| (layer, p)))
+                                }
+                                Drawn::Boxed(parts) => {
+                                    self.boxed(&via.name, layer);
+                                    shapes.extend(parts.into_iter().map(|p| (layer, p)))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ViaDefinition::Generated(rule) => {
+                let (rows, columns) = rule.row_col.unwrap_or((1, 1));
+                if rule.pattern.is_some()
+                    || rows < 1
+                    || columns < 1
+                    || rows.saturating_mul(columns) > MAX_CUTS
+                {
+                    self.add(
+                        Status::Unsupported,
+                        "via_array_unsupported",
+                        via.name.clone(),
+                        format!(
+                            "via {} has a PATTERN or a cut array beyond {MAX_CUTS} cuts; it is \
+                             not drawn",
+                            via.name
+                        ),
+                    );
+                    return None;
+                }
+                let mut layers = [None; 3];
+                for (slot, name) in layers.iter_mut().zip(&rule.layers) {
+                    *slot = self.via_layer(&via.name, name);
+                }
+                let [Some(bottom), Some(cut), Some(top)] = layers else {
+                    return None;
+                };
+                let (cx, cy) = doubled(rule.cut_size);
+                let (sx, sy) = doubled(rule.cut_spacing);
+                let (ox, oy) = doubled(rule.origin.unwrap_or((0, 0)));
+                let offset = rule.offset.unwrap_or([(0, 0); 2]);
+                let width = i128::from(columns) * cx + i128::from(columns - 1) * sx;
+                let height = i128::from(rows) * cy + i128::from(rows - 1) * sy;
+                let (left, low) = (ox - width / 2, oy - height / 2);
+                for row in 0..i128::from(rows) {
+                    for column in 0..i128::from(columns) {
+                        let (x, y) = (left + column * (cx + sx), low + row * (cy + sy));
+                        shapes.push((cut, [x, y, x + cx, y + cy]));
+                    }
+                }
+                for (side, layer) in [bottom, top].into_iter().enumerate() {
+                    let (ex, ey) = doubled(rule.enclosure[side]);
+                    let (dx, dy) = doubled(offset[side]);
+                    shapes.push((
+                        layer,
+                        [
+                            left - ex + dx,
+                            low - ey + dy,
+                            left + width + ex + dx,
+                            low + height + ey + dy,
+                        ],
+                    ));
+                }
+            }
+        }
+        Some(shapes)
+    }
+
+    /// Every via a route may name, and the via definitions of the graph.
+    fn via_defs(&mut self) {
+        let mut reported = BTreeSet::new();
+        for via in &self.design.vias {
+            let shapes = self.def_via(via);
+            let def = shapes.and_then(|shapes| self.finish_via(&via.name, shapes, &mut reported));
+            self.vias.push((via.name.clone(), def));
+        }
+        let tech = self.tech;
+        for via in &tech.vias {
+            let shapes = self.lef_via(via);
+            let def = shapes.and_then(|shapes| self.finish_via(&via.name, shapes, &mut reported));
+            self.vias.push((via.name.clone(), def));
+        }
+    }
+
+    /// The shapes of a fixed LEF via, about its origin.
+    fn lef_via(&mut self, via: &lef::Via) -> Option<Vec<(usize, Rect)>> {
+        let mut shapes = Vec::new();
+        for entry in &via.layers {
+            let layer = self.via_layer(&via.name, &entry.name)?;
+            for shape in &entry.shapes {
+                match shape {
+                    lef::ViaShape::Rect { corners, .. } => {
+                        shapes.push((layer, rect(doubled(corners[0]), doubled(corners[1]))))
+                    }
+                    lef::ViaShape::Polygon { points, .. } => {
+                        let points: Vec<_> = points.iter().map(|p| doubled(*p)).collect();
+                        match polygon(&points) {
+                            Drawn::Exact(parts) => {
+                                shapes.extend(parts.into_iter().map(|p| (layer, p)))
+                            }
+                            Drawn::Boxed(parts) => {
+                                self.boxed(&via.name, layer);
+                                shapes.extend(parts.into_iter().map(|p| (layer, p)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(shapes)
+    }
+
+    /// The routing layers a via joins, once its enclosure is checked.
+    fn finish_via(
+        &mut self,
+        name: &str,
+        shapes: Vec<(usize, Rect)>,
+        reported: &mut BTreeSet<usize>,
+    ) -> Option<ViaDef> {
+        let mut conductors: Vec<usize> = shapes
+            .iter()
+            .filter(|(layer, _)| self.is_conductor(*layer))
+            .map(|(layer, _)| *layer)
+            .collect();
+        conductors.sort_unstable();
+        conductors.dedup();
+        if conductors.len() != 2 {
+            self.add(
+                Status::Unsupported,
+                "via_layers_unsupported",
+                name.to_owned(),
+                format!("via {name} does not join exactly two conductor layers; it is not drawn"),
+            );
+            return None;
+        }
+        let stack = match (self.routing(conductors[0]), self.routing(conductors[1])) {
+            (Some(bottom), Some(top)) => Some((bottom, top)),
+            _ => None,
+        };
+        let def = ViaDef {
+            name: name.to_owned(),
+            stack,
+            shapes,
+        };
+        if def.stack.is_some() {
+            if let Some(problem) = self.check_enclosure(&def, reported) {
+                self.add(Status::Illegal, "via_enclosure", name, problem);
+                return None;
+            }
+        }
+        Some(def)
+    }
+
+    /// Whether the metal of `def` encloses each of its cuts as its cut
+    /// layer requires; the first failure, as a message.
+    fn check_enclosure(&mut self, def: &ViaDef, reported: &mut BTreeSet<usize>) -> Option<String> {
+        let cuts: Vec<(usize, Rect)> = def
+            .shapes
+            .iter()
+            .filter(|(layer, _)| matches!(self.info[*layer], Info::Cut { .. }))
+            .copied()
+            .collect();
+        let pads: Vec<(usize, Rect)> = def
+            .shapes
+            .iter()
+            .filter(|(layer, _)| self.is_conductor(*layer))
+            .copied()
+            .collect();
+        for (cut_layer, cut) in &cuts {
+            let name = self.tech.layers[*cut_layer].name.clone();
+            let Info::Cut {
+                edge,
+                enclosures,
+                conditional,
+                ..
+            } = &self.info[*cut_layer]
+            else {
+                unreachable!("a cut layer")
+            };
+            let (edges, conditional) = (edge.len(), *conditional);
+            let enclosures: Vec<(Option<Side>, i64, i64)> = enclosures.clone();
+            if reported.insert(*cut_layer) {
+                if edges == 0 {
+                    self.add(
+                        Status::Unverified,
+                        "cut_spacing_unverified",
+                        name.clone(),
+                        format!(
+                            "cut layer {name} declares no edge-to-edge SPACING between cuts of \
+                             different nets; the spacing between cuts on it is not checked"
+                        ),
+                    );
+                }
+                if enclosures.is_empty() || conditional > 0 {
+                    self.add(
+                        Status::Unverified,
+                        "enclosure_unverified",
+                        name.clone(),
+                        format!(
+                            "cut layer {name} gives {} unconditional ENCLOSURE entries to check \
+                             and {} with a condition, which are not checked",
+                            enclosures.len(),
+                            conditional
+                        ),
+                    );
+                }
+            }
+            let side = |above: bool| -> Vec<Rect> {
+                pads.iter()
+                    .filter(|(layer, _)| (*layer > *cut_layer) == above)
+                    .map(|(_, pad)| *pad)
+                    .collect()
+            };
+            let (below, above) = (side(false), side(true));
+            for (pads, which) in [(&below, "below"), (&above, "above")] {
+                if !pads.iter().any(|pad| overlaps(pad, cut)) {
+                    return Some(format!(
+                        "a cut of via {} on {} touches no metal {which} it",
+                        def.name, self.tech.layers[*cut_layer].name
+                    ));
+                }
+            }
+            for (named, first, second) in enclosures {
+                let check = |pads: &[Rect]| {
+                    pads.iter().any(|pad| {
+                        overlaps(pad, cut)
+                            && enclosure_ok(pad, cut, 2 * i128::from(first), 2 * i128::from(second))
+                    })
+                };
+                let (ok, sides) = match named {
+                    None => (check(&below) && check(&above), "on either side of"),
+                    Some(Side::Below) => (check(&below), "below"),
+                    Some(Side::Above) => (check(&above), "above"),
+                };
+                if !ok {
+                    return Some(format!(
+                        "the metal {sides} a cut of via {} on {} covers it by less than {first} \
+                         and {second} database units",
+                        def.name, self.tech.layers[*cut_layer].name
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// The shapes of a placed component's pin on routing layers.
+    fn component_pin(&mut self, component: &str, pin: &str) -> Result<Geometry, PinProblem> {
+        let problem = |code: &'static str, message: String| PinProblem { code, message };
+        let Some(known) = self.components.get(component) else {
+            return Err(problem(
+                "component_unknown",
+                format!("the DEF has no component {component}"),
+            ));
+        };
+        let Some(macro_) = self.macros.get(known.model.as_str()) else {
+            return Err(problem(
+                "cell_unknown",
+                format!("the LEF files do not describe {}", known.model),
+            ));
+        };
+        let Some(declared) = macro_.pins.iter().find(|known| known.name == pin) else {
+            return Err(problem(
+                "pin_unknown",
+                format!("the LEF cell {} has no pin {pin}", macro_.name),
+            ));
+        };
+        let Some(position) = placed(known.placement) else {
+            return Err(problem(
+                "pin_unplaced",
+                format!("{component} is not placed"),
+            ));
+        };
+        let Some(size) = macro_.size else {
+            return Err(problem(
+                "macro_without_size",
+                format!("the LEF cell {} declares no SIZE", macro_.name),
+            ));
+        };
+        let label = format!("{component}/{pin}");
+        let geometry: Vec<LayerGeometry> = declared
+            .ports
+            .iter()
+            .flat_map(|port| port.geometry.iter().cloned())
+            .collect();
+        let shapes = self.macro_geometry(&label, &geometry, |point| {
+            on_component(position, size, macro_.origin, point)
+        });
+        if shapes.is_empty() {
+            return Err(problem(
+                "pin_off_stack",
+                format!("{label} has no shape on a routing layer of the graph"),
+            ));
+        }
+        Ok(shapes)
+    }
+
+    /// The shapes of a top-level pin on routing layers.
+    fn top_pin(&mut self, name: &str) -> Result<Geometry, PinProblem> {
+        let problem = |code: &'static str, message: String| PinProblem { code, message };
+        let Some(pin) = self.design.pins.iter().find(|pin| pin.name == name) else {
+            return Err(problem(
+                "pin_unknown",
+                format!("the DEF has no top-level pin {name}"),
+            ));
+        };
+        let mut shapes = Geometry::default();
+        for port in &pin.ports {
+            let Some(position) = placed(port.placement) else {
+                return Err(problem(
+                    "pin_unplaced",
+                    format!("a port of PIN {name} is not placed"),
+                ));
+            };
+            let part = self.def_geometry(&format!("PIN {name}"), &port.shapes, |(x, y)| {
+                let (x, y) = position.orientation.rotate(x, y);
+                (
+                    x + 2 * i128::from(position.location.0),
+                    y + 2 * i128::from(position.location.1),
+                )
+            });
+            shapes.exact.extend(part.exact);
+            shapes.boxed.extend(part.boxed);
+        }
+        if shapes.is_empty() {
+            return Err(problem(
+                "pin_off_stack",
+                format!("PIN {name} has no shape on a routing layer of the graph"),
+            ));
+        }
+        Ok(shapes)
+    }
+
+    /// The pin metal and the observations of every component, and the
+    /// top-level pins.
+    fn pins(&mut self) {
+        let design = self.design;
+        for component in &design.components {
+            if let Some(halo) = &component.options.route_halo {
+                self.add(
+                    Status::Unsupported,
+                    "route_halo",
+                    component.name.clone(),
+                    format!(
+                        "component {} has + ROUTEHALO {} {} {}; routing halos are not enforced",
+                        component.name, halo.distance, halo.min_layer, halo.max_layer
+                    ),
+                );
+            }
+            let Some(macro_) = self
+                .macros
+                .get(component.model.as_str())
+                .copied()
+                .filter(|_| placed(component.placement).is_some())
+            else {
+                continue;
+            };
+            let position = placed(component.placement).expect("a placed component");
+            let Some(size) = macro_.size else {
+                continue;
+            };
+            for pin in &macro_.pins {
+                let Ok(geometry) = self.component_pin(&component.name, &pin.name) else {
+                    continue;
+                };
+                let net = self
+                    .pin_nets
+                    .get(&(component.name.as_str(), pin.name.as_str()))
+                    .copied()
+                    .flatten();
+                self.push_all(&geometry, Source::Pin, net);
+            }
+            let observations = self.macro_geometry(
+                &format!("OBS of {}", component.name),
+                &macro_.obstructions,
+                |point| on_component(position, size, macro_.origin, point),
+            );
+            self.push_all(&observations, Source::Observation, None);
+        }
+        for pin in &design.pins {
+            let net = self
+                .nets
+                .iter()
+                .any(|n| n.name == pin.net)
+                .then_some(pin.net.as_str());
+            if pin
+                .ports
+                .iter()
+                .flat_map(|port| &port.shapes)
+                .any(|shape| match shape {
+                    PinShape::Rect { rule, .. } | PinShape::Polygon { rule, .. } => rule.is_some(),
+                })
+            {
+                self.add(
+                    Status::Unsupported,
+                    "pin_rule_unsupported",
+                    format!("PIN {}", pin.name),
+                    format!(
+                        "a shape of top-level pin {} states + SPACING or + DESIGNRULEWIDTH, \
+                         which is not enforced",
+                        pin.name
+                    ),
+                );
+            }
+            if let Ok(geometry) = self.top_pin(&pin.name) {
+                self.push_all(&geometry, Source::Pin, net);
+            }
+        }
+    }
+
+    fn blockages(&mut self) {
+        for blockage in &self.design.blockages {
+            let Blockage::Layer(layer) = blockage else {
+                continue;
+            };
+            if matches!(
+                layer.purpose,
+                Some(BlockagePurpose::Slots) | Some(BlockagePurpose::Fills)
+            ) {
+                continue;
+            }
+            if let Some(rule) = &layer.rule {
+                let what = match rule {
+                    PinRule::Spacing(_) => "SPACING",
+                    PinRule::DesignRuleWidth(_) => "DESIGNRULEWIDTH",
+                };
+                self.add(
+                    Status::Unsupported,
+                    "blockage_rule_unsupported",
+                    layer.layer.clone(),
+                    format!(
+                        "a blockage on {} states + {what}, which is not enforced; only its \
+                         shapes block",
+                        layer.layer
+                    ),
+                );
+            }
+            let Some(at) = self.layer(&layer.layer) else {
+                self.add(
+                    Status::Unsupported,
+                    "layer_unknown",
+                    layer.layer.clone(),
+                    format!("a blockage names undeclared layer {}", layer.layer),
+                );
+                continue;
+            };
+            for shape in &layer.shapes {
+                let drawn = match shape {
+                    ViaGeometry::Rect([a, b]) => Drawn::Exact(vec![rect(doubled(*a), doubled(*b))]),
+                    ViaGeometry::Polygon(points) => {
+                        let points: Vec<_> = points.iter().map(|p| doubled(*p)).collect();
+                        polygon(&points)
+                    }
+                };
+                match drawn {
+                    Drawn::Exact(parts) => {
+                        for part in parts {
+                            self.push(at, part, Source::Blockage, None);
+                        }
+                    }
+                    Drawn::Boxed(parts) => {
+                        self.boxed(&layer.layer, at);
+                        for part in parts {
+                            self.push(at, part, Source::Blockage, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The width of a wire and, on a regular net, the extension of its ends
+    /// that state none; else a code and a message.
+    fn wire_size(
+        &mut self,
+        record: &DefNet,
+        special: bool,
+        segment: &RouteSegment,
+        layer: usize,
+    ) -> Result<(i64, Option<i64>), PinProblem> {
+        let name = &self.tech.layers[layer].name;
+        let unknown = || PinProblem {
+            code: "wire_width_unknown",
+            message: format!(
+                "a wire of net {} on {name} has no width; it is not drawn",
+                record.name
+            ),
+        };
+        if special {
+            return segment.width.map(|width| (width, None)).ok_or_else(unknown);
+        }
+        let rule = match &segment.taper {
+            Some(Taper::Default) => None,
+            Some(Taper::Rule(rule)) => Some(rule),
+            None => record.non_default_rule.as_ref(),
+        };
+        let Some(rule) = rule else {
+            return match &self.tech.layers[layer].kind {
+                LayerKind::Routing(routing) => Ok((routing.width, None)),
+                _ => Err(unknown()),
+            };
+        };
+        if segment.taper.is_some() {
+            self.add(
+                Status::Unsupported,
+                "taper_rule_unsupported",
+                record.name.clone(),
+                format!(
+                    "a wire of net {} on {name} is under TAPERRULE {rule}; its width is read \
+                     from the rule and its spacing is not checked",
+                    record.name
+                ),
+            );
+        }
+        let found = self
+            .design
+            .non_default_rules
+            .iter()
+            .find(|known| known.name == *rule)
+            .and_then(|known| known.layers.iter().find(|l| l.layer == *name));
+        match found {
+            Some(found) => Ok((found.width, found.wire_extension)),
+            None => Err(PinProblem {
+                code: "rule_unknown",
+                message: format!(
+                    "the DEF gives no width on {name} for the rule {rule} of net {}; the wire \
+                     is not drawn",
+                    record.name
+                ),
+            }),
+        }
+    }
+
+    /// The shapes of a via a route names, at `at` turned by its
+    /// orientation, and the conductors among their layers.
+    fn via_at(&mut self, via: &ViaReference, at: (i128, i128)) -> Option<PlacedVia> {
+        let found = self
+            .vias
+            .iter()
+            .find(|(name, _)| name == &via.name)
+            .and_then(|(_, def)| def.as_ref());
+        let Some(def) = found else {
+            self.add(
+                Status::Unsupported,
+                "via_unknown",
+                via.name.clone(),
+                format!("no via is named {}", via.name),
+            );
+            return None;
+        };
+        let turn = |(x, y): (i128, i128)| {
+            let (x, y) = via.orientation.map_or((x, y), |o| o.rotate(x, y));
+            (x + at.0, y + at.1)
+        };
+        let shapes = def
+            .shapes
+            .iter()
+            .map(|(layer, r)| (*layer, rect(turn((r[0], r[1])), turn((r[2], r[3])))))
+            .collect();
+        let conductors: Vec<usize> = def
+            .shapes
+            .iter()
+            .map(|(layer, _)| *layer)
+            .filter(|&layer| self.is_conductor(layer))
+            .collect();
+        Some((shapes, conductors))
+    }
+
+    fn segment(&mut self, record: &'a DefNet, special: bool, segment: &RouteSegment) {
+        let net = (!special).then_some(record.name.as_str());
+        let Some(mut layer) = self.layer(&segment.layer) else {
+            self.add(
+                Status::Unsupported,
+                "layer_unknown",
+                record.name.clone(),
+                format!(
+                    "a wire of net {} runs on undeclared layer {}",
+                    record.name, segment.layer
+                ),
+            );
+            return;
+        };
+        let mut previous: Option<&RoutePoint> = None;
+        for point in &segment.points {
+            let here = doubled(point.location);
+            if let Some(from) = previous.filter(|from| from.location != point.location) {
+                let problem = match self.wire_size(record, special, segment, layer) {
+                    Ok(size) => {
+                        self.wire(record, special, from, point, size, layer);
+                        None
+                    }
+                    Err(problem) => Some(problem),
+                };
+                if let Some(problem) = problem {
+                    self.add(
+                        Status::Unsupported,
+                        problem.code,
+                        record.name.clone(),
+                        problem.message,
+                    );
+                    previous = Some(point);
+                    continue;
+                }
+            }
+            for via in &point.vias {
+                if let Some((shapes, conductors)) = self.via_at(via, here) {
+                    let mut distinct = conductors;
+                    distinct.sort_unstable();
+                    distinct.dedup();
+                    for (at, rect) in shapes {
+                        self.push(at, rect, Source::Wiring, net);
+                    }
+                    if distinct.len() == 2 && distinct.contains(&layer) {
+                        layer ^= distinct[0] ^ distinct[1];
+                    }
+                }
+            }
+            for [x1, y1, x2, y2] in &point.patches {
+                let patch = rect(
+                    (here.0 + 2 * i128::from(*x1), here.1 + 2 * i128::from(*y1)),
+                    (here.0 + 2 * i128::from(*x2), here.1 + 2 * i128::from(*y2)),
+                );
+                self.push(layer, patch, Source::Wiring, net);
+            }
+            previous = Some(point);
+        }
+    }
+
+    /// The wire between two consecutive points of a segment.
+    fn wire(
+        &mut self,
+        record: &'a DefNet,
+        special: bool,
+        from: &RoutePoint,
+        to: &RoutePoint,
+        size: (i64, Option<i64>),
+        layer: usize,
+    ) {
+        let net = (!special).then_some(record.name.as_str());
+        let here = doubled(to.location);
+        let there = doubled(from.location);
+        if here.0 != there.0 && here.1 != there.1 {
+            self.add(
+                Status::Unsupported,
+                "wire_not_manhattan",
+                record.name.clone(),
+                format!(
+                    "a wire of net {} on {} runs neither horizontally nor vertically; it is \
+                     not drawn",
+                    record.name, self.tech.layers[layer].name
+                ),
+            );
+            return;
+        }
+        let half = i128::from(size.0);
+        let reach = |end: &RoutePoint| match end.extension {
+            Some(extension) => 2 * i128::from(extension),
+            None if special => 0,
+            None => size.1.map_or(half, |value| 2 * i128::from(value)),
+        };
+        let (before, after) = (reach(from), reach(to));
+        let wire = if here.1 == there.1 {
+            let (low, high) = if there.0 < here.0 {
+                (there.0 - before, here.0 + after)
+            } else {
+                (here.0 - after, there.0 + before)
+            };
+            [low, here.1 - half, high, here.1 + half]
+        } else {
+            let (low, high) = if there.1 < here.1 {
+                (there.1 - before, here.1 + after)
+            } else {
+                (here.1 - after, there.1 + before)
+            };
+            [here.0 - half, low, here.0 + half, high]
+        };
+        self.push(layer, wire, Source::Wiring, net);
+    }
+
+    fn wiring(&mut self) {
+        let design = self.design;
+        for (records, special) in [(&design.nets, false), (&design.special_nets, true)] {
+            for record in records {
+                if let Some(rule) = &record.non_default_rule {
+                    self.add(
+                        Status::Unsupported,
+                        "nondefault_rule",
+                        record.name.clone(),
+                        format!(
+                            "net {} is under + NONDEFAULTRULE {rule}; it is not routed, and the \
+                             spacing of its wiring is not checked",
+                            record.name
+                        ),
+                    );
+                    if !special {
+                        self.unrouted.insert(record.name.as_str());
+                    }
+                }
+                for segment in record.routes.iter().flat_map(|route| &route.segments) {
+                    self.segment(record, special, segment);
+                }
+            }
+        }
+    }
+
+    /// The shapes of every move, and whether an obstacle blocks it.
+    fn moves(
+        &self,
+        graph: &Graph,
+        grids: &[Grid],
+        defs: &[&ViaDef],
+        bins: &Bins,
+    ) -> (Vec<Vec<(usize, Rect)>>, Vec<bool>) {
+        let mut shapes = Vec::with_capacity(graph.move_count());
+        let mut blocked = Vec::with_capacity(graph.move_count());
+        for m in 0..graph.move_count() {
+            let shape = match graph.get(m).expect("a move of the graph") {
+                Move::Wire { from, to } => {
+                    let grid = &grids[from.layer];
+                    let half = i128::from(grid.width);
+                    let (x, y) = (2 * i128::from(from.x), 2 * i128::from(from.y));
+                    let r = match grid.direction {
+                        Direction::Horizontal => [x, y - half, 2 * i128::from(to.x), y + half],
+                        Direction::Vertical => [x - half, y, x + half, 2 * i128::from(to.y)],
+                    };
+                    vec![(grid.tech, r)]
+                }
+                Move::Via { via, x, y } => {
+                    let (x, y) = (2 * i128::from(x), 2 * i128::from(y));
+                    defs[via]
+                        .shapes
+                        .iter()
+                        .map(|(layer, r)| (*layer, [r[0] + x, r[1] + y, r[2] + x, r[3] + y]))
+                        .collect()
+                }
+            };
+            let hit = shape.iter().any(|(layer, r)| {
+                bins.near(*layer, r, 2 * i128::from(self.spacing(*layer)))
+                    .into_iter()
+                    .any(|i| too_close(r, &bins.items[i].1, 2 * i128::from(self.spacing(*layer))))
+            });
+            shapes.push(shape);
+            blocked.push(hit);
+        }
+        (shapes, blocked)
+    }
+
+    /// Whether two shapes on a layer of the graph are too close for two
+    /// nets, in doubled units.
+    fn rule_broken(&self, layer: usize, a: &Rect, b: &Rect) -> bool {
+        let Info::Cut { edge, center, .. } = &self.info[layer] else {
+            return too_close(a, b, 2 * i128::from(self.spacing(layer)));
+        };
+        edge.iter().any(|s| too_close(a, b, 2 * i128::from(*s)))
+            || center.iter().any(|s| centres_close(a, b, i128::from(*s)))
+    }
+
+    fn conflicts(
+        &self,
+        graph: &Graph,
+        move_shapes: &[Vec<(usize, Rect)>],
+        least: i128,
+    ) -> Vec<[Move; 2]> {
+        let mut items = Vec::new();
+        let mut owners = Vec::new();
+        for (m, shapes) in move_shapes.iter().enumerate() {
+            for shape in shapes {
+                items.push(*shape);
+                owners.push(m);
+            }
+        }
+        let rects: Vec<Rect> = items.iter().map(|(_, r)| *r).collect();
+        let bins = Bins::new(items, extent(&rects), least);
+        let mut pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for (m, shapes) in move_shapes.iter().enumerate() {
+            for (layer, r) in shapes {
+                let spacing = 2 * i128::from(self.spacing(*layer));
+                for i in bins.near(*layer, r, spacing) {
+                    let other = owners[i];
+                    if other <= m
+                        || graph
+                            .nodes_of(m)
+                            .iter()
+                            .any(|n| graph.nodes_of(other).contains(n))
+                    {
+                        continue;
+                    }
+                    if self.rule_broken(*layer, r, &bins.items[i].1) {
+                        pairs.insert((m, other));
+                    }
+                }
+            }
+        }
+        pairs
+            .into_iter()
+            .map(|(a, b)| {
+                [
+                    graph.get(a).expect("a move of the graph"),
+                    graph.get(b).expect("a move of the graph"),
+                ]
+            })
+            .collect()
+    }
+
+    /// Whether a node keeps a move no obstacle blocks.
+    fn node_free(ctx: &Ctx, node: Node) -> bool {
+        ctx.graph
+            .index(node)
+            .is_some_and(|at| ctx.graph.moves_at(at).iter().any(|&m| !ctx.blocked[m]))
+    }
+
+    /// Whether an access wire of `net` on `layer` comes too close to the
+    /// shape of another net.
+    fn crosses(&self, ctx: &Ctx, layer: usize, wire: &Rect, net: Option<&str>) -> bool {
+        if !has_area(wire) {
+            return false;
+        }
+        let spacing = 2 * i128::from(self.spacing(layer));
+        ctx.bins.near(layer, wire, spacing).into_iter().any(|i| {
+            let shape = &self.shapes[i];
+            shape.net.is_none_or(|other| Some(other) != net)
+                && too_close(wire, &shape.rect, spacing)
+        })
+    }
+
+    /// The cheapest via at `node` whose shapes come close to no metal but
+    /// the terminal's own net: the move, and its pad on the node's layer.
+    fn access_via(&self, ctx: &Ctx, net: Option<&str>, node: Node) -> Option<(usize, Rect)> {
+        let at = ctx.graph.index(node)?;
+        ctx.graph
+            .moves_at(at)
+            .iter()
+            .filter_map(|&m| {
+                matches!(ctx.graph.get(m), Some(Move::Via { .. }))
+                    .then_some(m)
+                    .filter(|&m| {
+                        ctx.shapes[m]
+                            .iter()
+                            .all(|&(layer, rect)| !self.crosses(ctx, layer, &rect, net))
+                    })
+            })
+            .min_by_key(|&m| (ctx.graph.cost(m), m))
+            .map(|m| {
+                let pad = ctx.shapes[m]
+                    .iter()
+                    .find(|&&(layer, _)| self.routing(layer) == Some(node.layer))
+                    .map_or([0; 4], |(_, rect)| *rect);
+                (m, pad)
+            })
+    }
+
+    /// The candidates that reach one terminal shape; the access vias are
+    /// added to `opened`.
+    #[allow(clippy::too_many_arguments)]
+    fn access(
+        &self,
+        ctx: &Ctx,
+        net: Option<&str>,
+        routing: usize,
+        rect: &Rect,
+        out: &mut Vec<Access>,
+        opened: &mut BTreeSet<usize>,
+    ) {
+        let grid = &ctx.grids[routing];
+        let half = i128::from(grid.width);
+        let tech = grid.tech;
+        let horizontal = grid.direction == Direction::Horizontal;
+        let (c0, c1, a0, a1) = if horizontal {
+            (rect[1], rect[3], rect[0], rect[2])
+        } else {
+            (rect[0], rect[2], rect[1], rect[3])
+        };
+        let node = |track: i64, stop: i64| {
+            if horizontal {
+                Node {
+                    layer: routing,
+                    x: stop,
+                    y: track,
+                }
+            } else {
+                Node {
+                    layer: routing,
+                    x: track,
+                    y: stop,
+                }
+            }
+        };
+        let wire = |across: [i128; 2], along: [i128; 2]| {
+            if horizontal {
+                [along[0], across[0], along[1], across[1]]
+            } else {
+                [across[0], along[0], across[1], along[1]]
+            }
+        };
+        let cost = |length: i128| {
+            u32::try_from(length)
+                .unwrap_or(MAX_FACTOR)
+                .saturating_mul(WIRE_COST)
+                .min(MAX_FACTOR)
+        };
+        let free = |track: i64, stop: i64| Self::node_free(ctx, node(track, stop));
+        let stops: &Vec<i64> = &ctx.graph.layers()[routing].stops;
+        let crossing: Vec<i64> = grid
+            .tracks
+            .iter()
+            .copied()
+            .filter(|&t| {
+                let t = 2 * i128::from(t);
+                t - half < c1 && c0 < t + half
+            })
+            .collect();
+        if !crossing.is_empty() {
+            for track in crossing {
+                let across = [2 * i128::from(track) - half, 2 * i128::from(track) + half];
+                // A via from the terminal's own metal, at the lowest stop
+                // inside the shape.
+                let inside = stops.partition_point(|&s| 2 * i128::from(s) <= a0);
+                if let Some(&stop) = stops.get(inside).filter(|&&s| 2 * i128::from(s) < a1) {
+                    let node = node(track, stop);
+                    if let Some((m, pad)) = self.access_via(ctx, net, node) {
+                        opened.insert(m);
+                        out.push(Access {
+                            node,
+                            cost: 0,
+                            kind: AccessKind::Via,
+                            wire: pad,
+                        });
+                    }
+                }
+                let sides = [
+                    (
+                        a1,
+                        stops[stops.partition_point(|&s| 2 * i128::from(s) <= a1)..].to_vec(),
+                    ),
+                    (
+                        a0,
+                        stops[..stops.partition_point(|&s| 2 * i128::from(s) < a0)]
+                            .iter()
+                            .rev()
+                            .copied()
+                            .collect(),
+                    ),
+                ];
+                for (edge, order) in sides {
+                    for stop in order {
+                        let s = 2 * i128::from(stop);
+                        let access = wire(across, [edge.min(s), edge.max(s)]);
+                        if self.crosses(ctx, tech, &access, net) {
+                            break;
+                        }
+                        if free(track, stop) {
+                            out.push(Access {
+                                node: node(track, stop),
+                                cost: cost((s - edge).abs() / 2),
+                                kind: AccessKind::Track,
+                                wire: access,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let step = 2 * i128::from(grid.step);
+        let below = grid
+            .tracks
+            .iter()
+            .copied()
+            .rfind(|&t| 2 * i128::from(t) < c0);
+        let above = grid
+            .tracks
+            .iter()
+            .copied()
+            .find(|&t| 2 * i128::from(t) > c1);
+        let middle = (a0 + a1) / 2;
+        for (track, edge) in [(below, c0), (above, c1)] {
+            let Some(track) = track else {
+                continue;
+            };
+            let t = 2 * i128::from(track);
+            let length = (edge - t).abs();
+            if length > step {
+                continue;
+            }
+            let mut inside: Vec<i64> = stops
+                .iter()
+                .copied()
+                .filter(|&s| {
+                    let s = 2 * i128::from(s);
+                    s + half > a0 && s - half < a1
+                })
+                .collect();
+            inside.sort_by_key(|&s| ((2 * i128::from(s) - middle).abs(), s));
+            for stop in inside {
+                let s = 2 * i128::from(stop);
+                let access = wire([t.min(edge), t.max(edge)], [s - half, s + half]);
+                if self.crosses(ctx, tech, &access, net) {
+                    continue;
+                }
+                let node = node(track, stop);
+                if let Some((m, _)) = self.access_via(ctx, net, node) {
+                    opened.insert(m);
+                    out.push(Access {
+                        node,
+                        cost: cost(length / 2),
+                        kind: AccessKind::Jog,
+                        wire: access,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    /// One terminal of a net: its candidates, or `None` when none reaches
+    /// it, which is reported.
+    fn terminal(
+        &mut self,
+        ctx: &Ctx,
+        net: Option<&'a str>,
+        label: String,
+        geometry: &Geometry,
+        opened: &mut BTreeSet<usize>,
+    ) -> Option<Terminal> {
+        let mut access = Vec::new();
+        for (layer, rect) in &geometry.exact {
+            if let Some(routing) = self.routing(*layer) {
+                self.access(ctx, net, routing, rect, &mut access, opened);
+            }
+        }
+        access.sort_by_key(|a| (a.cost, a.node.layer, a.node.x, a.node.y));
+        access.dedup_by_key(|a| a.node);
+        let dropped = access.len().saturating_sub(MAX_CANDIDATES);
+        access.truncate(MAX_CANDIDATES);
+        if access.is_empty() {
+            self.add(
+                Status::Inaccessible,
+                "pin_inaccessible",
+                label,
+                "no track, via or jog reaches the pin without crossing the metal of another \
+                 net or an obstacle",
+            );
+            return None;
+        }
+        Some(Terminal {
+            label,
+            access,
+            dropped,
+        })
+    }
+
+    /// The nets to route, with their terminals.
+    fn terminals(&mut self, ctx: &Ctx) -> (Vec<NetInput>, BTreeSet<usize>) {
+        let design = self.design;
+        let mut opened = BTreeSet::new();
+        let mut routed = Vec::new();
+        let nets: Vec<&DefNet> = self.nets.clone();
+        for first in nets {
+            let name = first.name.as_str();
+            if self.unrouted.contains(name) {
+                continue;
+            }
+            let mut terminals = Vec::new();
+            let mut ok = true;
+            let mut done: BTreeSet<(&str, &str)> = BTreeSet::new();
+            let records: Vec<&DefNet> = design.nets.iter().filter(|r| r.name == name).collect();
+            for record in &records {
+                for connection in &record.connections {
+                    let mut targets: Vec<(String, Result<Geometry, PinProblem>)> = Vec::new();
+                    match connection {
+                        Connection::Pin(pin) => {
+                            if done.insert(("", pin.as_str())) {
+                                targets.push((format!("PIN {pin}"), self.top_pin(pin)));
+                            }
+                        }
+                        Connection::Component { component, pin } => {
+                            let components: Vec<&str> = match connection.wildcard_pin() {
+                                None => vec![component.as_str()],
+                                Some(_) => {
+                                    let found = design.wildcard_components(pin, |c, p| {
+                                        self.macros
+                                            .get(c.model.as_str())
+                                            .is_some_and(|m| m.pins.iter().any(|k| k.name == p))
+                                    });
+                                    match found {
+                                        Some(found) if !found.is_empty() => {
+                                            found.iter().map(|c| c.name.as_str()).collect()
+                                        }
+                                        _ => {
+                                            self.add(
+                                                Status::Inaccessible,
+                                                "wildcard_matches_nothing",
+                                                format!("( * {pin} )"),
+                                                format!(
+                                                    "no component's cell declares the pin {pin}"
+                                                ),
+                                            );
+                                            ok = false;
+                                            Vec::new()
+                                        }
+                                    }
+                                }
+                            };
+                            for component in components {
+                                if done.insert((component, pin.as_str())) {
+                                    targets.push((
+                                        format!("{component}/{pin}"),
+                                        self.component_pin(component, pin),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    for (label, geometry) in targets {
+                        let geometry = match geometry {
+                            Ok(geometry) => geometry,
+                            Err(problem) => {
+                                self.add(
+                                    Status::Inaccessible,
+                                    problem.code,
+                                    label,
+                                    problem.message,
+                                );
+                                ok = false;
+                                continue;
+                            }
+                        };
+                        match self.terminal(ctx, Some(name), label, &geometry, &mut opened) {
+                            Some(terminal) => terminals.push(terminal),
+                            None => ok = false,
+                        }
+                    }
+                }
+            }
+            if ok && !terminals.is_empty() {
+                routed.push(NetInput {
+                    name: name.to_owned(),
+                    terminals,
+                });
+            }
+        }
+        (routed, opened)
+    }
+}
+
+/// The stops of a layer: the tracks of every layer of the other direction.
+fn stops_of(grid: &Grid, grids: &[Grid]) -> Vec<i64> {
+    let mut stops: Vec<i64> = grids
+        .iter()
+        .filter(|other| other.direction != grid.direction)
+        .flat_map(|other| other.tracks.iter().copied())
+        .collect();
+    stops.sort_unstable();
+    stops.dedup();
+    stops
+}
+
+fn via_cost(def: &ViaDef, grids: &[Grid]) -> u32 {
+    let step = |index: usize| grids.get(index).map_or(1, |grid| grid.step);
+    let Some((bottom, top)) = def.stack else {
+        return 1;
+    };
+    u32::try_from(step(bottom).max(step(top)))
+        .unwrap_or(MAX_FACTOR)
+        .clamp(1, MAX_FACTOR)
+}
