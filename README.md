@@ -17,7 +17,15 @@ legalizer for standard cells and a placement verifier that checks row and die
 containment, site alignment, orientation and overlaps. An analytical global
 placer (`place::global`) spreads the standard cells around fixed pins and
 macros with Nesterov's method, hands the result to the legalizer and records
-its convergence as bounded JSON; it is not timing-driven.
+its convergence as bounded JSON. It can weight nets by criticality from
+Chronos timing guidance.
+
+The floorplanner packs hard macros and fences soft modules. Post-placement
+electrical repair can upsize gates or insert repeaters, then legalizes and
+verifies the edited placement. The routing library provides global and
+detailed routing kernels and derives capacities, tracks and pin access from
+placed LEF/DEF. Connecting the routing stages to emit and independently
+verify routed DEF is tracked in [#196](https://github.com/2AMLogic/ariadne-pnr/issues/196).
 
 The `ariadne-check` command judges a finished place-and-route submission
 from any tool against its design inputs: die, ports, macros and sequential
