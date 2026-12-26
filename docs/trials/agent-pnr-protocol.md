@@ -88,13 +88,24 @@ One image, built on the host with a network and run without one.
   replaces the registry. `cargo build --offline` needs no network.
 - **The repository** at the starting commit, and **the design's inputs**,
   checked against `manifest.json`.
+- **The agent's harness**, from the commit of the confined pilot on
+  ([Reaching a hosted model](#reaching-a-hosted-model)): OpenCode 1.19.6,
+  the linux-x64 binary of its npm package, pinned by SHA-256 in
+  `scripts/trials/agent-pnr/agent.json`, with `agent.sh`, which runs it once
+  on the brief. It is configured there and nowhere the agent can override:
+  one model, no sub-agents (`task`), no web tools, every other tool allowed.
+  That ban is by configuration; what enforces "one conversation" is the
+  meter, which records when two turns overlap.
 - **No tool of the judging side**, and no credential.
-- **Run:** `--network none`, every capability dropped, a read-only root, a
-  tmpfs `/tmp`, 2 CPUs, 8 GiB, 512 processes, and three mounts: `/work`, the
-  agent's workspace, with the repository, a copy of the inputs and the brief;
-  `/out`, where it submits; and `/reports`, read-only, where its reports
-  come back. The judge reads its own copy of the inputs, so nothing the agent
-  writes can change what its submission is compared with.
+- **Run:** `--network none`, or the network of the proxy, below; every
+  capability dropped, a read-only root, a tmpfs `/tmp`, 2 CPUs, 8 GiB, 512
+  processes, and four mounts: `/work`, the agent's workspace, with the
+  repository, a copy of the inputs and the brief; `/out`, where it submits;
+  `/reports`, read-only, where its reports come back; and `/harness`, where
+  the harness keeps its transcript and its session store. The agent can write
+  there, so the credit cap is never read from it. The judge reads its own
+  copy of the inputs, so nothing the agent writes can change what its
+  submission is compared with.
 
 The repository is not the whole commit: `container.sh workspace` puts in an
 explicit list (the manifests, licence, README, contributing guide, the two
@@ -104,22 +115,34 @@ results, and the judging scripts stay out.
 
 `trial.py stage` refuses an input the baseline's receipt does not record.
 `scripts/trials/agent-pnr/container.sh build` builds the image, with no paper
-whose digest differs from its pin; `container.sh start`
+whose digest differs from its pin and no harness binary that is not the one
+pinned; `container.sh start`
 runs it after checking the inputs and the agent's copy of them, and `container.sh probe` records,
-from inside, that no host is reachable. Its
+from inside, that no host is reachable and that the model answers through the
+proxy. Its
 [README](../../scripts/trials/agent-pnr/README.md) gives the commands.
 
 ### Reaching a hosted model
 
-A container with `--network none` cannot reach a hosted model, so the full
-run's container is to join one internal Docker network whose only other
-member is a reverse proxy. The proxy would be the container's only route. It
-would forward to the model's API host and to nothing else, and add the
-credential itself, from a file on the host, so that the key never enters the
-container. Everything else a build or an agent might want, such as a package
-index, would be unreachable. This is specified, not built: its one target is
-the model the operator chooses. It is built, and probed from inside, before
-the full run. The pilot needed none of it: its container had no network.
+A container with `--network none` cannot reach a hosted model, so a run with
+one joins an internal Docker network whose only other member is a reverse
+proxy, `scripts/trials/agent-pnr/proxy.py`. The proxy is the container's only
+route. It forwards to the model's API host, under one path prefix, and to
+nothing else: every other path, and every tunnel, is answered 403 and
+recorded. It adds the credential itself, from a file on the host that only
+its container mounts, read-only, so the key never enters the agent's. The
+proxy needs a route out, and Docker attaches no container to both the default
+bridge and a network of its own, so it sits on a second network of the run as
+well; the agent's container is on the first alone.
+
+The proxy meters as it forwards. Each response's `usage`, as the model's API
+reports it, is appended to `meter.jsonl` with the time, the path, the model,
+the status and how the response ended; nothing else is kept, and the file is
+on the host. It is what the credit cap is counted from. An answer that the
+harness stops reading is read to its end all the same, so its cost is known.
+This was specified, not built, until the confined pilot of 2026-12-26 built it
+and probed it from inside
+([`agent-pnr-confined-pilot-probe.json`](agent-pnr-confined-pilot-probe.json)).
 
 ### Papers
 
@@ -244,8 +267,11 @@ applies the first three; what was submitted before the stop is still judged.
   drains the submissions, an ID without a score leaves the run incomplete.
 - **The credit cap.** The operator's decision fixes a cap in plan credits,
   from the pilot's rate. The supervisor reads the token count, from the
-  container's start, and stops the run at the cap, as at the limit. It also
-  stops the run when the count cannot be read.
+  container's start, in the proxy's meter, which is on the host: the agent
+  cannot change what it spent. It stops the run at the cap, as at the limit,
+  and it stops the run when the count cannot be read: a turn was answered
+  without a usage, or the model has no credit multipliers. A turn the model
+  refused spent nothing.
 - **The plan runs out.** If the model refuses before any of these, the run
   ends and is recorded as ended by quota, at the level reached.
 - **A harness fault.** If the proxy, the container or the channel fails, the
@@ -277,11 +303,18 @@ Its results are not a trial result: the design was seen, the run was short,
 and its agent was whoever ran it. It ran on 2026-12-25, for 25 minutes:
 [`agent-pnr-results.md`](agent-pnr-results.md#the-pilot).
 
+The operator then ruled for a second pilot, of one hour, with an agent
+confined in this harness, at about 4 000 plan credits, before the full run is
+asked for again. It ran on 2026-12-26 with OpenCode 1.19.6 and
+`zai-coding-plan/glm-5.4`, the model of the first pilot, which the ruling
+names only by its credits:
+[`agent-pnr-results.md`](agent-pnr-results.md#the-confined-pilot).
+
 ## Before the full run
 
 - [x] The protocol is committed.
 - [ ] The pilot has run, its token estimate is posted, and the operator's
   decision is recorded.
 - [ ] Every entry of `papers.json` has a URL and a SHA-256.
-- [ ] The proxy is built for the chosen model, and a probe from inside the
+- [x] The proxy is built for the chosen model, and a probe from inside the
   container has recorded that the model's host answers and no other does.

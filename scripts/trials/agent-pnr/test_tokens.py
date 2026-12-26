@@ -117,5 +117,106 @@ class Credits(Store):
         self.assertIsNone(self.usage(sessions=["s1"])["credits"]["other"])
 
 
+class Classes(unittest.TestCase):
+    def test_openai_usage_follows_the_stores_arithmetic(self):
+        usage = {"prompt_tokens": 1200, "completion_tokens": 40, "total_tokens": 1240,
+                 "prompt_tokens_details": {"cached_tokens": 1000}, "completion_tokens_details": {"reasoning_tokens": 12}}
+        # 1200 prompt, 1000 of them cached: 200 uncached. 40 completion, 12 of them reasoning: 28 the rest.
+        self.assertEqual(tokens.classes(usage), {"input": 200, "cache_read": 1000, "cache_write": 0, "output": 28, "reasoning": 12})
+        bare = {"prompt_tokens": 7, "completion_tokens": 3}
+        self.assertEqual(tokens.classes(bare), {"input": 7, "cache_read": 0, "cache_write": 0, "output": 3, "reasoning": 0})
+        self.assertAlmostEqual(tokens.credits(tokens.classes(usage), "glm-5.4"), (200 * 4.6 + 1000 * 1.1 + 40 * 16) / 10_000)
+
+    def test_anthropic_usage_is_read_too(self):
+        usage = {"input_tokens": 200, "output_tokens": 40, "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 50}
+        self.assertEqual(tokens.classes(usage), {"input": 200, "cache_read": 1000, "cache_write": 50, "output": 40, "reasoning": 0})
+
+    def test_a_missing_or_malformed_count_is_no_class(self):
+        for usage in (None, {}, {"prompt_tokens": 10}, {"prompt_tokens": "10", "completion_tokens": 1},
+                      {"prompt_tokens": 10, "completion_tokens": 1, "prompt_tokens_details": "x"},
+                      {"prompt_tokens": 10, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": None}},
+                      {"prompt_tokens": 10, "completion_tokens": -1}):
+            with self.subTest(usage=usage):
+                self.assertIsNone(tokens.classes(usage))
+
+
+class Metered(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.meter = Path(self.temp.name)
+
+    def row(self, minutes, **row):
+        with open(self.meter / "meter.jsonl", "a") as stream:
+            stream.write(json.dumps({"at": rfc(minutes), "turn": True, "status": 200, "ended": "done",
+                                     "model": "glm-5.4", **row}) + "\n")
+
+    def usage(self, **usage):
+        return {"prompt_tokens": usage.get("prompt", 100), "completion_tokens": usage.get("completion", 10),
+                "prompt_tokens_details": {"cached_tokens": usage.get("cached", 900)},
+                "completion_tokens_details": {"reasoning_tokens": usage.get("reasoning", 5)}}
+
+    def test_rows_are_summed_by_class_in_the_window(self):
+        self.row(1, usage=self.usage())
+        self.row(2, usage=self.usage(prompt=200, cached=0, completion=20, reasoning=0))
+        self.row(3, turn=False, path="/models")
+        self.row(4, usage=self.usage(prompt=7))
+        self.row(-5, usage=self.usage(prompt=400))
+        report = tokens.metered(self.meter, rfc(0), rfc(3))
+        # The first row's prompt is 900 cached tokens and 100 others; the second's are all uncached.
+        self.assertEqual(report["tokens"], {"input": 200, "cache_read": 900, "cache_write": 0, "output": 25, "reasoning": 5})
+        self.assertEqual((report["turns"], report["sessions"], report["incomplete_turns"]), (2, 1, 0))
+        self.assertAlmostEqual(report["credits"]["glm-5.4"], (200 * 4.6 + 900 * 1.1 + 30 * 16) / 10_000)
+
+    def test_an_answered_turn_without_a_readable_usage_is_incomplete(self):
+        self.row(1)
+        self.row(2, usage=None)
+        self.row(3, ended="upstream")
+        self.row(4, ended="client")
+        self.row(5, usage={"prompt_tokens": 1})
+        report = tokens.metered(self.meter, rfc(0), None)
+        self.assertEqual((report["turns"], report["incomplete_turns"]), (0, 5))
+
+    def test_a_turn_read_whole_counts_whatever_became_of_the_harness_afterwards(self):
+        self.row(1, ended="client", usage=self.usage())
+        self.row(2, ended="closed", usage=self.usage())
+        report = tokens.metered(self.meter, rfc(0), None)
+        self.assertEqual((report["turns"], report["incomplete_turns"]), (2, 0))
+
+    def test_a_turn_in_flight_has_no_tokens_yet(self):
+        self.row(1, event="start", id=1, turn=None, status=None, ended=None)
+        report = tokens.metered(self.meter, rfc(0), None)
+        self.assertEqual((report["turns"], report["incomplete_turns"], report["in_flight"]), (0, 0, 1))
+        self.row(2, id=1, usage=self.usage())
+        report = tokens.metered(self.meter, rfc(0), None)
+        self.assertEqual((report["turns"], report["incomplete_turns"], report["in_flight"]), (1, 0, 0))
+
+    def test_a_turn_the_model_refused_spent_nothing(self):
+        self.row(1, status=429)
+        self.row(2, status=None, ended="upstream")
+        self.row(3, status=502)
+        report = tokens.metered(self.meter, rfc(0), None)
+        self.assertEqual((report["turns"], report["incomplete_turns"], report["failed_turns"]), (0, 0, 3))
+        self.assertEqual(report["tokens"]["input"], 0)
+
+    def test_a_request_the_proxy_refused_is_listed_and_not_counted(self):
+        self.row(1, refused="not under the model's path", path="/v1/x")
+        report = tokens.metered(self.meter, rfc(0), None)
+        self.assertEqual(report["refused"], [{"at": rfc(1), "path": "/v1/x", "reason": "not under the model's path"}])
+        self.assertEqual(report["turns"], 0)
+
+    def test_no_meter_is_no_session_and_a_cut_row_is_skipped(self):
+        self.assertEqual(tokens.metered(self.meter, rfc(0), None)["sessions"], 0)
+        (self.meter / "meter.jsonl").write_text('{"at": "2026-12-25T19:0')
+        self.assertEqual(tokens.metered(self.meter, rfc(0), None)["sessions"], 0)
+
+    def test_the_model_comes_from_the_response_or_the_request(self):
+        self.row(1, usage=self.usage(), model=None, request={"model": "glm-5.4"})
+        self.row(2, usage=self.usage(), model="glm-5.4-flash", request={})
+        report = tokens.metered(self.meter, rfc(0), None)
+        self.assertEqual(sorted(report["credits"]), ["glm-5.4", "glm-5.4-flash"])
+        self.assertIsNone(report["credits"]["glm-5.4-flash"])
+
+
 if __name__ == "__main__":
     unittest.main()

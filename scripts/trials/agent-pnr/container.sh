@@ -4,32 +4,46 @@
 #
 #   container.sh vendor    --repo REPO --out DIR
 #   container.sh papers    --list papers.json --out DIR
-#   container.sh build     --context DIR [--no-papers] [--tag TAG]
+#   container.sh agent     --out DIR
+#   container.sh build     --context DIR [--no-papers] [--agent] [--tag TAG]
 #   container.sh judge-image --repo REPO --commit SHA --vendor DIR --tag TAG
 #   container.sh workspace --work DIR --repo REPO --commit SHA
-#   container.sh start     --name NAME --work DIR --image IMAGE --limit SECONDS
-#                          [--cap CREDITS --store DIR --session ID]
+#   container.sh network   --name NAME [--remove]
+#   container.sh proxy     --name NAME --network NET --image IMAGE --upstream URL --prefix PATH
+#                          --key-file FILE --meter DIR
+#   container.sh start     --name NAME --work DIR --image IMAGE --limit SECONDS [--network NET --agent]
+#                          [--cap CREDITS --meter DIR | --cap CREDITS --store DIR --session ID]
 #   container.sh probe     --name NAME --work DIR
 #   container.sh exec      --name NAME -- CMD...
 #   container.sh stop      NAME
 #
 # `vendor` writes the dependencies of the repository's Cargo.lock and the
 # cargo configuration that replaces the registry with them. `papers` downloads
-# each paper of the list and keeps it under its SHA-256. `build` makes the
-# image and refuses a paper whose URL or SHA-256 is missing, or whose file is
-# not the one pinned, unless `--no-papers` is given; the image records which.
-# Only the listed, verified files enter it. `judge-image` makes the image the
-# submissions are judged in: `ariadne-check` of the commit, built offline, with
-# the pinned OpenROAD, Yosys and klt.
+# each paper of the list and keeps it under its SHA-256. `agent` puts the
+# agent harness into the build context, checked against `agent.json`. `build`
+# makes the image and refuses a paper whose URL or SHA-256 is missing, or whose
+# file is not the one pinned, unless `--no-papers` is given; the image records
+# which. With `--agent`, the image holds the harness and `agent.sh`, which runs
+# it; either way it holds `proxy.py`. Only the listed, verified files enter it.
+# `judge-image` makes the image the submissions are judged in: `ariadne-check`
+# of the commit, built offline, with the pinned OpenROAD, Yosys and klt.
 # `workspace` puts the files of the starting commit that the agent may see (an
 # explicit list, refused if it names the held-out design), a copy of the inputs
-# and the brief into the agent's directory. `start` runs the image with
-# `--network none`, a read-only root, no capabilities and three mounts, `/work`
-# and `/out` writable and `/reports` read-only, and refuses an input whose
-# digest differs from `pins.json`, in the judge's copy or the agent's. It leaves
-# `trial.py supervise` running, which stops the container at the limit or the
-# credit cap; the container also ends itself at the limit. `probe` records, from inside, which hosts
-# answer.
+# and the brief into the agent's directory. `network` makes the internal Docker
+# network of a run; `proxy` runs the reverse proxy on it, the only member with
+# a route out, forwarding to one host under one path prefix with the credential
+# of a file it alone mounts, and metering every response into `meter.jsonl`.
+# `start` runs the image with `--network none`, or on that network with
+# `--network`, a read-only root, no capabilities and the mounts `/work`, `/out`
+# writable, `/reports` read-only and, with `--agent`, `/harness` for what the
+# harness records; it refuses an input whose digest differs from `pins.json`,
+# in the judge's copy or the agent's. With `--agent` the container runs the
+# agent on the brief; otherwise it sleeps and is worked through `exec`. It
+# leaves `trial.py supervise` running, which stops the container at the limit
+# or the credit cap, counted from the proxy's meter or the harness's store;
+# the container also ends itself at the limit. `probe` records, from inside,
+# which hosts answer, and whether the model answers through the proxy alone.
+# `stop` stops the agent's container and its proxy.
 set -euo pipefail
 
 readonly BASE='rust@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94'
@@ -46,12 +60,12 @@ die() { echo "container.sh: $*" >&2; exit 2; }
 require_unused_run() (
     local work="$1" entry
     shopt -s dotglob nullglob
-    for entry in "$work"/{out,out/submit,reports,frozen,snapshots,judge}; do
+    for entry in "$work"/{out,out/submit,reports,frozen,snapshots,judge,meter,harness}; do
         if [[ -L "$entry" || ( -e "$entry" && ! -d "$entry" ) ]]; then
             die "$entry must be a host directory"
         fi
     done
-    for entry in "$work"/{ledger.jsonl,started,supervise.log} "$work"/{out,out/submit,reports,frozen,snapshots,judge}/*; do
+    for entry in "$work"/{ledger.jsonl,started,supervise.log,meter/meter.jsonl} "$work"/{out,out/submit,reports,frozen,snapshots,judge,harness}/*; do
         if [[ "$entry" == "$work/out/submit" && -d "$entry" ]]; then
             continue
         fi
@@ -119,20 +133,74 @@ for entry in entries:
         sys.exit(f"{entry['reference']}: SHA-256 {found}, the list pins {entry['sha256']}")
 EOF
     ;;
+agent)
+    out=''
+    while (($#)); do
+        case "$1" in
+            --out) out="$2" ;;
+            *) die "unexpected argument $1" ;;
+        esac
+        shift 2
+    done
+    [[ -n "$out" ]] || die "agent needs --out"
+    mkdir -p "$out"
+    python3 - "$HERE/agent.json" "$out" <<'EOF'
+import hashlib, json, sys, tarfile, urllib.request
+from pathlib import Path
+
+pin = json.loads(Path(sys.argv[1]).read_text())
+out = Path(sys.argv[2])
+package = out / pin["package"].rsplit("/", 1)[-1]
+if not package.exists():
+    package.write_bytes(urllib.request.urlopen(pin["package"], timeout=600).read())
+found = hashlib.sha256(package.read_bytes()).hexdigest()
+if found != pin["package_sha256"]:
+    sys.exit(f"{package.name}: SHA-256 {found}, agent.json pins {pin['package_sha256']}")
+with tarfile.open(package) as archive:
+    data = archive.extractfile(pin["binary"]).read()
+found = hashlib.sha256(data).hexdigest()
+if found != pin["sha256"]:
+    sys.exit(f"{pin['binary']}: SHA-256 {found}, agent.json pins {pin['sha256']}")
+(out / "opencode").write_bytes(data)
+(out / "opencode").chmod(0o755)
+print(f"{pin['harness']} at {found}")
+EOF
+    ;;
 build)
     context=''
     tag='agent-pnr:dev'
     papers=yes
+    agent=no
     while (($#)); do
         case "$1" in
             --context) context="$2" ;;
             --tag) tag="$2" ;;
             --no-papers) papers=no; shift; continue ;;
+            --agent) agent=yes; shift; continue ;;
             *) die "unexpected argument $1" ;;
         esac
         shift 2
     done
     [[ -d "$context/vendor" && -f "$context/config.toml" ]] || die "build needs --context with vendor/ and config.toml"
+    mkdir -p "$context/agent"
+    install -m 644 "$HERE/proxy.py" "$context/agent/proxy.py"
+    if [[ "$agent" == yes ]]; then
+        python3 - "$HERE/agent.json" "$context/agent" <<'EOF'
+import hashlib, json, sys
+from pathlib import Path
+
+pin = json.loads(Path(sys.argv[1]).read_text())
+path = Path(sys.argv[2]) / "opencode"
+if not path.exists():
+    sys.exit(f"{path} is not in the context; run container.sh agent")
+found = hashlib.sha256(path.read_bytes()).hexdigest()
+if found != pin["sha256"]:
+    sys.exit(f"opencode: SHA-256 {found}, agent.json pins {pin['sha256']}")
+print(f"agent.json: {pin['harness']} at {found}, model {pin['model']}")
+EOF
+        install -m 755 "$HERE/agent.sh" "$context/agent/agent.sh"
+        install -m 644 "$HERE/agent.json" "$context/agent/agent.json"
+    fi
     if [[ "$papers" == yes ]]; then
         python3 - "$context" <<'EOF'
 import hashlib, json, shutil, sys
@@ -161,9 +229,13 @@ EOF
 FROM $BASE
 COPY vendor /opt/vendor
 COPY config.toml /opt/cargo-config.toml
-LABEL trial.papers="$papers"
+COPY agent/proxy.py /opt/agent/proxy.py
+LABEL trial.papers="$papers" trial.agent="$agent"
 EOF
     [[ "$papers" == yes ]] && echo 'COPY papers.verified /papers' >>"$context/Dockerfile"
+    if [[ "$agent" == yes ]]; then
+        printf 'COPY agent/opencode /opt/agent/opencode\nCOPY agent/agent.sh /opt/agent/agent.sh\nCOPY agent/agent.json /opt/agent/agent.json\n' >>"$context/Dockerfile"
+    fi
     docker build --tag "$tag" "$context"
     ;;
 judge-image)
@@ -243,11 +315,73 @@ workspace)
     trap - EXIT
     echo "workspace ready under $work/workspace"
     ;;
+network)
+    name=''
+    remove=no
+    while (($#)); do
+        case "$1" in
+            --name) name="$2" ;;
+            --remove) remove=yes; shift; continue ;;
+            *) die "unexpected argument $1" ;;
+        esac
+        shift 2
+    done
+    [[ -n "$name" ]] || die "network needs --name"
+    # The agent's network, with no route out, and the proxy's, with one: Docker
+    # attaches no container to both the default bridge and a network of its own.
+    if [[ "$remove" == yes ]]; then
+        docker network rm "agent-pnr-$name" "agent-pnr-$name-out"
+    else
+        docker network create --internal "agent-pnr-$name" >/dev/null
+        docker network create "agent-pnr-$name-out" >/dev/null
+        echo "agent-pnr-$name"
+    fi
+    ;;
+proxy)
+    name=''
+    network=''
+    image=''
+    upstream=''
+    prefix='/api/coding/paas/v4'
+    key=''
+    meter=''
+    while (($#)); do
+        case "$1" in
+            --name) name="$2" ;;
+            --network) network="$2" ;;
+            --image) image="$2" ;;
+            --upstream) upstream="$2" ;;
+            --prefix) prefix="$2" ;;
+            --key-file) key="$2" ;;
+            --meter) meter="$2" ;;
+            *) die "unexpected argument $1" ;;
+        esac
+        shift 2
+    done
+    [[ -n "$name" && -n "$network" && -n "$image" && -n "$upstream" && -f "$key" && -n "$meter" ]] \
+        || die "proxy needs --name, --network, --image, --upstream, --key-file and --meter"
+    docker network inspect "$network" "$network-out" >/dev/null || die "$network is no network of container.sh network"
+    mkdir -p "$meter"
+    # On the network with a route out, then on the run's own, where the agent
+    # finds it as `model`.
+    docker run --detach --name "$name-proxy" --network "$network-out" \
+        --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp --pids-limit 64 \
+        --cpus 1 --memory 512m --user "$(id -u):$(id -g)" \
+        --volume "$(readlink -f "$key"):/run/proxy/key:ro" --volume "$(readlink -f "$meter"):/run/proxy/meter" \
+        "$image" python3 -B /opt/agent/proxy.py --upstream "$upstream" --prefix "$prefix" \
+            --key-file /run/proxy/key --meter /run/proxy/meter
+    docker network connect --alias model "$network" "$name-proxy"
+    ;;
 start)
     name=''
     work=''
     image=''
     limit=''
+    network='none'
+    agent=no
+    model=''
+    proxy='http://model:8080/api/coding/paas/v4'
+    upstream='https://api.z.ai'
     watch=()
     while (($#)); do
         case "$1" in
@@ -255,25 +389,42 @@ start)
             --work) work="$2" ;;
             --image) image="$2" ;;
             --limit) limit="$2" ;;
-            --cap|--store|--session|--directory|--grace) watch+=("$1" "$2") ;;
+            --network) network="$2" ;;
+            --model) model="$2" ;;
+            --proxy) proxy="$2" ;;
+            --upstream) upstream="$2" ;;
+            --agent) agent=yes; shift; continue ;;
+            --cap|--meter|--store|--session|--directory|--grace) watch+=("$1" "$2") ;;
             *) die "unexpected argument $1" ;;
         esac
         shift 2
     done
     [[ -n "$name" && -d "$work/workspace" && -n "$image" && "$limit" =~ ^[1-9][0-9]*$ ]] \
         || die "start needs --name, --work, --image and --limit"
+    [[ "$agent" == no || "$network" != none ]] || die "--agent needs --network: the model is reached through the proxy"
     require_unused_run "$work"
     python3 "$HERE/trial.py" check-inputs --inputs "$work/inputs" --copy "$work/workspace/inputs"
     mkdir "$work/started" || die "$work has already been started"
     mkdir -p "$work/out/submit" "$work/reports"
+    settings=(--env "TRIAL_UPSTREAM=$upstream")
+    extra=()
+    launcher=(bash -c 'mkdir -p "$CARGO_HOME" && cp /opt/cargo-config.toml "$CARGO_HOME/config.toml" && exec sleep "$0"' "$limit")
+    if [[ "$agent" == yes ]]; then
+        mkdir "$work/harness"
+        settings+=(--env "TRIAL_PROXY=$proxy" --env "TRIAL_LIMIT=$limit")
+        settings+=(--env "TRIAL_MODEL=${model:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["model"])' "$HERE/agent.json")}")
+        extra=(--volume "$work/harness:/harness")
+        launcher=(bash -c 'exec /opt/agent/agent.sh')
+    fi
     docker run --detach --name "$name" \
-        --network none --cap-drop ALL --security-opt no-new-privileges --read-only \
+        --network "$network" --cap-drop ALL --security-opt no-new-privileges --read-only \
         --tmpfs /tmp:exec,size="${TRIAL_TMPFS:-8g}" --pids-limit 512 \
         --user "$(id -u):$(id -g)" --cpus "${TRIAL_CPUS:-2}" --memory "${TRIAL_MEMORY:-8g}" \
         --env HOME=/tmp/home --env TMPDIR=/tmp --env CARGO_HOME=/tmp/home/cargo --env CARGO_BUILD_JOBS=2 \
-        --workdir /work \
+        "${settings[@]}" --workdir /work \
         --volume "$work/workspace:/work" --volume "$work/out:/out" --volume "$work/reports:/reports:ro" \
-        "$image" bash -c 'mkdir -p "$CARGO_HOME" && cp /opt/cargo-config.toml "$CARGO_HOME/config.toml" && exec sleep "$0"' "$limit"
+        ${extra[@]+"${extra[@]}"} \
+        "$image" "${launcher[@]}"
     setsid python3 "$HERE/trial.py" supervise --work "$work" --container "$name" --limit "$limit" \
         ${watch[@]+"${watch[@]}"} </dev/null >>"$work/supervise.log" 2>&1 &
     supervisor=$!
@@ -286,26 +437,51 @@ start)
 probe)
     name=''
     work=''
+    key=''
     while (($#)); do
         case "$1" in
             --name) name="$2" ;;
             --work) work="$2" ;;
+            --key-file) key="$2" ;;
             *) die "unexpected argument $1" ;;
         esac
         shift 2
     done
     [[ -n "$name" && -n "$work" ]] || die "probe needs --name and --work"
     docker exec "$name" python3 -c '
-import json, socket
-probes = {}
-for host in ("1.1.1.1", "github.com", "static.crates.io", "pypi.org"):
+import json, os, socket, urllib.error, urllib.request
+direct = {}
+hosts = ["1.1.1.1", "github.com", "static.crates.io", "pypi.org"]
+if os.environ.get("TRIAL_UPSTREAM"):
+    hosts.append(os.environ["TRIAL_UPSTREAM"].split("//")[-1])
+for host in hosts:
     try:
         socket.create_connection((host, 443), timeout=5).close()
-        probes[host] = "reachable"
+        direct[host] = "reachable"
     except OSError as error:
-        probes[host] = "unreachable: " + type(error).__name__
-print(json.dumps(probes, indent=2))
-' | tee "$work/probe.json"
+        direct[host] = "unreachable: " + type(error).__name__
+through = None
+if os.environ.get("TRIAL_PROXY"):
+    through = {}
+    try:
+        with urllib.request.urlopen(os.environ["TRIAL_PROXY"] + "/models", timeout=60) as response:
+            listed = [m.get("id") for m in json.load(response).get("data", [])]
+            through = {"status": response.status, "model_listed": os.environ["TRIAL_MODEL"].split("/")[-1] in listed}
+    except urllib.error.HTTPError as error:
+        through = {"status": error.code}
+    except OSError as error:
+        through = {"status": "unreachable: " + type(error).__name__}
+print(json.dumps({"direct": direct, "through_the_proxy": through, "environment": sorted(os.environ)}, indent=2))
+' | python3 -c '
+import json, subprocess, sys
+found = json.load(sys.stdin)
+agent = subprocess.run(["docker", "inspect", "--format", "{{range .Mounts}}{{.Source}} {{.Destination}}{{println}}{{end}}", sys.argv[1]],
+                       capture_output=True, text=True, check=True).stdout
+mounts = dict(line.split() for line in agent.splitlines() if line.strip())
+found["mounts"] = sorted(mounts.values())
+found["key_file_mounted"] = (sys.argv[2] in mounts) if len(sys.argv) > 2 else None
+print(json.dumps(found, indent=2))
+' "$name" ${key:+"$(readlink -f "$key")"} | tee "$work/probe.json"
     ;;
 exec)
     [[ "${1:-}" == --name && -n "${2:-}" && "${3:-}" == -- ]] || die "exec needs --name NAME -- CMD..."
@@ -315,6 +491,7 @@ exec)
     ;;
 stop)
     docker stop --time 10 "$1"
+    docker stop --time 10 "$1-proxy" >/dev/null 2>&1 || true
     ;;
 *)
     die "unknown command $cmd"
