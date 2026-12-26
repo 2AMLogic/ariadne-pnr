@@ -32,13 +32,16 @@ class Store(unittest.TestCase):
     def session(self, name, directory):
         self.db.execute("insert into session values (?, ?)", (name, directory))
 
-    def turn(self, session, created, model="glm-5.4", role="assistant", **token):
+    def turn(self, session, created, model="glm-5.4", role="assistant", total=True, completed=False, **token):
         full = {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}, **token}
-        full["total"] = full["input"] + full["output"] + full["reasoning"] + full["cache"]["read"]
+        if total:
+            full["total"] = full["input"] + full["output"] + full["reasoning"] + full["cache"]["read"]
+        data = {"role": role, "modelID": model, "tokens": full, "time": {"created": created}}
+        if completed:
+            data["time"]["completed"] = created + 1
         self.db.execute(
             "insert into message values (?, ?, ?, ?)",
-            (f"m{created}{session}{role}", session, created,
-             json.dumps({"role": role, "modelID": model, "tokens": full})),
+            (f"m{created}{session}{role}", session, created, json.dumps(data)),
         )
 
     def usage(self, sessions=(), directories=(), since=rfc(0), until=None):
@@ -70,11 +73,31 @@ class Usage(Store):
         self.assertEqual(self.usage(directories=["/work"])["tokens"]["input"], 3)
         self.assertEqual(self.usage(directories=["/other"])["tokens"]["input"], 0)
 
-    def test_a_turn_with_no_tokens_counts_for_nothing(self):
+    def test_a_turn_in_progress_can_have_no_tokens_yet(self):
         self.session("s1", "/work")
         self.turn("s1", at(1))
         report = self.usage(sessions=["s1"])
         self.assertEqual((report["turns"], report["tokens"]["input"]), (0, 0))
+        self.assertEqual(report["incomplete_turns"], 0)
+
+    def test_a_completed_turn_without_a_total_still_counts_toward_the_cap(self):
+        self.session("s1", "/work")
+        self.turn("s1", at(1), input=1000, completed=True)
+        self.turn("s1", at(2), input=1_000_000, output=1000, total=False, completed=True)
+        report = self.usage(sessions=["s1"])
+        self.assertEqual(report["turns"], 2)
+        self.assertEqual(report["incomplete_turns"], 0)
+        self.assertAlmostEqual(report["credits"]["glm-5.4"], 462.06)
+
+    def test_a_completed_turn_can_leave_an_incomplete_meter(self):
+        self.session("s1", "/work")
+        self.turn("s1", at(1), input=1000, completed=True)
+        self.turn("s1", at(2), total=False, completed=True)
+        self.turn("s1", at(3), input=1000, output=None, total=False, completed=True)
+        report = self.usage(sessions=["s1"])
+        self.assertEqual(report["turns"], 1)
+        self.assertEqual(report["incomplete_turns"], 2)
+        self.assertAlmostEqual(report["credits"]["glm-5.4"], 0.46)
 
     def test_nothing_named_is_refused(self):
         with self.assertRaises(SystemExit):

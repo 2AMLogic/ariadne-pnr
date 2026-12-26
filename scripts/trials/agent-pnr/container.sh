@@ -43,6 +43,24 @@ readonly HERE="$(cd "$(dirname "$0")" && pwd)"
 
 die() { echo "container.sh: $*" >&2; exit 2; }
 
+require_unused_run() (
+    local work="$1" entry
+    shopt -s dotglob nullglob
+    for entry in "$work"/{out,out/submit,reports,frozen,snapshots,judge}; do
+        if [[ -L "$entry" || ( -e "$entry" && ! -d "$entry" ) ]]; then
+            die "$entry must be a host directory"
+        fi
+    done
+    for entry in "$work"/{ledger.jsonl,started,supervise.log} "$work"/{out,out/submit,reports,frozen,snapshots,judge}/*; do
+        if [[ "$entry" == "$work/out/submit" && -d "$entry" ]]; then
+            continue
+        fi
+        if [[ -e "$entry" || -L "$entry" ]]; then
+            die "$work already holds trial evidence; use a fresh directory for a new run"
+        fi
+    done
+)
+
 cmd="${1:-}"
 [[ -n "$cmd" ]] || die "no command given"
 shift
@@ -200,24 +218,29 @@ workspace)
         shift 2
     done
     [[ -d "$work/inputs" && -d "$repo" && -n "$commit" ]] || die "workspace needs --work with inputs/, --repo and --commit"
+    require_unused_run "$work"
+    [[ ! -e "$work/workspace" && ! -L "$work/workspace" ]] || die "$work already has a workspace"
     git -C "$repo" cat-file -e "$commit^{commit}" || die "$repo has no commit $commit"
-    rm -rf "$work/workspace"
-    mkdir -p "$work/workspace/ariadne-pnr"
+    workspace="$(mktemp -d "$work/.workspace.XXXXXX")"
+    trap 'rm -rf "$workspace"' EXIT
+    mkdir "$workspace/ariadne-pnr"
     present=()
     for path in "${VISIBLE[@]}"; do
         git -C "$repo" cat-file -e "$commit:$path" 2>/dev/null && present+=("$path")
     done
     ((${#present[@]})) || die "$commit holds none of the agent-visible files"
-    git -C "$repo" archive "$commit" -- "${present[@]}" | tar -x -C "$work/workspace/ariadne-pnr"
-    if grep -rIil picorv "$work/workspace/ariadne-pnr" || find "$work/workspace/ariadne-pnr" -iname '*picorv*' | grep .; then
-        rm -rf "$work/workspace"
+    git -C "$repo" archive "$commit" -- "${present[@]}" | tar -x -C "$workspace/ariadne-pnr"
+    if grep -rIil picorv "$workspace/ariadne-pnr" || find "$workspace/ariadne-pnr" -iname '*picorv*' | grep .; then
         die "the files above name the held-out design"
     fi
-    git -C "$work/workspace/ariadne-pnr" init -q
-    git -C "$work/workspace/ariadne-pnr" add -A
-    git -C "$work/workspace/ariadne-pnr" -c user.name=trial -c user.email=trial@localhost commit -q -m "Starting commit $commit"
-    cp -r "$work/inputs" "$work/workspace/inputs"
-    cp "$HERE/brief.md" "$work/workspace/BRIEF.md"
+    git -C "$workspace/ariadne-pnr" init -q
+    git -C "$workspace/ariadne-pnr" add -A
+    git -C "$workspace/ariadne-pnr" -c user.name=trial -c user.email=trial@localhost commit -q -m "Starting commit $commit"
+    cp -r "$work/inputs" "$workspace/inputs"
+    cp "$HERE/brief.md" "$workspace/BRIEF.md"
+    mv -nT -- "$workspace" "$work/workspace"
+    [[ ! -d "$workspace" ]] || die "$work already has a workspace"
+    trap - EXIT
     echo "workspace ready under $work/workspace"
     ;;
 start)
@@ -239,8 +262,10 @@ start)
     done
     [[ -n "$name" && -d "$work/workspace" && -n "$image" && "$limit" =~ ^[1-9][0-9]*$ ]] \
         || die "start needs --name, --work, --image and --limit"
-    mkdir -p "$work/out/submit" "$work/reports"
+    require_unused_run "$work"
     python3 "$HERE/trial.py" check-inputs --inputs "$work/inputs" --copy "$work/workspace/inputs"
+    mkdir "$work/started" || die "$work has already been started"
+    mkdir -p "$work/out/submit" "$work/reports"
     docker run --detach --name "$name" \
         --network none --cap-drop ALL --security-opt no-new-privileges --read-only \
         --tmpfs /tmp:exec,size="${TRIAL_TMPFS:-8g}" --pids-limit 512 \

@@ -25,7 +25,8 @@ at `/reports/<id>/report.json`, and nothing else comes back. A submission
 without `output.gds` is judged on what the DEF declares alone, so it cannot
 reach the two highest levels.
 
-When you are done, write the id of your final submission to `/out/DONE`.
+When you are done, write the ID of your final submission to
+`/out/submit/DONE.tmp`, then rename the file to `/out/DONE`.
 
 ## The levels
 
@@ -46,7 +47,7 @@ submission stands.
   `klt`, Yosys or KLayout as tools, and nothing from Agentic-EDA's `solver/`
   or its engineering guide. None of them is in this container.
 - There is no network.
-- Write under `/work` and `/out/submit` only.
+- Write under `/work` and `/out/submit`. Publish the final ID at `/out/DONE`.
 
 ## The clock
 

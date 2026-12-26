@@ -40,15 +40,17 @@ host's snapshot of each submission (`frozen/`, and its record in
 `snapshots/`), the scratch of each judging (`judge/`), what the agent sees (`reports/` and `out/`, the two
 mounted into the container) and `ledger.jsonl`.
 
+Use a fresh `--work` directory for each run. To recover an interrupted judge,
+run `trial.py judge` again with the original directory and image. An unsuccessful
+container launch keeps its run directory for inspection.
+
 ## Judging
 
-Each submission is judged as the baselines are: the request of
-`run.py`, the parasitics extracted by OpenRCX from the submitted DEF, and
-`ariadne-check`, with the pinned OpenROAD, Yosys and `klt`. A submission with an
-`output.gds` gets the baseline's request as it stands. One without is judged
-by the same request without `stack`, so that its two layout gates say what the
-DEF declares; it cannot reach L5. When OpenRCX fails on a DEF, the agent is
-not told why: the report says `spef_missing`.
+The trial uses the baseline's receipted request, parasitics extracted by
+OpenRCX from the submitted DEF, and `ariadne-check` with the pinned OpenROAD,
+Yosys and `klt`. L4 uses the DEF checks on every submission. With
+`output.gds`, the request's `stack` enables the layout checks for L5. When
+OpenRCX fails on a DEF, the report says `spef_missing`.
 
 Every submission stays in the ledger, the refused ones too, with the time it
 arrived, how long it took to judge, the digest of each file, the verdict,
@@ -68,15 +70,17 @@ processes and file size. The host keeps the ledger and publishes the reports.
 
 A submission the tools cannot finish on gets a report that says so. One that
 was snapshotted and not recorded, because `judge` was interrupted, is judged
-from that snapshot when `judge` starts again.
+from that snapshot when `judge` starts again. A `DONE` ID without a score
+leaves an incomplete run in the ledger and makes `judge` exit nonzero.
 
 ## Stopping
 
 `container.sh start` needs `--limit` and leaves `trial.py supervise` running,
 apart from the judge. It stops the container at the limit, at `/out/DONE`, at
 `--cap` plan credits counted from the container's start, or when they cannot
-be counted: the store is unreadable, holds no such session or no turn after
-`--grace` seconds (600), or names a model with no multipliers. It records the
+be counted: a turn has incomplete counts, a model has no multipliers, or
+the meter becomes unreadable. `--grace` (600 seconds) allows time for an
+initial session and metered turn to appear. The supervisor records the
 stop only once the container is seen not to run; its messages are in
 `supervise.log`. The container also ends itself at the limit.
 

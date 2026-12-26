@@ -1,7 +1,9 @@
 import argparse
+import fcntl
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,7 +20,10 @@ SEVEN = trial.GATES
 
 def gates(**statuses):
     """Every gate passing, except those `statuses` names."""
-    return {name: {"status": statuses.get(name, PASS), "codes": []} for name in SEVEN}
+    result = {name: {"status": statuses.get(name, PASS), "checks": {}, "codes": []} for name in SEVEN}
+    for gate, check in (("nets_routed", "wired"), ("power_connected", "pins")):
+        result[gate]["checks"] = {check: result[gate]["status"], "klt_components": PASS}
+    return result
 
 
 class Levels(unittest.TestCase):
@@ -38,6 +43,17 @@ class Levels(unittest.TestCase):
 
     def test_without_a_layout_no_submission_reaches_connected(self):
         self.assertEqual(trial.level(gates(drc_clean=PASS), False), "L4")
+
+    def test_layout_connectivity_cannot_lower_the_def_score_or_raise_it_without_evidence(self):
+        for failed in ("nets_routed", "power_connected"):
+            report = gates()
+            self.assertEqual(trial.level(report, False), "L4")
+            for status in (FAIL, UNVERIFIED):
+                report[failed]["status"] = status
+                report[failed]["checks"]["klt_components"] = status
+                self.assertEqual(trial.level(report, True), "L4")
+            del report[failed]["checks"]["klt_components"]
+            self.assertEqual(trial.level(report, True), "L4")
 
 
 class Request(unittest.TestCase):
@@ -68,9 +84,11 @@ class Freeze(unittest.TestCase):
         self.submission.mkdir()
         (self.submission / "routed.def").write_bytes(b"DEF\n")
         (self.submission / "output.v").write_bytes(b"module top; endmodule\n")
+        self.spool = os.open(self.root, trial.NO_FOLLOW_DIR)
+        self.addCleanup(os.close, self.spool)
 
     def test_files_are_copied_with_their_digest_and_size(self):
-        files = trial.freeze(self.submission, self.root / "frozen" / "0001")
+        files = trial.freeze(self.spool, self.root / "frozen" / "0001")
         self.assertEqual(files["routed.def"], {"sha256": hashlib.sha256(b"DEF\n").hexdigest(), "bytes": 4})
         self.assertEqual((self.root / "frozen" / "0001" / "output.v").read_bytes(), b"module top; endmodule\n")
 
@@ -78,13 +96,13 @@ class Freeze(unittest.TestCase):
         secret = self.root / "elsewhere"
         secret.write_bytes(b"not for the agent")
         (self.submission / "output.gds").symlink_to(secret)
-        files = trial.freeze(self.submission, self.root / "frozen" / "0001")
+        files = trial.freeze(self.spool, self.root / "frozen" / "0001")
         self.assertEqual(files["output.gds"], {"entry": "symlink"})
         self.assertFalse((self.root / "frozen" / "0001" / "output.gds").exists())
 
     def test_a_directory_is_recorded_as_no_file(self):
         (self.submission / "nested").mkdir()
-        files = trial.freeze(self.submission, self.root / "frozen" / "0001")
+        files = trial.freeze(self.spool, self.root / "frozen" / "0001")
         self.assertEqual(files["nested"], {"entry": "not a regular file"})
 
 
@@ -98,11 +116,13 @@ class Judge(unittest.TestCase):
         self.submission = self.work / "out" / "submit" / "0007.tmp"
         self.submission.mkdir()
         (self.submission / "output.v").write_bytes(b"module top; endmodule\n")
+        self.spool = trial.open_out(self.work, "submit")
+        self.addCleanup(os.close, self.spool)
 
     def test_an_incomplete_submission_is_kept_and_refused_without_the_checker(self):
         self.submission = self.submission.with_name("0007")
         self.submission.with_name("0007.tmp").rename(self.submission)
-        record = trial.judge_one(self.work, self.submission, Path("/no/checker"), 60)
+        record = trial.judge_one(self.work, self.submission.name, self.spool, Path("/no/checker"), 60)
         self.assertEqual(record["verdict"], "invalid")
         self.assertEqual(record["reason"], "routed.def is missing")
         self.assertIn("output.v", record["files"])
@@ -114,7 +134,7 @@ class Judge(unittest.TestCase):
     def test_a_symlink_is_refused(self):
         (self.submission / "routed.def").symlink_to(self.submission / "output.v")
         self.submission.rename(self.submission.with_name("0008"))
-        record = trial.judge_one(self.work, self.submission.with_name("0008"), Path("/no/checker"), 60)
+        record = trial.judge_one(self.work, "0008", self.spool, Path("/no/checker"), 60)
         self.assertEqual(record["verdict"], "invalid")
         self.assertEqual(record["reason"], "routed.def is symlink")
 
@@ -122,16 +142,14 @@ class Judge(unittest.TestCase):
         (self.submission / "routed.def").write_bytes(b"DEF\n")
         (self.submission / "notes.txt").write_bytes(b"hi\n")
         self.submission.rename(self.submission.with_name("0009"))
-        record = trial.judge_one(self.work, self.submission.with_name("0009"), Path("/no/checker"), 60)
+        record = trial.judge_one(self.work, "0009", self.spool, Path("/no/checker"), 60)
         self.assertEqual(record["reason"], "notes.txt is not a submission file")
 
     def test_a_directory_still_being_written_is_left_alone(self):
-        self.assertEqual(trial.pending(self.work), [])
+        self.assertEqual(trial.pending(self.work, self.spool, set()), [])
         self.submission.rename(self.submission.with_name("0010"))
-        found = trial.pending(self.work)
-        self.assertEqual([p.name for p in found], ["0010"])
-        trial.append(self.work, {"record": "submission", "id": "0010", "verdict": "invalid"})
-        self.assertEqual(trial.pending(self.work), [])
+        self.assertEqual(trial.pending(self.work, self.spool, set()), ["0010"])
+        self.assertEqual(trial.pending(self.work, self.spool, {"0010"}), [])
 
 
 class Summarize(unittest.TestCase):
@@ -140,9 +158,9 @@ class Summarize(unittest.TestCase):
             "verdict": "fail",
             "gates": [
                 {"name": "nets_routed", "status": "fail", "checks": [
-                    {"name": "wired", "findings": [{"code": "net_unrouted"}, {"code": "net_unrouted"}]}]},
+                    {"name": "wired", "status": "fail", "findings": [{"code": "net_unrouted"}, {"code": "net_unrouted"}]}]},
                 {"name": "drc_clean", "status": "unverified", "checks": [
-                    {"name": "klt_drc", "findings": [{"code": "layout_missing"}]}]},
+                    {"name": "klt_drc", "status": "unverified", "findings": [{"code": "layout_missing"}]}]},
             ],
             "metrics": [
                 {"name": "cell_area_um2", "status": "measured", "value": 12.5},
@@ -150,7 +168,7 @@ class Summarize(unittest.TestCase):
             ],
         }
         gates, metrics = trial.summarize(report)
-        self.assertEqual(gates["nets_routed"], {"status": "fail", "codes": ["net_unrouted"]})
+        self.assertEqual(gates["nets_routed"], {"status": "fail", "checks": {"wired": "fail"}, "codes": ["net_unrouted"]})
         self.assertEqual(metrics["cell_area_um2"], {"status": "measured", "value": 12.5, "codes": []})
         self.assertEqual(metrics["power_w"], {"status": "unverified", "value": None, "codes": ["spef_missing"]})
 
@@ -196,6 +214,9 @@ class Intake(unittest.TestCase):
         for name in ("out/submit", "reports", "judge", "inputs"):
             (self.work / name).mkdir(parents=True)
         (self.work / "inputs" / "request.json").write_text(json.dumps(trial.checker.request("top")))
+        self.spool = trial.open_out(self.work, "submit")
+        self.addCleanup(os.close, self.spool)
+        self.args = argparse.Namespace(once=False, timeout=1, poll=0)
 
     def submit(self, name, **files):
         directory = self.work / "out" / "submit" / name
@@ -208,24 +229,47 @@ class Intake(unittest.TestCase):
         return json.loads((self.work / "reports" / name / "report.json").read_text())
 
     def judge_with(self, tool, name="0001"):
-        directory = self.work / "out" / "submit" / name
         with mock.patch.object(trial, "sandbox", tool):
-            return trial.judge_one(self.work, directory, "image", 60)
+            return trial.judge_one(self.work, name, self.spool, "image", 60)
 
     def test_a_linked_directory_is_no_submission(self):
         (self.work / "elsewhere").mkdir()
         (self.work / "out" / "submit" / "0001").symlink_to(self.work / "elsewhere")
-        self.assertEqual(trial.pending(self.work), [])
+        self.assertEqual(trial.pending(self.work, self.spool, set()), [])
 
     def test_a_linked_spool_is_not_followed(self):
         (self.work / "out" / "submit").rmdir()
         (self.work / "out" / "submit").symlink_to(self.work / "inputs")
         with self.assertRaises(OSError):
-            trial.pending(self.work)
+            trial.open_out(self.work, "submit")
+
+    def test_snapshot_uses_the_spool_opened_for_discovery(self):
+        submission = self.submit("0001")
+        pending = trial.pending
+
+        def move_spool(work, spool, judged):
+            found = pending(work, spool, judged)
+            submission.parent.rename(self.work / "original")
+            submission.parent.mkdir()
+            self.submit("0001", routed_def=b"replacement DEF", output_v=b"replacement Verilog")
+            return found
+
+        self.args.once = True
+        with mock.patch.object(trial, "pending", move_spool), mock.patch.object(trial, "sandbox", return_value=2):
+            trial.judge(self.work, "image", self.args)
+        self.assertEqual((self.work / "frozen" / "0001" / "routed.def").read_bytes(), b"DEF\n")
 
     def test_a_linked_completion_file_is_not_read(self):
         (self.work / "out" / "DONE").symlink_to(self.work / "inputs" / "request.json")
         self.assertIsNone(trial.done_marker(self.work))
+
+    def test_an_oversized_completion_marker_is_invalid(self):
+        (self.work / "out" / "DONE").write_text("x" * (trial.MAX_DONE + 1))
+        with self.assertRaisesRegex(SystemExit, "incomplete run"):
+            trial.judge(self.work, "image", self.args)
+        done, = trial.recorded(self.work, "done")
+        self.assertIsNone(done["id"])
+        self.assertFalse(done["judged"])
 
     def test_a_file_over_its_limit_is_refused_and_not_kept(self):
         self.submit("0001")
@@ -236,7 +280,8 @@ class Intake(unittest.TestCase):
 
     def test_names_cannot_collide_with_snapshot_records(self):
         for name in ("0001", "0001.json"):
-            trial.freeze(self.submit(name), self.work / "frozen" / name)
+            self.submit(name)
+            trial.freeze(self.spool, self.work / "frozen" / name)
         self.assertEqual(sorted(p.name for p in (self.work / "frozen").iterdir()), ["0001", "0001.json"])
 
     def test_a_checker_without_a_report_still_gets_the_agent_one(self):
@@ -254,12 +299,52 @@ class Intake(unittest.TestCase):
         self.assertEqual(self.judge_with(broken)["reason"], "the judge failed: ValueError")
         self.assertNotIn("/a/host/path", json.dumps(self.report("0001")))
 
-    def test_a_snapshot_without_a_ledger_row_is_judged_again(self):
-        directory = self.submit("0001")
-        trial.freeze(directory, self.work / "frozen" / "0001")
-        (directory / "routed.def").write_bytes(b"changed afterwards\n")
-        record = self.judge_with(lambda *a: 2)
+    def test_restart_scores_the_host_snapshot_even_when_the_spool_is_gone(self):
+        spool = self.submit("0001").parent
+        trial.freeze(self.spool, self.work / "frozen" / "0001")
+        spool.rename(self.work / "withdrawn")
+        (self.work / "out" / "DONE").write_text("0001\n")
+
+        def tools(image, scratch, references, command, timeout):
+            if command[0] == "ariadne-check":
+                (scratch / "report.json").write_text(json.dumps({"verdict": FAIL, "gates": [], "metrics": []}))
+            return 1
+
+        with mock.patch.object(trial, "sandbox", side_effect=tools):
+            trial.judge(self.work, "image", self.args)
+            trial.judge(self.work, "image", self.args)
+        record, = trial.recorded(self.work, "submission")
         self.assertEqual(record["files"]["routed.def"]["bytes"], 4)
+        self.assertEqual((record["id"], record["level"]), ("0001", "L1"))
+        self.assertEqual(self.report("0001")["verdict"], FAIL)
+        done, = trial.recorded(self.work, "done")
+        self.assertTrue(done["judged"])
+
+    def test_a_second_judge_leaves_the_active_judges_work_alone(self):
+        self.submit("0001")
+        lock = os.open(self.work / "judge", trial.NO_FOLLOW_DIR)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with self.assertRaisesRegex(SystemExit, "another judge is active"):
+            trial.judge(self.work, "image", self.args)
+        self.assertEqual(trial.read_ledger(self.work), [])
+
+    def test_done_with_unknown_or_unscored_id_leaves_an_incomplete_run(self):
+        self.submit("0001", output_v=b"module top; endmodule\n")
+        self.args.once = True
+        trial.judge(self.work, "image", self.args)
+        for name in ("0001", "missing", ""):
+            with self.subTest(name=name):
+                (self.work / "out" / "DONE").write_text(name + "\n")
+                self.args.once = False
+                with self.assertRaisesRegex(SystemExit, "incomplete run"):
+                    trial.judge(self.work, "image", self.args)
+                done, = trial.recorded(self.work, "done")
+                self.assertEqual(done["id"], name or None)
+                self.assertFalse(done["judged"])
+                (self.work / "ledger.jsonl").write_text(
+                    json.dumps(trial.recorded(self.work, "submission")[0]) + "\n"
+                )
 
     def test_a_row_cut_short_does_not_hide_the_next(self):
         (self.work / "ledger.jsonl").write_text('{"record": "submis')
@@ -270,15 +355,15 @@ class Intake(unittest.TestCase):
         self.submit("0001")
         judged = []
 
-        def judge_one(work, submission, image, timeout):
+        def judge_one(work, name, spool, image, timeout):
             if not judged:
                 self.submit("0002")
                 (self.work / "out" / "DONE").write_text("0002\n")
-            judged.append(submission.name)
-            return {"record": "submission", "id": submission.name}
+            judged.append(name)
+            return {"record": "submission", "id": name, "level": "L1"}
 
         with mock.patch.object(trial, "judge_one", judge_one):
-            trial.judge(self.work, "image", argparse.Namespace(once=False, timeout=1, poll=0))
+            trial.judge(self.work, "image", self.args)
         self.assertEqual(judged, ["0001", "0002"])
         self.assertEqual(trial.recorded(self.work, "done")[0]["judged"], True)
 
@@ -298,16 +383,31 @@ class Supervise(unittest.TestCase):
             (work / "out").mkdir()
             trial.supervise(work, args)
             self.assertEqual(stop.call_count, 2)  # recorded only once it is stopped
-            return trial.recorded(work, "stopped")[0]["reason"]
+            record, = trial.recorded(work, "stopped")
+            if record["reason"] == "accounting unavailable":
+                self.assertIsNone(record["credits"])
+            return record["reason"]
 
     def test_the_cap_stops_the_run_with_nothing_submitted(self):
-        report = {"sessions": 1, "turns": 3, "credits": {"glm-5.4": 125.0}}
+        report = {"sessions": 1, "turns": 3, "incomplete_turns": 0, "credits": {"glm-5.4": 125.0}}
         self.assertEqual(self.run_it(lambda *a: report, limit=10**12), "credit cap")
 
     def test_unknown_accounting_stops_the_run(self):
-        for report in ({"sessions": 0, "turns": 0, "credits": {}},
-                       {"sessions": 1, "turns": 1, "credits": {"other": None}}):
+        for report in ({"sessions": 0, "turns": 0, "incomplete_turns": 0, "credits": {}},
+                       {"sessions": 1, "turns": 1, "incomplete_turns": 0, "credits": {"other": None}}):
             self.assertEqual(self.run_it(lambda *a, r=report: r, limit=10**12), "accounting unavailable")
+
+    def test_accounting_cannot_become_incomplete_after_metering_starts(self):
+        known = {"sessions": 1, "turns": 1, "incomplete_turns": 0, "credits": {"glm-5.4": 0.46}}
+        incomplete = {**known, "incomplete_turns": 1}
+        usage = mock.Mock(side_effect=[known, incomplete])
+        self.assertEqual(self.run_it(usage, grace=10**12), "accounting unavailable")
+        self.assertEqual(usage.call_count, 2)
+
+    def test_a_failed_read_after_metering_starts_ends_the_run(self):
+        known = {"sessions": 1, "turns": 1, "incomplete_turns": 0, "credits": {"glm-5.4": 0.46}}
+        usage = mock.Mock(side_effect=[known, OSError("store unavailable")])
+        self.assertEqual(self.run_it(usage, grace=10**12), "accounting unavailable")
 
     def test_the_deadline_stops_the_run(self):
         self.assertEqual(self.run_it(None, cap=None, limit=1), "time limit")
@@ -321,12 +421,16 @@ class Pins(unittest.TestCase):
         for directory in ("inputs", "copy"):
             (self.root / directory).mkdir()
             (self.root / directory / "input.v").write_bytes(b"netlist")
-        self.pin = hashlib.sha256(b"netlist").hexdigest()
-        (self.root / "inputs" / "pins.json").write_text(json.dumps({"files": {"input.v": self.pin}}))
+            (self.root / directory / "request.json").write_bytes(b'{"top":"serv"}\n')
+        inputs = self.root / "inputs"
+        (inputs / "pins.json").write_text(json.dumps({
+            "files": {name: trial.digest(inputs / name) for name in ("input.v", "request.json")},
+        }))
+        shutil.copyfile(inputs / "pins.json", self.root / "copy" / "pins.json")
 
     def test_the_agents_copy_is_checked_too(self):
         inputs, copy = self.root / "inputs", self.root / "copy"
-        self.assertEqual(trial.check_inputs(inputs, copy), ["input.v"])
+        self.assertEqual(trial.check_inputs(inputs, copy), ["input.v", "request.json"])
         (copy / "extra").write_bytes(b"x")
         with self.assertRaises(SystemExit):
             trial.check_inputs(inputs, copy)
@@ -335,15 +439,109 @@ class Pins(unittest.TestCase):
         with self.assertRaises(SystemExit):
             trial.check_inputs(inputs, copy)
 
-    def test_an_input_the_baseline_did_not_record_is_refused(self):
-        receipt = self.root / "baseline.json"
-        receipt.write_text(json.dumps({"sha256": {name: self.pin for name in trial.INPUTS}}))
+    def test_the_agents_copy_requires_both_metadata_files(self):
+        inputs, copy = self.root / "inputs", self.root / "copy"
+        for name in ("pins.json", "request.json"):
+            with self.subTest(name=name):
+                (copy / name).unlink()
+                with self.assertRaisesRegex(SystemExit, name):
+                    trial.check_inputs(inputs, copy)
+                (copy / name).write_text("{}\n")
+                with self.assertRaisesRegex(SystemExit, name):
+                    trial.check_inputs(inputs, copy)
+                shutil.copyfile(inputs / name, copy / name)
+
+    def test_a_changed_request_cannot_be_replaced_in_both_copies(self):
+        inputs, copy = self.root / "inputs", self.root / "copy"
+        for directory in (inputs, copy):
+            (directory / "request.json").write_text('{"top":"another"}\n')
+        with self.assertRaisesRegex(SystemExit, "SHA-256 differs.*request.json"):
+            trial.check_inputs(inputs, copy)
+
+    def test_stage_preserves_the_receipted_request_and_refuses_changed_bytes(self):
+        baseline = self.root / "baseline"
+        source = baseline / "serv" / "submission"
+        source.mkdir(parents=True)
+        pdk = self.root / "pdk"
+        pdk.mkdir()
+        pdk_files = {}
         for name in trial.INPUTS:
-            (self.root / "inputs" / name).write_bytes(b"netlist")
-        trial.against_receipt(self.root / "inputs", receipt)
-        (self.root / "inputs" / "input.v").write_bytes(b"regenerated")
-        with self.assertRaises(SystemExit):
-            trial.against_receipt(self.root / "inputs", receipt)
+            (source / name).write_text(name + "\n")
+            if name in ("tech.lef", "cells.lef", "cells.lib"):
+                shutil.copyfile(source / name, pdk / name)
+                pdk_files[name] = {"path": name, "sha256": trial.digest(pdk / name)}
+        request = trial.checker.request("serv")
+        request["metrics"]["sta"]["clock_period_ns"] = 10
+        request_bytes = json.dumps(request).encode() + b"\n"
+        (source / "request.json").write_bytes(request_bytes)
+        receipt = {"sha256": {path.name: trial.digest(path) for path in source.iterdir()}}
+        (source.parent / "baseline.json").write_text(json.dumps(receipt))
+        gds = pdk / "cells.gds"
+        gds.write_bytes(b"GDS")
+        manifest = {"designs": {"serv": {"top": "serv"}}, "pdk": {"name": "pdk", "files": pdk_files}}
+        with mock.patch.object(trial.checker, "MANIFEST", manifest), \
+                mock.patch.object(trial.checker, "pdk_root", return_value=self.root), \
+                mock.patch.object(trial, "library_gds", return_value=gds):
+            work = self.root / "trial"
+            trial.stage("serv", work, baseline)
+            self.assertEqual((work / "inputs" / "request.json").read_bytes(), request_bytes)
+            self.assertEqual(trial.request(work / "inputs", False)["metrics"]["sta"]["clock_period_ns"], 10)
+            self.assertIn("request.json", trial.check_inputs(work / "inputs"))
+            with self.assertRaisesRegex(SystemExit, "fresh trial directory"):
+                trial.stage("serv", work, baseline)
+            for name in ("request.json", "input.v"):
+                with self.subTest(name=name):
+                    original = (source / name).read_bytes()
+                    (source / name).write_bytes(b"changed")
+                    unstaged = self.root / ("changed-" + name)
+                    with self.assertRaisesRegex(SystemExit, name):
+                        trial.stage("serv", unstaged, baseline)
+                    self.assertEqual(list(unstaged.iterdir()), [])
+                    (source / name).write_bytes(original)
+
+
+class Workspace(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.work = self.root / "work"
+        self.repo = self.root / "fixture"
+        self.container = Path(trial.__file__).with_name("container.sh")
+        (self.work / "inputs").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / "README.md").write_text("# Fixture\n")
+        subprocess.run(["git", "-C", str(self.repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=trial",
+                        "-c", "user.email=trial@localhost", "commit", "-qm", "fixture"], check=True)
+
+    def workspace(self):
+        return subprocess.run(["bash", self.container, "workspace", "--work", self.work,
+                               "--repo", self.repo, "--commit", "HEAD"], capture_output=True, text=True)
+
+    def test_workspace_cannot_be_replaced_after_it_is_prepared(self):
+        prepared = self.workspace()
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertNotEqual(self.workspace().returncode, 0)
+        self.assertEqual((self.work / "workspace" / "ariadne-pnr" / "README.md").read_text(), "# Fixture\n")
+
+    def test_workspace_and_start_refuse_old_evidence(self):
+        self.assertEqual(self.workspace().returncode, 0)
+        done = self.work / "out" / "DONE"
+        done.parent.mkdir()
+        done.write_text("0001\n")
+        report = self.work / "reports" / "0001" / "report.json"
+        report.parent.mkdir(parents=True)
+        report.write_text("{}\n")
+        start = subprocess.run(["bash", self.container, "start", "--work", self.work, "--name", "trial",
+                                "--image", "fixture", "--limit", "1"], capture_output=True, text=True)
+        self.assertIn("already holds trial evidence", start.stderr)
+        self.assertNotEqual(start.returncode, 0)
+        # Even without the old workspace, its run evidence reserves the directory.
+        (self.work / "workspace").rename(self.work / "old-workspace")
+        self.assertIn("already holds trial evidence", self.workspace().stderr)
+        self.assertEqual(report.read_text(), "{}\n")
+        self.assertEqual(done.read_text(), "0001\n")
 
 
 if __name__ == "__main__":

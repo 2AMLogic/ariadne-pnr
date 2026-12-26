@@ -20,6 +20,7 @@ programs.
 
 import argparse
 import datetime
+import errno
 import fcntl
 import hashlib
 import json
@@ -30,6 +31,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -59,6 +61,7 @@ ID = re.compile(r"(?!.*\.tmp\Z)[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Bytes of each submitted file, and entries of a submission directory, that are read.
 LIMITS = {"routed.def": 512 << 20, "output.v": 128 << 20, "output.gds": 1 << 30}
 MAX_ENTRIES = 16
+MAX_DONE = 256
 MAX_REPORT = 64 << 20
 NO_FOLLOW_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 NO_FOLLOW_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -105,7 +108,7 @@ def copy_regular(name, directory, target, limit):
 
 
 def read_bounded(path, limit, directory=None):
-    """The bytes of a regular file someone else wrote, or None."""
+    """Read a regular file, with one extra byte to detect overflow."""
     try:
         source = os.open(path, NO_FOLLOW_FILE, dir_fd=directory)
     except OSError:
@@ -113,13 +116,12 @@ def read_bounded(path, limit, directory=None):
     with os.fdopen(source, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             return None
-        data = stream.read(limit + 1)
-    return data if len(data) <= limit else None
+        return stream.read(limit + 1)
 
 
-def library_gds():
+def library_gds(document):
     """The GDS of the standard-cell library the request times against."""
-    library = checker.request("top")["metrics"]["sta"]["cell_library"]
+    library = document["metrics"]["sta"]["cell_library"]
     pdk = checker.pdk_root() / checker.MANIFEST["pdk"]["name"]
     return pdk / "libs.ref" / library / "gds" / f"{library}.gds"
 
@@ -127,31 +129,37 @@ def library_gds():
 def against_receipt(inputs, receipt):
     """Refuse an input that is not the one the baseline was judged on."""
     pins = json.loads(receipt.read_text())["sha256"]
-    bad = [name for name in INPUTS if pins.get(name) != digest(inputs / name)]
+    bad = [name for name in (*INPUTS, "request.json") if pins.get(name) != digest(inputs / name)]
     if bad:
         sys.exit(f"{receipt}: the baseline recorded another SHA-256 for {', '.join(bad)}")
 
 
 def stage(design, work, baseline):
-    """Copy the design's inputs into the trial and write its request."""
+    """Copy the design's inputs and request from the verified baseline."""
     spec = checker.MANIFEST["designs"][design]
     judged = Path(baseline).resolve() / design
     pdk = checker.pdk_root() / checker.MANIFEST["pdk"]["name"]
-    inputs = work / "inputs"
-    inputs.mkdir(parents=True, exist_ok=True)
-    for name in ("input.v", "floorplan.def", "physical.lib"):
-        shutil.copyfile(judged / "submission" / name, inputs / name)
-    for name, entry in checker.MANIFEST["pdk"]["files"].items():
-        shutil.copyfile(pdk / entry["path"], inputs / name)
-        checker.pinned(inputs / name, entry["sha256"])
-    against_receipt(inputs, judged / "baseline.json")
-    gds = library_gds()
-    shutil.copyfile(gds, inputs / gds.name)
-    files = {name: digest(inputs / name) for name in (*INPUTS, gds.name)}
-    (inputs / "pins.json").write_text(
-        json.dumps({"design": design, "top": spec["top"], "files": dict(sorted(files.items()))}, indent=2) + "\n"
-    )
-    (inputs / "request.json").write_text(json.dumps(checker.request(spec["top"]), indent=2) + "\n")
+    work.mkdir(parents=True, exist_ok=True)
+    if any(work.iterdir()):
+        sys.exit(f"{work}: stage needs a fresh trial directory")
+    with tempfile.TemporaryDirectory(dir=work, prefix=".stage-") as partial:
+        inputs = Path(partial)
+        for name in ("input.v", "floorplan.def", "physical.lib", "request.json"):
+            shutil.copyfile(judged / "submission" / name, inputs / name)
+        for name, entry in checker.MANIFEST["pdk"]["files"].items():
+            shutil.copyfile(pdk / entry["path"], inputs / name)
+            checker.pinned(inputs / name, entry["sha256"])
+        against_receipt(inputs, judged / "baseline.json")
+        document = request(inputs, layout=True)
+        if document["top"] != spec["top"]:
+            sys.exit(f"{judged}: the baseline request names a different top module")
+        gds = library_gds(document)
+        shutil.copyfile(gds, inputs / gds.name)
+        files = {name: digest(inputs / name) for name in (*INPUTS, gds.name, "request.json")}
+        (inputs / "pins.json").write_text(
+            json.dumps({"design": design, "top": spec["top"], "files": files}, indent=2, sort_keys=True) + "\n"
+        )
+        inputs.rename(work / "inputs")
     for directory in ("out/submit", "reports", "frozen", "judge"):
         (work / directory).mkdir(parents=True, exist_ok=True)
     print(json.dumps({"design": design, "top": spec["top"], "files": files}, indent=2))
@@ -163,19 +171,21 @@ def snapshot_of(frozen):
     return frozen.parent.parent / "snapshots" / f"{frozen.name}.json"
 
 
-def freeze(submission, frozen):
+def freeze(spool, frozen):
     """Take a host-owned snapshot of a submission, returning its files by digest
     and size. Only the files a submission may hold are read. The snapshot
-    appears whole, with what was found under `snapshots/` beside `frozen/`."""
-    meta = snapshot_of(frozen)
-    partial = meta.with_suffix(".partial")
-    meta.parent.mkdir(parents=True, exist_ok=True)
-    frozen.parent.mkdir(parents=True, exist_ok=True)
-    shutil.rmtree(partial, ignore_errors=True)
-    partial.mkdir(parents=True)
-    files = {}
-    directory = os.open(submission, NO_FOLLOW_DIR)
+    appears whole, with what was found under `snapshots/` beside `frozen/`.
+    Open the submission by name within the spool used for discovery."""
+    directory = os.open(frozen.name, NO_FOLLOW_DIR, dir_fd=spool)
     try:
+        meta = snapshot_of(frozen)
+        partial = meta.with_suffix(".partial")
+        meta.parent.mkdir(parents=True, exist_ok=True)
+        frozen.parent.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(partial, ignore_errors=True)
+        partial.mkdir()
+        files = {}
+        arrived = os.fstat(directory).st_ctime
         names = []
         with os.scandir(directory) as entries:
             for entry in entries:
@@ -186,14 +196,17 @@ def freeze(submission, frozen):
             files = {"(directory)": {"entry": f"holding more than {MAX_ENTRIES} entries"}}
             names = []
         for name in sorted(names):
-            mode = os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode
+            try:
+                mode = os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode
+            except FileNotFoundError:
+                files[name] = {"entry": "unreadable"}
+                continue
             if not stat.S_ISREG(mode):
                 files[name] = {"entry": "symlink" if stat.S_ISLNK(mode) else "not a regular file"}
             elif name in LIMITS:
                 files[name] = copy_regular(name, directory, partial / name, LIMITS[name])
             else:
                 files[name] = {"entry": "not a submission file"}
-        arrived = os.fstat(directory).st_ctime
     finally:
         os.close(directory)
     publish(meta, json.dumps({"arrived": arrived, "files": files}))
@@ -205,15 +218,20 @@ def check_inputs(inputs, copy=None):
     """Refuse an input whose digest differs from `pins.json`; with `copy`, check
     the agent's copy of the inputs too, which may hold nothing else."""
     pins = json.loads((inputs / "pins.json").read_text())["files"]
-    bad = [name for name, expected in pins.items() if digest(inputs / name) != expected]
+    bad = [name for name, expected in pins.items()
+           if not (inputs / name).is_file() or digest(inputs / name) != expected]
     if bad:
         sys.exit(f"{inputs}: SHA-256 differs from pins.json for {', '.join(bad)}")
     if copy:
-        allowed = {*pins, "pins.json", "request.json"}
-        bad = sorted(p.name for p in copy.iterdir()
-                     if p.name not in allowed or p.is_symlink() or not p.is_file())
-        bad += [name for name, expected in pins.items() if name not in bad
-                and (not (copy / name).is_file() or digest(copy / name) != expected)]
+        if "request.json" not in pins:
+            sys.exit(f"{inputs}: request.json has no pin; stage from the baseline receipt")
+        expected = {**pins, "pins.json": digest(inputs / "pins.json")}
+        actual = {p.name: p for p in copy.iterdir()}
+        bad = sorted(actual.keys() - expected.keys())
+        for name, pin in expected.items():
+            path = actual.get(name)
+            if path is None or path.is_symlink() or not path.is_file() or digest(path) != pin:
+                bad.append(name)
         if bad:
             sys.exit(f"{copy}: not the pinned inputs: {', '.join(bad)}")
     return sorted(pins)
@@ -278,6 +296,7 @@ def summarize(report):
     gates = {
         gate["name"]: {
             "status": gate["status"],
+            "checks": {check["name"]: check["status"] for check in gate["checks"]},
             "codes": sorted({f["code"] for c in gate["checks"] for f in c["findings"]}),
         }
         for gate in report["gates"]
@@ -297,20 +316,23 @@ def level(gates, layout):
     def passed(*names):
         return all(gates.get(name, {}).get("status") == "pass" for name in names)
 
+    def passed_check(gate, check):
+        return gates.get(gate, {}).get("checks", {}).get(check) == "pass"
+
     if not passed("inputs_unchanged", "def_netlist_agree", "equivalence"):
         return "L1"
     if not passed("placement_legal"):
         return "L2"
-    if not passed("nets_routed", "power_connected"):
+    if not (passed_check("nets_routed", "wired") and passed_check("power_connected", "pins")):
         return "L3"
-    if not layout:
+    if not layout or not all(passed_check(gate, "klt_components")
+                             for gate in ("nets_routed", "power_connected")):
         return "L4"
     return "L6" if passed("drc_clean") else "L5"
 
 
-def judge_one(work, submission, image, timeout):
+def judge_one(work, name, spool, image, timeout):
     """Judge one submission; every way out of this publishes a report."""
-    name = submission.name
     frozen = work / "frozen" / name
     scratch = work / "judge" / name
     seen = now()
@@ -318,7 +340,9 @@ def judge_one(work, submission, image, timeout):
     unread = None
     try:
         if not frozen.is_dir():
-            freeze(submission, frozen)
+            if spool is None:
+                raise FileNotFoundError("accepted snapshot is missing")
+            freeze(spool, frozen)
         snapshot = json.loads(snapshot_of(frozen).read_text())
         files, arrived = snapshot["files"], snapshot["arrived"]
     except OSError as error:
@@ -384,6 +408,8 @@ def judge_one(work, submission, image, timeout):
         data = read_bounded(checking / "report.json", MAX_REPORT)
         if data is None:
             return invalid(f"the checker exited {status} without a report")
+        if len(data) > MAX_REPORT:
+            return invalid(f"the checker report exceeded {MAX_REPORT} bytes")
         report = json.loads(data)
         gates, metrics = summarize(report)
         return finish(report["verdict"], report=report, exit=status, gates=gates, metrics=metrics,
@@ -433,47 +459,101 @@ def open_out(work, *below):
     return directory
 
 
-def pending(work):
-    """Submissions not yet judged, oldest first."""
-    judged = {r["id"] for r in recorded(work, "submission")}
-    directory = open_out(work, "submit")
-    found = []
-    try:
-        with os.scandir(directory) as entries:
+def pending(work, spool, judged):
+    """Names to judge, oldest first, including accepted host snapshots."""
+    found = {}
+    frozen = work / "frozen"
+    if frozen.is_dir():
+        for entry in frozen.iterdir():
+            if entry.name not in judged and ID.fullmatch(entry.name) and entry.is_dir():
+                found[entry.name] = json.loads(snapshot_of(entry).read_text())["arrived"]
+    if spool is not None:
+        with os.scandir(spool) as entries:
             for entry in entries:
-                if ID.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False) and entry.name not in judged:
-                    found.append((entry.stat(follow_symlinks=False).st_ctime, entry.name))
-    finally:
-        os.close(directory)
-    return [work / "out" / "submit" / name for _, name in sorted(found)]
+                if entry.name in judged or entry.name in found or not ID.fullmatch(entry.name):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    found[entry.name] = info.st_ctime
+    return sorted(found, key=lambda name: (found[name], name))
 
 
 def done_marker(work):
     """What `out/DONE` names, or None while there is none."""
-    directory = open_out(work)
     try:
-        data = read_bounded("DONE", 256, directory)
+        directory = open_out(work)
+    except FileNotFoundError:
+        return None
+    try:
+        data = read_bounded("DONE", MAX_DONE, directory)
     finally:
         os.close(directory)
-    return None if data is None else data.decode("utf-8", "replace").strip()
+    if data is None:
+        return None
+    return "" if len(data) > MAX_DONE else data.decode("utf-8", "replace").strip()
 
 
 def judge(work, image, args):
+    # A restarted judge may reuse snapshots once the earlier process is gone.
+    lock = os.open(work / "judge", NO_FOLLOW_DIR)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(f"{work}: another judge is active")
+        return judge_loop(work, image, args)
+    finally:
+        os.close(lock)
+
+
+def judge_loop(work, image, args):
     while True:
+        rows = read_ledger(work)
+        previous = next((r for r in rows if r.get("record") == "done"), None)
+        if previous is not None:
+            if not previous.get("judged", True):
+                sys.exit(previous.get("reason", "incomplete run: DONE has no scored submission"))
+            return
+        submissions = {r["id"]: r for r in rows if r.get("record") == "submission"}
         # Read how the run stands before listing: what was submitted before it
         # ended is then in the list, and is judged before the run is closed.
-        stopped = bool(recorded(work, "stopped"))
+        stopped = any(r.get("record") == "stopped" for r in rows)
         done = done_marker(work)
-        for submission in pending(work):
-            record = judge_one(work, submission, image, args.timeout)
-            append(work, record)
-            print(json.dumps({k: record.get(k) for k in ("id", "verdict", "level", "seconds", "reason")}), flush=True)
-        if done and not recorded(work, "done"):
-            known = any(r["id"] == done for r in recorded(work, "submission"))
-            append(work, {"record": "done", "id": done[:64], "at": now(), "judged": known})
-        if args.once or done or stopped:
+        try:
+            spool = open_out(work, "submit")
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                raise
+            spool = None  # Accepted snapshots still belong to this run.
+        try:
+            for name in pending(work, spool, submissions):
+                record = judge_one(work, name, spool, image, args.timeout)
+                append(work, record)
+                submissions[name] = record
+                print(json.dumps({k: record.get(k) for k in ("id", "verdict", "level", "seconds", "reason")}), flush=True)
+        finally:
+            if spool is not None:
+                os.close(spool)
+        if done is not None:
+            final_id = done if ID.fullmatch(done) else None
+            scored = submissions.get(final_id, {}).get("level") in LEVELS
+            result = {"record": "done", "id": final_id, "at": now(), "judged": scored}
+            if not scored:
+                result["reason"] = "incomplete run: DONE does not name a scored submission"
+            append(work, result)
+            if not scored:
+                sys.exit(result["reason"])
+            return
+        if args.once or stopped:
             return
         time.sleep(args.poll)
+
+
+class IncompleteAccounting(LookupError):
+    """A turn was recorded but its cost is unknown."""
 
 
 def credits_since(args, since):
@@ -481,8 +561,10 @@ def credits_since(args, since):
     report = tokens.usage(args.store, args.session, args.directory, since, None)
     if not report["sessions"]:
         raise LookupError("the store holds no such session")
+    if report["incomplete_turns"]:
+        raise IncompleteAccounting("an assistant turn has incomplete token counts")
     if None in report["credits"].values():
-        raise LookupError("a model has no credit multipliers")
+        raise IncompleteAccounting("a model has no credit multipliers")
     return sum(report["credits"].values()), report["turns"]
 
 
@@ -513,24 +595,31 @@ def supervise(work, args):
     start = subprocess.run(["docker", "inspect", "--format", "{{.State.StartedAt}}", args.container],
                            capture_output=True, text=True, check=True).stdout.strip()
     since = re.sub(r"\.\d+", "", start)
-    deadline = tokens.instant(since) / 1000 + args.limit
+    started_at = tokens.instant(since) / 1000
+    deadline = started_at + args.limit
     reason, spent = None, None
+    metered = False
     try:
         while reason is None:
+            grace_expired = time.time() - started_at > args.grace
             if args.cap:
                 try:
                     spent, turns = credits_since(args, since)
+                    metered = metered or bool(turns)
                     if spent >= args.cap:
                         reason = "credit cap"
-                    elif not turns and time.time() - tokens.instant(since) / 1000 > args.grace:
+                    elif not turns and (metered or grace_expired):
                         reason = "accounting unavailable"
+                        spent = None
+                except IncompleteAccounting:
+                    reason, spent = "accounting unavailable", None
                 except (OSError, LookupError, ValueError, sqlite3.Error):
                     # The agent's session may not exist yet at the launch.
-                    if time.time() - tokens.instant(since) / 1000 > args.grace:
-                        reason = "accounting unavailable"
+                    if metered or grace_expired:
+                        reason, spent = "accounting unavailable", None
             if time.time() >= deadline:
                 reason = "time limit"
-            elif done_marker(work):
+            elif done_marker(work) is not None:
                 reason = reason or "done"
             elif not running(args.container):
                 reason = reason or "the container ended"
@@ -562,8 +651,9 @@ def table(work, args):
         print(f"\n{len(rows) - args.limit} earlier submissions are in `ledger.jsonl`.")
     for r in read_ledger(work):
         if r.get("record") == "done":
-            missing = "" if r.get("judged", True) else " No result is recorded under that name."
-            print(f"\n`DONE` named {r['id']} at {r['at']}.{missing}")
+            named = f"named {r['id']}" if r["id"] else "gave no valid submission ID"
+            missing = "" if r.get("judged", True) else " The run is incomplete."
+            print(f"\n`DONE` {named} at {r['at']}.{missing}")
         if r.get("record") == "stopped":
             spent = "unknown" if r.get("credits") is None else f"{r['credits']:.0f}"
             print(f"\nStopped at {r['at']}: {r['reason']}. Credits: {spent}, cap: {r.get('cap') or 'none'}.")

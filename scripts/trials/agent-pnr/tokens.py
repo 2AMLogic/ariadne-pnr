@@ -14,6 +14,7 @@ import argparse
 import datetime
 import json
 import sqlite3
+from contextlib import closing
 
 # Per-model multipliers of the Z.ai GLM Coding Plan: input, cached input and
 # output tokens, and credits as their weighted sum over 10,000. Read on
@@ -37,9 +38,24 @@ def credits(tokens, model):
             + (tokens["output"] + tokens["reasoning"]) * output) / 10_000
 
 
+def token_counts(token):
+    """Read the component counters. OpenCode's aggregate total may be absent."""
+    if not isinstance(token, dict) or not isinstance(token.get("cache"), dict):
+        return None
+    counts = {
+        "input": token.get("input"),
+        "cache_read": token["cache"].get("read"),
+        "cache_write": token["cache"].get("write"),
+        "output": token.get("output"),
+        "reasoning": token.get("reasoning"),
+    }
+    if all(type(value) is int and value >= 0 for value in counts.values()):
+        return counts
+    return None
+
+
 def usage(store, sessions, directories, since, until):
     """Tokens of the assistant turns created in [`since`, `until`)."""
-    db = sqlite3.connect(f"file:{store / 'opencode.db'}?mode=ro", uri=True)
     clauses, parameters = [], []
     if sessions:
         clauses.append("s.id in (" + ",".join("?" * len(sessions)) + ")")
@@ -55,37 +71,43 @@ def usage(store, sessions, directories, since, until):
         where += " and m.time_created < ?"
         bounds.append(instant(until))
     used = dict.fromkeys(("input", "cache_read", "cache_write", "output", "reasoning"), 0)
-    by_model, turns = {}, 0
-    rows = db.execute(
-        "select m.data from message m join session s on s.id = m.session_id "
-        f"where {where} and m.time_created >= ? order by m.time_created",
-        [*parameters, *bounds, instant(since)],
-    )
-    for (data,) in rows:
-        message = json.loads(data)
-        if message.get("role") != "assistant":
-            continue
-        token = message.get("tokens") or {}
-        if not token.get("total"):
-            continue
-        turn = {
-            "input": token.get("input", 0),
-            "cache_read": (token.get("cache") or {}).get("read", 0),
-            "cache_write": (token.get("cache") or {}).get("write", 0),
-            "output": token.get("output", 0),
-            "reasoning": token.get("reasoning", 0),
-        }
-        turns += 1
-        model = message.get("modelID") or "unknown"
-        for name, value in turn.items():
-            used[name] += value
-            by_model.setdefault(model, dict.fromkeys(used, 0))[name] += value
-    found = db.execute(f"select count(*) from session s where {which}", parameters).fetchone()[0]
+    by_model, turns, incomplete = {}, 0, 0
+    with closing(sqlite3.connect(f"file:{store / 'opencode.db'}?mode=ro", uri=True)) as db:
+        db.execute("begin")
+        rows = db.execute(
+            "select m.data from message m join session s on s.id = m.session_id "
+            f"where {where} and m.time_created >= ? order by m.time_created",
+            [*parameters, *bounds, instant(since)],
+        )
+        for (data,) in rows:
+            message = json.loads(data)
+            if not isinstance(message, dict):
+                raise ValueError("OpenCode message data is not an object")
+            if message.get("role") != "assistant":
+                continue
+            token = message.get("tokens")
+            turn = token_counts(token)
+            if turn is None or not any(turn.values()):
+                timestamps = message.get("time")
+                completed = isinstance(timestamps, dict) and timestamps.get("completed") is not None
+                completed = completed or bool(message.get("finish"))
+                if completed or (token and (turn is None or token.get("total"))):
+                    incomplete += 1
+                continue
+            turns += 1
+            model = message.get("modelID")
+            model = model if isinstance(model, str) and model else "unknown"
+            totals = by_model.setdefault(model, dict.fromkeys(used, 0))
+            for name, value in turn.items():
+                used[name] += value
+                totals[name] += value
+        found = db.execute(f"select count(*) from session s where {which}", parameters).fetchone()[0]
     return {
         "since": since,
         "until": until,
         "sessions": found,
         "turns": turns,
+        "incomplete_turns": incomplete,
         "tokens": used,
         "by_model": by_model,
         "credits": {model: credits(token, model) for model, token in by_model.items()},
@@ -102,6 +124,8 @@ def text(report):
     for model, value in report["by_model"].items():
         rate = report["credits"][model]
         lines.append(f"{model}: {value}" + (f", about {rate:.0f} plan credits" if rate is not None else ", no credit estimate"))
+    if report["incomplete_turns"]:
+        lines.append(f"{report['incomplete_turns']} assistant turns have incomplete token counts")
     return "\n".join(lines)
 
 

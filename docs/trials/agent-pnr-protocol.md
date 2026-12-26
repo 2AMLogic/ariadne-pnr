@@ -142,14 +142,15 @@ submission.
    `output.v` and, when it has one, `output.gds`, then renaming the directory
    from a name ending in `.tmp`. An id is at most 64 letters, digits, `.`,
    `_` and `-`. A rename is atomic, so a submission is judged
-   whole or not at all. `/out/DONE` names the submission the agent calls final.
+   whole or not at all. Submit the final ID by renaming a text file from
+   `/out/submit` to `/out/DONE`.
 2. **The channel freezes it**: a copy under `frozen/<id>/` on the host with the
    SHA-256 of every file it reads, kept whatever the verdict.
 3. **It judges it** with one request, the baseline's own
-   ([`run.py`](../../scripts/checker/run.py) `request()`), so that the trial
-   and the baseline are judged alike. A submission without `output.gds` gets
-   that request without `stack`: its two layout gates then say what the DEF
-   declares, and it cannot reach L5. The parasitics are extracted on the
+   ([`run.py`](../../scripts/checker/run.py) `request()`), verified against
+   the baseline receipt. The DEF checks `wired` and `pins` govern L4 for
+   every submission. With `output.gds`, the request's `stack` enables the
+   `klt_components` checks for L5. The parasitics are extracted on the
    judging side by OpenRCX, at the pinned version and rules, from the submitted DEF: the
    agent has no extractor and no say in them. When OpenRCX refuses a DEF, the
    agent is told nothing but `spef_missing`.
@@ -239,7 +240,8 @@ applies the first three; what was submitted before the stop is still judged.
 
 - **The limit.** At 24 hours the container stops. The final submission is the
   last one judged, unless a `DONE` names another.
-- **The agent's word.** `/out/DONE` ends the run early.
+- **The agent's word.** `/out/DONE` ends the run early. After the channel
+  drains the submissions, an ID without a score leaves the run incomplete.
 - **The credit cap.** The operator's decision fixes a cap in plan credits,
   from the pilot's rate. The supervisor reads the token count, from the
   container's start, and stops the run at the cap, as at the limit. It also
@@ -250,8 +252,9 @@ applies the first three; what was submitted before the stop is still judged.
   run starts again from a fresh conversation, and the partial ledger is kept
   and reported.
 - **A breach.** A submission that could not have been made from what the
-  container holds, a write outside `/work` and `/out/submit`, or a request to
-  any host but the proxy voids the run, and the results say so.
+  container holds, a write outside `/work`, `/out/submit` and the final
+  marker `/out/DONE`, or a request to any host but the proxy voids the run,
+  and the results say so.
 
 ## After the run
 
