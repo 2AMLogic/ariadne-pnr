@@ -1,7 +1,7 @@
 //! Integer geometry shared by LEF and DEF. See the LEF/DEF 5.8 Language
 //! Reference, “Units” and “Units (DEF)” for the micron-to-DBU convention.
 use std::fmt;
-use std::ops::Neg;
+use std::ops::{Add, Neg};
 
 /// A physical distance in database units, interpreted at its file's scale.
 pub type Dbu = i64;
@@ -212,4 +212,38 @@ impl Orientation {
             Self::FE => (h, w),
         }
     }
+
+    /// Where `point`, relative to a macro's LEF origin, lies relative to the
+    /// lower left corner of the oriented box of a macro of `size` (width,
+    /// height): the point turned by [`rotate`](Self::rotate), then moved by
+    /// the [`anchor`](Self::anchor). A caller adds the component's location.
+    pub fn place<T>(self, size: (T, T), point: (T, T)) -> (T, T)
+    where
+        T: Copy + Default + Neg<Output = T> + Add<Output = T>,
+    {
+        let (x, y) = self.rotate(point.0, point.1);
+        let (ax, ay) = self.anchor(size);
+        (x + ax, y + ay)
+    }
+}
+
+/// A LEF point of a component's macro in the layout, [`Orientation::place`]
+/// applied, then moved to where the component's box sits. This is the
+/// placement convention the metrics use, which OpenROAD confirms as an
+/// oracle. `point` and the result are twice the DEF database units, so that
+/// a centre stays exact; `size`, `origin` and `location` are the macro's and
+/// the component's, in DEF database units.
+pub(crate) fn on_component(
+    orientation: Orientation,
+    location: (Dbu, Dbu),
+    size: (Dbu, Dbu),
+    origin: (Dbu, Dbu),
+    point: (i128, i128),
+) -> (i128, i128) {
+    let doubled = |value: Dbu| 2 * i128::from(value);
+    let (x, y) = orientation.place(
+        (doubled(size.0), doubled(size.1)),
+        (point.0 + doubled(origin.0), point.1 + doubled(origin.1)),
+    );
+    (x + doubled(location.0), y + doubled(location.1))
 }

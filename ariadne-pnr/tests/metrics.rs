@@ -188,34 +188,43 @@ fn spelled(orientation: Orientation) -> &'static str {
     }
 }
 
-/// Every orientation's keyword and its two maps on an asymmetric probe:
-/// `rotate` of (2, 5) and the `anchor` of a 3 by 7 box, as integers and as
-/// the floats the workbench uses. These maps place the pins whose positions
-/// are pinned below, where OpenROAD confirms them.
+/// Every orientation's keyword and its maps on an asymmetric probe: `rotate`
+/// of (2, 5), the `anchor` of a 3 by 7 box, and `place` of that point in
+/// that box, from the box's lower left corner, as integers and as the floats
+/// the workbench uses. These maps place the pins whose positions are pinned
+/// below, where OpenROAD confirms them.
 #[test]
 fn every_orientation_has_its_keyword_and_maps_pinned() {
-    type Row = (&'static str, bool, (i32, i32), (i32, i32));
+    type Row = (&'static str, bool, (i32, i32), (i32, i32), (i32, i32));
     let table: [Row; ORIENTATIONS.len()] = [
-        ("N", false, (2, 5), (0, 0)),
-        ("S", false, (-2, -5), (3, 7)),
-        ("W", true, (-5, 2), (7, 0)),
-        ("E", true, (5, -2), (0, 3)),
-        ("FN", false, (-2, 5), (3, 0)),
-        ("FW", true, (5, 2), (0, 0)),
-        ("FS", false, (2, -5), (0, 7)),
-        ("FE", true, (-5, -2), (7, 3)),
+        ("N", false, (2, 5), (0, 0), (2, 5)),
+        ("S", false, (-2, -5), (3, 7), (1, 2)),
+        ("W", true, (-5, 2), (7, 0), (2, 2)),
+        ("E", true, (5, -2), (0, 3), (5, 1)),
+        ("FN", false, (-2, 5), (3, 0), (1, 5)),
+        ("FW", true, (5, 2), (0, 0), (5, 2)),
+        ("FS", false, (2, -5), (0, 7), (2, 2)),
+        ("FE", true, (-5, -2), (7, 3), (2, 1)),
     ];
-    for (orientation, (keyword, swaps, rotated, anchored)) in ORIENTATIONS.into_iter().zip(table) {
+    for (orientation, (keyword, swaps, rotated, anchored, placed)) in
+        ORIENTATIONS.into_iter().zip(table)
+    {
         assert_eq!(orientation.keyword(), keyword);
         assert_eq!(spelled(orientation), keyword);
         assert_eq!(orientation.swaps_axes(), swaps, "{keyword}");
         assert_eq!(orientation.rotate(2, 5), rotated, "{keyword}");
         assert_eq!(orientation.anchor((3, 7)), anchored, "{keyword}");
+        assert_eq!(orientation.place((3, 7), (2, 5)), placed, "{keyword}");
         let floats = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
         assert_eq!(orientation.rotate(2.0, 5.0), floats(rotated), "{keyword}");
         assert_eq!(
             orientation.anchor((3.0, 7.0)),
             floats(anchored),
+            "{keyword}"
+        );
+        assert_eq!(
+            orientation.place((3.0, 7.0), (2.0, 5.0)),
+            floats(placed),
             "{keyword}"
         );
     }

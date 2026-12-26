@@ -98,8 +98,7 @@
 //!   `location` with orientation `O`, lies at `O(p + o) + anchor_O(s) +
 //!   location`: the turned `SIZE` box has its lower left corner at the
 //!   location and `ORIGIN` moves the geometry inside it, as
-//!   [`crate::geometry::Orientation::rotate`] and
-//!   [`crate::geometry::Orientation::anchor`] define. The sum
+//!   [`crate::geometry::Orientation::place`] defines. The sum
 //!   `p + o` is in LEF units, the rest in DEF units. A rectangle stays a
 //!   rectangle and a polygon turns vertex by vertex. Supply reports
 //!   `+ ROUTEHALO` on either placement status as
@@ -155,7 +154,7 @@
 
 use super::global::{Direction, Edge, EdgeKind, Grid, Node, RouteError, MAX_CELLS};
 use crate::def::{
-    self, Axis, Blockage, Design, DieArea, GcellGrid, LayerBlockage, PinRule, Placement, Position,
+    self, Axis, Blockage, Design, DieArea, GcellGrid, LayerBlockage, PinRule, Placement,
     ViaGeometry,
 };
 use crate::geometry::{Dbu, DbuScale};
@@ -906,7 +905,11 @@ fn read_obstacles(
         let place = |corner| {
             let (x, y) = widen(corner);
             let point = (convert(x + origin.0)?, convert(y + origin.1)?);
-            Ok(on_component(position, size, point))
+            let (x, y) = position.orientation.place(size, point);
+            Ok((
+                x + i128::from(position.location.0),
+                y + i128::from(position.location.1),
+            ))
         };
         for geometry in &macro_.obstructions {
             let Some(layer) = obstacle_layer(technology, stack, &geometry.layer, &subject)? else {
@@ -952,19 +955,6 @@ fn unmodelled(blockage: &LayerBlockage) -> Option<BlockageOption> {
 
 fn widen((x, y): (Dbu, Dbu)) -> (i128, i128) {
     (i128::from(x), i128::from(y))
-}
-
-/// A LEF point of a macro in DEF database units, in the layout: turned by
-/// the orientation about the macro's origin, then moved to where the
-/// component's `SIZE` box sits. This is the placement convention the
-/// metrics use.
-fn on_component(position: Position, size: (i128, i128), point: (i128, i128)) -> (i128, i128) {
-    let (x, y) = position.orientation.rotate(point.0, point.1);
-    let (ax, ay) = position.orientation.anchor(size);
-    (
-        x + i128::from(position.location.0) + ax,
-        y + i128::from(position.location.1) + ay,
-    )
 }
 
 /// Set the capacity of every wire edge of `grid` from the tracks and
