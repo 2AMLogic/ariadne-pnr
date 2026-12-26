@@ -179,7 +179,7 @@ impl fmt::Display for RouteError {
 impl std::error::Error for RouteError {}
 
 /// A routing grid and the capacity of each of its edges.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Grid {
     width: usize,
     height: usize,

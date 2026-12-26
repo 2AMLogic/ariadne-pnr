@@ -417,16 +417,7 @@ impl Design {
 impl Blockage {
     pub(super) fn validate(&self) -> Result<(), WriteError> {
         match self {
-            Self::Layer(blockage) => {
-                if blockage.shapes.is_empty() {
-                    return Err(WriteError::EmptyBlockage);
-                }
-                for shape in &blockage.shapes {
-                    if let ViaGeometry::Polygon(points) = shape {
-                        super::validate_pin_polygon(points)?;
-                    }
-                }
-            }
+            Self::Layer(blockage) => blockage.validate_geometry(),
             Self::Placement(blockage) => {
                 if blockage.rects.is_empty() {
                     return Err(WriteError::EmptyBlockage);
@@ -434,6 +425,20 @@ impl Blockage {
                 if let Some(PlacementLimit::Partial(text)) = &blockage.limit {
                     density(text).ok_or(WriteError::InvalidDensity)?;
                 }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl LayerBlockage {
+    pub(crate) fn validate_geometry(&self) -> Result<(), WriteError> {
+        if self.shapes.is_empty() {
+            return Err(WriteError::EmptyBlockage);
+        }
+        for shape in &self.shapes {
+            if let ViaGeometry::Polygon(points) = shape {
+                super::validate_pin_polygon(points)?;
             }
         }
         Ok(())

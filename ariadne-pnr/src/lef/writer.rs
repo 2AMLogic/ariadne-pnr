@@ -533,27 +533,20 @@ fn geometry(
         ))
     };
     for geometry in layers {
-        if geometry.shapes.is_empty() {
-            return Err(WriteError::EmptyLayerGeometry(geometry.layer.clone()));
-        }
+        geometry.validate_nonempty()?;
         lines.push(format!(
             "{indent}LAYER {} ;",
             checked_name(&geometry.layer)?
         ));
         for shape in &geometry.shapes {
-            shape.validate_area()?;
+            shape.validate_geometry()?;
             let text = match shape {
                 Shape::Rect(first, second) => {
                     format!("RECT {} {}", point(*first)?, point(*second)?)
                 }
                 Shape::Polygon(points) => {
                     let mut text = String::from("POLYGON");
-                    let mut previous = points[points.len() - 1];
                     for &vertex in points {
-                        if !valid_polygon_edge(previous, vertex) {
-                            return Err(WriteError::InvalidPolygonEdge);
-                        }
-                        previous = vertex;
                         text.push(' ');
                         text.push_str(&point(vertex)?);
                     }
