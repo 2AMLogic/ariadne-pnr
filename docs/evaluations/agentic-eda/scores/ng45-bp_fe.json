@@ -5,31 +5,17 @@
    "def_netlist_agree": {
     "checks": [
      {
-      "findings": [
-       {
-        "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
-        "status": "unverified",
-        "subject": "submission_def"
-       }
-      ],
+      "findings": [],
       "name": "instances",
-      "status": "unverified"
+      "status": "pass"
      },
      {
-      "findings": [
-       {
-        "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
-        "status": "unverified",
-        "subject": "submission_def"
-       }
-      ],
+      "findings": [],
       "name": "connectivity",
-      "status": "unverified"
+      "status": "pass"
      }
     ],
-    "status": "unverified"
+    "status": "pass"
    },
    "drc_clean": {
     "checks": [
@@ -74,12 +60,6 @@
         "message": "cannot read floorplan.def: No such file or directory (os error 2)",
         "status": "unverified",
         "subject": "reference_def"
-       },
-       {
-        "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
-        "status": "unverified",
-        "subject": "submission_def"
        }
       ],
       "name": "die",
@@ -104,12 +84,6 @@
         "message": "cannot read floorplan.def: No such file or directory (os error 2)",
         "status": "unverified",
         "subject": "reference_def"
-       },
-       {
-        "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
-        "status": "unverified",
-        "subject": "submission_def"
        }
       ],
       "name": "fixed_instances",
@@ -126,6 +100,18 @@
       ],
       "name": "sequential_cells",
       "status": "unverified"
+     },
+     {
+      "findings": [
+       {
+        "code": "input_unreadable",
+        "message": "cannot read floorplan.def: No such file or directory (os error 2)",
+        "status": "unverified",
+        "subject": "reference_def"
+       }
+      ],
+      "name": "blockages",
+      "status": "unverified"
      }
     ],
     "status": "unverified"
@@ -133,56 +119,45 @@
    "nets_routed": {
     "checks": [
      {
-      "findings": [
-       {
-        "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
-        "status": "unverified",
-        "subject": "submission_def"
-       }
-      ],
+      "findings": [],
       "name": "wired",
-      "status": "unverified"
+      "status": "pass"
+     },
+     {
+      "findings": [],
+      "name": "def_geometry",
+      "status": "pass"
      }
     ],
-    "status": "unverified"
+    "status": "pass"
    },
    "placement_legal": {
     "checks": [
      {
-      "findings": [
-       {
-        "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
-        "status": "unverified",
-        "subject": "check_placement"
-       }
-      ],
+      "findings": [],
       "name": "check_placement",
-      "status": "unverified"
+      "status": "pass"
      }
     ],
-    "status": "unverified"
+    "status": "pass"
    },
    "power_connected": {
     "checks": [
      {
-      "findings": [
-       {
-        "code": "submission_unreadable",
-        "message": "the submitted DEF does not read against the LEF: expected ( at bytes 2113661..2113662",
-        "status": "unverified",
-        "subject": "submission_def"
-       }
-      ],
+      "findings": [],
       "name": "pins",
-      "status": "unverified"
+      "status": "pass"
+     },
+     {
+      "findings": [],
+      "name": "def_geometry",
+      "status": "pass"
      }
     ],
-    "status": "unverified"
+    "status": "pass"
    }
   },
-  "report_sha256": "0a4dcb9812e0e6068d254768c1152cbfe1abcdcb96340e31bec666720cf684c9",
+  "report_sha256": "cd5aed39eba15eacb85c1eec40f7734c768b4a2c41a4ceb6086d17267d17950f",
   "status": "verified",
   "tools": {
    "klt": {
@@ -389,7 +364,7 @@
    ],
    "report": "6_lef_drc.lyrdb",
    "schema_version": 1,
-   "seconds": 67.6,
+   "seconds": 46.8,
    "sources": {
     "lef": {
      "container_path": "/OpenROAD-flow-scripts/flow/platforms/nangate45/lef/NangateOpenCellLibrary.tech.lef",
@@ -931,8 +906,8 @@
  },
  "schema_version": 1,
  "seconds": {
-  "ariadne_check": 4.8,
-  "openroad": 45.4
+  "ariadne_check": 11.6,
+  "openroad": 34.4
  },
  "source": "release",
  "tools": {
