@@ -57,9 +57,10 @@ detailed route leaves unjoined is an error and no DEF is written.
 
 The fixture under `tests/fixtures/routed` is a purpose-built derivative of
 the SKY130-like set: a cell whose two signal pins sit on S1 tracks, a fixed
-block, two top-level pins, four signal nets of which one has three
-terminals, an obstacle on every signal layer over GCell columns 8 to 10 and
-rows 0 to 3, and supply stripes in `SPECIALNETS` with one tap down to Lok.
+block, two top-level pins, four multi-terminal signal nets and one
+single-terminal signal net. An obstacle spans GCell columns 8 to 10 and
+rows 0 to 3 on every signal layer. Supply stripes in `SPECIALNETS` include
+one tap down to Lok.
 No `TRACKS` statement names Lok, so no signal wire is on it. `tests/route_flow.rs`
 routes it and judges the wiring four ways. Run it with:
 
@@ -67,12 +68,12 @@ routes it and judges the wiring four ways. Run it with:
 cargo test -p ariadne-pnr --test route_flow -- --nocapture
 ```
 
-- **The flow.** The report is byte-identical across runs, as is the DEF;
-  every layer of the stack carries a wire, the three-terminal net changes
-  layer through `S1_Cut1_S2` and the net from the top strip reaches its pin
-  through `S3`. `tight.def`, whose two nets must cross the one edge that
-  joins their rows, is `Error::NotConverged` after five iterations naming
-  the edge used 2 of 1, and nothing is written.
+- **The flow.** Repeated runs produce byte-identical DEF and JSON. The
+  three-terminal net `n1` changes layer through `S1_Cut1_S2` and has 27
+  distinct (layer, column, row) guide cells before expansion. The route for
+  `n4` uses 770 DBU on S1 and 4,200 DBU on S2. In `tight.def`, two nets
+  must cross the only edge between their rows. After five iterations
+  `Error::NotConverged` identifies that edge with usage 2 and capacity 1.
 - **The detour.** The obstacle leaves capacity zero on every signal layer
   across its GCells, the coarse tree of `n1` reaches the columns right of
   it, and no rectangle of the emitted route geometry meets it; a wire of
@@ -105,15 +106,14 @@ cargo test -p ariadne-pnr --test route_flow -- --nocapture
   --format json`: the widths and spacings of `Lok`, `S1`, `S2` and `S3`, the
   spacings of `Kontakt`, `Cut1` and `Cut2`, and `S1` and `S2` enclosing
   `Cut1` by the smaller of its two overhangs, 13 rules. With `klt
-  0.10.14.dev860+gf7866a1a5144` and KLayout `0.30.12` on an 8-vCPU AWS
-  dispatch worker the report is `status: clean` with 0 violations, all 13
-  rules in `coverage.rules_checked`, none in `coverage.skipped`, the
-  coverage assertion `satisfied` and the negative control `passed`; the
-  deck's content hash is recorded in the report's `provenance.deck`. The
-  same run on `fault.gds`, a wire of `n5` 10 from `n1`'s S1 wire where the
-  spacing is 70, is `violations` with `s1.space.1`. Pins and cell abstracts
-  are not drawn and `Kontakt` and `Cut2` declare no enclosure, so nothing
-  here covers either.
+  0.10.14.dev870+ga5ca5dc629d4` and KLayout `0.30.12`, the clean layout
+  passes all 13 rules with zero violations and no skipped rules. The report
+  records the satisfied coverage assertion, the passed negative control
+  and the deck hash in `provenance.deck`. In `fault.gds`, two coincident S1
+  points of `n5` draw a 140-DBU square 10 DBU from `n1`. The deck reports
+  one `s1.space.1` violation against the 70-DBU spacing rule. The stream
+  contains route geometry only. The deck checks the enclosures declared
+  for Cut1. Kontakt and Cut2 declare none.
 
 ## Checker
 

@@ -216,8 +216,8 @@
 //! 4,000,000-comparison budget. Exceeding a budget returns [`Error::WorkLimit`].
 
 use super::detailed::{
-    self, AccessId, Candidate, DetailedError, Direction, Graph, Landing, Layer, Move, Net, Node,
-    Options, Routing, Via, MAX_CANDIDATES, MAX_FACTOR,
+    self, wire_rect, AccessId, Candidate, DetailedError, Direction, Graph, Landing, Layer, Move,
+    Net, Node, Options, Routing, Via, MAX_CANDIDATES, MAX_FACTOR,
 };
 use crate::def::{
     self, Axis, Blockage, BlockagePurpose, Component, Connection, Design, Net as DefNet, PinRule,
@@ -466,6 +466,33 @@ impl NetInput {
     }
 }
 
+/// Required signal nets left out by the terminal builder, and the physical
+/// terminals that kept them from routing. Keep these samples independently
+/// of the general findings, which can fill up before pin access is derived.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Omissions {
+    pub nets: Vec<String>,
+    pub terminals: Vec<String>,
+    pub dropped: usize,
+}
+
+impl Omissions {
+    fn record(&mut self, net: &str, missing: impl Iterator<Item = String>) {
+        if self.nets.len() < MAX_FINDINGS {
+            self.nets.push(net.to_owned());
+        } else {
+            self.dropped += 1;
+        }
+        for label in missing {
+            if self.terminals.len() < MAX_FINDINGS {
+                self.terminals.push(format!("net {net}: {label}"));
+            } else {
+                self.dropped += 1;
+            }
+        }
+    }
+}
+
 /// The kernel's inputs derived from a design.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inputs {
@@ -491,6 +518,7 @@ pub struct Inputs {
     /// The nets to route, in first-declaration order across `NETS` then
     /// `SPECIALNETS`. A net with a finding that keeps it from routing is left out.
     pub nets: Vec<NetInput>,
+    pub(super) omitted: Omissions,
     /// At most [`MAX_FINDINGS`], in declaration order.
     pub findings: Vec<Finding>,
     pub dropped_findings: usize,
@@ -516,9 +544,10 @@ impl Inputs {
             &self.vias,
             &self.blocked,
             &self.conflicts,
-            &landings(&self.nets, &self.layers)?,
+            landings(&self.nets, &self.layers)?,
             &self.reserved,
         )?;
+        graph.wire_widths.clone_from(&self.contacts.widths);
         graph.set_same_net_conflicts(&self.same_net_conflicts)?;
         graph.exclude_moves(&self.excluded)?;
         graph.reuse_vias(&self.reused_vias)?;
@@ -683,6 +712,7 @@ fn landings(nets: &[NetInput], layers: &[Layer]) -> Result<Vec<Landing>, Detaile
                     id,
                     node: access.node,
                     length,
+                    shapes: access.shapes.clone(),
                 });
             }
         }
@@ -1103,11 +1133,18 @@ impl PinName<'_> {
 
 /// Exact metal per port as ranges in the obstacle list. A top pin with
 /// any unplaced port is inaccessible, even if its other ports are drawn.
-type PlacedPins<'a> = BTreeMap<PinName<'a>, Option<Vec<Range<usize>>>>;
+type PlacedPins<'a> = BTreeMap<PinName<'a>, Vec<Option<Range<usize>>>>;
 
-struct PinProblem {
+struct InputProblem {
     code: &'static str,
     message: String,
+}
+
+/// A failed pin lookup can still establish the physical terminal count if
+/// the library declares the pin but its geometry cannot be placed.
+struct MissingPorts {
+    problem: InputProblem,
+    count: Option<usize>,
 }
 
 /// What the access of a terminal is computed against.
@@ -1163,6 +1200,7 @@ struct Derive<'a> {
     via_definition_budget: usize,
     polygon_budget: usize,
     pad_budget: usize,
+    omitted: Omissions,
     /// The regular nets under a `+ NONDEFAULTRULE`, which are not routed.
     unrouted: BTreeSet<&'a str>,
 }
@@ -1205,43 +1243,6 @@ fn pin_names<'a>(
                     .collect()
             }),
     }
-}
-
-/// The nets of `design` that need wiring, in first-declaration order: those
-/// whose effective use is neither power nor ground and whose records in
-/// `NETS` and `SPECIALNETS` together name two or more distinct pins, as
-/// [`derive`] reads them. A net with a `( * pin )` that matches no component
-/// is one too, since its pins are unknown.
-pub(crate) fn required_nets(design: &Design, technology: &Technology) -> Vec<String> {
-    let macros: HashMap<_, _> = technology
-        .macros
-        .iter()
-        .map(|m| (m.name.as_str(), m))
-        .collect();
-    let uses = def::effective_net_uses(&design.nets, &design.special_nets, &design.net_order);
-    let mut order = Vec::new();
-    let mut pins = HashMap::<&str, (BTreeSet<PinName>, bool)>::new();
-    for record in design.nets.iter().chain(&design.special_nets) {
-        let name = record.name.as_str();
-        if matches!(uses.get(name), Some(Use::Power | Use::Ground)) {
-            continue;
-        }
-        let (found, unknown) = pins.entry(name).or_insert_with(|| {
-            order.push(name);
-            Default::default()
-        });
-        for connection in &record.connections {
-            match pin_names(design, &macros, connection) {
-                Some(targets) => found.extend(targets),
-                None => *unknown = true,
-            }
-        }
-    }
-    order
-        .into_iter()
-        .filter(|name| pins[name].0.len() >= 2 || pins[name].1)
-        .map(str::to_owned)
-        .collect()
 }
 
 /// Derive the kernel's inputs from `design` placed under `technology`.
@@ -1336,6 +1337,7 @@ fn derive_with_obstacle_limit(
         via_definition_budget: MAX_VIA_DEFINITION_SHAPES,
         polygon_budget: MAX_POLYGON_WORK,
         pad_budget: MAX_PAD_COMPARISONS,
+        omitted: Omissions::default(),
         unrouted: BTreeSet::new(),
     }
     .run()
@@ -1506,15 +1508,6 @@ fn spans_center(shapes: &[Rect], (x, y): (i128, i128)) -> bool {
         .any(|r| contains_point(r, (x, y)) && ((r[0] < x && x < r[2]) || (r[1] < y && y < r[3])))
 }
 
-fn wire_rect(from: Node, to: Node, direction: Direction, width: i64) -> Rect {
-    let half = i128::from(width);
-    let (x, y) = doubled((from.x, from.y));
-    match direction {
-        Direction::Horizontal => [x, y - half, 2 * i128::from(to.x), y + half],
-        Direction::Vertical => [x - half, y, x + half, 2 * i128::from(to.y)],
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ContactGeometry {
     widths: Vec<i64>,
@@ -1632,44 +1625,8 @@ fn connected_landing(pads: &[Rect], budget: &mut usize) -> Result<bool, Error> {
     Ok(seen.iter().all(|&reached| reached))
 }
 
-/// Cover a box with the union of the rectangles.
-/// Between consecutive pad edges in Y the covered X intervals are constant.
 fn covered(pads: &[Rect], target: Rect, budget: &mut usize) -> Result<bool, Error> {
-    *budget = budget
-        .checked_sub(pads.len())
-        .ok_or(Error::WorkLimit("via pad comparisons"))?;
-    if pads
-        .iter()
-        .any(|p| p[0] <= target[0] && p[1] <= target[1] && p[2] >= target[2] && p[3] >= target[3])
-    {
-        return Ok(true);
-    }
-    let mut ys = vec![target[1], target[3]];
-    let mut pieces: Vec<_> = pads.iter().filter(|p| overlaps(p, &target)).collect();
-    for p in &pieces {
-        ys.extend([p[1].max(target[1]), p[3].min(target[3])]);
-    }
-    ys.sort_unstable();
-    ys.dedup();
-    *budget = budget
-        .checked_sub(pieces.len().saturating_mul(ys.len() - 1))
-        .ok_or(Error::WorkLimit("via pad comparisons"))?;
-    pieces.sort_unstable_by_key(|p| p[0]);
-    Ok(ys.windows(2).all(|strip| {
-        let mut end = target[0];
-        for p in &pieces {
-            if p[0] > end {
-                break;
-            }
-            if p[1] <= strip[0] && p[3] >= strip[1] {
-                end = end.max(p[2]);
-                if end >= target[2] {
-                    return true;
-                }
-            }
-        }
-        false
-    }))
+    super::coverage::covers(pads, target, budget).ok_or(Error::WorkLimit("via pad comparisons"))
 }
 
 fn enclosure_ok(
@@ -2013,9 +1970,6 @@ impl<'a> Derive<'a> {
             .collect();
         let landings = landings(&nets, &layers).map_err(Error::Kernel)?;
         drop(graph);
-        let mut graph = Graph::with_access(&layers, &vias, &blocked, &[], &landings, &reserved)
-            .map_err(Error::Kernel)?;
-        contacts.install(&mut graph, &nets).map_err(Error::Kernel)?;
         for landing in &landings {
             let AccessId {
                 net,
@@ -2026,6 +1980,9 @@ impl<'a> Derive<'a> {
             let layer = grids[a.node.layer].tech;
             move_shapes.push(a.shapes.iter().map(|&r| LayerRect::new(layer, r)).collect());
         }
+        let mut graph = Graph::with_access(&layers, &vias, &blocked, &[], landings, &reserved)
+            .map_err(Error::Kernel)?;
+        contacts.install(&mut graph, &nets).map_err(Error::Kernel)?;
         let conflicts = conflicts(
             &self.info,
             &graph,
@@ -2064,6 +2021,7 @@ impl<'a> Derive<'a> {
             reserved,
             reused_vias,
             nets,
+            omitted: self.omitted,
             findings: self.findings.items,
             dropped_findings: self.findings.dropped,
         })
@@ -2858,23 +2816,19 @@ impl<'a> Derive<'a> {
         &self,
         pins: &'p PlacedPins<'a>,
         name: PinName<'a>,
-    ) -> Result<&'p [Range<usize>], PinProblem> {
-        let problem = |code, message| PinProblem { code, message };
-        match pins.get(&name) {
-            Some(Some(ports)) if !ports.is_empty() => return Ok(ports),
-            Some(Some(_)) => {
+    ) -> Result<&'p [Option<Range<usize>>], MissingPorts> {
+        let problem = |code, message| MissingPorts {
+            problem: InputProblem { code, message },
+            count: None,
+        };
+        if let Some(ports) = pins.get(&name) {
+            if ports.is_empty() {
                 return Err(problem(
                     "pin_off_stack",
                     format!("{} has no ports", name.label()),
-                ))
+                ));
             }
-            Some(None) => {
-                return Err(problem(
-                    "pin_unplaced",
-                    format!("a port of {} is not placed", name.label()),
-                ))
-            }
-            None => {}
+            return Ok(ports);
         }
         let PinName::Component(component, pin) = name else {
             return Err(problem(
@@ -2894,25 +2848,27 @@ impl<'a> Derive<'a> {
                 format!("the LEF files do not describe {}", c.model),
             ));
         };
-        if !m.pins.iter().any(|p| p.name == pin) {
+        let Some(pin_def) = m.pins.iter().find(|p| p.name == pin) else {
             return Err(problem(
                 "pin_unknown",
                 format!("the LEF cell {} has no pin {pin}", m.name),
             ));
-        }
-        if placed(c.placement).is_none() {
-            return Err(problem(
-                "pin_unplaced",
-                format!("{component} is not placed"),
-            ));
-        }
-        Err(problem(
-            "macro_without_size",
-            format!(
-                "the LEF cell {} declares no SIZE for this orientation",
-                m.name
-            ),
-        ))
+        };
+        let (code, message) = if placed(c.placement).is_none() {
+            ("pin_unplaced", format!("{component} is not placed"))
+        } else {
+            (
+                "macro_without_size",
+                format!(
+                    "the LEF cell {} declares no SIZE for this orientation",
+                    m.name
+                ),
+            )
+        };
+        Err(MissingPorts {
+            problem: InputProblem { code, message },
+            count: Some(pin_def.ports.len()),
+        })
     }
 
     fn top_port(&mut self, name: &str, port: &def::Port) -> Result<Option<Geometry>, Error> {
@@ -2990,9 +2946,9 @@ impl<'a> Derive<'a> {
                 let label = name.label();
                 for port in &pin.ports {
                     let geometry = self.macro_geometry(&label, &port.geometry, place)?;
-                    ports.push(self.push_geometry(geometry, Source::Pin, net)?);
+                    ports.push(Some(self.push_geometry(geometry, Source::Pin, net)?));
                 }
-                pins.insert(name, Some(ports));
+                pins.insert(name, ports);
             }
             let obs = self.macro_geometry(
                 &format!("OBS of {}", component.name),
@@ -3027,14 +2983,13 @@ impl<'a> Derive<'a> {
             }
             let mut ports = Vec::new();
             for port in &pin.ports {
-                if let Some(geometry) = self.top_port(&pin.name, port)? {
-                    ports.push(self.push_geometry(geometry, Source::Pin, net)?);
-                }
+                let shapes = self
+                    .top_port(&pin.name, port)?
+                    .map(|geometry| self.push_geometry(geometry, Source::Pin, net))
+                    .transpose()?;
+                ports.push(shapes);
             }
-            pins.insert(
-                PinName::Top(&pin.name),
-                (ports.len() == pin.ports.len()).then_some(ports),
-            );
+            pins.insert(PinName::Top(&pin.name), ports);
         }
         Ok(pins)
     }
@@ -3138,9 +3093,9 @@ impl<'a> Derive<'a> {
         special: bool,
         segment: &RouteSegment,
         layer: usize,
-    ) -> Result<(i64, Option<i64>), PinProblem> {
+    ) -> Result<(i64, Option<i64>), InputProblem> {
         let name = &self.tech.layers[layer].name;
-        let unknown = || PinProblem {
+        let unknown = || InputProblem {
             code: "wire_width_unknown",
             message: format!(
                 "a wire of net {} on {name} has no width; it is not drawn",
@@ -3181,7 +3136,7 @@ impl<'a> Derive<'a> {
             .and_then(|known| known.layers.iter().find(|l| l.layer == *name));
         match found {
             Some(found) => Ok((found.width, found.wire_extension)),
-            None => Err(PinProblem {
+            None => Err(InputProblem {
                 code: "rule_unknown",
                 message: format!(
                     "the DEF gives no width on {name} for the rule {rule} of net {}; the wire \
@@ -3968,12 +3923,11 @@ impl<'a> Derive<'a> {
             existing.entry(name).or_default().insert(m);
         }
         for name in self.net_order.clone() {
-            if self.unrouted.contains(name) {
-                continue;
-            }
+            let excluded = self.unrouted.contains(name);
             let mut opened = existing.remove(name).unwrap_or_default();
             let mut terminals = Vec::new();
-            let mut ok = true;
+            let mut missing = Vec::new();
+            let mut unresolved = false;
             let mut done = BTreeSet::new();
             for record in self.records[name].clone() {
                 for connection in &record.connections {
@@ -3981,36 +3935,60 @@ impl<'a> Derive<'a> {
                         let pin = connection
                             .wildcard_pin()
                             .expect("only a wildcard can have no matches");
+                        let label = format!("( * {pin} )");
                         self.add(
                             Status::Inaccessible,
                             "wildcard_matches_nothing",
-                            format!("( * {pin} )"),
+                            &label,
                             format!("no component's cell declares the pin {pin}"),
                         );
-                        ok = false;
+                        missing.push(label);
+                        unresolved = true;
                         continue;
                     };
                     for target in targets.into_iter().filter(|target| done.insert(*target)) {
                         let label = target.label();
+                        let port_label = |i: usize, count: usize| {
+                            if count > 1 {
+                                format!("{label} PORT {}", i + 1)
+                            } else {
+                                label.clone()
+                            }
+                        };
                         let ports = match self.ports(pins, target) {
                             Ok(ports) => ports,
-                            Err(problem) => {
+                            Err(MissingPorts { problem, count }) => {
                                 self.add(
                                     Status::Inaccessible,
                                     problem.code,
-                                    label,
+                                    &label,
                                     problem.message,
                                 );
-                                ok = false;
+                                if let Some(count) = count.filter(|&n| n > 0) {
+                                    missing.extend((0..count).map(|i| port_label(i, count)));
+                                } else {
+                                    missing.push(label);
+                                    unresolved = true;
+                                }
                                 continue;
                             }
                         };
                         for (i, port) in ports.iter().enumerate() {
-                            let label = if ports.len() == 1 {
-                                label.clone()
-                            } else {
-                                format!("{label} PORT {}", i + 1)
+                            let label = port_label(i, ports.len());
+                            let Some(port) = port else {
+                                self.add(
+                                    Status::Inaccessible,
+                                    "pin_unplaced",
+                                    &label,
+                                    format!("{label} is not placed"),
+                                );
+                                missing.push(label);
+                                continue;
                             };
+                            if excluded {
+                                missing.push(label);
+                                continue;
+                            }
                             terminals.push(self.terminal(
                                 ctx,
                                 name,
@@ -4024,7 +4002,7 @@ impl<'a> Derive<'a> {
                 }
             }
             if self.finish_terminals(ctx, name, &mut terminals, &opened)
-                && ok
+                && missing.is_empty()
                 && !terminals.is_empty()
             {
                 reserved.extend(
@@ -4037,6 +4015,13 @@ impl<'a> Derive<'a> {
                     name: name.to_owned(),
                     terminals,
                 });
+            } else if unresolved || terminals.len() + missing.len() > 1 {
+                let inaccessible = terminals
+                    .into_iter()
+                    .filter(|terminal| terminal.access.is_empty())
+                    .map(|terminal| terminal.label);
+                self.omitted
+                    .record(name, missing.into_iter().chain(inaccessible));
             }
         }
         Ok((routed, reserved))

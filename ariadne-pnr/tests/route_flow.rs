@@ -282,7 +282,11 @@ fn guides_are_the_dbu_cells_of_each_coarse_edge() {
         wirelength: 2,
         vias: 1,
     };
-    let candidates = [BTreeSet::from([cell(2, 3, 1), cell(5, 0, 2)])];
+    let candidates = [BTreeSet::from([
+        cell(2, 3, 1),
+        cell(2, 4, 1),
+        cell(5, 0, 2),
+    ])];
     let guides = flow::guides(&supply, &candidates, &coarse);
     let rect = |x0, y0, x1, y1| ariadne_pnr::route::detailed::Rect { x0, y0, x1, y1 };
     assert_eq!(
@@ -294,7 +298,7 @@ fn guides_are_the_dbu_cells_of_each_coarse_edge() {
             },
             flow::GuideCell {
                 layer: 1,
-                rect: rect(1400, 2100, 2100, 3500)
+                rect: rect(1400, 2800, 2100, 3500)
             },
             flow::GuideCell {
                 layer: 2,
@@ -302,7 +306,7 @@ fn guides_are_the_dbu_cells_of_each_coarse_edge() {
             },
             flow::GuideCell {
                 layer: 2,
-                rect: rect(1400, 2100, 2800, 2800)
+                rect: rect(2100, 2100, 2800, 2800)
             },
             flow::GuideCell {
                 layer: 2,
@@ -375,7 +379,12 @@ fn the_flow_routes_the_fixture_and_its_report_is_deterministic() {
     assert_eq!((report.violations, report.nets_omitted), (0, 0));
     let nets: Vec<_> = report.nets.iter().map(|net| net.name.as_str()).collect();
     assert_eq!(nets, ["n1", "n2", "n3", "n4", "n5"]);
+    assert_eq!(
+        report.nets[3].by_layer,
+        [("S1".to_owned(), 770), ("S2".to_owned(), 4200)]
+    );
     let n1 = &report.nets[0];
+    assert_eq!(n1.guide_cells, 27);
     assert_eq!(n1.terminals, 3, "the multi-pin net");
     assert!(
         n1.by_layer.len() >= 2,
@@ -534,7 +543,7 @@ fn the_checker_passes_nets_routed_and_finds_a_dropped_via_and_a_short() {
     );
     let short = nets_routed(
         &dir,
-        &add_wire(&text, "n3", "S1", (1050, 2000), (1050, 2200)),
+        &add_wire(&text, "n3", "S1", (1890, 2000), (1890, 2200)),
     );
     assert_eq!(short.status(), Status::Fail);
     assert!(
@@ -642,8 +651,12 @@ fn klt_drc_passes_the_routed_stream_and_fails_a_seeded_fault() {
         clean.gdsii().expect("the stream writes"),
     )
     .expect("the file writes");
-    // A wire of another net 10 from n1's S1 wire: the S1 spacing is 70.
-    let fault = stream(&add_wire(&text, "n5", "S1", (1200, 2000), (1200, 2400)));
+    // Coincident points draw a width square. Its left edge at 1970 is 10
+    // DBU from the right edge of n1's S1 wire at 1960 (required gap 70).
+    let fault = stream(&text.replace(
+        "- n5 ( u0 A ) ;",
+        "- n5 ( u0 A ) + ROUTED S1 ( 2040 2200 ) ( 2040 2200 ) ;",
+    ));
     assert_eq!(clean.of_net("n5").count() + 1, fault.of_net("n5").count());
     std::fs::write(
         dir.join("fault.gds"),
@@ -932,42 +945,36 @@ impl Json {
 }
 
 #[test]
-fn every_emitted_move_stays_on_the_layer_of_its_guide() {
+fn emitted_metal_stays_in_the_union_of_its_layers_guide_cells() {
     let first = routed();
-    let supply = supply::supply(&design(DEF), &library(), 1).expect("the supply derives");
-    let inputs = inputs::derive(&design(DEF), &library()).expect("the inputs derive");
+    let supply = supply::supply(&design(DEF), &library(), 1).unwrap();
+    let inputs = inputs::derive(&design(DEF), &library()).unwrap();
     let guides = first.guides.layered(&inputs, &supply);
+    let geometry = stream(&written(&first.design));
+    let xs = supply.x_lines();
+    let ys = supply.y_lines();
     for (net, guide) in inputs.nets.iter().zip(&guides) {
-        let record = first
-            .design
-            .nets
-            .iter()
-            .find(|known| known.name == net.name)
-            .expect("the net");
-        for segment in record.routes.iter().flat_map(|route| &route.segments) {
-            let inside = |layer: &str, (x, y): (i64, i64)| {
-                guide
-                    .iter()
-                    .any(|(on, rect)| inputs.layer_name(*on) == layer && rect.contains(x, y))
+        for shape in geometry.of_net(&net.name) {
+            let Some(&(_, layer)) = SIGNAL_LAYERS
+                .iter()
+                .find(|(number, _)| *number == shape.layer)
+            else {
+                continue; // Cut layers have no GCell plane.
             };
-            let mut layer = segment.layer.as_str();
-            for point in &segment.points {
-                assert!(
-                    inside(layer, point.location),
-                    "{} {layer} {point:?}",
-                    net.name
-                );
-                for via in &point.vias {
-                    let (bottom, top) = via
-                        .name
-                        .split_once('_')
-                        .and_then(|(bottom, rest)| Some((bottom, rest.split_once('_')?.1)))
-                        .expect("a via name of the fixture");
-                    layer = if layer == bottom { top } else { bottom };
+            let [x0, y0, x1, y1] = shape.rect;
+            assert!(xs[0] <= x0 && x1 <= xs[xs.len() - 1]);
+            assert!(ys[0] <= y0 && y1 <= ys[ys.len() - 1]);
+            // Guides follow grid lines. Every GCell whose interior meets
+            // this metal must be open on this layer, even between stops.
+            for x in xs.windows(2).filter(|x| x[0] < x1 && x0 < x[1]) {
+                for y in ys.windows(2).filter(|y| y[0] < y1 && y0 < y[1]) {
                     assert!(
-                        inside(layer, point.location),
-                        "{} {layer} {point:?}",
-                        net.name
+                        guide
+                            .iter()
+                            .any(|(on, rect)| inputs.layer_name(*on) == layer
+                                && rect.contains(x[0], y[0])
+                                && rect.contains(x[1], y[1])),
+                        "{shape:?} outside the {layer} guide in {x:?} x {y:?}"
                     );
                 }
             }
@@ -1061,4 +1068,140 @@ fn the_stream_draws_generated_vias_wire_ends_and_bends_at_full_scale() {
         let drawn = rects(&stream(&text), "vdd");
         assert_eq!(drawn[..expected.len()], expected[..], "{path}");
     }
+}
+
+#[test]
+fn a_single_pin_with_two_ports_needs_both_ports_reachable() {
+    let text = DEF
+        .replace("( PIN in_a ) ( u7 A )", "( PIN in_a )")
+        .replace(
+            "+ LAYER S1 ( -70 -70 ) ( 70 70 )\n      + PLACED ( 210 3710 ) N",
+            "+ PORT + LAYER S1 ( -70 -70 ) ( 70 70 ) + PLACED ( 210 3710 ) N\n\
+         + PORT + LAYER S1 ( -70 -70 ) ( 70 70 ) + PLACED ( 6400 1520 ) N",
+        );
+    let lib = library();
+    for blocked in [text.clone(), text.replace(" + PLACED ( 6400 1520 ) N", "")] {
+        let design = def::validate(&blocked, &lib).unwrap();
+        let Err(Error::Unrouted {
+            left_out, findings, ..
+        }) = flow::route(&design, &lib, &Options::default())
+        else {
+            panic!("the second port of in_a cannot be reached");
+        };
+        assert_eq!(left_out, ["n4"]);
+        assert_eq!(findings, ["net n4: PIN in_a PORT 2"]);
+    }
+    let port = "+ PORT + LAYER S1 ( -70 -70 ) ( 70 70 ) + PLACED ( 6400 1520 ) N";
+    let blocked_count = inputs::MAX_FINDINGS + 3;
+    let many = text.replace(port, &format!("{port} ").repeat(blocked_count));
+    let Err(Error::Unrouted {
+        left_out,
+        findings,
+        dropped_findings,
+        ..
+    }) = flow::route(
+        &def::validate(&many, &lib).unwrap(),
+        &lib,
+        &Options::default(),
+    )
+    else {
+        panic!("all the extra ports are blocked");
+    };
+    assert_eq!(left_out, ["n4"]);
+    assert_eq!(findings.len(), flow::MAX_ERROR_ITEMS);
+    assert_eq!(dropped_findings, blocked_count - findings.len());
+
+    // A single inaccessible physical port has no other port to join.
+    let single = DEF
+        .replace("( PIN in_a ) ( u7 A )", "( PIN in_a )")
+        .replace("210 3710", "6400 1520");
+    flow::route(
+        &def::validate(&single, &lib).unwrap(),
+        &lib,
+        &Options::default(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn coincident_wire_points_stream_only_when_the_geometry_is_determined() {
+    let path = |ends: &str| {
+        DEF.replace(
+            "- n5 ( u0 A ) ;",
+            &format!("- n5 ( u0 A ) + ROUTED S1 {ends} ;"),
+        )
+    };
+    for ends in [
+        "( 1200 2200 ) ( 1200 2200 )",
+        "( 1200 2200 70 ) ( 1200 2200 )",
+    ] {
+        let shapes = stream(&path(ends));
+        let drawn: Vec<_> = shapes.of_net("n5").map(|s| (s.layer, s.rect)).collect();
+        assert_eq!(drawn, [(3, [1130, 2130, 1270, 2270])]);
+    }
+    assert_eq!(
+        stream(&path("( 1200 2200 0 ) ( 1200 2200 0 )"))
+            .of_net("n5")
+            .count(),
+        0
+    );
+    assert!(matches!(
+        gds::route_geometry(
+            &design(&path("( 1200 2200 0 ) ( 1200 2200 )")),
+            &library(),
+            &map()
+        ),
+        Err(gds::StreamError::Unsupported(_, _))
+    ));
+}
+
+#[test]
+fn sparse_stops_cannot_bridge_a_gap_in_the_layer_guide_with_an_access_patch() {
+    let text = "VERSION 5.8 ; DESIGN gap ; UNITS DISTANCE MICRONS 1000 ;
+        DIEAREA ( 0 0 ) ( 6400 1000 ) ;
+        GCELLGRID X 0 DO 17 STEP 400 ;
+        GCELLGRID Y 0 DO 2 STEP 1000 ;
+        TRACKS X 200 DO 2 STEP 6000 LAYER S1 S3 ;
+        TRACKS Y 500 DO 1 STEP 1000 LAYER Lok S2 ;
+        PINS 2 ;
+        - a + NET n + LAYER Lok ( -85 -85 ) ( 85 85 ) + LAYER S2 ( -85 -85 ) ( 85 85 )
+          + PLACED ( 200 500 ) N ;
+        - b + NET n + LAYER Lok ( -85 -85 ) ( 85 85 ) + LAYER S2 ( -85 -85 ) ( 85 85 )
+          + PLACED ( 6200 500 ) N ;
+        END PINS
+        NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS
+        SPECIALNETS 1 ; - rail + USE POWER + ROUTED Lok 170 ( 3000 500 ) ( 3400 500 ) ;
+        END SPECIALNETS END DESIGN";
+    let lib = library();
+    let design = def::validate(text, &lib).unwrap();
+    match flow::route(&design, &lib, &Options::default()) {
+        Err(Error::Unrouted { .. }) => {}
+        Ok(routed) => panic!("crossed the gap: {}", written(&routed.design)),
+        Err(other) => panic!("{other}"),
+    }
+    // Four 1600-DBU columns make the two expanded S2 guides meet at
+    // X=3200. Neither guide alone covers the long patch.
+    let wide = text.replace("17 STEP 400", "5 STEP 1600");
+    let routed = flow::route(
+        &def::validate(&wide, &lib).unwrap(),
+        &lib,
+        &Options::default(),
+    )
+    .unwrap();
+    let wiring = &routed.design.nets[0].routes;
+    assert!(
+        wiring
+            .iter()
+            .flat_map(|r| &r.segments)
+            .filter(|s| s.layer == "S2")
+            .flat_map(|s| &s.points)
+            .flat_map(|p| p.patches.iter().map(move |r| [
+                p.location.0 + r[0],
+                p.location.1 + r[1],
+                p.location.0 + r[2],
+                p.location.1 + r[3]
+            ]))
+            .any(|r| r == [200, 430, 6115, 570]),
+        "{wiring:?}"
+    );
 }

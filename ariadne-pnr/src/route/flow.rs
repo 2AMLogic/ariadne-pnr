@@ -25,26 +25,25 @@
 //! 5. [`wiring`] writes the moves of each net as regular-net `+ ROUTED`
 //!    wires, which [`crate::def::write`] emits.
 //!
-//! The flow refuses a design with a signal net of two or more connections
-//! that the first stage left out of routing. The wiring a signal net already
-//! carries stays in the design and is an obstacle to the new routes; the
-//! flow does not extend a partly routed net.
+//! The flow refuses a signal net left out of routing when its physical
+//! terminals cannot be resolved or two or more ports must be joined.
+//! Existing signal wiring acts as an obstacle to the new routes. The flow
+//! preserves it without extending a partly routed net.
 //!
 //! # Guides
 //!
 //! A wire edge of the coarse grid joins two neighbouring cells on one layer
-//! and its guide is both cells, a closed rectangle from the first grid line
-//! of one cell to the last of the other. A via edge joins a cell to the cell
-//! above it and its guide is that cell on both layers. The guide of a net is
-//! the union over its tree and the cells of its candidates, each rectangle
-//! on the layer of the edge or candidate it came from.
+//! and contributes both cells to the guide on that layer. A via edge
+//! contributes its cell on both layers. The guide of a net contains each
+//! distinct cell of its tree and its candidates, on its own layer.
 //!
 //! The detailed router holds each layer to its own rectangles, each grown by
 //! one GCell on every side ([`Guides::layered`]): a layer the coarse route
-//! and the pins do not use is closed to the net, and a via needs both of its
-//! conductors open. The margin is there because the coarse route knows
-//! neither pin access nor the obstructions of placed cells, so the only via
-//! a pin can use may lie in the next cell.
+//! and the pins do not use is closed to the net. The full wire and every
+//! access patch must fit inside the union on their layer. A via needs an
+//! open position on every layer of its stack. The margin lets pins reach
+//! vias in the next cell when placed-cell obstructions prevent access in
+//! the cell chosen by the coarse route.
 //!
 //! # Wiring
 //!
@@ -151,9 +150,9 @@ pub enum Error {
         iterations: u32,
         /// At most [`MAX_ERROR_ITEMS`] nets the inputs left out.
         left_out: Vec<String>,
-        /// At most [`MAX_ERROR_ITEMS`] findings of the detailed route.
+        /// At most [`MAX_ERROR_ITEMS`] omitted terminals or detailed findings.
         findings: Vec<String>,
-        /// The findings beyond the kernel's bound.
+        /// Omitted net names and findings beyond the reporting bounds.
         dropped_findings: usize,
     },
     /// A terminal attachment has an edge on half a database unit.
@@ -235,7 +234,7 @@ pub struct Guides {
 }
 
 impl Guides {
-    /// The region of net `net`: its cells' rectangles, the kernel's guide.
+    /// The unexpanded cells of net `net` projected onto the layout plane.
     pub fn region(&self, net: usize) -> Vec<Rect> {
         self.nets[net].iter().map(|cell| cell.rect).collect()
     }
@@ -299,47 +298,32 @@ pub fn guides(supply: &Supply, candidates: &[BTreeSet<Cell>], coarse: &Coarse) -
     let (xs, ys) = (supply.x_lines(), supply.y_lines());
     let mut nets = Vec::with_capacity(coarse.routes.len());
     for (edges, cells) in coarse.routes.iter().zip(candidates) {
-        let mut found: BTreeSet<GuideCell> = cells
-            .iter()
-            .map(|&cell| GuideCell {
-                layer: cell.layer,
-                rect: cell_rect(xs, ys, cell.x, cell.y, cell.x + 1, cell.y + 1),
-            })
-            .collect();
+        let cell_box = |Cell { x, y, layer }| GuideCell {
+            layer,
+            rect: Rect {
+                x0: xs[x],
+                y0: ys[y],
+                x1: xs[x + 1],
+                y1: ys[y + 1],
+            },
+        };
+        let mut found: BTreeSet<_> = cells.iter().copied().map(cell_box).collect();
         for edge in edges {
             let from = edge.from;
-            let (x1, y1) = match edge.kind {
+            let mut to = from;
+            match edge.kind {
+                EdgeKind::Via => to.layer += 1,
                 EdgeKind::Wire => match supply.grid().direction(from.layer) {
-                    Some(global::Direction::Horizontal) => (from.x + 2, from.y + 1),
-                    _ => (from.x + 1, from.y + 2),
+                    Some(global::Direction::Horizontal) => to.x += 1,
+                    _ => to.y += 1,
                 },
-                EdgeKind::Via => (from.x + 1, from.y + 1),
-            };
-            let rect = cell_rect(xs, ys, from.x, from.y, x1, y1);
-            found.insert(GuideCell {
-                layer: from.layer,
-                rect,
-            });
-            if edge.kind == EdgeKind::Via {
-                found.insert(GuideCell {
-                    layer: from.layer + 1,
-                    rect,
-                });
             }
+            found.insert(cell_box(from));
+            found.insert(cell_box(to));
         }
         nets.push(found.into_iter().collect());
     }
     Guides { nets }
-}
-
-/// The closed rectangle from grid line `(x0, y0)` to `(x1, y1)`.
-fn cell_rect(xs: &[i64], ys: &[i64], x0: usize, y0: usize, x1: usize, y1: usize) -> Rect {
-    Rect {
-        x0: xs[x0],
-        y0: ys[y0],
-        x1: xs[x1],
-        y1: ys[y1],
-    }
 }
 
 /// A routed design and the report of its routing.
@@ -360,17 +344,15 @@ pub struct Routed {
 /// written. See the [module documentation](self) for the stages.
 pub fn route(design: &Design, technology: &Technology, options: &Options) -> Result<Routed, Error> {
     let inputs = inputs::derive(design, technology).map_err(Error::Inputs)?;
-    let left_out: Vec<String> = inputs::required_nets(design, technology)
-        .into_iter()
-        .filter(|net| !inputs.nets.iter().any(|routed| routed.name == *net))
-        .collect();
-    if !left_out.is_empty() {
-        let omitted = left_out.len().saturating_sub(MAX_ERROR_ITEMS);
+    if !inputs.omitted.nets.is_empty() {
+        let missing = inputs.omitted;
         return Err(Error::Unrouted {
             iterations: 0,
-            left_out: bounded(left_out),
-            findings: Vec::new(),
-            dropped_findings: omitted,
+            dropped_findings: missing.dropped
+                + missing.nets.len().saturating_sub(MAX_ERROR_ITEMS)
+                + missing.terminals.len().saturating_sub(MAX_ERROR_ITEMS),
+            left_out: bounded(missing.nets),
+            findings: bounded(missing.terminals),
         });
     }
     let supply = supply::supply(design, technology, options.via_cost).map_err(Error::Supply)?;
@@ -728,7 +710,7 @@ pub struct NetReport {
     pub name: String,
     /// Its terminals.
     pub terminals: usize,
-    /// Its cells in the guide.
+    /// Distinct (layer, column, row) cells before expanding the guide.
     pub guide_cells: usize,
     /// The length of its wires and attachment strokes.
     pub wirelength: u64,
@@ -753,7 +735,7 @@ pub struct Report {
     pub grid: GridReport,
     /// The coarse route.
     pub coarse: CoarseReport,
-    /// The guide cells of every net by layer name.
+    /// The sum of per-net distinct cell counts on each layer, before expansion.
     pub guides: Vec<(String, usize)>,
     /// The detailed route.
     pub detailed: DetailedReport,

@@ -19,8 +19,10 @@
 //! special wire that turns at a point without an extension also covers the
 //! join with a square of its width, and one that reverses there reaches half
 //! its width past it; a turn with an arm shorter than half the width is
-//! refused. A `RECT` patch is drawn where its point puts it, on the layer the wire is
-//! on after the point's vias. A via is drawn with the rectangles of its DEF
+//! refused. Coincident points draw a width square when both extensions equal
+//! half the width. Two zero extensions add no metal. Other extensions at
+//! coincident points give no unique rectangle and are refused. A `RECT`
+//! patch uses the layer in effect after its point's vias. A via is drawn with the rectangles of its DEF
 //! or LEF definition, turned by its orientation, and the wire goes on from
 //! the via's other conductor. A `TAPERRULE`, a nondefault rule, a polygon, a
 //! via `PATTERN` or a cut array beyond 4 096 cuts, a diagonal wire and an
@@ -286,84 +288,28 @@ pub fn route_geometry(
                     2 * i128::from(point.location.0),
                     2 * i128::from(point.location.1),
                 );
-                if let Some(from) = previous.filter(|from| from.location != point.location) {
+                if let Some(from) = previous {
                     let width = wire_width(record, segment, special, technology, scale, layer)?;
-                    let there = (
-                        2 * i128::from(from.location.0),
-                        2 * i128::from(from.location.1),
-                    );
-                    if here.0 != there.0 && here.1 != there.1 {
-                        return Err(StreamError::Unsupported(
-                            "a wire that is not horizontal or vertical",
-                            format!("net {}", record.name),
-                        ));
-                    }
-                    let reach = |end: &RoutePoint| match end.extension {
-                        Some(extension) => 2 * i128::from(extension),
-                        None if special => 0,
-                        None => i128::from(width),
-                    };
-                    // The half width, in doubled units.
-                    let half = i128::from(width);
-                    let (mut before, after) = (reach(from), reach(point));
-                    let delta = (here.0 - there.0, here.1 - there.1);
-                    let join = incoming
-                        .filter(|(on, _)| *on == layer)
-                        .filter(|_| special && from.extension.is_none());
-                    if let Some((_, last)) = join {
-                        let turns = (last.0 == 0) != (delta.0 == 0);
-                        if turns {
-                            let length = |(x, y): (i128, i128)| x.abs() + y.abs();
-                            if length(last) < half || length(delta) < half {
-                                return Err(StreamError::Unsupported(
-                                    "a bend with an arm shorter than half the width",
-                                    format!("net {}", record.name),
-                                ));
-                            }
-                            let square = [
-                                there.0 - half,
-                                there.1 - half,
-                                there.0 + half,
-                                there.1 + half,
-                            ];
-                            draw(
-                                &mut stream,
-                                map,
-                                &technology.layers,
-                                &record.name,
-                                layer,
-                                square,
-                            )?;
-                        } else if last.0.signum() != delta.0.signum()
-                            || last.1.signum() != delta.1.signum()
-                        {
-                            before = half;
-                        }
-                    }
-                    incoming = Some((layer, delta));
-                    let wire = if here.1 == there.1 {
-                        let (low, high) = if there.0 < here.0 {
-                            (there.0 - before, here.0 + after)
-                        } else {
-                            (here.0 - after, there.0 + before)
-                        };
-                        [low, here.1 - half, high, here.1 + half]
-                    } else {
-                        let (low, high) = if there.1 < here.1 {
-                            (there.1 - before, here.1 + after)
-                        } else {
-                            (here.1 - after, there.1 + before)
-                        };
-                        [here.0 - half, low, here.0 + half, high]
-                    };
-                    draw(
-                        &mut stream,
-                        map,
-                        &technology.layers,
+                    for rect in wire_rectangles(
                         &record.name,
                         layer,
-                        wire,
-                    )?;
+                        [from, point],
+                        width,
+                        special,
+                        &mut incoming,
+                    )?
+                    .into_iter()
+                    .flatten()
+                    {
+                        draw(
+                            &mut stream,
+                            map,
+                            &technology.layers,
+                            &record.name,
+                            layer,
+                            rect,
+                        )?;
+                    }
                 }
                 for via in &point.vias {
                     let (shapes, next) =
@@ -413,6 +359,75 @@ pub fn route_geometry(
         }
     }
     Ok(stream)
+}
+
+/// The join and body of one DEF stroke, in doubled database units. A pair
+/// of coincident points has no axis and preserves the previous direction.
+fn wire_rectangles(
+    net: &str,
+    layer: usize,
+    [from, to]: [&RoutePoint; 2],
+    width: i64,
+    special: bool,
+    incoming: &mut Option<(usize, (i128, i128))>,
+) -> Result<[Option<Rect>; 2], StreamError> {
+    let doubled = |(x, y)| (2 * i128::from(x), 2 * i128::from(y));
+    let (x0, y0) = doubled(from.location);
+    let (x1, y1) = doubled(to.location);
+    let delta = (x1 - x0, y1 - y0);
+    let half = i128::from(width);
+    let reach = |end: &RoutePoint| match end.extension {
+        Some(extension) => 2 * i128::from(extension),
+        None if special => 0,
+        None => half,
+    };
+    let (mut before, after) = (reach(from), reach(to));
+    let square = [x0 - half, y0 - half, x0 + half, y0 + half];
+    let unsupported = |reason| StreamError::Unsupported(reason, format!("net {net}"));
+    if delta == (0, 0) {
+        return if before == 0 && after == 0 {
+            Ok([None, None])
+        } else if before == half && after == half {
+            Ok([None, Some(square)])
+        } else {
+            Err(unsupported("a coincident wire with directional extensions"))
+        };
+    }
+    if delta.0 != 0 && delta.1 != 0 {
+        return Err(unsupported("a wire that is not horizontal or vertical"));
+    }
+    let mut join = None;
+    if let Some((_, last)) =
+        incoming.filter(|(on, _)| *on == layer && special && from.extension.is_none())
+    {
+        if (last.0 == 0) != (delta.0 == 0) {
+            let length = |(x, y): (i128, i128)| x.abs() + y.abs();
+            if length(last) < half || length(delta) < half {
+                return Err(unsupported(
+                    "a bend with an arm shorter than half the width",
+                ));
+            }
+            join = Some(square);
+        } else if last.0.signum() != delta.0.signum() || last.1.signum() != delta.1.signum() {
+            before = half;
+        }
+    }
+    *incoming = Some((layer, delta));
+    let extent = |start: i128, end: i128| {
+        if start < end {
+            (start - before, end + after)
+        } else {
+            (end - after, start + before)
+        }
+    };
+    let wire = if y0 == y1 {
+        let (low, high) = extent(x0, x1);
+        [low, y0 - half, high, y0 + half]
+    } else {
+        let (low, high) = extent(y0, y1);
+        [x0 - half, low, x0 + half, high]
+    };
+    Ok([join, Some(wire)])
 }
 
 /// The width in DEF database units of a wire of `segment` on `layer`.

@@ -47,10 +47,11 @@
 //! from a previously routed tree. Each node needs at most four additional
 //! search states for corner arrivals.
 //!
-//! A net routes only inside its guide: the [`Rect`]s of [`Net::guide`] or,
-//! when there are none, the bounding box of its candidates, each grown by
-//! [`Options::expansion`] on every side. A candidate must lie in the
-//! unexpanded guide.
+//! An explicit guide covers the whole wire and every emitted access rectangle
+//! on its layer. A via crosses only layers that contain its position. Each
+//! candidate node must lie in the unexpanded guide. The search grows the
+//! guide by [`Options::expansion`] on every side. Without an explicit guide,
+//! the search uses the bounding box of the candidate nodes.
 //!
 //! # Obstacles, conflicts and nodes
 //!
@@ -149,6 +150,8 @@ pub const MAX_NODES: usize = 1 << 20;
 pub const MAX_MOVES: usize = 1 << 20;
 /// The most conflict pairs a graph may have.
 pub const MAX_CONFLICTS: usize = 1 << 22;
+/// Maximum rectangle comparisons for explicit wire and access guide coverage per run.
+pub const MAX_GUIDE_CHECKS: usize = 8 * MAX_CONFLICTS;
 /// The most nets one run accepts.
 pub const MAX_NETS: usize = 100_000;
 /// The most terminals, counted over all nets, that one run accepts.
@@ -189,6 +192,8 @@ pub(super) struct Landing {
     pub id: AccessId,
     pub node: Node,
     pub length: u64,
+    /// The rectangles emitted for this access, in doubled database units.
+    pub shapes: Vec<[i128; 4]>,
 }
 
 /// A wire segment, via stack or physical terminal attachment.
@@ -214,6 +219,16 @@ pub enum Move {
         /// The position of the stack.
         y: i64,
     },
+}
+
+/// The zero-extension stroke of a wire in graph order, in doubled DBU.
+pub(super) fn wire_rect(from: Node, to: Node, direction: Direction, width: i64) -> [i128; 4] {
+    let half = i128::from(width);
+    let (x, y) = (2 * i128::from(from.x), 2 * i128::from(from.y));
+    match direction {
+        Direction::Horizontal => [x, y - half, 2 * i128::from(to.x), y + half],
+        Direction::Vertical => [x - half, y, x + half, 2 * i128::from(to.y)],
+    }
 }
 
 /// One routing layer and its tracks.
@@ -311,8 +326,9 @@ pub struct Net {
     /// Where the net may route; empty for the bounding box of the candidates.
     pub guide: Vec<Rect>,
     /// Where the net may route on each layer, as `(graph layer, rectangle)`.
-    /// When not empty it replaces `guide`: a node is inside only within a
-    /// rectangle of its own layer, so a via needs both of its conductors.
+    /// When nonempty it replaces `guide`. Each wire and access patch must
+    /// fit in the union of its layer's rectangles, and each layer of a via
+    /// stack must contain the via position.
     pub layer_guide: Vec<(usize, Rect)>,
 }
 
@@ -381,6 +397,8 @@ pub enum DetailedError {
     TooManyContactChecks,
     /// Checking the resulting same-net metal exceeded a geometry budget.
     TooManySpacingChecks,
+    /// Checking explicit route guides exceeded the rectangle comparison budget.
+    TooManyGuideChecks,
     /// A blocked move or a move of a conflict pair is not in the graph.
     NoSuchMove(Move),
     /// A conflict pair names the same move twice.
@@ -473,6 +491,7 @@ impl fmt::Display for DetailedError {
                 write!(f, "physical endpoint contact comparison limit exceeded")
             }
             Self::TooManySpacingChecks => f.write_str("same-net spacing comparison limit exceeded"),
+            Self::TooManyGuideChecks => f.write_str("route guide comparison limit exceeded"),
             Self::NoSuchMove(m) => write!(f, "the graph has no move {m:?}"),
             Self::SelfConflict(m) => write!(f, "move {m:?} conflicts with itself"),
             Self::TooManyNets => write!(f, "more than {MAX_NETS} nets"),
@@ -556,6 +575,8 @@ pub struct Graph {
     coords: Vec<(i64, i64)>,
     move_count: usize,
     landings: Vec<Landing>,
+    /// Physical widths in DBU, or zero for an abstract track graph.
+    pub(super) wire_widths: Vec<i64>,
     contacts: ContactStates,
     /// Owner-only moves overlapping pre-existing terminal metal.
     owners: HashMap<usize, usize>,
@@ -673,7 +694,7 @@ impl Graph {
         blocked: &[Move],
         conflicts: &[[Move; 2]],
     ) -> Result<Self, DetailedError> {
-        Self::with_access(layers, vias, blocked, conflicts, &[], &[])
+        Self::with_access(layers, vias, blocked, conflicts, Vec::new(), &[])
     }
 
     pub(super) fn with_access(
@@ -681,7 +702,7 @@ impl Graph {
         vias: &[Via],
         blocked: &[Move],
         conflicts: &[[Move; 2]],
-        landings: &[Landing],
+        landings: Vec<Landing>,
         reserved: &[(Move, usize)],
     ) -> Result<Self, DetailedError> {
         use DetailedError::*;
@@ -811,7 +832,7 @@ impl Graph {
                 cost.push(u64::from(via.cost));
             }
         }
-        for landing in landings {
+        for landing in &landings {
             let at = node_index(layers, &node_base, landing.node).ok_or(NoSuchNode {
                 net: landing.id.net,
                 terminal: landing.id.terminal,
@@ -843,7 +864,8 @@ impl Graph {
             via_positions,
             coords,
             move_count,
-            landings: landings.to_vec(),
+            landings,
+            wire_widths: vec![0; layers.len()],
             contacts: ContactStates {
                 nodes,
                 ..ContactStates::default()
@@ -949,12 +971,17 @@ impl Graph {
         node_index(&self.layers, &self.node_base, node)
     }
 
+    fn landing(&self, index: usize) -> Option<&Landing> {
+        let first = self.move_count - self.landings.len();
+        self.landings.get(index.checked_sub(first)?)
+    }
+
     /// Move at `index` in graph order. Wires are ordered by layer, track
     /// and stop, vias by definition and position, then accesses by [`AccessId`].
     pub fn get(&self, index: usize) -> Option<Move> {
         let wires = self.wire_base[self.layers.len()];
-        if let Some(local) = index.checked_sub(wires + self.via_positions.len()) {
-            return self.landings.get(local).map(|a| Move::Access(a.id));
+        if let Some(landing) = self.landing(index) {
+            return Some(Move::Access(landing.id));
         }
         if index < wires {
             let l = (0..self.layers.len())
@@ -1260,15 +1287,132 @@ struct NetData {
     guide: Region,
 }
 
-/// The rectangles of a guide, each on one layer or, with `None`, on all.
-type Region = Vec<(Option<usize>, Rect)>;
+/// The implicit guide bounds track nodes. An explicit guide constrains the
+/// whole wire and each emitted terminal patch on its layer.
+enum Region {
+    Bounds(Rect),
+    Layers(Vec<Vec<[i128; 4]>>),
+}
 
-fn inside(guide: &[(Option<usize>, Rect)], graph: &Graph, node: usize) -> bool {
-    let (x, y) = graph.coords[node];
-    let layer = graph.place(node).map(|place| place.layer);
-    guide
-        .iter()
-        .any(|(on, rect)| (on.is_none() || *on == layer) && rect.contains(x, y))
+impl Region {
+    fn for_net(
+        net: usize,
+        spec: &Net,
+        layer_count: usize,
+        expansion: i64,
+    ) -> Result<Self, DetailedError> {
+        if spec.layer_guide.is_empty() && spec.guide.is_empty() {
+            let points = spec
+                .terminals
+                .iter()
+                .flatten()
+                .map(|c| (c.node.x, c.node.y));
+            let bounds = Rect::bounding(points).expect("a validated net has a candidate");
+            return Ok(Self::Bounds(bounds.grown(expansion)));
+        }
+
+        let mut layers = vec![Vec::new(); layer_count];
+        let add = |index, r: Rect, planes: &mut [Vec<[i128; 4]>]| {
+            let edges = [r.x0, r.y0, r.x1, r.y1];
+            if r.x0 > r.x1
+                || r.y0 > r.y1
+                || edges
+                    .iter()
+                    .any(|v| v.unsigned_abs() > MAX_COORDINATE as u64)
+            {
+                return Err(DetailedError::BadRect { net, rect: index });
+            }
+            let rect = edges.map(|edge| 2 * i128::from(edge));
+            for plane in planes {
+                plane.push(rect);
+            }
+            Ok(())
+        };
+        if spec.layer_guide.is_empty() {
+            for (i, &r) in spec.guide.iter().enumerate() {
+                add(i, r, &mut layers)?;
+            }
+        } else {
+            for (i, &(layer, r)) in spec.layer_guide.iter().enumerate() {
+                let plane = layers
+                    .get_mut(layer)
+                    .ok_or(DetailedError::BadRect { net, rect: i })?;
+                add(i, r, std::slice::from_mut(plane))?;
+            }
+        }
+        for (terminal, candidates) in spec.terminals.iter().enumerate() {
+            if candidates
+                .iter()
+                .any(|c| !Self::contains_node(&layers, c.node))
+            {
+                return Err(DetailedError::CandidateOutsideGuide { net, terminal });
+            }
+        }
+        let margin = i128::from(expansion) * 2;
+        for [x0, y0, x1, y1] in layers.iter_mut().flatten() {
+            *x0 -= margin;
+            *y0 -= margin;
+            *x1 += margin;
+            *y1 += margin;
+        }
+        Ok(Self::Layers(layers))
+    }
+
+    fn contains_node(layers: &[Vec<[i128; 4]>], node: Node) -> bool {
+        let (x, y) = (2 * i128::from(node.x), 2 * i128::from(node.y));
+        layers[node.layer]
+            .iter()
+            .any(|r| r[0] <= x && x <= r[2] && r[1] <= y && y <= r[3])
+    }
+
+    fn contains_landing(
+        &self,
+        landing: &Landing,
+        budget: &mut usize,
+    ) -> Result<bool, DetailedError> {
+        if let Self::Layers(layers) = self {
+            for &patch in &landing.shapes {
+                if !super::coverage::covers(&layers[landing.node.layer], patch, budget)
+                    .ok_or(DetailedError::TooManyGuideChecks)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn contains_move(
+        &self,
+        graph: &Graph,
+        m: usize,
+        next: usize,
+        budget: &mut usize,
+    ) -> Result<bool, DetailedError> {
+        let layers = match self {
+            Self::Layers(layers) => layers,
+            Self::Bounds(bounds) => {
+                let (x, y) = graph.coords[next];
+                return Ok(bounds.contains(x, y));
+            }
+        };
+        let [a, b] = graph.ends_of(m);
+        let from = graph.place(a).expect("a move endpoint");
+        let to = graph.place(b).expect("a move endpoint");
+        if from.layer != to.layer {
+            return Ok(graph.nodes_of(m).iter().all(|&node| {
+                Self::contains_node(layers, graph.place(node).expect("a via stack node"))
+            }));
+        }
+        let wire = wire_rect(
+            from,
+            to,
+            graph.layers[from.layer].direction,
+            graph.wire_widths[from.layer],
+        );
+        super::coverage::covers(&layers[from.layer], wire, budget)
+            .ok_or(DetailedError::TooManyGuideChecks)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1293,7 +1437,8 @@ struct Violation {
 /// cannot be joined is a [`Finding`] in the result.
 pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, DetailedError> {
     options.validate()?;
-    let nets = prepare(graph, nets, options.expansion)?;
+    let mut guide_budget = MAX_GUIDE_CHECKS;
+    let nets = prepare(graph, nets, options.expansion, &mut guide_budget)?;
     let moves = graph.move_count();
     let mut users: Vec<Vec<usize>> = vec![Vec::new(); moves];
     let mut history = vec![0u128; moves];
@@ -1324,11 +1469,12 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
                 users[m].swap_remove(at);
             }
             route.clear();
-            let ctx = Ctx {
+            let mut ctx = Ctx {
                 users: &users,
                 history: &history,
                 present,
                 guide: &nets[net].guide,
+                guide_budget: &mut guide_budget,
                 net,
                 min_wire,
                 max_expansions: options.max_expansions,
@@ -1336,11 +1482,11 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
             search.connect(
                 graph,
                 &nets[net],
-                &ctx,
+                &mut ctx,
                 route,
                 &mut failures,
                 &mut expansions,
-            );
+            )?;
             for &m in route.iter() {
                 users[m].push(net);
             }
@@ -1393,7 +1539,12 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
 
 /// Check the nets, resolve their candidates to node indices and grow their
 /// guides.
-fn prepare(graph: &Graph, nets: &[Net], expansion: i64) -> Result<Vec<NetData>, DetailedError> {
+fn prepare(
+    graph: &Graph,
+    nets: &[Net],
+    expansion: i64,
+    guide_budget: &mut usize,
+) -> Result<Vec<NetData>, DetailedError> {
     use DetailedError::*;
     if nets.len() > MAX_NETS {
         return Err(TooManyNets);
@@ -1450,43 +1601,22 @@ fn prepare(graph: &Graph, nets: &[Net], expansion: i64) -> Result<Vec<NetData>, 
                 .collect::<Result<Vec<_>, DetailedError>>()?;
             terminals.push(list);
         }
-        let guide: Region = if !spec.layer_guide.is_empty() {
-            spec.layer_guide
-                .iter()
-                .map(|&(layer, rect)| (Some(layer), rect))
-                .collect()
-        } else if spec.guide.is_empty() {
-            let points = terminals.iter().flatten().map(|tip| graph.coords[tip.node]);
-            let bounding = Rect::bounding(points).expect("a net has a candidate");
-            vec![(None, bounding)]
-        } else {
-            spec.guide.iter().map(|&rect| (None, rect)).collect()
-        };
-        if !spec.guide.is_empty() || !spec.layer_guide.is_empty() {
-            for (rect, (_, Rect { x0, y0, x1, y1 })) in guide.iter().enumerate() {
-                let bound = MAX_COORDINATE;
-                let ordered = x0 <= x1 && y0 <= y1;
-                let bounded = [x0, y0, x1, y1]
-                    .iter()
-                    .all(|c| (-bound..=bound).contains(c));
-                if !ordered || !bounded {
-                    return Err(BadRect { net, rect });
-                }
-            }
-        }
-        for (terminal, list) in terminals.iter().enumerate() {
-            let outside = list.iter().any(|tip| !inside(&guide, graph, tip.node));
-            if outside {
-                return Err(CandidateOutsideGuide { net, terminal });
-            }
-        }
+        let guide = Region::for_net(net, spec, graph.layers.len(), expansion)?;
         for list in &mut terminals {
-            list.retain(|tip| tip.attachment.is_none_or(|m| !graph.is_blocked_for(m, net)));
+            let mut kept = Vec::with_capacity(list.len());
+            for tip in list.drain(..) {
+                if let Some(m) = tip.attachment {
+                    let landing = graph.landing(m).expect("a physical access move");
+                    if graph.is_blocked_for(m, net)
+                        || !guide.contains_landing(landing, guide_budget)?
+                    {
+                        continue;
+                    }
+                }
+                kept.push(tip);
+            }
+            *list = kept;
         }
-        let guide = guide
-            .iter()
-            .map(|(layer, rect)| (*layer, rect.grown(expansion)))
-            .collect();
         prepared.push(NetData { terminals, guide });
     }
     Ok(prepared)
@@ -1643,7 +1773,8 @@ struct Ctx<'a> {
     users: &'a [Vec<usize>],
     history: &'a [u128],
     present: u128,
-    guide: &'a [(Option<usize>, Rect)],
+    guide: &'a Region,
+    guide_budget: &'a mut usize,
     net: usize,
     min_wire: u64,
     max_expansions: u32,
@@ -1672,10 +1803,6 @@ impl Ctx<'_> {
         let base = u128::from(tip.cost);
         tip.attachment
             .map_or(base, |m| self.move_cost(graph, m, base))
-    }
-
-    fn in_guide(&self, graph: &Graph, node: usize) -> bool {
-        inside(self.guide, graph, node)
     }
 }
 
@@ -1743,11 +1870,11 @@ impl Search {
         &mut self,
         graph: &Graph,
         net: &NetData,
-        ctx: &Ctx<'_>,
+        ctx: &mut Ctx<'_>,
         route: &mut Vec<usize>,
         failures: &mut Vec<Finding>,
         expansions: &mut u64,
-    ) {
+    ) -> Result<(), DetailedError> {
         let mut tree = Tree {
             nodes: Vec::new(),
             joined: vec![false; net.terminals.len()],
@@ -1760,7 +1887,7 @@ impl Search {
             let mut progress = false;
             failed.clear();
             for terminal in pending.drain(..) {
-                match self.search(graph, &tree, net, terminal, ctx, expansions) {
+                match self.search(graph, &tree, net, terminal, ctx, expansions)? {
                     Outcome::Found(path, start) => {
                         if path.is_empty() {
                             tree.nodes.push(start);
@@ -1797,6 +1924,7 @@ impl Search {
         }
         route.sort_unstable();
         route.dedup();
+        Ok(())
     }
 
     /// Search to the cheapest wanted node, or until the queue empties or
@@ -1807,16 +1935,16 @@ impl Search {
         tree: &Tree,
         net: &NetData,
         terminal: usize,
-        ctx: &Ctx<'_>,
+        ctx: &mut Ctx<'_>,
         expansions: &mut u64,
-    ) -> Outcome {
+    ) -> Result<Outcome, DetailedError> {
         self.stamp += 1;
         let stamp = self.stamp;
         let sink = graph.contacts.len();
         self.queue.clear();
         let targets = &net.terminals[terminal];
         if targets.is_empty() {
-            return Outcome::Inaccessible;
+            return Ok(Outcome::Inaccessible);
         }
         for &tip in targets {
             let access = ctx.attachment_cost(graph, tip);
@@ -1881,7 +2009,8 @@ impl Search {
                 let Some(next) = graph.across(m, node) else {
                     continue;
                 };
-                if ctx.in_guide(graph, next) && graph.contacts.join(at, graph.contacts.at(m, node))
+                if graph.contacts.join(at, graph.contacts.at(m, node))
+                    && ctx.guide.contains_move(graph, m, next, ctx.guide_budget)?
                 {
                     let through = ctx.move_cost(graph, m, u128::from(graph.cost[m]));
                     self.enter(
@@ -1896,7 +2025,7 @@ impl Search {
             }
         };
         *expansions += u64::from(settled);
-        outcome
+        Ok(outcome)
     }
 
     /// Offer `node` the cost `cost` from `from`, if that is an improvement.
