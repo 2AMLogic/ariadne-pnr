@@ -1,0 +1,55 @@
+/* An original standard-cell library for the repair fixture, in the Liberty
+   syntax. Every cell is written here for this fixture; no cell comes from a
+   PDK. The cells and their pins are those of cells.lef in tests/repair. */
+library (Rc) {
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  capacitive_load_unit (1, pf);
+  voltage_unit : "1V";
+  nom_voltage : 1.8;
+  nom_temperature : 25.0;
+
+  /* Three drive strengths of one buffer: the same function, the same
+     footprint, a smaller drive resistance each. */
+  cell (RBUF_1) {
+    area : 2.0;
+    cell_footprint : "RBUF";
+    pin (A) { direction : input; capacitance : 2.0; }
+    pin (Z) { direction : output; function : "A"; max_capacitance : 6.0; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+  cell (RBUF_2) {
+    area : 2.0;
+    cell_footprint : "RBUF";
+    pin (A) { direction : input; capacitance : 2.0; }
+    pin (Z) { direction : output; function : "A"; max_capacitance : 10.0; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+  cell (RBUF_4) {
+    area : 2.0;
+    cell_footprint : "RBUF";
+    pin (A) { direction : input; capacitance : 2.0; }
+    pin (Z) { direction : output; function : "A"; max_capacitance : 16.0; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+  cell (RINV_1) {
+    area : 2.0;
+    cell_footprint : "RINV";
+    pin (A) { direction : input; capacitance : 2.0; }
+    pin (ZN) { direction : output; function : "A'"; max_capacitance : 60.0; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+  cell (RNAND2_1) {
+    area : 2.8;
+    cell_footprint : "RNAND2";
+    pin (A) { direction : input; capacitance : 2.0; }
+    pin (B) { direction : input; capacitance : 2.0; }
+    pin (Y) { direction : output; function : "(A B)'"; max_capacitance : 60.0; }
+    pg_pin (VPWR) { pg_type : primary_power; }
+    pg_pin (VGND) { pg_type : primary_ground; }
+  }
+}

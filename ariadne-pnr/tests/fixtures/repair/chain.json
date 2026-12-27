@@ -1,0 +1,169 @@
+{
+  "design": "chain",
+  "summary": {
+    "worst_setup_slack_ps": 25.5,
+    "total_negative_setup_slack_ps": 0.0,
+    "worst_hold_slack_ps": 41.25,
+    "total_negative_hold_slack_ps": 0.0,
+    "electrical_violation_count": 0,
+    "net_count": 10,
+    "nets_truncated": false,
+    "reference_slack_ps": 200.0
+  },
+  "nets": [
+    {
+      "net_name": "in",
+      "driver_pin": "in",
+      "sink_count": 1,
+      "total_load_ff": 2.0,
+      "max_cap_limit_ff": null,
+      "cap_slack_ff": null,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 130.0,
+      "worst_setup_slack_ps": 25.5,
+      "worst_hold_slack_ps": 41.25,
+      "criticality": 0.1
+    },
+    {
+      "net_name": "long",
+      "driver_pin": "drv/Z",
+      "sink_count": 8,
+      "total_load_ff": 7.9,
+      "max_cap_limit_ff": 8.0,
+      "cap_slack_ff": 0.1,
+      "worst_sink_slew_ps": 45.0,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 105.0,
+      "worst_setup_slack_ps": 25.5,
+      "worst_hold_slack_ps": 41.25,
+      "criticality": 0.5
+    },
+    {
+      "net_name": "o1",
+      "driver_pin": "s1/ZN",
+      "sink_count": 1,
+      "total_load_ff": 0.5,
+      "max_cap_limit_ff": 60.0,
+      "cap_slack_ff": 59.5,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 130.0,
+      "worst_setup_slack_ps": 25.5,
+      "worst_hold_slack_ps": 41.25,
+      "criticality": 0.1
+    },
+    {
+      "net_name": "o2",
+      "driver_pin": "s2/ZN",
+      "sink_count": 1,
+      "total_load_ff": 0.5,
+      "max_cap_limit_ff": 60.0,
+      "cap_slack_ff": 59.5,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 130.0,
+      "worst_setup_slack_ps": 25.5,
+      "worst_hold_slack_ps": 41.25,
+      "criticality": 0.1
+    },
+    {
+      "net_name": "o3",
+      "driver_pin": "s3/ZN",
+      "sink_count": 1,
+      "total_load_ff": 0.5,
+      "max_cap_limit_ff": 60.0,
+      "cap_slack_ff": 59.5,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 130.0,
+      "worst_setup_slack_ps": 25.5,
+      "worst_hold_slack_ps": 41.25,
+      "criticality": 0.1
+    },
+    {
+      "net_name": "o4",
+      "driver_pin": "s4/ZN",
+      "sink_count": 1,
+      "total_load_ff": 0.5,
+      "max_cap_limit_ff": 60.0,
+      "cap_slack_ff": 59.5,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 130.0,
+      "worst_setup_slack_ps": 25.5,
+      "worst_hold_slack_ps": 41.25,
+      "criticality": 0.1
+    },
+    {
+      "net_name": "o5",
+      "driver_pin": "s5/ZN",
+      "sink_count": 1,
+      "total_load_ff": 0.5,
+      "max_cap_limit_ff": 60.0,
+      "cap_slack_ff": 59.5,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 130.0,
+      "worst_setup_slack_ps": 25.5,
+      "worst_hold_slack_ps": 41.25,
+      "criticality": 0.1
+    },
+    {
+      "net_name": "o6",
+      "driver_pin": "s6/ZN",
+      "sink_count": 1,
+      "total_load_ff": 0.5,
+      "max_cap_limit_ff": 60.0,
+      "cap_slack_ff": 59.5,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 130.0,
+      "worst_setup_slack_ps": 25.5,
+      "worst_hold_slack_ps": 41.25,
+      "criticality": 0.1
+    },
+    {
+      "net_name": "o7",
+      "driver_pin": "s7/ZN",
+      "sink_count": 1,
+      "total_load_ff": 0.5,
+      "max_cap_limit_ff": 60.0,
+      "cap_slack_ff": 59.5,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 130.0,
+      "worst_setup_slack_ps": 25.5,
+      "worst_hold_slack_ps": 41.25,
+      "criticality": 0.1
+    },
+    {
+      "net_name": "o8",
+      "driver_pin": "s8/ZN",
+      "sink_count": 1,
+      "total_load_ff": 0.5,
+      "max_cap_limit_ff": 60.0,
+      "cap_slack_ff": 59.5,
+      "worst_sink_slew_ps": 20.0,
+      "max_slew_limit_ps": 150.0,
+      "slew_slack_ps": 130.0,
+      "worst_setup_slack_ps": 25.5,
+      "worst_hold_slack_ps": 41.25,
+      "criticality": 0.1
+    }
+  ],
+  "violations": [],
+  "cell_groups": [],
+  "buffer_cells": [
+    {
+      "name": "RBUF_2",
+      "drive_ps_per_ff": 25.0,
+      "footprint": "RBUF"
+    },
+    {
+      "name": "RBUF_4",
+      "drive_ps_per_ff": 12.0,
+      "footprint": "RBUF"
+    }
+  ]
+}

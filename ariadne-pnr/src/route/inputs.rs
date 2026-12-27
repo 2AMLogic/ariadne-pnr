@@ -4092,7 +4092,12 @@ struct Stroke {
 /// How far wire metal reaches beyond a path point, in doubled DBU: the
 /// stated extension, else none on a special wire, else the rule's extension
 /// or half the width.
-fn end_reach(point: &RoutePoint, width: i64, special: bool, rule_extension: Option<i64>) -> i128 {
+pub(crate) fn end_reach(
+    point: &RoutePoint,
+    width: i64,
+    special: bool,
+    rule_extension: Option<i64>,
+) -> i128 {
     let default = if special {
         0
     } else {
