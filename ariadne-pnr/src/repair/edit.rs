@@ -323,10 +323,7 @@ pub(super) fn run(
     options: &RepairOptions,
 ) -> Result<Repaired, RepairError> {
     options.validate()?;
-    let membership = design
-        .region_membership()
-        .map_err(|error| RepairError::Legalize(error.into()))?;
-    legalize::verify_with(design, technology, &membership).map_err(RepairError::Legalize)?;
+    legalize::verify(design, technology).map_err(RepairError::Legalize)?;
     if let Some(component) = design
         .components
         .iter()
@@ -380,7 +377,7 @@ pub(super) fn run(
             }
         }
     };
-    let verification = legalize::verify_with(&legalized.design, technology, &membership)?;
+    let verification = legalize::verify(&legalized.design, technology)?;
     if !verification.is_legal() {
         return Err(RepairError::Verify(verification));
     }

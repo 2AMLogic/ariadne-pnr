@@ -833,8 +833,12 @@ impl<'a> RegionSites<'a> {
         design: &'a Design,
         technology: &'a crate::lef::Technology,
     ) -> Result<Self, LegalizeError> {
-        let model = Model::build(design, technology)?;
-        let intervals = owned_intervals(design, &model)?;
+        Self::from_model(Model::build(design, technology)?)
+    }
+
+    /// The rows of the model's design, carved by its regions.
+    pub(crate) fn from_model(model: Model<'a>) -> Result<Self, LegalizeError> {
+        let intervals = owned_intervals(model.design, &model)?;
         Ok(Self { model, intervals })
     }
 
