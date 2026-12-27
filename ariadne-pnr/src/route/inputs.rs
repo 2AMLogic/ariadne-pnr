@@ -529,10 +529,37 @@ impl Inputs {
     /// Route every net and report potential same-net conductor gaps in the
     /// selected geometry, including where it meets existing metal.
     pub fn route(&self, options: &Options) -> Result<Routing, DetailedError> {
-        let nets: Vec<Net> = self.nets.iter().map(NetInput::net).collect();
+        self.route_guided(&[], options)
+    }
+
+    /// [`Self::route`] with a guide per net: each net routes inside the
+    /// rectangles of `guides[net]`, where that list is not empty, and inside
+    /// its bounding box otherwise.
+    pub fn route_guided(
+        &self,
+        guides: &[Vec<detailed::Rect>],
+        options: &Options,
+    ) -> Result<Routing, DetailedError> {
+        let nets: Vec<Net> = self
+            .nets
+            .iter()
+            .enumerate()
+            .map(|(net, input)| {
+                let mut spec = input.net();
+                if let Some(guide) = guides.get(net).filter(|guide| !guide.is_empty()) {
+                    spec.guide = guide.clone();
+                }
+                spec
+            })
+            .collect();
         let mut routing = detailed::route(&self.graph()?, &nets, options)?;
         self.report_same_net_spacing(&mut routing)?;
         Ok(routing)
+    }
+
+    /// The LEF name of routing layer `layer` of the graph.
+    pub fn layer_name(&self, layer: usize) -> &str {
+        self.routing_spacing[layer].0.as_str()
     }
 
     fn report_same_net_spacing(&self, routing: &mut Routing) -> Result<(), DetailedError> {

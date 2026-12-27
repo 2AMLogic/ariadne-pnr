@@ -1,0 +1,991 @@
+//! The routing flow of a placed design: coarse routes on the GCell grid,
+//! their guides in database units, detailed routes inside the guides and the
+//! `+ ROUTED` wiring of the result in the DEF.
+//!
+//! # Stages
+//!
+//! [`route`] runs five stages on a placed DEF design and its LEF library and
+//! returns the design with the wiring of every signal net added, and a
+//! bounded report of each stage.
+//!
+//! 1. [`super::inputs::derive`] names the signal nets to route, their
+//!    terminals and the access candidates of each terminal on the track
+//!    graph.
+//! 2. [`super::supply::supply`] gives the GCell grid of the DEF's
+//!    `GCELLGRID` statements, the capacity of each of its edges and the
+//!    layer stack.
+//! 3. Each terminal of a net is one cell of the grid: the cell of its
+//!    cheapest access candidate, on that candidate's layer.
+//!    [`super::global::route`] routes the cells. A run that does not
+//!    converge is [`Error::NotConverged`] and nothing is written.
+//! 4. [`guides`] turns each net's tree of grid edges into closed
+//!    rectangles in database units, and the cell of every access candidate
+//!    joins them. [`Inputs::route_guided`] routes each net inside its guide.
+//!    A terminal left unjoined or a conflict left is [`Error::Unrouted`].
+//! 5. [`wiring`] writes the moves of each net as regular-net `+ ROUTED`
+//!    wires, which [`crate::def::write`] emits.
+//!
+//! The flow refuses a design with a signal net of two or more connections
+//! that the first stage left out of routing. The wiring a signal net already
+//! carries stays in the design and is an obstacle to the new routes; the
+//! flow does not extend a partly routed net.
+//!
+//! # Guides
+//!
+//! A wire edge of the coarse grid joins two neighbouring cells on one layer
+//! and its guide is both cells, a closed rectangle from the first grid line
+//! of one cell to the last of the other. A via edge joins a cell to the cell
+//! above it and its guide is that cell on both layers. The guide of a net is
+//! the union over its tree and the cells of its candidates, each rectangle
+//! on the layer of the edge or candidate it came from. The detailed router
+//! takes the rectangles of all layers as one region of the plane: the layer
+//! a coarse edge used is reported, not imposed on the detailed route.
+//!
+//! # Wiring
+//!
+//! The wires and vias of a net form a graph whose nodes are the track
+//! crossings the route visits. Each maximal chain of the graph, extended
+//! while an end node has one remaining edge, is one wire of the DEF: its
+//! points state extension 0, so a wire's metal is exactly the rectangle the
+//! detailed router checked, and a via at a point is the via of the edge the
+//! chain crosses there, named as the LEF or the DEF names it. The drawn
+//! rectangles of a terminal attachment are `RECT` patches of a one-point
+//! wire on the attachment's layer. A net declared in `SPECIALNETS` alone
+//! gets a `NETS` record that carries its wiring and no connection.
+//!
+//! # Report
+//!
+//! [`Report::to_json`] is the schema `ariadne-pnr/route/1`: the grid, the
+//! iterations and overuse of the coarse route, the guide cells by layer, the
+//! iterations, expansions and findings of the detailed route, and per net
+//! its wirelength by layer, its vias by name and its wires, with the totals.
+//! The per-iteration histories hold at most the kernels' bounds and name
+//! what they omit; the nets listed hold at most [`MAX_REPORT_NETS`].
+//!
+//! # Determinism
+//!
+//! Cells, guides and chains follow the kernels' order and sorted maps, so
+//! the same design, library and options give the same `+ ROUTED` records and
+//! the same JSON byte for byte.
+
+use super::detailed::{self, Move, Options as DetailedOptions, Rect, Routing as Detailed};
+use super::global::{self, Edge, EdgeKind, Node as Cell, RouteError, Routing as Coarse, Schedule};
+use super::inputs::{self, Inputs};
+use super::supply::{self, Supply, SupplyError};
+use crate::def::{self, Design, Route, RoutePoint, RouteSegment, RouteStatus, Use, ViaReference};
+use crate::lef::Technology;
+use crate::metrics::json::Writer;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+/// The schema of [`Report::to_json`].
+pub const SCHEMA: &str = "ariadne-pnr/route/1";
+/// The most nets a report lists.
+pub const MAX_REPORT_NETS: usize = 1000;
+/// The most edges, nets and findings an error names.
+pub const MAX_ERROR_ITEMS: usize = 20;
+
+/// The settings of the two routers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// The cost of a via edge of the coarse grid, in wire edges.
+    pub via_cost: u32,
+    /// The negotiation schedule of the coarse router.
+    pub global: Schedule,
+    /// The settings of the detailed router.
+    pub detailed: DetailedOptions,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            via_cost: 1,
+            global: Schedule::default(),
+            detailed: DetailedOptions::default(),
+        }
+    }
+}
+
+/// Why a design yields no routed DEF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The detailed inputs do not derive.
+    Inputs(inputs::Error),
+    /// The GCell grid, tracks or obstacles do not yield a capacity grid.
+    Supply(SupplyError),
+    /// A terminal's candidate lies outside the GCell grid, or its layer is
+    /// not in the grid's stack.
+    PinOffGrid {
+        /// The net.
+        net: String,
+        /// The terminal.
+        terminal: String,
+    },
+    /// The coarse router refused the grid, a schedule or a pin.
+    Global(RouteError),
+    /// The coarse route still exceeds a capacity after its last iteration.
+    NotConverged {
+        /// The iterations run.
+        iterations: u32,
+        /// The edges still overused.
+        overused_edges: usize,
+        /// The sum of their overuse.
+        total_overuse: u64,
+        /// At most [`MAX_ERROR_ITEMS`] of them, largest overuse first.
+        worst_edges: Vec<(Edge, u32, u32)>,
+    },
+    /// The detailed router refused the graph, a net or an option.
+    Detailed(detailed::DetailedError),
+    /// A signal net is not routed: one the inputs left out, or a terminal
+    /// or conflict the detailed route did not settle.
+    Unrouted {
+        /// The iterations run.
+        iterations: u32,
+        /// At most [`MAX_ERROR_ITEMS`] nets the inputs left out.
+        left_out: Vec<String>,
+        /// At most [`MAX_ERROR_ITEMS`] findings of the detailed route.
+        findings: Vec<String>,
+        /// The findings beyond the kernel's bound.
+        dropped_findings: usize,
+    },
+    /// A terminal attachment has an edge on half a database unit.
+    HalfDbu {
+        /// The net.
+        net: String,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inputs(error) => write!(f, "the routing inputs do not derive: {error}"),
+            Self::Supply(error) => write!(f, "the GCell grid yields no capacity grid: {error}"),
+            Self::PinOffGrid { net, terminal } => write!(
+                f,
+                "a candidate of terminal {terminal} of net {net} lies outside the GCell grid"
+            ),
+            Self::Global(error) => write!(f, "the coarse router refused the design: {error}"),
+            Self::NotConverged {
+                iterations,
+                overused_edges,
+                total_overuse,
+                worst_edges,
+            } => {
+                write!(
+                    f,
+                    "the coarse route did not converge in {iterations} iterations: \
+                     {overused_edges} edges overused, total overuse {total_overuse}"
+                )?;
+                for (edge, usage, capacity) in worst_edges {
+                    write!(f, "; {edge:?} used {usage} of {capacity}")?;
+                }
+                Ok(())
+            }
+            Self::Detailed(error) => write!(f, "the detailed router refused the design: {error}"),
+            Self::Unrouted {
+                iterations,
+                left_out,
+                findings,
+                dropped_findings,
+            } => {
+                write!(
+                    f,
+                    "the detailed route did not join every terminal in {iterations} iterations"
+                )?;
+                for net in left_out {
+                    write!(f, "; net {net} was left out of routing")?;
+                }
+                for finding in findings {
+                    write!(f, "; {finding}")?;
+                }
+                write!(f, "; {dropped_findings} more findings omitted")
+            }
+            Self::HalfDbu { net } => write!(
+                f,
+                "an attachment of net {net} has an edge on half a database unit"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// One GCell of a guide, on the layer its coarse edge or candidate used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct GuideCell {
+    /// The layer in the grid's stack.
+    pub layer: usize,
+    /// The cell, a closed rectangle in database units.
+    pub rect: Rect,
+}
+
+/// The guide of each net, in the order of `candidates`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Guides {
+    /// Per net, its cells without repeats, sorted by layer, then rectangle.
+    pub nets: Vec<Vec<GuideCell>>,
+}
+
+impl Guides {
+    /// The region of net `net`: its cells' rectangles, the kernel's guide.
+    pub fn region(&self, net: usize) -> Vec<Rect> {
+        self.nets[net].iter().map(|cell| cell.rect).collect()
+    }
+
+    /// The number of cells by layer name over every net, in stack order.
+    pub fn cells_by_layer(&self, layers: &[String]) -> Vec<(String, usize)> {
+        let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+        for cell in self.nets.iter().flatten() {
+            *counts.entry(cell.layer).or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .map(|(layer, count)| (layers[layer].clone(), count))
+            .collect()
+    }
+}
+
+/// The guides in database units of a coarse route on the GCell grid of
+/// `supply`: one per net, from the tree of each net in `coarse` and its
+/// cells in `candidates`. A wire edge gives its two cells on its layer, a
+/// via edge its cell on both layers.
+pub fn guides(supply: &Supply, candidates: &[BTreeSet<Cell>], coarse: &Coarse) -> Guides {
+    let (xs, ys) = (supply.x_lines(), supply.y_lines());
+    let mut nets = Vec::with_capacity(coarse.routes.len());
+    for (edges, cells) in coarse.routes.iter().zip(candidates) {
+        let mut found: BTreeSet<GuideCell> = cells
+            .iter()
+            .map(|&cell| GuideCell {
+                layer: cell.layer,
+                rect: cell_rect(xs, ys, cell.x, cell.y, cell.x + 1, cell.y + 1),
+            })
+            .collect();
+        for edge in edges {
+            let from = edge.from;
+            let (x1, y1) = match edge.kind {
+                EdgeKind::Wire => match supply.grid().direction(from.layer) {
+                    Some(global::Direction::Horizontal) => (from.x + 2, from.y + 1),
+                    _ => (from.x + 1, from.y + 2),
+                },
+                EdgeKind::Via => (from.x + 1, from.y + 1),
+            };
+            let rect = cell_rect(xs, ys, from.x, from.y, x1, y1);
+            found.insert(GuideCell {
+                layer: from.layer,
+                rect,
+            });
+            if edge.kind == EdgeKind::Via {
+                found.insert(GuideCell {
+                    layer: from.layer + 1,
+                    rect,
+                });
+            }
+        }
+        nets.push(found.into_iter().collect());
+    }
+    Guides { nets }
+}
+
+/// The closed rectangle from grid line `(x0, y0)` to `(x1, y1)`.
+fn cell_rect(xs: &[i64], ys: &[i64], x0: usize, y0: usize, x1: usize, y1: usize) -> Rect {
+    Rect {
+        x0: xs[x0],
+        y0: ys[y0],
+        x1: xs[x1],
+        y1: ys[y1],
+    }
+}
+
+/// A routed design and the report of its routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Routed {
+    /// The input design with the `+ ROUTED` wiring of every signal net
+    /// added; everything else is as read.
+    pub design: Design,
+    /// The coarse route the guides came from, per net in the inputs' order.
+    pub coarse: Coarse,
+    /// The guide of each net, in database units.
+    pub guides: Guides,
+    /// What each stage did.
+    pub report: Report,
+}
+
+/// Route every signal net of a placed design, or say why none of it is
+/// written. See the [module documentation](self) for the stages.
+pub fn route(design: &Design, technology: &Technology, options: &Options) -> Result<Routed, Error> {
+    let inputs = inputs::derive(design, technology).map_err(Error::Inputs)?;
+    let left_out: Vec<String> = signal_nets(design)
+        .into_iter()
+        .filter(|net| !inputs.nets.iter().any(|routed| routed.name == *net))
+        .collect();
+    if !left_out.is_empty() {
+        return Err(Error::Unrouted {
+            iterations: 0,
+            left_out: bounded(left_out),
+            findings: Vec::new(),
+            dropped_findings: 0,
+        });
+    }
+    let supply = supply::supply(design, technology, options.via_cost).map_err(Error::Supply)?;
+    let mut pins = Vec::with_capacity(inputs.nets.len());
+    let mut candidates = Vec::with_capacity(inputs.nets.len());
+    for net in &inputs.nets {
+        let mut cells = BTreeSet::new();
+        let mut terminals = Vec::with_capacity(net.terminals.len());
+        for terminal in &net.terminals {
+            let mut places = terminal.access.iter().map(|access| {
+                let (x, y) =
+                    supply
+                        .cell(access.node.x, access.node.y)
+                        .ok_or(Error::PinOffGrid {
+                            net: net.name.clone(),
+                            terminal: terminal.label.clone(),
+                        })?;
+                let layer = supply.layer(inputs.layer_name(access.node.layer)).ok_or(
+                    Error::PinOffGrid {
+                        net: net.name.clone(),
+                        terminal: terminal.label.clone(),
+                    },
+                )?;
+                Ok(Cell { x, y, layer })
+            });
+            let first = places.next().ok_or(Error::PinOffGrid {
+                net: net.name.clone(),
+                terminal: terminal.label.clone(),
+            })?;
+            terminals.push(first?);
+            for cell in places {
+                cells.insert(cell?);
+            }
+            cells.insert(terminals.last().copied().expect("a terminal"));
+        }
+        pins.push(terminals);
+        candidates.push(cells);
+    }
+    let coarse = global::route(supply.grid(), &pins, &options.global).map_err(Error::Global)?;
+    if !coarse.converged {
+        return Err(Error::NotConverged {
+            iterations: coarse.iterations,
+            overused_edges: coarse.overused_edges,
+            total_overuse: coarse.total_overuse,
+            worst_edges: coarse
+                .worst_edges
+                .iter()
+                .take(MAX_ERROR_ITEMS)
+                .map(|edge| (edge.edge, edge.usage, edge.capacity))
+                .collect(),
+        });
+    }
+    let guides = guides(&supply, &candidates, &coarse);
+    let regions: Vec<Vec<Rect>> = (0..guides.nets.len())
+        .map(|net| guides.region(net))
+        .collect();
+    let routing = inputs
+        .route_guided(&regions, &options.detailed)
+        .map_err(Error::Detailed)?;
+    if !routing.success {
+        return Err(Error::Unrouted {
+            iterations: routing.iterations,
+            left_out: Vec::new(),
+            findings: bounded(routing.findings.iter().map(|f| format!("{f:?}")).collect()),
+            dropped_findings: routing.dropped_findings,
+        });
+    }
+    let wiring = wiring(&inputs, &routing.routes)?;
+    let mut design = design.clone();
+    for (net, routes) in inputs.nets.iter().zip(&wiring) {
+        let record = match design.nets.iter_mut().find(|known| known.name == net.name) {
+            Some(record) => record,
+            None => {
+                design.nets.push(def::Net {
+                    name: net.name.clone(),
+                    connections: Vec::new(),
+                    purpose: None,
+                    non_default_rule: None,
+                    routes: Vec::new(),
+                });
+                design.nets.last_mut().expect("pushed")
+            }
+        };
+        record.routes.extend(routes.iter().cloned());
+    }
+    let report = Report::new(
+        &design, &supply, &coarse, &guides, &inputs, &routing, &wiring,
+    );
+    Ok(Routed {
+        design,
+        coarse,
+        guides,
+        report,
+    })
+}
+
+/// The signal nets of the regular section with two or more connections, in
+/// order: those `nets_routed` requires wiring for.
+fn signal_nets(design: &Design) -> Vec<String> {
+    design
+        .nets
+        .iter()
+        .filter(|net| {
+            net.connections.len() >= 2 && !matches!(net.purpose, Some(Use::Power | Use::Ground))
+        })
+        .map(|net| net.name.clone())
+        .collect()
+}
+
+/// The first `MAX_ERROR_ITEMS` items.
+fn bounded<T>(mut items: Vec<T>) -> Vec<T> {
+    items.truncate(MAX_ERROR_ITEMS);
+    items
+}
+
+/// The points of a wire without those a straight run can do without: a point
+/// stays when it is an end, carries a via, or turns the run.
+fn straightened(points: Vec<RoutePoint>) -> Vec<RoutePoint> {
+    let mut kept: Vec<RoutePoint> = Vec::with_capacity(points.len());
+    for point in points {
+        let turn = match (
+            kept.last(),
+            kept.len().checked_sub(2).and_then(|i| kept.get(i)),
+        ) {
+            (Some(before), Some(first)) => {
+                let (a, b, c) = (first.location, before.location, point.location);
+                before.vias.is_empty()
+                    && (a.0 - b.0).signum() == (b.0 - c.0).signum()
+                    && (a.0 - b.0).is_negative() == (b.0 - c.0).is_negative()
+                    && (a.1 - b.1).signum() == (b.1 - c.1).signum()
+                    && (a.1 - b.1).is_negative() == (b.1 - c.1).is_negative()
+            }
+            _ => false,
+        };
+        if turn {
+            kept.pop();
+        }
+        kept.push(point);
+    }
+    kept
+}
+
+/// A graph node as a sorted key: its layer and position.
+type Key = (usize, i64, i64);
+
+/// An edge of a route between two nodes: a wire, or via `usize` bottom to top.
+#[derive(Debug, Clone, Copy)]
+enum Link {
+    Wire,
+    Via(usize),
+}
+
+fn key(node: detailed::Node) -> Key {
+    (node.layer, node.x, node.y)
+}
+
+fn other(link: (Key, Key), from: Key) -> Key {
+    if link.0 == from {
+        link.1
+    } else {
+        link.0
+    }
+}
+
+/// The one edge of `remaining` at `node`, when there is exactly one.
+fn sole(remaining: &BTreeSet<(Key, Key)>, at: &[(Key, Key)]) -> Option<(Key, Key)> {
+    let mut found = at.iter().filter(|link| remaining.contains(link));
+    let first = found.next().copied();
+    first.filter(|_| found.next().is_none())
+}
+
+fn point(x: i64, y: i64, patches: &[[i64; 4]]) -> RoutePoint {
+    RoutePoint {
+        location: (x, y),
+        extension: Some(0),
+        vias: Vec::new(),
+        patches: patches.to_vec(),
+    }
+}
+
+/// The `+ ROUTED` wiring of the moves of each net, in the order of
+/// [`Inputs::nets`], as [`route`] adds it to the DEF. See
+/// [Wiring](self#wiring).
+pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, Error> {
+    let mut out = Vec::with_capacity(routes.len());
+    for (net, route) in routes.iter().enumerate() {
+        let name = &inputs.nets[net].name;
+        let half = || Error::HalfDbu { net: name.clone() };
+        let mut links: BTreeMap<(Key, Key), Link> = BTreeMap::new();
+        let mut access: BTreeMap<Key, Vec<[i64; 4]>> = BTreeMap::new();
+        for &m in route {
+            match m {
+                Move::Wire { from, to } => {
+                    let (a, b) = (key(from), key(to));
+                    links.insert((a.min(b), a.max(b)), Link::Wire);
+                }
+                Move::Via { via, x, y } => {
+                    let bottom = key(detailed::Node {
+                        layer: inputs.vias[via].bottom,
+                        x,
+                        y,
+                    });
+                    let top = key(detailed::Node {
+                        layer: inputs.vias[via].top,
+                        x,
+                        y,
+                    });
+                    links.insert((bottom, top), Link::Via(via));
+                }
+                Move::Access(id) => {
+                    let attachment = inputs.access(id).expect("a move of the graph");
+                    let patches = attachment
+                        .shapes
+                        .iter()
+                        .map(|shape| {
+                            let mut patch = [0i64; 4];
+                            for (edge, value) in patch.iter_mut().zip(shape) {
+                                if value % 2 != 0 {
+                                    return Err(half());
+                                }
+                                *edge = i64::try_from(value / 2).map_err(|_| half())?;
+                            }
+                            Ok(patch)
+                        })
+                        .collect::<Result<Vec<_>, Error>>()?;
+                    let (x, y) = (attachment.node.x, attachment.node.y);
+                    let relative = |[x0, y0, x1, y1]: [i64; 4]| [x0 - x, y0 - y, x1 - x, y1 - y];
+                    access
+                        .entry(key(attachment.node))
+                        .or_default()
+                        .extend(patches.into_iter().map(relative));
+                }
+            }
+        }
+        let mut at: BTreeMap<Key, Vec<(Key, Key)>> = BTreeMap::new();
+        for &link in links.keys() {
+            at.entry(link.0).or_default().push(link);
+            at.entry(link.1).or_default().push(link);
+        }
+        let mut segments = Vec::new();
+        for (node, patches) in &access {
+            segments.push(RouteSegment {
+                layer: inputs.layer_name(node.0).to_owned(),
+                width: None,
+                taper: None,
+                shape: None,
+                points: vec![point(node.1, node.2, patches)],
+            });
+        }
+        let mut remaining: BTreeSet<(Key, Key)> = links.keys().copied().collect();
+        let mut chains = Vec::new();
+        while let Some(first) = remaining.pop_first() {
+            let mut chain = vec![first];
+            let mut back = Vec::new();
+            let mut node = first.1;
+            while let Some(next) = sole(&remaining, &at[&node]) {
+                remaining.remove(&next);
+                chain.push(next);
+                node = other(next, node);
+            }
+            let mut node = first.0;
+            while let Some(next) = sole(&remaining, &at[&node]) {
+                remaining.remove(&next);
+                let far = other(next, node);
+                back.push((next, far));
+                node = far;
+            }
+            let start = back.last().map_or(first.0, |(_, far)| *far);
+            let ordered = back.iter().rev().map(|(link, _)| *link).chain(chain);
+            let mut points = vec![point(start.1, start.2, &[])];
+            let mut current = start;
+            for link in ordered {
+                let next = other(link, current);
+                if let Link::Via(via) = links[&link] {
+                    points.last_mut().expect("a point").vias.push(ViaReference {
+                        name: inputs.vias[via].name.clone(),
+                        orientation: None,
+                    });
+                } else {
+                    points.push(point(next.1, next.2, &[]));
+                }
+                current = next;
+            }
+            chains.push(RouteSegment {
+                layer: inputs.layer_name(start.0).to_owned(),
+                width: None,
+                taper: None,
+                shape: None,
+                points: straightened(points),
+            });
+        }
+        out.push(
+            segments
+                .into_iter()
+                .chain(chains)
+                .map(|segment| Route {
+                    status: RouteStatus::Routed,
+                    segments: vec![segment],
+                })
+                .collect(),
+        );
+    }
+    Ok(out)
+}
+
+/// A count by name, sorted as the report says.
+pub type ByName = Vec<(String, u64)>;
+
+/// The GCell grid the coarse route ran on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridReport {
+    /// The columns of the grid.
+    pub columns: usize,
+    /// The rows of the grid.
+    pub rows: usize,
+    /// The layers of the stack, and their names from the bottom.
+    pub layers: (usize, Vec<String>),
+}
+
+/// The coarse route and how its negotiation went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoarseReport {
+    /// The iterations run.
+    pub iterations: u32,
+    /// The wire edges of every tree.
+    pub wire_edges: u64,
+    /// The via edges of every tree.
+    pub via_edges: u64,
+    /// The overuse at the end of the first iterations, at most
+    /// [`MAX_HISTORY`] of them, and the iterations beyond.
+    pub history: (Vec<global::Iteration>, usize),
+}
+
+/// The detailed route and how its negotiation went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailedReport {
+    /// The iterations run.
+    pub iterations: u32,
+    /// The nodes settled by all searches.
+    pub expansions: u64,
+    /// The findings at the end of the first iterations, at most
+    /// [`detailed::MAX_FINDINGS`] of them, and the iterations beyond.
+    pub history: (Vec<detailed::Iteration>, usize),
+}
+
+/// What a net's route cost, in database units and by layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetReport {
+    /// The net.
+    pub name: String,
+    /// Its terminals.
+    pub terminals: usize,
+    /// Its cells in the guide.
+    pub guide_cells: usize,
+    /// The length of its wires and attachment strokes.
+    pub wirelength: u64,
+    /// The wirelength by layer name, in stack order.
+    pub by_layer: ByName,
+    /// Its vias.
+    pub vias: u64,
+    /// The vias by name, sorted.
+    pub by_via: ByName,
+    /// The terminal attachments drawn.
+    pub attachments: usize,
+    /// The `+ ROUTED` wires written.
+    pub wires: usize,
+}
+
+/// The report of a routing, as [`Report::to_json`] writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// The design.
+    pub design: String,
+    /// The GCell grid.
+    pub grid: GridReport,
+    /// The coarse route.
+    pub coarse: CoarseReport,
+    /// The guide cells of every net by layer name.
+    pub guides: Vec<(String, usize)>,
+    /// The detailed route.
+    pub detailed: DetailedReport,
+    /// What the inputs could not enforce, as `status code subject: message`.
+    pub findings: Vec<String>,
+    /// The findings beyond the inputs' bound.
+    pub dropped_findings: usize,
+    /// The violations the detailed route left: always zero in a report,
+    /// since a route with one is [`Error::Unrouted`].
+    pub violations: usize,
+    /// Each routed net, at most [`MAX_REPORT_NETS`].
+    pub nets: Vec<NetReport>,
+    /// The nets beyond [`MAX_REPORT_NETS`].
+    pub nets_omitted: usize,
+}
+
+impl Report {
+    fn new(
+        design: &Design,
+        supply: &Supply,
+        coarse: &Coarse,
+        guides: &Guides,
+        inputs: &Inputs,
+        routing: &Detailed,
+        wiring: &[Vec<Route>],
+    ) -> Self {
+        let mut nets = Vec::with_capacity(routing.routes.len());
+        for (((net, guide), route), wires) in inputs
+            .nets
+            .iter()
+            .zip(&guides.nets)
+            .zip(&routing.routes)
+            .zip(wiring)
+        {
+            let mut by_layer: BTreeMap<usize, u64> = BTreeMap::new();
+            let mut by_via: BTreeMap<String, u64> = BTreeMap::new();
+            let (mut wirelength, mut vias, mut attachments) = (0u64, 0u64, 0usize);
+            for &m in route {
+                match m {
+                    Move::Wire { from, to } => {
+                        let length =
+                            (from.x - to.x).unsigned_abs() + (from.y - to.y).unsigned_abs();
+                        wirelength += length;
+                        *by_layer.entry(from.layer).or_default() += length;
+                    }
+                    Move::Via { via, .. } => {
+                        vias += 1;
+                        *by_via.entry(inputs.vias[via].name.clone()).or_default() += 1;
+                    }
+                    Move::Access(id) => {
+                        attachments += 1;
+                        let access = inputs.access(id).expect("a move of the graph");
+                        wirelength += access.cost;
+                        *by_layer.entry(access.node.layer).or_default() += access.cost;
+                    }
+                }
+            }
+            nets.push(NetReport {
+                name: net.name.clone(),
+                terminals: net.terminals.len(),
+                guide_cells: guide.len(),
+                wirelength,
+                by_layer: by_layer
+                    .into_iter()
+                    .map(|(layer, length)| (inputs.layer_name(layer).to_owned(), length))
+                    .collect(),
+                vias,
+                by_via: by_via.into_iter().collect(),
+                attachments,
+                wires: wires.len(),
+            });
+        }
+        Report {
+            design: design.name.clone(),
+            grid: GridReport {
+                columns: supply.x_lines().len() - 1,
+                rows: supply.y_lines().len() - 1,
+                layers: (supply.grid().layer_count(), supply.layers().to_vec()),
+            },
+            coarse: CoarseReport {
+                iterations: coarse.iterations,
+                wire_edges: coarse.wirelength,
+                via_edges: coarse.vias,
+                history: (coarse.history.clone(), coarse.history_dropped),
+            },
+            guides: guides.cells_by_layer(supply.layers()),
+            detailed: DetailedReport {
+                iterations: routing.iterations,
+                expansions: routing.expansions,
+                history: (routing.history.clone(), routing.history_dropped),
+            },
+            findings: inputs
+                .findings
+                .iter()
+                .map(|f| format!("{} {}: {}", f.status.as_str(), f.subject, f.message))
+                .collect(),
+            dropped_findings: inputs.dropped_findings,
+            violations: routing.findings.len() + routing.dropped_findings,
+            nets,
+            nets_omitted: 0,
+        }
+    }
+
+    /// The wirelength by layer, in stack order, and the vias by name over
+    /// every net, sorted.
+    pub fn totals(&self) -> (u64, ByName, u64, ByName) {
+        let mut by_layer: BTreeMap<String, u64> = BTreeMap::new();
+        let mut by_via: BTreeMap<String, u64> = BTreeMap::new();
+        let (mut wirelength, mut vias) = (0u64, 0u64);
+        for net in &self.nets {
+            wirelength += net.wirelength;
+            vias += net.vias;
+            for (layer, length) in &net.by_layer {
+                *by_layer.entry(layer.clone()).or_default() += length;
+            }
+            for (via, count) in &net.by_via {
+                *by_via.entry(via.clone()).or_default() += count;
+            }
+        }
+        let mut layers: Vec<(String, u64)> = by_layer.into_iter().collect();
+        layers.sort_by_key(|(layer, _)| {
+            self.grid
+                .layers
+                .1
+                .iter()
+                .position(|known| known == layer)
+                .unwrap_or(usize::MAX)
+        });
+        (wirelength, layers, vias, by_via.into_iter().collect())
+    }
+
+    /// The JSON of the [`SCHEMA`].
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        let mut w = Writer::new(&mut out);
+        w.begin_object();
+        w.key("schema");
+        w.string(SCHEMA);
+        w.key("design");
+        w.string(&self.design);
+        w.key("grid");
+        w.begin_object();
+        w.key("columns");
+        w.usize(self.grid.columns);
+        w.key("rows");
+        w.usize(self.grid.rows);
+        w.key("layers");
+        w.usize(self.grid.layers.0);
+        w.key("layer_names");
+        w.begin_array();
+        for layer in &self.grid.layers.1 {
+            w.string(layer);
+        }
+        w.end_array();
+        w.end_object();
+        w.key("coarse");
+        w.begin_object();
+        w.key("iterations");
+        w.int(i128::from(self.coarse.iterations));
+        w.key("wire_edges");
+        w.int(i128::from(self.coarse.wire_edges));
+        w.key("via_edges");
+        w.int(i128::from(self.coarse.via_edges));
+        w.key("history");
+        w.begin_array();
+        for iteration in &self.coarse.history.0 {
+            w.begin_object();
+            w.key("iteration");
+            w.int(i128::from(iteration.iteration));
+            w.key("overused_edges");
+            w.usize(iteration.overused_edges);
+            w.key("total_overuse");
+            w.int(i128::from(iteration.total_overuse));
+            w.end_object();
+        }
+        w.end_array();
+        w.key("history_omitted");
+        w.usize(self.coarse.history.1);
+        w.end_object();
+        w.key("guides");
+        w.begin_object();
+        for (layer, count) in &self.guides {
+            w.key(layer);
+            w.usize(*count);
+        }
+        w.end_object();
+        w.key("detailed");
+        w.begin_object();
+        w.key("iterations");
+        w.int(i128::from(self.detailed.iterations));
+        w.key("expansions");
+        w.int(i128::from(self.detailed.expansions));
+        w.key("history");
+        w.begin_array();
+        for iteration in &self.detailed.history.0 {
+            w.begin_object();
+            w.key("iteration");
+            w.int(i128::from(iteration.iteration));
+            w.key("unjoined");
+            w.usize(iteration.unjoined);
+            w.key("violations");
+            w.usize(iteration.violations);
+            w.end_object();
+        }
+        w.end_array();
+        w.key("history_omitted");
+        w.usize(self.detailed.history.1);
+        w.end_object();
+        w.key("findings");
+        w.begin_array();
+        for finding in &self.findings {
+            w.string(finding);
+        }
+        w.end_array();
+        w.key("dropped_findings");
+        w.usize(self.dropped_findings);
+        w.key("nets");
+        w.begin_array();
+        for net in self.nets.iter().take(MAX_REPORT_NETS) {
+            w.begin_object();
+            w.key("name");
+            w.string(&net.name);
+            w.key("terminals");
+            w.usize(net.terminals);
+            w.key("guide_cells");
+            w.usize(net.guide_cells);
+            w.key("wirelength");
+            w.int(i128::from(net.wirelength));
+            w.key("by_layer");
+            w.begin_object();
+            for (layer, length) in &net.by_layer {
+                w.key(layer);
+                w.int(i128::from(*length));
+            }
+            w.end_object();
+            w.key("vias");
+            w.int(i128::from(net.vias));
+            w.key("by_via");
+            w.begin_object();
+            for (via, count) in &net.by_via {
+                w.key(via);
+                w.int(i128::from(*count));
+            }
+            w.end_object();
+            w.key("attachments");
+            w.usize(net.attachments);
+            w.key("wires");
+            w.usize(net.wires);
+            w.end_object();
+        }
+        w.end_array();
+        w.key("nets_omitted");
+        w.usize(self.nets_omitted);
+        let (wirelength, by_layer, vias, by_via) = self.totals();
+        w.key("totals");
+        w.begin_object();
+        w.key("nets");
+        w.usize(self.nets.len() + self.nets_omitted);
+        w.key("wirelength");
+        w.int(i128::from(wirelength));
+        w.key("by_layer");
+        w.begin_object();
+        for (layer, length) in &by_layer {
+            w.key(layer);
+            w.int(i128::from(*length));
+        }
+        w.end_object();
+        w.key("vias");
+        w.int(i128::from(vias));
+        w.key("by_via");
+        w.begin_object();
+        for (via, count) in &by_via {
+            w.key(via);
+            w.int(i128::from(*count));
+        }
+        w.end_object();
+        w.key("violations");
+        w.usize(self.violations);
+        w.key("unrouted");
+        w.int(0);
+        w.key("unverified");
+        w.usize(self.findings.len() + self.dropped_findings);
+        w.end_object();
+        w.end_object();
+        out
+    }
+}

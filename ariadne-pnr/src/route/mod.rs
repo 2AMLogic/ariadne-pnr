@@ -6,6 +6,7 @@
 //! candidates and conflicts.
 
 pub mod detailed;
+pub mod flow;
 pub mod global;
 pub mod inputs;
 pub mod supply;

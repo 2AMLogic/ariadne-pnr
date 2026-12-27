@@ -40,6 +40,79 @@ The import check reads the fixture as committed and rewrites nothing. The GF180-
 
 `cargo test -p ariadne-pnr --test def_constraints` has OpenROAD read a written DEF with blockages, regions, groups and component options, and fails on any `WARNING` or `ERROR` line. OpenROAD `26Q3-1510-g6cb3f2b704` refuses `+ EEQMASTER` and `+ ROUTEHALO` on a component and `+ MASK` on a blockage as unsupported, so the test takes those three out first; `component_options_read_in_any_order_and_round_trip` and `blockages_regions_and_groups_round_trip` cover them. The same version omits `EXCEPTPGNET` and layer blockage polygons from a DEF it writes.
 
+## Routing
+
+`ariadne_pnr::route::flow::route` takes a placed DEF design with its LEF
+library and returns the design with the `+ ROUTED` wiring of every signal
+net added and a report of the schema `ariadne-pnr/route/1`. Each terminal of
+a net is one GCell of the DEF's `GCELLGRID`, `route::global` routes the
+cells on the capacity grid `route::supply` derives from the tracks, the
+blockages and the fixed macros, `route::flow::guides` turns each net's tree
+of grid edges into closed rectangles in database units, and `route::inputs`
+routes each net inside its guide on its track graph. The module
+documentation gives the stages, the guides, the wiring it writes and what
+each refusal names; a coarse route that does not converge or a terminal the
+detailed route leaves unjoined is an error and no DEF is written.
+
+The fixture under `tests/fixtures/routed` is a purpose-built derivative of
+the SKY130-like set: a cell whose two signal pins sit on S1 tracks, a fixed
+block, two top-level pins, four signal nets of which one has three
+terminals, an obstacle on every signal layer over GCell columns 8 to 10 and
+rows 1 to 3, and supply stripes in `SPECIALNETS`. `tests/route_flow.rs`
+routes it and judges the wiring four ways. Run it with:
+
+```
+cargo test -p ariadne-pnr --test route_flow -- --nocapture
+```
+
+- **The flow.** The report is byte-identical across runs, as is the DEF;
+  every layer of the stack carries a wire, the three-terminal net changes
+  layer through `S1_Cut1_S2` and the net from the top strip reaches its pin
+  through `S3`. `tight.def`, whose two nets must cross the one edge that
+  joins their rows, is `Error::NotConverged` after five iterations naming
+  the edge used 2 of 1, and nothing is written.
+- **The detour.** The obstacle leaves capacity zero on every signal layer
+  across its GCells, the coarse tree of `n1` reaches the columns right of
+  it, and no rectangle of the emitted route geometry meets it; a wire of
+  `n5` seeded through it fails the same check.
+- **`ariadne-check`** on the written DEF, with the tools named as absent so
+  that only the DEF checks judge: the **`nets_routed`** gate passes both of
+  its checks, `wired` and `def_geometry`, and `power_connected` passes too;
+  the other gates are `unverified` for want of a netlist and tools, which is
+  not a verdict on them. With every via of `n3` left out, so that its
+  metals meet at nothing, `def_geometry` fails `net_open`; with a wire of
+  `n3` laid over `n1`'s S1 wire it fails `net_short`.
+- **OpenROAD** reads `technology.lef`, `macros.lef` and the written DEF with
+  `tests/routed-import.tcl` and prints `ARIADNE IMPORT OK
+  regular_nets=5 special_nets=2 connections=28`, with no warning or error
+  line (OpenROAD `26Q3-1510-g6cb3f2b704`, `Created 5 nets and 8
+  connections`, `Created 2 special nets and 18 connections`).
+- **`klt drc`** on a stream of the written DEF's route geometry.
+  `ariadne_pnr::gds::route_geometry` reads the DEF's regular and special
+  wiring alone and draws each wire with its layer's `WIDTH`, each via with
+  its definition and each `RECT` patch, on the layers of
+  `tests/fixtures/routed/layer_map.json`; `Stream::gdsii` writes the GDSII.
+  It reads no router state, so a wrong coordinate in the DEF reaches the
+  stream: the deck below flagged two streamer faults that way, a wire drawn
+  with the width of the layer its path started on and wires drawn at half
+  their coordinates, before either reached a commit. The stream carries
+  shapes on all seven layers, which `klt layers` reads back from the file.
+  `route.drc` is an original deck of the LEF's own values, run as `klt drc
+  clean.gds --engine klayout --deck-file route.drc
+  --expect-rule-categories-file route.rules --negative-control fault.gds
+  --format json`: the widths and spacings of `Lok`, `S1`, `S2` and `S3`, the
+  spacings of `Kontakt`, `Cut1` and `Cut2`, and `S1` and `S2` enclosing
+  `Cut1` by the smaller of its two overhangs, 13 rules. With `klt
+  0.10.14.dev860+gf7866a1a5144` and KLayout `0.30.12` on an 8-vCPU AWS
+  dispatch worker the report is `status: clean` with 0 violations, all 13
+  rules in `coverage.rules_checked`, none in `coverage.skipped`, the
+  coverage assertion `satisfied` and the negative control `passed`; the
+  deck's content hash is recorded in the report's `provenance.deck`. The
+  same run on `fault.gds`, a wire of `n5` 10 from `n1`'s S1 wire where the
+  spacing is 70, is `violations` with `s1.space.1`. Pins and cell abstracts
+  are not drawn and `Kontakt` and `Cut2` declare no enclosure, so nothing
+  here covers either.
+
 ## Checker
 
 `ariadne-check REQUEST` judges a finished place-and-route submission against

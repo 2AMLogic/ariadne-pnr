@@ -110,7 +110,9 @@
 //! without a violation, or after [`Options::max_iterations`]. In the second
 //! case the last routes are returned with [`Routing::success`] false. The
 //! negotiation is a heuristic: a failed run does not prove that no legal
-//! routing exists.
+//! routing exists. [`Routing::history`] holds the unjoined terminals and the
+//! violations at the end of the first [`MAX_FINDINGS`] iterations and
+//! [`Routing::history_dropped`] the rest.
 //!
 //! # Work limits and findings
 //!
@@ -243,7 +245,7 @@ pub struct Via {
 }
 
 /// An axis-aligned rectangle in coordinate units, edges included.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Rect {
     /// The least `x`.
     pub x0: i64,
@@ -1203,6 +1205,17 @@ pub enum Finding {
     },
 }
 
+/// The findings at the end of one iteration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Iteration {
+    /// The iteration, from 1.
+    pub iteration: u32,
+    /// The terminals no search joined in this iteration.
+    pub unjoined: usize,
+    /// The pairs of moves of different nets that share a node or conflict.
+    pub violations: usize,
+}
+
 /// The result of a run. Each route is ascending in graph order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Routing {
@@ -1215,6 +1228,11 @@ pub struct Routing {
     pub iterations: u32,
     /// The nodes settled by all searches, summed: the work of the run.
     pub expansions: u64,
+    /// The findings at the end of the first iterations, at most
+    /// [`MAX_FINDINGS`] of them.
+    pub history: Vec<Iteration>,
+    /// The iterations beyond [`MAX_FINDINGS`].
+    pub history_dropped: usize,
     /// The new moves of each net, in input order. A net whose terminal
     /// failed keeps the moves that join its other terminals.
     pub routes: Vec<Vec<Move>>,
@@ -1275,6 +1293,8 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
     let mut expansions = 0u64;
     let mut iterations = 0u32;
     let mut present = u128::from(options.present_factor);
+    let mut trace: Vec<Iteration> = Vec::new();
+    let mut history_dropped = 0;
     let violations = loop {
         iterations += 1;
         failures.clear();
@@ -1310,6 +1330,15 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
             }
         }
         let violations = find_violations(graph, &users);
+        if trace.len() == MAX_FINDINGS {
+            history_dropped += 1;
+        } else {
+            trace.push(Iteration {
+                iteration: iterations,
+                unjoined: failures.len(),
+                violations: violations.len(),
+            });
+        }
         if violations.is_empty() || iterations == options.max_iterations {
             break violations;
         }
@@ -1335,7 +1364,15 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
                 .map(|violation| finding_of(graph, violation)),
         )
         .collect();
-    Ok(report(graph, routes, findings, iterations, expansions))
+    Ok(report(
+        graph,
+        routes,
+        findings,
+        iterations,
+        expansions,
+        trace,
+        history_dropped,
+    ))
 }
 
 /// Check the nets, resolve their candidates to node indices and grow their
@@ -1515,6 +1552,8 @@ fn report(
     mut findings: Vec<Finding>,
     iterations: u32,
     expansions: u64,
+    history: Vec<Iteration>,
+    history_dropped: usize,
 ) -> Routing {
     let dropped = findings.len().saturating_sub(MAX_FINDINGS);
     findings.truncate(MAX_FINDINGS);
@@ -1544,6 +1583,8 @@ fn report(
         success: findings.is_empty() && dropped == 0,
         iterations,
         expansions,
+        history,
+        history_dropped,
         routes,
         findings,
         dropped_findings: dropped,

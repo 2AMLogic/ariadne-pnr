@@ -1,0 +1,935 @@
+//! The routing flow on the SKY130-like routing fixture: GCell guides in
+//! database units, detailed routes inside them, the `+ ROUTED` wiring in the
+//! DEF, and three independent judges of that wiring: `ariadne-check`, an
+//! OpenROAD import and a `klt drc` deck on a stream of the DEF's route
+//! geometry. The tests that name [`with_openroad`], [`with_klt`] and
+//! [`with_drc`] need those tools on `PATH`; without them they print `SKIPPED`
+//! and return, which is not evidence of a verdict.
+
+use ariadne_pnr::check::{self, Gate, Status};
+use ariadne_pnr::def::{self, Route, RoutePoint, RouteSegment, RouteStatus};
+use ariadne_pnr::gds::{self, LayerMap, Stream};
+use ariadne_pnr::lef;
+use ariadne_pnr::route::flow::{self, Error, Options, Routed};
+use ariadne_pnr::route::global::{self, Edge, EdgeKind, Node, Routing as Coarse, Schedule};
+use ariadne_pnr::route::supply;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const TECH: &str = include_str!("fixtures/sky130_like/technology.lef");
+const CELLS: &str = include_str!("fixtures/routed/macros.lef");
+const DEF: &str = include_str!("fixtures/routed/design.def");
+const TIGHT: &str = include_str!("fixtures/routed/tight.def");
+const LAYER_MAP: &str = include_str!("fixtures/routed/layer_map.json");
+const RULES: &str = include_str!("fixtures/routed/route.rules");
+const DECK: &str = include_str!("fixtures/routed/route.drc");
+const IMPORT: &str = include_str!("routed-import.tcl");
+/// The obstacle of the fixture on every signal layer, in database units.
+const OBSTACLE: [i64; 4] = [5600, 700, 7700, 2500];
+/// The signal layers of the fixture: each one's GDSII layer and LEF name.
+const SIGNAL_LAYERS: [(i16, &str); 4] = [(1, "Lok"), (3, "S1"), (5, "S2"), (7, "S3")];
+
+fn library() -> lef::Technology {
+    let mut library = lef::parse(TECH).expect("the technology LEF reads");
+    library
+        .macros
+        .extend(lef::parse(CELLS).expect("the cell LEF reads").macros);
+    library
+}
+
+fn design(text: &str) -> def::Design {
+    def::parse(text).expect("the DEF reads")
+}
+
+fn routed() -> Routed {
+    flow::route(&design(DEF), &library(), &Options::default()).expect("the fixture routes")
+}
+
+fn written(design: &def::Design) -> String {
+    def::write(design).expect("the DEF writes")
+}
+
+fn routed_text() -> String {
+    written(&routed().design)
+}
+
+fn map() -> LayerMap {
+    LayerMap::parse_json(LAYER_MAP).expect("the layer map reads")
+}
+
+fn stream(text: &str) -> Stream {
+    gds::route_geometry(&design(text), &library(), &map()).expect("the DEF streams")
+}
+
+fn temp(name: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("ariadne-route-flow-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    dir
+}
+
+fn on_path(tool: &str, flag: &str) -> bool {
+    Command::new(tool)
+        .arg(flag)
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn with_openroad() -> bool {
+    let ready = on_path("openroad", "-version");
+    if !ready {
+        eprintln!("SKIPPED: this test needs openroad on PATH and it is not installed");
+    }
+    ready
+}
+
+fn with_klt() -> bool {
+    let ready = on_path("klt", "--version");
+    if !ready {
+        eprintln!("SKIPPED: this test needs klt on PATH and it is not installed");
+    }
+    ready
+}
+
+/// `klt drc` on a deck given by file needs `klt` and a standalone `klayout`.
+fn with_drc() -> bool {
+    let ready = with_klt() && on_path("klayout", "-v");
+    if !ready {
+        eprintln!("SKIPPED: this test needs klt and a standalone klayout on PATH");
+    }
+    ready
+}
+
+/// The `nets_routed` gate of `ariadne-check` on the DEF `text`, with the
+/// tools named as absent so that only the DEF checks judge.
+fn nets_routed(dir: &Path, text: &str) -> Gate {
+    std::fs::write(dir.join("technology.lef"), TECH).expect("the LEF writes");
+    std::fs::write(dir.join("macros.lef"), CELLS).expect("the LEF writes");
+    std::fs::write(dir.join("routed.def"), text).expect("the DEF writes");
+    let request = r#"{ "schema":"ariadne-pnr/check-request/1", "top":"AriadneRouted",
+        "inputs":{"netlist":"none.v","def":"routed.def","lef":["technology.lef","macros.lef"],
+                  "liberty":["none.lib"]},
+        "submission":{"def":"routed.def","netlist":"none.v"},
+        "tools":{"yosys":{"binary":"ariadne-no-yosys"}, "klt":{"binary":"ariadne-no-klt"},
+                 "openroad":{"binary":"ariadne-no-openroad"}} }"#;
+    let report = check::run(&check::parse_request(request, dir).expect("the request reads"));
+    report
+        .gates
+        .into_iter()
+        .find(|gate| gate.name == "nets_routed")
+        .expect("the gate")
+}
+
+fn codes(gate: &Gate, status: Status, code: &str) -> usize {
+    gate.checks
+        .iter()
+        .map(|check| check.status())
+        .zip(gate.checks.iter())
+        .filter(|(found, _)| *found == status)
+        .flat_map(|(_, check)| check.findings.iter().map(move |f| (check, f)))
+        .filter(|(_, f)| f.code == code)
+        .count()
+}
+
+/// A `+ ROUTED` wire of one point on `net`, through `edit`.
+fn add_wire(text: &str, net: &str, layer: &str, from: (i64, i64), to: (i64, i64)) -> String {
+    let mut design = design(text);
+    let point = |location| RoutePoint {
+        location,
+        extension: Some(0),
+        vias: Vec::new(),
+        patches: Vec::new(),
+    };
+    design
+        .nets
+        .iter_mut()
+        .find(|known| known.name == net)
+        .expect("the net")
+        .routes
+        .push(Route {
+            status: RouteStatus::Routed,
+            segments: vec![RouteSegment {
+                layer: layer.to_owned(),
+                width: None,
+                taper: None,
+                shape: None,
+                points: vec![point(from), point(to)],
+            }],
+        });
+    written(&design)
+}
+
+/// A wire of the points so far on `layer`, leaving `points` empty.
+fn run(layer: &str, points: &mut Vec<RoutePoint>) -> RouteSegment {
+    RouteSegment {
+        layer: layer.to_owned(),
+        width: None,
+        taper: None,
+        shape: None,
+        points: std::mem::take(points),
+    }
+}
+
+/// The DEF with every via of `net` left out: each wire of the net is cut
+/// where a via stood, and the part beyond continues as a wire of the layer
+/// the via led to, so two metals meet at nothing. That is what a reader
+/// sees when a necessary via is missing.
+fn without_vias(text: &str, net: &str) -> String {
+    let mut design = design(text);
+    let library = library();
+    let vias: Vec<(String, String, String)> = library
+        .vias
+        .iter()
+        .filter_map(|via| {
+            let conductors: Vec<&str> = via
+                .layers
+                .iter()
+                .filter(|entry| {
+                    library
+                        .layers
+                        .iter()
+                        .find(|known| known.name == entry.name)
+                        .is_some_and(|layer| !matches!(layer.kind, lef::LayerKind::Cut(_)))
+                })
+                .map(|entry| entry.name.as_str())
+                .collect();
+            let [from, .., to] = conductors.as_slice() else {
+                return None;
+            };
+            Some((via.name.clone(), (*from).to_owned(), (*to).to_owned()))
+        })
+        .collect();
+    let record = design
+        .nets
+        .iter_mut()
+        .find(|known| known.name == net)
+        .expect("the net");
+    for route in &mut record.routes {
+        let mut segments = Vec::new();
+        for segment in &route.segments {
+            let mut layer = segment.layer.clone();
+            let mut points = Vec::new();
+            for point in &segment.points {
+                let mut bare = point.clone();
+                bare.vias.clear();
+                points.push(bare);
+                if let Some(via) = point.vias.first() {
+                    let (_, from, to) = vias
+                        .iter()
+                        .find(|(name, ..)| *name == via.name)
+                        .expect("a LEF via");
+                    if let Some(next) = [from, to]
+                        .into_iter()
+                        .find(|conductor| conductor.as_str() != layer)
+                    {
+                        segments.push(run(&layer, &mut points));
+                        layer = next.to_owned();
+                    }
+                }
+            }
+            segments.push(run(&layer, &mut points));
+        }
+        route.segments = segments;
+    }
+    written(&design)
+}
+
+/// Whether the rectangles of `shapes` on `layer` meet the obstacle.
+fn through_obstacle(stream: &Stream) -> Vec<(String, i16)> {
+    stream
+        .shapes
+        .iter()
+        .filter(|shape| {
+            let [x0, y0, x1, y1] = shape.rect;
+            let [a, b, c, d] = OBSTACLE;
+            SIGNAL_LAYERS.iter().any(|(layer, _)| *layer == shape.layer)
+                && x0 < c
+                && a < x1
+                && y0 < d
+                && b < y1
+        })
+        .map(|shape| (shape.net.clone(), shape.layer))
+        .collect()
+}
+
+#[test]
+fn guides_are_the_dbu_cells_of_each_coarse_edge() {
+    let supply = supply::supply(&design(DEF), &library(), 1).expect("the supply derives");
+    assert_eq!(supply.layers(), ["Lok", "S1", "S2", "S3"]);
+    assert_eq!((supply.x_lines()[1], supply.y_lines()[1]), (700, 700));
+    let cell = |x, y, layer| Node { x, y, layer };
+    let wire = |from, kind| Edge { from, kind };
+    // S1 is vertical: its edge joins rows 3 and 4 of column 2.
+    // S2 is horizontal: its edge joins columns 2 and 3 of row 3.
+    let coarse = Coarse {
+        converged: true,
+        iterations: 1,
+        routes: vec![vec![
+            wire(cell(2, 3, 1), EdgeKind::Wire),
+            wire(cell(2, 3, 2), EdgeKind::Wire),
+            wire(cell(2, 3, 1), EdgeKind::Via),
+        ]],
+        edge_use: Vec::new(),
+        total_overuse: 0,
+        overused_edges: 0,
+        worst_edges: Vec::new(),
+        history: Vec::new(),
+        history_dropped: 0,
+        wirelength: 2,
+        vias: 1,
+    };
+    let candidates = [BTreeSet::from([cell(2, 3, 1), cell(5, 0, 2)])];
+    let guides = flow::guides(&supply, &candidates, &coarse);
+    let rect = |x0, y0, x1, y1| ariadne_pnr::route::detailed::Rect { x0, y0, x1, y1 };
+    assert_eq!(
+        guides.nets[0],
+        [
+            flow::GuideCell {
+                layer: 1,
+                rect: rect(1400, 2100, 2100, 2800)
+            },
+            flow::GuideCell {
+                layer: 1,
+                rect: rect(1400, 2100, 2100, 3500)
+            },
+            flow::GuideCell {
+                layer: 2,
+                rect: rect(1400, 2100, 2100, 2800)
+            },
+            flow::GuideCell {
+                layer: 2,
+                rect: rect(1400, 2100, 2800, 2800)
+            },
+            flow::GuideCell {
+                layer: 2,
+                rect: rect(3500, 0, 4200, 700)
+            },
+        ]
+    );
+    assert_eq!(guides.region(0).len(), 5);
+    assert_eq!(
+        guides.cells_by_layer(supply.layers()),
+        [("S1".to_owned(), 2), ("S2".to_owned(), 3)]
+    );
+}
+
+/// The GCell columns 8 to 10 hold no coarse capacity on any signal layer
+/// across the obstacle's rows, while the columns beside it keep theirs. Lok
+/// has no `TRACKS` statement and no capacity anywhere.
+#[test]
+fn the_obstacle_leaves_no_capacity_on_its_layers() {
+    let supply = supply::supply(&design(DEF), &library(), 1).expect("the supply derives");
+    for (_, name) in SIGNAL_LAYERS {
+        let layer = supply.layer(name).expect("the layer is in the stack");
+        let vertical = supply.grid().direction(layer) == Some(global::Direction::Vertical);
+        let (inside, beside) = if vertical {
+            (Node { x: 8, y: 1, layer }, Node { x: 8, y: 5, layer })
+        } else {
+            (Node { x: 8, y: 1, layer }, Node { x: 4, y: 1, layer })
+        };
+        let wire = |from| Edge {
+            from,
+            kind: EdgeKind::Wire,
+        };
+        assert_eq!(supply.grid().capacity(wire(inside)), Some(0), "{name}");
+        let capacity = supply
+            .grid()
+            .capacity(wire(beside))
+            .expect("an edge of the grid");
+        if name == "Lok" {
+            assert_eq!(capacity, 0);
+        } else {
+            assert!(capacity > 0, "{name}");
+        }
+    }
+}
+
+#[test]
+fn the_flow_routes_the_fixture_and_its_report_is_deterministic() {
+    let first = routed();
+    let text = written(&first.design);
+    assert_eq!(text, routed_text(), "a second run writes the same DEF");
+    assert_eq!(first.report.to_json(), routed().report.to_json());
+    let report = &first.report;
+    assert_eq!((report.grid.columns, report.grid.rows), (12, 9));
+    assert_eq!(
+        report.grid.layers,
+        (4, ["Lok", "S1", "S2", "S3"].map(String::from).to_vec())
+    );
+    assert!(
+        report.coarse.iterations >= 1
+            && report.coarse.history.0.len() as u32 == report.coarse.iterations
+    );
+    assert_eq!(
+        report.coarse.history.0.last().map(|i| i.overused_edges),
+        Some(0)
+    );
+    assert_eq!(
+        report.detailed.history.0.last().map(|i| i.violations),
+        Some(0)
+    );
+    assert_eq!((report.violations, report.nets_omitted), (0, 0));
+    let nets: Vec<_> = report.nets.iter().map(|net| net.name.as_str()).collect();
+    assert_eq!(nets, ["n1", "n2", "n3", "n4", "n5"]);
+    let n1 = &report.nets[0];
+    assert_eq!(n1.terminals, 3, "the multi-pin net");
+    assert!(
+        n1.by_layer.len() >= 2,
+        "a multilayer route: {:?}",
+        n1.by_layer
+    );
+    assert!(
+        n1.by_via.iter().any(|(via, _)| via == "S1_Cut1_S2"),
+        "{:?}",
+        n1.by_via
+    );
+    assert!(report.nets[3]
+        .by_layer
+        .iter()
+        .any(|(layer, _)| layer == "S3"));
+    assert!(
+        report.nets[4].wires == 0,
+        "a net of one terminal is not wired"
+    );
+    let (wirelength, by_layer, vias, by_via) = report.totals();
+    assert_eq!(
+        wirelength,
+        report.nets.iter().map(|net| net.wirelength).sum::<u64>()
+    );
+    assert_eq!(vias, report.nets.iter().map(|net| net.vias).sum::<u64>());
+    assert_eq!(
+        by_layer.len(),
+        report.grid.layers.0,
+        "every layer carries a wire"
+    );
+    assert_eq!(by_via.iter().map(|(_, count)| *count).sum::<u64>(), vias);
+    let json = report.to_json();
+    for expected in [
+        "\"schema\":\"ariadne-pnr/route/1\"",
+        "\"wirelength\":21560",
+        "\"violations\":0",
+        "\"unrouted\":0",
+    ] {
+        assert!(json.contains(expected), "{expected}: {json}");
+    }
+    // The written wiring reads back with everything else unchanged.
+    let back = design(&text);
+    let input = design(DEF);
+    assert_eq!(back.components, input.components);
+    assert_eq!(back.pins, input.pins);
+    assert_eq!(back.special_nets, input.special_nets);
+    assert_eq!(back.blockages, input.blockages);
+    for (net, was) in back.nets.iter().zip(&input.nets) {
+        assert_eq!((&net.name, &net.connections), (&was.name, &was.connections));
+    }
+    let vias: usize = back
+        .nets
+        .iter()
+        .flat_map(|net| &net.routes)
+        .map(|route| route.segments.len())
+        .sum();
+    assert!(vias >= report.nets.iter().map(|net| net.wires).sum::<usize>());
+    assert!(back.nets.iter().all(|net| net
+        .routes
+        .iter()
+        .all(|route| route.status == RouteStatus::Routed)));
+}
+
+#[test]
+fn the_detour_stays_clear_of_the_obstacle_and_a_seeded_wire_through_it_fails() {
+    let first = routed();
+    let lines = supply::supply(&design(DEF), &library(), 1)
+        .expect("the supply derives")
+        .x_lines()
+        .to_vec();
+    // The coarse tree of n1 reaches the columns right of the obstacle, which
+    // it can only cross by leaving rows 1 to 2.
+    assert!(
+        first.coarse.routes[0]
+            .iter()
+            .any(|edge| lines[edge.from.x] >= OBSTACLE[2]),
+        "{:?}",
+        first.coarse.routes[0]
+    );
+    let shapes = stream(&written(&first.design));
+    assert!(shapes.of_net("n1").count() > 3);
+    assert!(through_obstacle(&shapes).is_empty());
+    let seeded = add_wire(
+        &written(&first.design),
+        "n5",
+        "S2",
+        (6000, 1000),
+        (7000, 1000),
+    );
+    assert_eq!(through_obstacle(&stream(&seeded)), [("n5".to_owned(), 5)]);
+}
+
+#[test]
+fn a_non_converged_coarse_route_is_a_bounded_failure() {
+    let options = Options {
+        global: Schedule {
+            max_iterations: 5,
+            present_factor: 0,
+            history_increment: 0,
+            ..Schedule::default()
+        },
+        ..Options::default()
+    };
+    let error = flow::route(&design(TIGHT), &library(), &options).expect_err("two nets, one edge");
+    let Error::NotConverged {
+        iterations,
+        overused_edges,
+        total_overuse,
+        worst_edges,
+    } = &error
+    else {
+        panic!("{error}");
+    };
+    assert_eq!((*iterations, *overused_edges, *total_overuse), (5, 1, 1));
+    assert_eq!(worst_edges.len(), 1);
+    assert_eq!((worst_edges[0].1, worst_edges[0].2), (2, 1));
+    assert_eq!(
+        worst_edges[0].0,
+        Edge {
+            from: Node {
+                x: 0,
+                y: 1,
+                layer: 1
+            },
+            kind: EdgeKind::Wire
+        }
+    );
+    let text = format!("{error}");
+    assert!(
+        text.contains("did not converge in 5 iterations") && text.contains("used 2 of 1"),
+        "{text}"
+    );
+    // The schedule's default converges nothing here either: the edge is the
+    // only way for both nets.
+    assert!(matches!(
+        flow::route(&design(TIGHT), &library(), &Options::default()),
+        Err(Error::NotConverged { .. })
+    ));
+}
+
+#[test]
+fn the_checker_passes_nets_routed_and_finds_a_dropped_via_and_a_short() {
+    let dir = temp("check");
+    let text = routed_text();
+    let gate = nets_routed(&dir, &text);
+    assert_eq!(gate.status(), Status::Pass, "{:?}", gate.checks);
+    assert!(gate
+        .checks
+        .iter()
+        .any(|check| check.name == "def_geometry" && check.status() == Status::Pass));
+    assert!(gate
+        .checks
+        .iter()
+        .any(|check| check.name == "wired" && check.status() == Status::Pass));
+    let open = nets_routed(&dir, &without_vias(&text, "n3"));
+    assert_eq!(open.status(), Status::Fail, "{:?}", open.checks);
+    assert!(
+        codes(&open, Status::Fail, "net_open") >= 1,
+        "{:?}",
+        open.checks
+    );
+    let short = nets_routed(
+        &dir,
+        &add_wire(&text, "n3", "S1", (1050, 2000), (1050, 2200)),
+    );
+    assert_eq!(short.status(), Status::Fail);
+    assert!(
+        codes(&short, Status::Fail, "net_short") >= 1,
+        "{:?}",
+        short.checks
+    );
+    std::fs::remove_dir_all(&dir).expect("the directory goes");
+}
+
+#[test]
+fn openroad_imports_the_routed_def() {
+    if !with_openroad() {
+        return;
+    }
+    let dir = temp("openroad");
+    std::fs::write(dir.join("technology.lef"), TECH).expect("the LEF writes");
+    std::fs::write(dir.join("macros.lef"), CELLS).expect("the LEF writes");
+    std::fs::write(dir.join("routed.def"), routed_text()).expect("the DEF writes");
+    std::fs::write(dir.join("routed-import.tcl"), IMPORT).expect("the script writes");
+    let output = Command::new("openroad")
+        .current_dir(&dir)
+        .args(["-no_init", "-exit", "routed-import.tcl"])
+        .output()
+        .expect("openroad runs");
+    std::fs::remove_dir_all(&dir).expect("the directory goes");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{text}");
+    assert!(
+        text.contains("ARIADNE IMPORT OK regular_nets=5 special_nets=2 connections=28"),
+        "{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.contains("[WARNING") || line.contains("[ERROR")),
+        "{text}"
+    );
+}
+
+/// The stream: every layer of the map carries a rectangle, and `klt layers`
+/// reads the same layers from the file.
+#[test]
+fn the_stream_covers_every_layer_of_the_coverage_claim() {
+    let shapes = stream(&routed_text());
+    let layers = shapes.layers();
+    for (lef, layer, datatype) in map().entries() {
+        assert!(
+            layers
+                .iter()
+                .any(|((l, d), count)| l == layer && d == datatype && *count > 0),
+            "no shape on {lef}"
+        );
+    }
+    assert_eq!(layers.len(), map().entries().len());
+    let bytes = shapes.gdsii().expect("the stream writes");
+    assert_eq!(
+        bytes,
+        shapes.gdsii().expect("the stream writes again"),
+        "not deterministic"
+    );
+    if !with_klt() {
+        return;
+    }
+    let dir = temp("layers");
+    std::fs::write(dir.join("routed.gds"), &bytes).expect("the stream writes");
+    let output = Command::new("klt")
+        .args(["layers", "routed.gds", "--format", "json"])
+        .current_dir(&dir)
+        .output()
+        .expect("klt runs");
+    std::fs::remove_dir_all(&dir).expect("the directory goes");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = Json::parse(&String::from_utf8_lossy(&output.stdout)).expect("the report reads");
+    let listed: BTreeSet<(i64, i64)> = report
+        .at("layers")
+        .items()
+        .map(|layer| (layer.at("layer").int(), layer.at("datatype").int()))
+        .collect();
+    let written: BTreeSet<(i64, i64)> = layers
+        .into_iter()
+        .map(|((layer, datatype), _)| (i64::from(layer), i64::from(datatype)))
+        .collect();
+    assert_eq!(listed, written);
+}
+
+#[test]
+fn klt_drc_passes_the_routed_stream_and_fails_a_seeded_fault() {
+    if !with_drc() {
+        return;
+    }
+    let dir = temp("drc");
+    let text = routed_text();
+    let clean = stream(&text);
+    std::fs::write(
+        dir.join("clean.gds"),
+        clean.gdsii().expect("the stream writes"),
+    )
+    .expect("the file writes");
+    // A wire of another net 10 from n1's S1 wire: the S1 spacing is 70.
+    let fault = stream(&add_wire(&text, "n5", "S1", (1200, 2000), (1200, 2400)));
+    assert_eq!(clean.of_net("n5").count() + 1, fault.of_net("n5").count());
+    std::fs::write(
+        dir.join("fault.gds"),
+        fault.gdsii().expect("the stream writes"),
+    )
+    .expect("the file writes");
+    std::fs::write(dir.join("route.drc"), DECK).expect("the deck writes");
+    std::fs::write(dir.join("route.rules"), RULES).expect("the manifest writes");
+    let rules: Vec<&str> = RULES
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let run = |layout: &str, control: Option<&str>| {
+        let mut command = Command::new("klt");
+        command.args([
+            "drc",
+            layout,
+            "--engine",
+            "klayout",
+            "--deck-file",
+            "route.drc",
+            "--expect-rule-categories-file",
+            "route.rules",
+            "--format",
+            "json",
+        ]);
+        if let Some(control) = control {
+            command.args(["--negative-control", control]);
+        }
+        let output = command.current_dir(&dir).output().expect("klt drc runs");
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Json::parse(&stdout).unwrap_or_else(|why| panic!("no report ({why}): {stdout}{stderr}"))
+    };
+    let clean = run("clean.gds", Some("fault.gds"));
+    assert_eq!(clean.at("status").str(), "clean");
+    assert_eq!(clean.at("violation_count").int(), 0);
+    let coverage = clean.at("coverage");
+    let checked: BTreeSet<&str> = coverage
+        .at("rules_checked")
+        .items()
+        .map(|rule| rule.str())
+        .collect();
+    let skipped = coverage.at("skipped");
+    assert_eq!(checked, rules.iter().copied().collect());
+    assert!(
+        skipped.items().next().is_none() && coverage.at("rules_skipped").items().next().is_none()
+    );
+    assert!(coverage.at("known").boolean());
+    let assertion = clean.at("coverage_assertion");
+    assert_eq!(
+        (
+            assertion.at("satisfied").boolean(),
+            assertion.at("kind").str()
+        ),
+        (true, "expected_rule_category_names")
+    );
+    assert_eq!(clean.at("negative_control").at("status").str(), "passed");
+    for name in ["klt_version", "klayout_version"] {
+        assert!(!clean.at("provenance").at(name).str().is_empty());
+    }
+    let hash = clean
+        .at("provenance")
+        .at("deck")
+        .at("content_hash")
+        .str()
+        .to_owned();
+    assert!(hash.starts_with("sha256:"), "{hash}");
+    let fault = run("fault.gds", None);
+    assert_eq!(fault.at("status").str(), "violations");
+    assert!(
+        fault.at("rule_counts").at("s1.space.1").int() >= 1,
+        "{}",
+        fault.at("rule_counts").show()
+    );
+    let checked: BTreeSet<&str> = fault
+        .at("coverage")
+        .at("rules_checked")
+        .items()
+        .map(|rule| rule.str())
+        .collect();
+    assert_eq!(checked, rules.iter().copied().collect());
+    std::fs::remove_dir_all(&dir).expect("the directory goes");
+}
+
+/// A JSON reader for the `klt` reports: enough for the members these tests
+/// read, with objects and arrays in document order.
+#[derive(Debug, Clone)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn parse(text: &str) -> Result<Self, String> {
+        let bytes: Vec<char> = text.chars().collect();
+        let mut at = 0;
+        let value = Self::value(&bytes, &mut at)?;
+        Self::space(&bytes, &mut at);
+        if at == bytes.len() {
+            Ok(value)
+        } else {
+            Err(format!("trailing input at {at}"))
+        }
+    }
+
+    fn space(bytes: &[char], at: &mut usize) {
+        while bytes.get(*at).is_some_and(|c| c.is_whitespace()) {
+            *at += 1;
+        }
+    }
+
+    fn value(bytes: &[char], at: &mut usize) -> Result<Self, String> {
+        Self::space(bytes, at);
+        match bytes.get(*at) {
+            Some('{') => {
+                *at += 1;
+                let mut members = Vec::new();
+                Self::space(bytes, at);
+                if bytes.get(*at) == Some(&'}') {
+                    *at += 1;
+                    return Ok(Self::Object(members));
+                }
+                loop {
+                    let key = match Self::value(bytes, at)? {
+                        Self::String(key) => key,
+                        _ => return Err("a key that is not a string".to_owned()),
+                    };
+                    Self::space(bytes, at);
+                    if bytes.get(*at) != Some(&':') {
+                        return Err("expected :".to_owned());
+                    }
+                    *at += 1;
+                    members.push((key, Self::value(bytes, at)?));
+                    Self::space(bytes, at);
+                    match bytes.get(*at) {
+                        Some(',') => *at += 1,
+                        Some('}') => {
+                            *at += 1;
+                            return Ok(Self::Object(members));
+                        }
+                        _ => return Err("expected , or }".to_owned()),
+                    }
+                }
+            }
+            Some('[') => {
+                *at += 1;
+                let mut items = Vec::new();
+                Self::space(bytes, at);
+                if bytes.get(*at) == Some(&']') {
+                    *at += 1;
+                    return Ok(Self::Array(items));
+                }
+                loop {
+                    items.push(Self::value(bytes, at)?);
+                    Self::space(bytes, at);
+                    match bytes.get(*at) {
+                        Some(',') => *at += 1,
+                        Some(']') => {
+                            *at += 1;
+                            return Ok(Self::Array(items));
+                        }
+                        _ => return Err("expected , or ]".to_owned()),
+                    }
+                }
+            }
+            Some('"') => {
+                *at += 1;
+                let mut text = String::new();
+                loop {
+                    match bytes.get(*at) {
+                        Some('"') => {
+                            *at += 1;
+                            return Ok(Self::String(text));
+                        }
+                        Some('\\') => {
+                            *at += 1;
+                            let escaped = bytes.get(*at).ok_or("an unfinished escape")?;
+                            text.push(match escaped {
+                                'n' => '\n',
+                                't' => '\t',
+                                'r' => '\r',
+                                other => *other,
+                            });
+                            *at += 1;
+                        }
+                        Some(character) => {
+                            text.push(*character);
+                            *at += 1;
+                        }
+                        None => return Err("an unfinished string".to_owned()),
+                    }
+                }
+            }
+            Some(_) => {
+                let start = *at;
+                while bytes
+                    .get(*at)
+                    .is_some_and(|c| !matches!(c, ',' | '}' | ']' | ' ') && !c.is_whitespace())
+                {
+                    *at += 1;
+                }
+                let token: String = bytes[start..*at].iter().collect();
+                match token.as_str() {
+                    "null" => Ok(Self::Null),
+                    "true" => Ok(Self::Bool(true)),
+                    "false" => Ok(Self::Bool(false)),
+                    _ => token
+                        .parse()
+                        .ok()
+                        .map(Self::Number)
+                        .ok_or_else(|| format!("bad token {token}")),
+                }
+            }
+            None => Err("an unfinished value".to_owned()),
+        }
+    }
+
+    fn at(&self, key: &str) -> &Json {
+        self.at_opt(key)
+            .unwrap_or_else(|| panic!("no member {key}: {}", self.show()))
+    }
+
+    fn at_opt(&self, key: &str) -> Option<&Json> {
+        match self {
+            Self::Object(members) => members
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value),
+            _ => None,
+        }
+    }
+
+    fn items(&self) -> std::slice::Iter<'_, Json> {
+        match self {
+            Self::Array(items) => items.iter(),
+            _ => panic!("not an array: {}", self.show()),
+        }
+    }
+
+    fn str(&self) -> &str {
+        match self {
+            Self::String(text) => text,
+            _ => panic!("not a string: {}", self.show()),
+        }
+    }
+
+    fn int(&self) -> i64 {
+        match self {
+            Self::Number(value) => *value as i64,
+            _ => panic!("not a number: {}", self.show()),
+        }
+    }
+
+    fn boolean(&self) -> bool {
+        match self {
+            Self::Bool(value) => *value,
+            _ => panic!("not a boolean: {}", self.show()),
+        }
+    }
+
+    fn show(&self) -> String {
+        match self {
+            Self::Null => "null".to_owned(),
+            Self::Bool(value) => value.to_string(),
+            Self::Number(value) => value.to_string(),
+            Self::String(text) => format!("{text:?}"),
+            Self::Array(items) => format!("[{} items]", items.len()),
+            Self::Object(members) => format!(
+                "{{{}}}",
+                members
+                    .iter()
+                    .map(|(key, _)| key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        }
+    }
+}
