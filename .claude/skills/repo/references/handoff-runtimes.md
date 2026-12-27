@@ -6,14 +6,17 @@ For `ANTIGRAVITY_AGENT=1`. The reader of the note is
 the `"repo-skills-handoff"` entry in `.agents/hooks.json`. Verify that the file
 contains one JSON object, that the entry and its `SessionStart` hook are
 enabled, and that the command reaches the handoff hook from `.agents/`.
-Copy installs use the bridge and its sibling handoff script. Linked
-installs use the recorded channel's dispatcher to verify the bridge,
-handoff script, and minimum version. Check that `.claude/handoff.md` is
-gitignored.
+Run from the repository root. The first check verifies the handoff
+destination. Copy installs then check the bridge and its sibling handoff
+script. Linked installs use the recorded channel's dispatcher to verify
+the bridge, handoff script, and minimum version.
 
 ```bash
 (
-  git check-ignore -q .claude/handoff.md || exit 1
+  bash scripts/check-handoff-destination.sh || {
+    if [ "$?" -eq 2 ]; then exit 2; fi
+    exit 3
+  }
   # Select enabled entries explicitly because jq's // treats false as absent.
   AGY_CMDS="$(jq -sre '
     select(length == 1 and (.[0] | type == "object"))
@@ -60,10 +63,16 @@ gitignored.
 )
 ```
 
-If `python3` is unavailable in a copy install, install it or add it to `PATH`,
-then re-run the preflight; reinstalling Repo Skills does not provide it. To
-proceed without it (`--force`), read the note by hand after relaunching:
-`cat .claude/handoff.md`.
+Exit 2 means the usable, untracked destination needs the root `.gitignore`
+entry `/.claude/handoff.md`. Add it and rerun the preflight. Under
+`--dry-run`, report the repair and leave the file alone. Exit 3 means the
+destination check could not establish a safe path. Resolve the diagnostic
+before continuing, including with `--force`.
+
+Exit 1 means the destination passed and the reader check failed. If
+`python3` is unavailable in a copy install, install it or add it to `PATH`,
+then rerun the preflight. If you proceed with `--force`, run
+`cat .claude/handoff.md` after relaunching.
 
 If the entry or its command is missing, disabled, or stale, re-run the
 installer in the consumer's copy or linked mode with `--no-codex` omitted.

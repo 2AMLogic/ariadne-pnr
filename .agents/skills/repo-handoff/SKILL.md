@@ -42,7 +42,7 @@ say so — a `/compact` may be all that's needed.
 /repo-handoff                  # Run the ritual end-to-end, confirmations as usual
 /repo-handoff --dry-run        # Preview the note and proposed actions; file, prune, and write nothing
 /repo-handoff --prune          # Pass --prune through to the reset stage
-/repo-handoff --force          # Proceed even when the step-0 preflight fails
+/repo-handoff --force          # Use manual reading if the startup reader is unavailable
 ```
 
 ## Steps — ordering is load-bearing
@@ -50,21 +50,31 @@ say so — a `/compact` may be all that's needed.
 Run the stages in exactly this order. Each later stage depends on the earlier
 ones having actually happened.
 
-### 0. Preflight — confirm something will actually read the note
+### 0. Preflight — check the note destination and startup reader
 
-Run before followups and reset, and stop on a blocking failure. Everything
-below produces a note; this step proves the note has a reader first. Branch by
-the detected runtime:
+Run from the repository root before followups and reset. Run check 4 first
+for Claude Code and Codex. The Antigravity block performs it as its first
+check. Apply the same destination rules in every runtime.
+
+- Exit 0 allows the handoff to continue.
+- Exit 2 means `git check-ignore` found no rule for an untracked, usable
+  destination. This case auto-fixes rather than blocks. Add
+  `/.claude/handoff.md` to the root `.gitignore`. Say that it was added and
+  rerun the preflight. Under `--dry-run`, report the repair and add nothing.
+- Any other destination failure stops the handoff, including with `--force`.
+  Report the diagnostic and ask the operator to resolve the path before retrying.
+
+Use the checks for the detected runtime.
 
 - **Antigravity CLI (`ANTIGRAVITY_AGENT=1`):** the reader is the
   `"repo-skills-handoff"` entry in `.agents/hooks.json`.
   **Read before running this step:** `.claude/skills/repo/references/handoff-runtimes.md`
   (or `.agents/skills/repo/references/handoff-runtimes.md`). Run its
-  preflight block; a non-zero exit is a blocking failure, and the guide gives
-  the repair.
+  preflight block. Exit 1 is a reader failure. Exits 2 and 3 are destination
+  results covered above.
 
-- **Codex CLI:** no `SessionStart` hook runs. Only run check 4 below, and say in
-  step 5 that the operator must read the note by hand.
+- **Codex CLI:** check 4 is the only preflight check. Say in step 5 that the
+  operator must read the note by hand.
 
 - **Claude Code (default):** the reader is a `session-start-handoff.sh`
   **SessionStart hook** in two halves — a script, and its wiring in
@@ -155,8 +165,8 @@ python3 -I -c 'import itertools, json, os, stat, sys, time' >/dev/null 2>&1 ||
 #     3: expand ${CLAUDE_PROJECT_DIR} to the repo root, THEN test it.
 test -x "$D" && test -x "$(dirname "$(dirname "$D")")/skills/repo/hooks/session-start-handoff.sh"
 
-# 4. Is the note safe from being committed?
-git check-ignore -q .claude/handoff.md
+# 4. Can this checkout safely store the note? Run before the reader checks.
+bash scripts/check-handoff-destination.sh
 ```
 
 The rules that make those checks correct — each guards a branch, so keep its
@@ -197,9 +207,6 @@ sentence here even when compressing:
   `./install.sh` is the wrong repair: it only ever copies to
   `.claude/skills/repo/hooks/`, and 2b makes it defer on the wiring, so the
   dangling entry survives. Fix or delete the foreign entry by hand first.
-- **Check 4 auto-fixes** rather than blocks — adding the entry is the
-  archetypal safe fix and step 4 would have done it anyway. Say that it was
-  added. Under `--dry-run`, report it and add nothing.
 - **Check 1b picks the checks by mode.** `"mode": "linked"` in
   `.repo/install-metadata.json` is a linked consumer: run 2L and 3L and skip
   2a, 2b and the first line of 3. A linked consumer has no
@@ -275,9 +282,9 @@ the receipt. A re-link writes `.claude/settings.json` through a temp file as
 the copy installer does, and when that write fails it warns `Failed to update
 … — left unchanged` and leaves the consumer as it was.
 
-Offer to run the repair, then re-run the preflight. `--force` proceeds anyway
-and must say plainly, in the step-5 restart block, that the note will **not**
-be announced on restart and has to be read by hand.
+Offer to run the reader repair, then re-run the preflight. With a verified
+destination, `--force` can bypass a reader failure. In step 5, tell the
+operator to open the note by hand after restart.
 
 Three advisories that never block:
 
@@ -338,9 +345,9 @@ reset actually did — any earlier and it is speculative.
 
 **Where it lives (both halves required):**
 
-1. `.claude/handoff.md` in this repo — repo-scoped and discoverable. Ensure
-   it is gitignored (step 0 already checked this; add a `.claude/handoff.md`
-   entry if not already covered) — the note is session state, never a commit.
+1. `.claude/handoff.md` in this repo. Rerun check 4 after reset and require
+   exit 0 before writing. Create `.claude` if it is absent. The note is
+   untracked, ignored session state.
 2. **Claude Code only:** a pointer in the agent's auto-memory index
    (`MEMORY.md` in the memory directory, when one exists): a single line —
    `- Handoff note at .claude/handoff.md — READ FIRST, then delete note + this line.`
@@ -418,10 +425,8 @@ On Antigravity (`agy update`) or Codex, use that runtime's row in
 `.claude/skills/repo/references/handoff-runtimes.md` (or
 `.agents/skills/repo/references/handoff-runtimes.md`).
 
-Under `--force` past a failed step-0 preflight (a missing `python3` included),
-replace the announcement
-comment lines with the truth — the note will not be announced, and the
-operator has to open it by hand:
+When `--force` bypassed a reader failure, use these restart instructions
+after writing the note to the verified destination.
 
 ```
 # The handoff preflight failed: the note will NOT be announced.
