@@ -339,11 +339,12 @@ pub fn route_geometry(
                     layer = next;
                 }
                 for [dx1, dy1, dx2, dy2] in &point.patches {
+                    // DEF allows the two corners in either order.
                     let patch = [
-                        here.0 + 2 * i128::from(*dx1),
-                        here.1 + 2 * i128::from(*dy1),
-                        here.0 + 2 * i128::from(*dx2),
-                        here.1 + 2 * i128::from(*dy2),
+                        here.0 + 2 * i128::from(*dx1.min(dx2)),
+                        here.1 + 2 * i128::from(*dy1.min(dy2)),
+                        here.0 + 2 * i128::from(*dx1.max(dx2)),
+                        here.1 + 2 * i128::from(*dy1.max(dy2)),
                     ];
                     draw(
                         &mut stream,

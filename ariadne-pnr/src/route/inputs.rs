@@ -548,6 +548,7 @@ impl Inputs {
             &self.reserved,
         )?;
         graph.wire_widths.clone_from(&self.contacts.widths);
+        graph.via_pads.clone_from(&self.contacts.via_pads);
         graph.set_same_net_conflicts(&self.same_net_conflicts)?;
         graph.exclude_moves(&self.excluded)?;
         graph.reuse_vias(&self.reused_vias)?;

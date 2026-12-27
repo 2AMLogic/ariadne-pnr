@@ -718,6 +718,24 @@ fn klt_drc_passes_the_routed_stream_and_fails_a_seeded_fault() {
         (true, "expected_rule_category_names")
     );
     assert_eq!(clean.at("negative_control").at("status").str(), "passed");
+    // The same square as a `RECT` patch, in both X-corner orders.
+    for (file, rect) in [
+        ("ordered.gds", "-70 -70 70 70"),
+        ("reversed.gds", "70 -70 -70 70"),
+    ] {
+        let patch = stream(&text.replace(
+            "- n5 ( u0 A ) ;",
+            &format!("- n5 ( u0 A ) + ROUTED S1 ( 2040 2200 0 ) RECT ( {rect} ) ;"),
+        ));
+        std::fs::write(dir.join(file), patch.gdsii().expect("the stream writes"))
+            .expect("the file writes");
+        let report = run("clean.gds", Some(file));
+        assert_eq!(
+            report.at("negative_control").at("status").str(),
+            "passed",
+            "{rect}"
+        );
+    }
     for name in ["klt_version", "klayout_version"] {
         assert!(!clean.at("provenance").at(name).str().is_empty());
     }
@@ -1121,6 +1139,26 @@ fn a_single_pin_with_two_ports_needs_both_ports_reachable() {
         &Options::default(),
     )
     .unwrap();
+}
+
+#[test]
+fn either_corner_order_of_a_rect_patch_streams_the_same_metal() {
+    let path = |rect: &str| {
+        DEF.replace(
+            "- n5 ( u0 A ) ;",
+            &format!("- n5 ( u0 A ) + ROUTED S1 ( 2040 2200 0 ) RECT ( {rect} ) ;"),
+        )
+    };
+    for rect in [
+        "-70 -70 70 70",
+        "70 -70 -70 70",
+        "-70 70 70 -70",
+        "70 70 -70 -70",
+    ] {
+        let shapes = stream(&path(rect));
+        let drawn: Vec<_> = shapes.of_net("n5").map(|s| (s.layer, s.rect)).collect();
+        assert_eq!(drawn, [(3, [1970, 2130, 2110, 2270])], "{rect}");
+    }
 }
 
 #[test]

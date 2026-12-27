@@ -73,7 +73,7 @@
 //! the same design, library and options give the same `+ ROUTED` records and
 //! the same JSON byte for byte.
 
-use super::detailed::{self, Move, Options as DetailedOptions, Rect, Routing as Detailed};
+use super::detailed::{self, Finding, Move, Options as DetailedOptions, Rect, Routing as Detailed};
 use super::global::{self, Edge, EdgeKind, Node as Cell, RouteError, Routing as Coarse, Schedule};
 use super::inputs::{self, Inputs};
 use super::supply::{self, Supply, SupplyError};
@@ -455,6 +455,18 @@ fn add_regular(design: &mut Design, name: &str) {
     }
 }
 
+/// A finding a successful detailed route still carries, in the report's form.
+fn unverified(finding: &Finding, inputs: &Inputs) -> String {
+    match *finding {
+        Finding::SameNetSpacingUnverified { net, layer } => format!(
+            "unverified net {} layer {}: possible same-net spacing gap",
+            inputs.nets[net].name,
+            inputs.layer_name(layer)
+        ),
+        ref other => format!("unverified detailed route: {other:?}"),
+    }
+}
+
 /// The error of a detailed route that did not succeed: its first findings and
 /// the number of all the others.
 fn unrouted(routing: &Detailed) -> Error {
@@ -739,9 +751,10 @@ pub struct Report {
     pub guides: Vec<(String, usize)>,
     /// The detailed route.
     pub detailed: DetailedReport,
-    /// What the inputs could not enforce, as `status code subject: message`.
+    /// What the inputs could not enforce, as `status code subject: message`,
+    /// then what the detailed stage could not verify.
     pub findings: Vec<String>,
-    /// The findings beyond the inputs' bound.
+    /// The findings beyond the bounds of the inputs and the detailed route.
     pub dropped_findings: usize,
     /// The violations the detailed route left: always zero in a report,
     /// since a route with one is [`Error::Unrouted`].
@@ -832,9 +845,12 @@ impl Report {
                 .findings
                 .iter()
                 .map(|f| format!("{} {}: {}", f.status.as_str(), f.subject, f.message))
+                .chain(routing.findings.iter().map(|f| unverified(f, inputs)))
                 .collect(),
-            dropped_findings: inputs.dropped_findings,
-            violations: routing.findings.len() + routing.dropped_findings,
+            // A successful route has no violations: all that the detailed
+            // stage still reports, listed or dropped, is unverified.
+            dropped_findings: inputs.dropped_findings + routing.dropped_findings,
+            violations: 0,
             nets,
             nets_omitted: 0,
         }

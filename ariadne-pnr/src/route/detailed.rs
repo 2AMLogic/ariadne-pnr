@@ -48,7 +48,8 @@
 //! search states for corner arrivals.
 //!
 //! An explicit guide covers the whole wire and every emitted access rectangle
-//! on its layer. A via crosses only layers that contain its position. Each
+//! on its layer. A via crosses only layers that contain its position and, where
+//! the graph knows the via's physical pads, a new via's pads too. Each
 //! candidate node must lie in the unexpanded guide. The search grows the
 //! guide by [`Options::expansion`] on every side. Without an explicit guide,
 //! the search uses the bounding box of the candidate nodes.
@@ -577,6 +578,9 @@ pub struct Graph {
     landings: Vec<Landing>,
     /// Physical widths in DBU, or zero for an abstract track graph.
     pub(super) wire_widths: Vec<i64>,
+    /// Physical pads of each via about its origin, bottom then top layer, in
+    /// doubled units. Empty for an abstract graph.
+    pub(super) via_pads: Vec<[Vec<[i128; 4]>; 2]>,
     contacts: ContactStates,
     /// Owner-only moves overlapping pre-existing terminal metal.
     owners: HashMap<usize, usize>,
@@ -866,6 +870,7 @@ impl Graph {
             move_count,
             landings,
             wire_widths: vec![0; layers.len()],
+            via_pads: Vec::new(),
             contacts: ContactStates {
                 nodes,
                 ..ContactStates::default()
@@ -1400,9 +1405,31 @@ impl Region {
         let from = graph.place(a).expect("a move endpoint");
         let to = graph.place(b).expect("a move endpoint");
         if from.layer != to.layer {
-            return Ok(graph.nodes_of(m).iter().all(|&node| {
+            if !graph.nodes_of(m).iter().all(|&node| {
                 Self::contains_node(layers, graph.place(node).expect("a via stack node"))
-            }));
+            }) {
+                return Ok(false);
+            }
+            // A reused via (cost zero) emits no metal; an abstract graph
+            // knows only where a via is, not what it draws.
+            let Some(Move::Via { via, x, y }) = graph.get(m) else {
+                return Ok(true);
+            };
+            let Some(pads) = graph.via_pads.get(via).filter(|_| graph.cost[m] > 0) else {
+                return Ok(true);
+            };
+            let (x, y) = (2 * i128::from(x), 2 * i128::from(y));
+            for (layer, pads) in [from.layer, to.layer].into_iter().zip(pads) {
+                for &[x0, y0, x1, y1] in pads {
+                    let pad = [x + x0, y + y0, x + x1, y + y1];
+                    if !super::coverage::covers(&layers[layer], pad, budget)
+                        .ok_or(DetailedError::TooManyGuideChecks)?
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            return Ok(true);
         }
         let wire = wire_rect(
             from,
