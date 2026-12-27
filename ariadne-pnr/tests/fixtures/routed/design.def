@@ -31,19 +31,21 @@ COMPONENTS 9 ;
     - u_block BlockA + FIXED ( 5880 2800 ) S ;
 END COMPONENTS
 
-# An obstacle on every signal layer over GCell columns 8 to 10, rows 1 to 3:
-# a route along row 1 to the right of the die has to go around it.
+# An obstacle on every signal layer over GCell columns 8 to 10, rows 0 to 3:
+# a route to the right of the die has to go around it. It reaches y = 2700 to
+# take the S2 track of row 3 that the vdd rail already occupies, which the
+# coarse capacity does not count.
 BLOCKAGES 4 ;
-    - LAYER Lok RECT ( 5600 700 ) ( 7700 2500 ) ;
-    - LAYER S1 RECT ( 5600 700 ) ( 7700 2500 ) ;
-    - LAYER S2 RECT ( 5600 700 ) ( 7700 2500 ) ;
-    - LAYER S3 RECT ( 5600 700 ) ( 7700 2500 ) ;
+    - LAYER Lok RECT ( 5600 0 ) ( 7700 2700 ) ;
+    - LAYER S1 RECT ( 5600 0 ) ( 7700 2700 ) ;
+    - LAYER S2 RECT ( 5600 0 ) ( 7700 2700 ) ;
+    - LAYER S3 RECT ( 5600 0 ) ( 7700 2700 ) ;
 END BLOCKAGES
 
 PINS 2 ;
     - in_a + NET n4 + DIRECTION INPUT + USE SIGNAL
       + LAYER S1 ( -70 -70 ) ( 70 70 )
-      + PLACED ( 210 5950 ) N ;
+      + PLACED ( 210 3710 ) N ;
     - out_y + NET n1 + DIRECTION OUTPUT + USE SIGNAL
       + LAYER S2 ( -70 -70 ) ( 70 70 )
       + PLACED ( 8330 4340 ) N ;
@@ -67,6 +69,9 @@ SPECIALNETS 2 ;
       + ROUTED S2 140 ( 140 70 ) ( 8260 70 )
       NEW S2 140 ( 140 5530 ) ( 8260 5530 )
       NEW S3 300 ( 210 70 ) S2_Cut2_S3
-      NEW S3 300 ( 210 70 ) ( 210 5530 ) S2_Cut2_S3 ;
+      NEW S3 300 ( 210 70 ) ( 210 5530 ) S2_Cut2_S3
+      NEW S2 140 ( 1470 5530 ) S1_Cut1_S2
+      NEW S1 170 ( 1470 5530 ) ( 1470 5810 ) Lok_Kontakt_S1
+      NEW Lok 170 ( 1470 5810 ) ( 1890 5810 ) ;
 END SPECIALNETS
 END DESIGN

@@ -12,7 +12,7 @@ use ariadne_pnr::gds::{self, LayerMap, Stream};
 use ariadne_pnr::lef;
 use ariadne_pnr::route::flow::{self, Error, Options, Routed};
 use ariadne_pnr::route::global::{self, Edge, EdgeKind, Node, Routing as Coarse, Schedule};
-use ariadne_pnr::route::supply;
+use ariadne_pnr::route::{inputs, supply};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,7 +26,7 @@ const RULES: &str = include_str!("fixtures/routed/route.rules");
 const DECK: &str = include_str!("fixtures/routed/route.drc");
 const IMPORT: &str = include_str!("routed-import.tcl");
 /// The obstacle of the fixture on every signal layer, in database units.
-const OBSTACLE: [i64; 4] = [5600, 700, 7700, 2500];
+const OBSTACLE: [i64; 4] = [5600, 0, 7700, 2700];
 /// The signal layers of the fixture: each one's GDSII layer and LEF name.
 const SIGNAL_LAYERS: [(i16, &str); 4] = [(1, "Lok"), (3, "S1"), (5, "S2"), (7, "S3")];
 
@@ -236,7 +236,8 @@ fn without_vias(text: &str, net: &str) -> String {
     written(&design)
 }
 
-/// Whether the rectangles of `shapes` on `layer` meet the obstacle.
+/// The signal-net rectangles on a signal layer that meet the obstacle. The
+/// supply rails cross it.
 fn through_obstacle(stream: &Stream) -> Vec<(String, i16)> {
     stream
         .shapes
@@ -244,7 +245,8 @@ fn through_obstacle(stream: &Stream) -> Vec<(String, i16)> {
         .filter(|shape| {
             let [x0, y0, x1, y1] = shape.rect;
             let [a, b, c, d] = OBSTACLE;
-            SIGNAL_LAYERS.iter().any(|(layer, _)| *layer == shape.layer)
+            !["vdd", "vss"].contains(&shape.net.as_str())
+                && SIGNAL_LAYERS.iter().any(|(layer, _)| *layer == shape.layer)
                 && x0 < c
                 && a < x1
                 && y0 < d
@@ -385,10 +387,6 @@ fn the_flow_routes_the_fixture_and_its_report_is_deterministic() {
         "{:?}",
         n1.by_via
     );
-    assert!(report.nets[3]
-        .by_layer
-        .iter()
-        .any(|(layer, _)| layer == "S3"));
     assert!(
         report.nets[4].wires == 0,
         "a net of one terminal is not wired"
@@ -399,16 +397,15 @@ fn the_flow_routes_the_fixture_and_its_report_is_deterministic() {
         report.nets.iter().map(|net| net.wirelength).sum::<u64>()
     );
     assert_eq!(vias, report.nets.iter().map(|net| net.vias).sum::<u64>());
-    assert_eq!(
-        by_layer.len(),
-        report.grid.layers.0,
-        "every layer carries a wire"
-    );
+    // No TRACKS names Lok, so no coarse edge and no pin is on it, and the
+    // detailed route may not use it either.
+    let used: Vec<_> = by_layer.iter().map(|(layer, _)| layer.as_str()).collect();
+    assert!(!used.contains(&"Lok"), "{used:?}");
     assert_eq!(by_via.iter().map(|(_, count)| *count).sum::<u64>(), vias);
     let json = report.to_json();
     for expected in [
         "\"schema\":\"ariadne-pnr/route/1\"",
-        "\"wirelength\":21560",
+        "\"wirelength\":23520",
         "\"violations\":0",
         "\"unrouted\":0",
     ] {
@@ -931,5 +928,137 @@ impl Json {
                     .join(",")
             ),
         }
+    }
+}
+
+#[test]
+fn every_emitted_move_stays_on_the_layer_of_its_guide() {
+    let first = routed();
+    let supply = supply::supply(&design(DEF), &library(), 1).expect("the supply derives");
+    let inputs = inputs::derive(&design(DEF), &library()).expect("the inputs derive");
+    let guides = first.guides.layered(&inputs, &supply);
+    for (net, guide) in inputs.nets.iter().zip(&guides) {
+        let record = first
+            .design
+            .nets
+            .iter()
+            .find(|known| known.name == net.name)
+            .expect("the net");
+        for segment in record.routes.iter().flat_map(|route| &route.segments) {
+            let inside = |layer: &str, (x, y): (i64, i64)| {
+                guide
+                    .iter()
+                    .any(|(on, rect)| inputs.layer_name(*on) == layer && rect.contains(x, y))
+            };
+            let mut layer = segment.layer.as_str();
+            for point in &segment.points {
+                assert!(
+                    inside(layer, point.location),
+                    "{} {layer} {point:?}",
+                    net.name
+                );
+                for via in &point.vias {
+                    let (bottom, top) = via
+                        .name
+                        .split_once('_')
+                        .and_then(|(bottom, rest)| Some((bottom, rest.split_once('_')?.1)))
+                        .expect("a via name of the fixture");
+                    layer = if layer == bottom { top } else { bottom };
+                    assert!(
+                        inside(layer, point.location),
+                        "{} {layer} {point:?}",
+                        net.name
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `DEF` with `n4` declared in `SPECIALNETS` alone, `regular` in its former
+/// place and its pin at `pin`.
+fn n4_special(regular: &str, pin: &str) -> String {
+    DEF.replace("    - n4 ( PIN in_a ) ( u7 A ) ;\n", regular)
+        .replace(
+            "SPECIALNETS 2 ;\n",
+            "SPECIALNETS 3 ;\n    - n4 ( PIN in_a ) ( u7 A ) + USE SIGNAL ;\n",
+        )
+        .replace(
+            "NETS 5 ;\n    - n1",
+            &format!("NETS {} ;\n    - n1", 4 + regular.lines().count()),
+        )
+        .replace("( 210 3710 )", pin)
+}
+
+#[test]
+fn a_special_only_signal_net_is_required_and_written_in_section_order() {
+    let options = Options::default();
+    let blocked = design(&n4_special("", "( 6400 1520 )"));
+    match flow::route(&blocked, &library(), &options) {
+        Err(Error::Unrouted { left_out, .. }) => assert_eq!(left_out, ["n4"]),
+        other => panic!("an inaccessible n4 is not a success: {other:?}"),
+    }
+    let open = design(&n4_special("    - vdd + USE SIGNAL ;\n", "( 210 3710 )"));
+    let routed = flow::route(&open, &library(), &options).expect("it routes");
+    let back = design(&written(&routed.design));
+    let n4 = back.nets.iter().find(|net| net.name == "n4").expect("n4");
+    assert!(!n4.routes.is_empty());
+    assert_eq!(back.special_nets, open.special_nets);
+}
+
+#[test]
+fn a_supply_by_effective_use_is_not_a_required_signal_net() {
+    let text = DEF.replace("NETS 5 ;\n", "NETS 6 ;\n").replace(
+        "    - n5 ( u0 A ) ;\n",
+        "    - n5 ( u0 A ) ;\n    - vdd ( u0 VPWR ) ( u1 VPWR ) ;\n",
+    );
+    flow::route(&design(&text), &library(), &Options::default()).expect("vdd is power");
+}
+
+/// A via and wires whose rectangles are computed by hand: every dimension in
+/// database units, half a width past an implicit end, a square at a special
+/// bend and nothing past a stated zero extension.
+#[test]
+fn the_stream_draws_generated_vias_wire_ends_and_bends_at_full_scale() {
+    let text = DEF.replace(
+        "NETS 5 ;\n    - n1 ( u0 Y ) ( u1 A ) ( PIN out_y ) ;",
+        "VIAS 1 ;\n    - cut26 + VIARULE r + CUTSIZE 26 26 + LAYERS S1 Cut1 S2 \
+         + CUTSPACING 40 40 + ENCLOSURE 10 10 20 20 ;\nEND VIAS\n\
+         NETS 5 ;\n    - n1 ( u0 Y ) ( u1 A ) ( PIN out_y ) \
+         + ROUTED S1 ( 1000 2000 ) ( 1000 3000 ) NEW S1 ( 4000 2000 ) cut26 ;",
+    );
+    let rects = |shapes: &Stream, net: &str| -> Vec<[i64; 4]> {
+        shapes.of_net(net).map(|shape| shape.rect).collect()
+    };
+    let shapes = stream(&text);
+    assert_eq!(
+        rects(&shapes, "n1"),
+        [
+            [930, 1930, 1070, 3070],
+            [3987, 1987, 4013, 2013],
+            [3977, 1977, 4023, 2023],
+            [3967, 1967, 4033, 2033],
+        ]
+    );
+    for (path, expected) in [
+        (
+            "( 100 150 ) ( 200 150 ) ( 200 250 )",
+            vec![
+                [100, 100, 200, 200],
+                [150, 100, 250, 200],
+                [150, 150, 250, 250],
+            ],
+        ),
+        (
+            "( 100 150 ) ( 200 150 0 ) ( 200 250 )",
+            vec![[100, 100, 200, 200], [150, 150, 250, 250]],
+        ),
+    ] {
+        let text = DEF.replace(
+            "+ ROUTED S2 140 ( 140 2730 ) ( 8260 2730 )",
+            &format!("+ ROUTED S2 100 {path}\n      NEW S2 140 ( 140 2730 ) ( 8260 2730 )"),
+        );
+        let drawn = rects(&stream(&text), "vdd");
+        assert_eq!(drawn[..expected.len()], expected[..], "{path}");
     }
 }

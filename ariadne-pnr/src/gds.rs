@@ -16,7 +16,10 @@
 //! regular wire takes its layer's `WIDTH` and reaches past each end by the
 //! extension the point states, else half its width; a special wire takes the
 //! width it states and ends at its points unless it states an extension. A
-//! `RECT` patch is drawn where its point puts it, on the layer the wire is
+//! special wire that turns at a point without an extension also covers the
+//! join with a square of its width, and one that reverses there reaches half
+//! its width past it; a turn with an arm shorter than half the width is
+//! refused. A `RECT` patch is drawn where its point puts it, on the layer the wire is
 //! on after the point's vias. A via is drawn with the rectangles of its DEF
 //! or LEF definition, turned by its orientation, and the wire goes on from
 //! the via's other conductor. A `TAPERRULE`, a nondefault rule, a polygon, a
@@ -276,6 +279,8 @@ pub fn route_geometry(
         for segment in record.routes.iter().flat_map(|route| &route.segments) {
             let mut layer = layer_of(&segment.layer)?;
             let mut previous: Option<&RoutePoint> = None;
+            // The layer and direction of the last stroke, for its join.
+            let mut incoming: Option<(usize, (i128, i128))> = None;
             for point in &segment.points {
                 let here = (
                     2 * i128::from(point.location.0),
@@ -296,11 +301,46 @@ pub fn route_geometry(
                     let reach = |end: &RoutePoint| match end.extension {
                         Some(extension) => 2 * i128::from(extension),
                         None if special => 0,
-                        None => 2 * i128::from(width),
+                        None => i128::from(width),
                     };
                     // The half width, in doubled units.
                     let half = i128::from(width);
-                    let (before, after) = (reach(from), reach(point));
+                    let (mut before, after) = (reach(from), reach(point));
+                    let delta = (here.0 - there.0, here.1 - there.1);
+                    let join = incoming
+                        .filter(|(on, _)| *on == layer)
+                        .filter(|_| special && from.extension.is_none());
+                    if let Some((_, last)) = join {
+                        let turns = (last.0 == 0) != (delta.0 == 0);
+                        if turns {
+                            let length = |(x, y): (i128, i128)| x.abs() + y.abs();
+                            if length(last) < half || length(delta) < half {
+                                return Err(StreamError::Unsupported(
+                                    "a bend with an arm shorter than half the width",
+                                    format!("net {}", record.name),
+                                ));
+                            }
+                            let square = [
+                                there.0 - half,
+                                there.1 - half,
+                                there.0 + half,
+                                there.1 + half,
+                            ];
+                            draw(
+                                &mut stream,
+                                map,
+                                &technology.layers,
+                                &record.name,
+                                layer,
+                                square,
+                            )?;
+                        } else if last.0.signum() != delta.0.signum()
+                            || last.1.signum() != delta.1.signum()
+                        {
+                            before = half;
+                        }
+                    }
+                    incoming = Some((layer, delta));
                     let wire = if here.1 == there.1 {
                         let (low, high) = if there.0 < here.0 {
                             (there.0 - before, here.0 + after)
@@ -458,15 +498,11 @@ where
                     ));
                 }
                 let [bottom, cut, top] = &rule.layers;
-                let (cx, cy) = (i128::from(rule.cut_size.0), i128::from(rule.cut_size.1));
-                let (sx, sy) = (
-                    i128::from(rule.cut_spacing.0),
-                    i128::from(rule.cut_spacing.1),
-                );
-                let (ox, oy) = (
-                    i128::from(rule.origin.unwrap_or((0, 0)).0),
-                    i128::from(rule.origin.unwrap_or((0, 0)).1),
-                );
+                // Every dimension of the rule in doubled units.
+                let doubled = |(x, y): (i64, i64)| (2 * i128::from(x), 2 * i128::from(y));
+                let (cx, cy) = doubled(rule.cut_size);
+                let (sx, sy) = doubled(rule.cut_spacing);
+                let (ox, oy) = doubled(rule.origin.unwrap_or((0, 0)));
                 let offset = rule.offset.unwrap_or([(0, 0); 2]);
                 let width = i128::from(columns) * cx + i128::from(columns - 1) * sx;
                 let height = i128::from(rows) * cy + i128::from(rows - 1) * sy;
@@ -480,11 +516,8 @@ where
                     }
                 }
                 for (side, layer) in [bottom, top].into_iter().enumerate() {
-                    let (ex, ey) = (
-                        i128::from(rule.enclosure[side].0),
-                        i128::from(rule.enclosure[side].1),
-                    );
-                    let (dx, dy) = (i128::from(offset[side].0), i128::from(offset[side].1));
+                    let (ex, ey) = doubled(rule.enclosure[side]);
+                    let (dx, dy) = doubled(offset[side]);
                     shapes.push((
                         layer_of(layer)?,
                         [

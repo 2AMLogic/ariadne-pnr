@@ -533,11 +533,12 @@ impl Inputs {
     }
 
     /// [`Self::route`] with a guide per net: each net routes inside the
-    /// rectangles of `guides[net]`, where that list is not empty, and inside
-    /// its bounding box otherwise.
+    /// `(graph layer, rectangle)` pairs of `guides[net]`, each on its own
+    /// layer, where that list is not empty, and inside its bounding box
+    /// otherwise.
     pub fn route_guided(
         &self,
-        guides: &[Vec<detailed::Rect>],
+        guides: &[Vec<(usize, detailed::Rect)>],
         options: &Options,
     ) -> Result<Routing, DetailedError> {
         let nets: Vec<Net> = self
@@ -547,7 +548,7 @@ impl Inputs {
             .map(|(net, input)| {
                 let mut spec = input.net();
                 if let Some(guide) = guides.get(net).filter(|guide| !guide.is_empty()) {
-                    spec.guide = guide.clone();
+                    spec.layer_guide = guide.clone();
                 }
                 spec
             })
@@ -1204,6 +1205,43 @@ fn pin_names<'a>(
                     .collect()
             }),
     }
+}
+
+/// The nets of `design` that need wiring, in first-declaration order: those
+/// whose effective use is neither power nor ground and whose records in
+/// `NETS` and `SPECIALNETS` together name two or more distinct pins, as
+/// [`derive`] reads them. A net with a `( * pin )` that matches no component
+/// is one too, since its pins are unknown.
+pub(crate) fn required_nets(design: &Design, technology: &Technology) -> Vec<String> {
+    let macros: HashMap<_, _> = technology
+        .macros
+        .iter()
+        .map(|m| (m.name.as_str(), m))
+        .collect();
+    let uses = def::effective_net_uses(&design.nets, &design.special_nets, &design.net_order);
+    let mut order = Vec::new();
+    let mut pins = HashMap::<&str, (BTreeSet<PinName>, bool)>::new();
+    for record in design.nets.iter().chain(&design.special_nets) {
+        let name = record.name.as_str();
+        if matches!(uses.get(name), Some(Use::Power | Use::Ground)) {
+            continue;
+        }
+        let (found, unknown) = pins.entry(name).or_insert_with(|| {
+            order.push(name);
+            Default::default()
+        });
+        for connection in &record.connections {
+            match pin_names(design, &macros, connection) {
+                Some(targets) => found.extend(targets),
+                None => *unknown = true,
+            }
+        }
+    }
+    order
+        .into_iter()
+        .filter(|name| pins[name].0.len() >= 2 || pins[name].1)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Derive the kernel's inputs from `design` placed under `technology`.

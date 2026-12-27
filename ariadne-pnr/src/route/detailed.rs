@@ -310,6 +310,10 @@ pub struct Net {
     pub terminals: Vec<Vec<Candidate>>,
     /// Where the net may route; empty for the bounding box of the candidates.
     pub guide: Vec<Rect>,
+    /// Where the net may route on each layer, as `(graph layer, rectangle)`.
+    /// When not empty it replaces `guide`: a node is inside only within a
+    /// rectangle of its own layer, so a via needs both of its conductors.
+    pub layer_guide: Vec<(usize, Rect)>,
 }
 
 impl Net {
@@ -318,6 +322,7 @@ impl Net {
         Self {
             terminals,
             guide: Vec::new(),
+            layer_guide: Vec::new(),
         }
     }
 }
@@ -1252,7 +1257,18 @@ pub struct Routing {
 /// grown by the expansion.
 struct NetData {
     terminals: Vec<Vec<Tip>>,
-    guide: Vec<Rect>,
+    guide: Region,
+}
+
+/// The rectangles of a guide, each on one layer or, with `None`, on all.
+type Region = Vec<(Option<usize>, Rect)>;
+
+fn inside(guide: &[(Option<usize>, Rect)], graph: &Graph, node: usize) -> bool {
+    let (x, y) = graph.coords[node];
+    let layer = graph.place(node).map(|place| place.layer);
+    guide
+        .iter()
+        .any(|(on, rect)| (on.is_none() || *on == layer) && rect.contains(x, y))
 }
 
 #[derive(Clone, Copy)]
@@ -1434,11 +1450,20 @@ fn prepare(graph: &Graph, nets: &[Net], expansion: i64) -> Result<Vec<NetData>, 
                 .collect::<Result<Vec<_>, DetailedError>>()?;
             terminals.push(list);
         }
-        let guide = if spec.guide.is_empty() {
+        let guide: Region = if !spec.layer_guide.is_empty() {
+            spec.layer_guide
+                .iter()
+                .map(|&(layer, rect)| (Some(layer), rect))
+                .collect()
+        } else if spec.guide.is_empty() {
             let points = terminals.iter().flatten().map(|tip| graph.coords[tip.node]);
-            vec![Rect::bounding(points).expect("a net has a candidate")]
+            let bounding = Rect::bounding(points).expect("a net has a candidate");
+            vec![(None, bounding)]
         } else {
-            for (rect, Rect { x0, y0, x1, y1 }) in spec.guide.iter().enumerate() {
+            spec.guide.iter().map(|&rect| (None, rect)).collect()
+        };
+        if !spec.guide.is_empty() || !spec.layer_guide.is_empty() {
+            for (rect, (_, Rect { x0, y0, x1, y1 })) in guide.iter().enumerate() {
                 let bound = MAX_COORDINATE;
                 let ordered = x0 <= x1 && y0 <= y1;
                 let bounded = [x0, y0, x1, y1]
@@ -1448,13 +1473,9 @@ fn prepare(graph: &Graph, nets: &[Net], expansion: i64) -> Result<Vec<NetData>, 
                     return Err(BadRect { net, rect });
                 }
             }
-            spec.guide.clone()
-        };
+        }
         for (terminal, list) in terminals.iter().enumerate() {
-            let outside = list.iter().any(|tip| {
-                let (x, y) = graph.coords[tip.node];
-                !guide.iter().any(|rect| rect.contains(x, y))
-            });
+            let outside = list.iter().any(|tip| !inside(&guide, graph, tip.node));
             if outside {
                 return Err(CandidateOutsideGuide { net, terminal });
             }
@@ -1462,7 +1483,10 @@ fn prepare(graph: &Graph, nets: &[Net], expansion: i64) -> Result<Vec<NetData>, 
         for list in &mut terminals {
             list.retain(|tip| tip.attachment.is_none_or(|m| !graph.is_blocked_for(m, net)));
         }
-        let guide = guide.iter().map(|rect| rect.grown(expansion)).collect();
+        let guide = guide
+            .iter()
+            .map(|(layer, rect)| (*layer, rect.grown(expansion)))
+            .collect();
         prepared.push(NetData { terminals, guide });
     }
     Ok(prepared)
@@ -1619,7 +1643,7 @@ struct Ctx<'a> {
     users: &'a [Vec<usize>],
     history: &'a [u128],
     present: u128,
-    guide: &'a [Rect],
+    guide: &'a [(Option<usize>, Rect)],
     net: usize,
     min_wire: u64,
     max_expansions: u32,
@@ -1651,8 +1675,7 @@ impl Ctx<'_> {
     }
 
     fn in_guide(&self, graph: &Graph, node: usize) -> bool {
-        let (x, y) = graph.coords[node];
-        self.guide.iter().any(|rect| rect.contains(x, y))
+        inside(self.guide, graph, node)
     }
 }
 

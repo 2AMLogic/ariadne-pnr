@@ -37,9 +37,14 @@
 //! of one cell to the last of the other. A via edge joins a cell to the cell
 //! above it and its guide is that cell on both layers. The guide of a net is
 //! the union over its tree and the cells of its candidates, each rectangle
-//! on the layer of the edge or candidate it came from. The detailed router
-//! takes the rectangles of all layers as one region of the plane: the layer
-//! a coarse edge used is reported, not imposed on the detailed route.
+//! on the layer of the edge or candidate it came from.
+//!
+//! The detailed router holds each layer to its own rectangles, each grown by
+//! one GCell on every side ([`Guides::layered`]): a layer the coarse route
+//! and the pins do not use is closed to the net, and a via needs both of its
+//! conductors open. The margin is there because the coarse route knows
+//! neither pin access nor the obstructions of placed cells, so the only via
+//! a pin can use may lie in the next cell.
 //!
 //! # Wiring
 //!
@@ -60,7 +65,8 @@
 //! iterations, expansions and findings of the detailed route, and per net
 //! its wirelength by layer, its vias by name and its wires, with the totals.
 //! The per-iteration histories hold at most the kernels' bounds and name
-//! what they omit; the nets listed hold at most [`MAX_REPORT_NETS`].
+//! what they omit; the nets listed hold at most [`MAX_REPORT_NETS`], with the
+//! rest counted and every net in the totals.
 //!
 //! # Determinism
 //!
@@ -72,7 +78,9 @@ use super::detailed::{self, Move, Options as DetailedOptions, Rect, Routing as D
 use super::global::{self, Edge, EdgeKind, Node as Cell, RouteError, Routing as Coarse, Schedule};
 use super::inputs::{self, Inputs};
 use super::supply::{self, Supply, SupplyError};
-use crate::def::{self, Design, Route, RoutePoint, RouteSegment, RouteStatus, Use, ViaReference};
+use crate::def::{
+    self, Design, NetKind, Route, RoutePoint, RouteSegment, RouteStatus, ViaReference,
+};
 use crate::lef::Technology;
 use crate::metrics::json::Writer;
 use std::collections::{BTreeMap, BTreeSet};
@@ -232,6 +240,44 @@ impl Guides {
         self.nets[net].iter().map(|cell| cell.rect).collect()
     }
 
+    /// Each net's cells on the layers of the graph of `inputs`, the guide of
+    /// [`Inputs::route_guided`]: each rectangle grown to the next line of the
+    /// GCell grid of `supply` on every side, on its own layer. A layer with no
+    /// cell of a net is closed to it. See the [module documentation](super::flow#guides).
+    pub fn layered(&self, inputs: &Inputs, supply: &Supply) -> Vec<Vec<(usize, Rect)>> {
+        let (xs, ys, layers) = (supply.x_lines(), supply.y_lines(), supply.layers());
+        let below = |lines: &[i64], at: i64| {
+            let found = lines.partition_point(|&line| line < at);
+            lines[found.saturating_sub(1)]
+        };
+        let above = |lines: &[i64], at: i64| {
+            let found = lines.partition_point(|&line| line <= at);
+            lines[found.min(lines.len() - 1)]
+        };
+        let graph: BTreeMap<&str, usize> = (0..inputs.layers.len())
+            .map(|layer| (inputs.layer_name(layer), layer))
+            .collect();
+        self.nets
+            .iter()
+            .map(|cells| {
+                cells
+                    .iter()
+                    .filter_map(|cell| {
+                        let layer = *graph.get(layers[cell.layer].as_str())?;
+                        let Rect { x0, y0, x1, y1 } = cell.rect;
+                        let grown = Rect {
+                            x0: below(xs, x0),
+                            y0: below(ys, y0),
+                            x1: above(xs, x1),
+                            y1: above(ys, y1),
+                        };
+                        Some((layer, grown))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     /// The number of cells by layer name over every net, in stack order.
     pub fn cells_by_layer(&self, layers: &[String]) -> Vec<(String, usize)> {
         let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
@@ -314,16 +360,17 @@ pub struct Routed {
 /// written. See the [module documentation](self) for the stages.
 pub fn route(design: &Design, technology: &Technology, options: &Options) -> Result<Routed, Error> {
     let inputs = inputs::derive(design, technology).map_err(Error::Inputs)?;
-    let left_out: Vec<String> = signal_nets(design)
+    let left_out: Vec<String> = inputs::required_nets(design, technology)
         .into_iter()
         .filter(|net| !inputs.nets.iter().any(|routed| routed.name == *net))
         .collect();
     if !left_out.is_empty() {
+        let omitted = left_out.len().saturating_sub(MAX_ERROR_ITEMS);
         return Err(Error::Unrouted {
             iterations: 0,
             left_out: bounded(left_out),
             findings: Vec::new(),
-            dropped_findings: 0,
+            dropped_findings: omitted,
         });
     }
     let supply = supply::supply(design, technology, options.via_cost).map_err(Error::Supply)?;
@@ -377,37 +424,22 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
         });
     }
     let guides = guides(&supply, &candidates, &coarse);
-    let regions: Vec<Vec<Rect>> = (0..guides.nets.len())
-        .map(|net| guides.region(net))
-        .collect();
+    let regions = guides.layered(&inputs, &supply);
     let routing = inputs
         .route_guided(&regions, &options.detailed)
         .map_err(Error::Detailed)?;
     if !routing.success {
-        return Err(Error::Unrouted {
-            iterations: routing.iterations,
-            left_out: Vec::new(),
-            findings: bounded(routing.findings.iter().map(|f| format!("{f:?}")).collect()),
-            dropped_findings: routing.dropped_findings,
-        });
+        return Err(unrouted(&routing));
     }
     let wiring = wiring(&inputs, &routing.routes)?;
     let mut design = design.clone();
     for (net, routes) in inputs.nets.iter().zip(&wiring) {
-        let record = match design.nets.iter_mut().find(|known| known.name == net.name) {
-            Some(record) => record,
-            None => {
-                design.nets.push(def::Net {
-                    name: net.name.clone(),
-                    connections: Vec::new(),
-                    purpose: None,
-                    non_default_rule: None,
-                    routes: Vec::new(),
-                });
-                design.nets.last_mut().expect("pushed")
-            }
-        };
-        record.routes.extend(routes.iter().cloned());
+        if !design.nets.iter().any(|known| known.name == net.name) {
+            add_regular(&mut design, &net.name);
+        }
+        if let Some(record) = design.nets.iter_mut().find(|known| known.name == net.name) {
+            record.routes.extend(routes.iter().cloned());
+        }
     }
     let report = Report::new(
         &design, &supply, &coarse, &guides, &inputs, &routing, &wiring,
@@ -420,17 +452,37 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
     })
 }
 
-/// The signal nets of the regular section with two or more connections, in
-/// order: those `nets_routed` requires wiring for.
-fn signal_nets(design: &Design) -> Vec<String> {
-    design
-        .nets
-        .iter()
-        .filter(|net| {
-            net.connections.len() >= 2 && !matches!(net.purpose, Some(Use::Power | Use::Ground))
-        })
-        .map(|net| net.name.clone())
-        .collect()
+/// Append an empty `NETS` record named `name`, and its place in the section
+/// order: after the last regular record, so no `NETS` section is added. The
+/// record states no `USE`, so the place leaves every effective use as it was.
+fn add_regular(design: &mut Design, name: &str) {
+    design.nets.push(def::Net {
+        name: name.to_owned(),
+        connections: Vec::new(),
+        purpose: None,
+        non_default_rule: None,
+        routes: Vec::new(),
+    });
+    if !design.net_order.is_empty() {
+        let at = design
+            .net_order
+            .iter()
+            .rposition(|kind| *kind == NetKind::Regular)
+            .map_or(design.net_order.len(), |last| last + 1);
+        design.net_order.insert(at, NetKind::Regular);
+    }
+}
+
+/// The error of a detailed route that did not succeed: its first findings and
+/// the number of all the others.
+fn unrouted(routing: &Detailed) -> Error {
+    let omitted = routing.findings.len().saturating_sub(MAX_ERROR_ITEMS);
+    Error::Unrouted {
+        iterations: routing.iterations,
+        left_out: Vec::new(),
+        findings: bounded(routing.findings.iter().map(|f| format!("{f:?}")).collect()),
+        dropped_findings: routing.dropped_findings + omitted,
+    }
 }
 
 /// The first `MAX_ERROR_ITEMS` items.
@@ -712,9 +764,10 @@ pub struct Report {
     /// The violations the detailed route left: always zero in a report,
     /// since a route with one is [`Error::Unrouted`].
     pub violations: usize,
-    /// Each routed net, at most [`MAX_REPORT_NETS`].
+    /// Each routed net. [`Report::to_json`] lists at most
+    /// [`MAX_REPORT_NETS`] of them and counts the rest as omitted.
     pub nets: Vec<NetReport>,
-    /// The nets beyond [`MAX_REPORT_NETS`].
+    /// Routed nets that are not in `nets`.
     pub nets_omitted: usize,
 }
 
@@ -953,8 +1006,9 @@ impl Report {
             w.end_object();
         }
         w.end_array();
+        let omitted = self.nets_omitted + self.nets.len().saturating_sub(MAX_REPORT_NETS);
         w.key("nets_omitted");
-        w.usize(self.nets_omitted);
+        w.usize(omitted);
         let (wirelength, by_layer, vias, by_via) = self.totals();
         w.key("totals");
         w.begin_object();
@@ -987,5 +1041,53 @@ impl Report {
         w.end_object();
         w.end_object();
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_json_counts_the_nets_it_does_not_list_and_totals_them() {
+        let net = NetReport {
+            name: "n".to_owned(),
+            terminals: 2,
+            guide_cells: 1,
+            wirelength: 1,
+            by_layer: Vec::new(),
+            vias: 0,
+            by_via: Vec::new(),
+            attachments: 0,
+            wires: 1,
+        };
+        let report = Report {
+            design: "d".to_owned(),
+            grid: GridReport {
+                columns: 1,
+                rows: 1,
+                layers: (0, Vec::new()),
+            },
+            coarse: CoarseReport {
+                iterations: 1,
+                wire_edges: 0,
+                via_edges: 0,
+                history: (Vec::new(), 0),
+            },
+            guides: Vec::new(),
+            detailed: DetailedReport {
+                iterations: 1,
+                expansions: 0,
+                history: (Vec::new(), 0),
+            },
+            findings: Vec::new(),
+            dropped_findings: 0,
+            violations: 0,
+            nets: vec![net; MAX_REPORT_NETS + 1],
+            nets_omitted: 0,
+        };
+        let json = report.to_json();
+        assert!(json.contains("\"nets_omitted\":1,"), "{json}");
+        assert!(json.contains("\"totals\":{\"nets\":1001,\"wirelength\":1001,"));
     }
 }

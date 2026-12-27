@@ -49,7 +49,8 @@ a net is one GCell of the DEF's `GCELLGRID`, `route::global` routes the
 cells on the capacity grid `route::supply` derives from the tracks, the
 blockages and the fixed macros, `route::flow::guides` turns each net's tree
 of grid edges into closed rectangles in database units, and `route::inputs`
-routes each net inside its guide on its track graph. The module
+routes each net inside its guide on its track graph, each layer held to its
+own guide cells grown by one GCell. The module
 documentation gives the stages, the guides, the wiring it writes and what
 each refusal names; a coarse route that does not converge or a terminal the
 detailed route leaves unjoined is an error and no DEF is written.
@@ -58,7 +59,8 @@ The fixture under `tests/fixtures/routed` is a purpose-built derivative of
 the SKY130-like set: a cell whose two signal pins sit on S1 tracks, a fixed
 block, two top-level pins, four signal nets of which one has three
 terminals, an obstacle on every signal layer over GCell columns 8 to 10 and
-rows 1 to 3, and supply stripes in `SPECIALNETS`. `tests/route_flow.rs`
+rows 0 to 3, and supply stripes in `SPECIALNETS` with one tap down to Lok.
+No `TRACKS` statement names Lok, so no signal wire is on it. `tests/route_flow.rs`
 routes it and judges the wiring four ways. Run it with:
 
 ```
