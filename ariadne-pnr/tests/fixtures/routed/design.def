@@ -1,0 +1,77 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN AriadneRouted ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 8400 6300 ) ;
+
+# Two rows of twenty sites under a strip of free die; S1 and S3 tracks every
+# 420 and S2 tracks every 280, GCells of 700 by 700. No TRACKS statement
+# names Lok, so the coarse grid gives it no capacity and the coarse routes
+# stay on S1, S2 and S3. The second row is turned S,
+# so its rails meet the first row's rails of the same net and its pins are
+# reached from below.
+ROW ROW_0 LokRow 0 0 N DO 20 BY 1 STEP 420 0 ;
+ROW ROW_1 LokRow 0 2800 S DO 20 BY 1 STEP 420 0 ;
+TRACKS X 210 DO 20 STEP 420 LAYER S1 ;
+TRACKS X 210 DO 20 STEP 420 LAYER S3 ;
+TRACKS Y 140 DO 22 STEP 280 LAYER S2 ;
+GCELLGRID X 0 DO 13 STEP 700 ;
+GCELLGRID Y 0 DO 10 STEP 700 ;
+
+COMPONENTS 9 ;
+    - u0 CellA + PLACED ( 0 0 ) N ;
+    - u1 CellA + PLACED ( 840 0 ) N ;
+    - u2 CellA + PLACED ( 1680 0 ) N ;
+    - u3 CellA + PLACED ( 2520 0 ) N ;
+    - u4 CellA + PLACED ( 0 2800 ) S ;
+    - u5 CellA + PLACED ( 840 2800 ) S ;
+    - u6 CellA + PLACED ( 2520 2800 ) S ;
+    - u7 CellA + PLACED ( 4200 2800 ) S ;
+    - u_block BlockA + FIXED ( 5880 2800 ) S ;
+END COMPONENTS
+
+# An obstacle on every signal layer over GCell columns 8 to 10, rows 0 to 3:
+# a route to the right of the die has to go around it. It reaches y = 2700 to
+# take the S2 track of row 3 that the vdd rail already occupies, which the
+# coarse capacity does not count.
+BLOCKAGES 4 ;
+    - LAYER Lok RECT ( 5600 0 ) ( 7700 2700 ) ;
+    - LAYER S1 RECT ( 5600 0 ) ( 7700 2700 ) ;
+    - LAYER S2 RECT ( 5600 0 ) ( 7700 2700 ) ;
+    - LAYER S3 RECT ( 5600 0 ) ( 7700 2700 ) ;
+END BLOCKAGES
+
+PINS 2 ;
+    - in_a + NET n4 + DIRECTION INPUT + USE SIGNAL
+      + LAYER S1 ( -70 -70 ) ( 70 70 )
+      + PLACED ( 210 3710 ) N ;
+    - out_y + NET n1 + DIRECTION OUTPUT + USE SIGNAL
+      + LAYER S2 ( -70 -70 ) ( 70 70 )
+      + PLACED ( 8330 4340 ) N ;
+END PINS
+NETS 5 ;
+    - n1 ( u0 Y ) ( u1 A ) ( PIN out_y ) ;
+    - n2 ( u4 A ) ( u5 A ) ;
+    - n3 ( u2 Y ) ( u6 A ) ;
+    - n4 ( PIN in_a ) ( u7 A ) ;
+    - n5 ( u0 A ) ;
+END NETS
+
+SPECIALNETS 2 ;
+    - vdd ( u0 VPWR ) ( u1 VPWR ) ( u2 VPWR ) ( u3 VPWR ) ( u4 VPWR ) ( u5 VPWR ) ( u6 VPWR ) ( u7 VPWR ) ( u_block VPWR )
+      + USE POWER
+      + ROUTED S2 140 ( 140 2730 ) ( 8260 2730 )
+      NEW S3 300 ( 8190 2730 ) S2_Cut2_S3
+      NEW S3 300 ( 8190 2730 ) ( 8190 3010 ) ;
+    - vss ( u0 VGND ) ( u1 VGND ) ( u2 VGND ) ( u3 VGND ) ( u4 VGND ) ( u5 VGND ) ( u6 VGND ) ( u7 VGND ) ( u_block VGND )
+      + USE GROUND
+      + ROUTED S2 140 ( 140 70 ) ( 8260 70 )
+      NEW S2 140 ( 140 5530 ) ( 8260 5530 )
+      NEW S3 300 ( 210 70 ) S2_Cut2_S3
+      NEW S3 300 ( 210 70 ) ( 210 5530 ) S2_Cut2_S3
+      NEW S2 140 ( 1470 5530 ) S1_Cut1_S2
+      NEW S1 170 ( 1470 5530 ) ( 1470 5810 ) Lok_Kontakt_S1
+      NEW Lok 170 ( 1470 5810 ) ( 1890 5810 ) ;
+END SPECIALNETS
+END DESIGN

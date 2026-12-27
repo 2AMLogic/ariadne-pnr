@@ -5,7 +5,9 @@
 //! macros. The [`inputs`] builder derives the detailed kernel's graph, access
 //! candidates and conflicts.
 
+mod coverage;
 pub mod detailed;
+pub mod flow;
 pub mod global;
 pub mod inputs;
 pub mod supply;

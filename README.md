@@ -23,9 +23,10 @@ Chronos timing guidance.
 The floorplanner packs hard macros and fences soft modules. Post-placement
 electrical repair can upsize gates or insert repeaters, then legalizes and
 verifies the edited placement. The routing library provides global and
-detailed routing kernels and derives capacities, tracks and pin access from
-placed LEF/DEF. Connecting the routing stages to emit and independently
-verify routed DEF is tracked in [#196](https://github.com/2AMLogic/ariadne-pnr/issues/196).
+detailed routing kernels, derives capacities, tracks and pin access from
+placed LEF/DEF, and runs a placed design from coarse GCell routes through
+their guides to `+ ROUTED` wiring in the DEF, with a bounded JSON report
+([`ariadne-pnr/README.md`](ariadne-pnr/README.md)).
 
 The `ariadne-check` command judges a finished place-and-route submission
 from any tool against its design inputs: die, ports, macros and sequential

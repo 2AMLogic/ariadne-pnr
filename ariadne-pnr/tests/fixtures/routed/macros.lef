@@ -1,0 +1,80 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+
+# Original abstracts on the 0.42 x 2.8 site of the SKY130-like technology,
+# for the routing fixture: a cell whose two signal pins sit on S1 tracks
+# (x = 210 and 630 of the cell, the DEF's TRACKS X grid), and a block whose
+# obstruction covers the S2 tracks over its body.
+
+MACRO CellA
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 0.84 BY 2.8 ;
+  SYMMETRY X Y ;
+  SITE LokRow ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER S1 ;
+        RECT 0.14 1.26 0.28 1.40 ;
+    END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER S1 ;
+        RECT 0.56 1.26 0.70 1.40 ;
+    END
+  END Y
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER S2 ;
+        RECT 0 2.66 0.84 2.8 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER S2 ;
+        RECT 0 0 0.84 0.14 ;
+    END
+  END VGND
+  OBS
+    LAYER S1 ;
+      RECT 0.04 0.28 0.80 1.12 ;
+  END
+END CellA
+
+MACRO BlockA
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 1.68 BY 2.8 ;
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER S2 ;
+        RECT 0 2.66 1.68 2.8 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER S2 ;
+        RECT 0 0 1.68 0.14 ;
+    END
+  END VGND
+  OBS
+    LAYER S2 ;
+      RECT 0.14 0.14 1.54 2.66 ;
+  END
+END BlockA
+END LIBRARY

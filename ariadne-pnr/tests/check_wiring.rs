@@ -146,10 +146,12 @@ fn one_point_of_contact_joins_nothing_and_shorts_two_nets() {
         ("a", "M1", 0, 0),
         ("b", "M1", 1000, 0),
         ("c", "M1", 2000, 110),
-    ]) + &nets(&[
-        "- n ( PIN a ) ( PIN b ) + ROUTED M1 ( 0 0 ) ( 1000 0 ) ;",
-        other,
-    ]);
+    ])
+    .replace("- c + NET n ", "- c + NET m ")
+        + &nets(&[
+            "- n ( PIN a ) ( PIN b ) + ROUTED M1 ( 0 0 ) ( 1000 0 ) ;",
+            other,
+        ]);
     let report = run_with("corner-short", "", &body, "");
     assert_eq!(
         found(part(&report, "nets_routed")),
@@ -343,16 +345,23 @@ fn a_well_pin_is_unverified_unless_the_stack_names_the_well() {
 
 #[test]
 fn findings_are_bounded_and_repeat_byte_for_byte() {
-    let list: Vec<String> = (0..5)
-        .map(|at| format!("- n{at} ( PIN a ) ( PIN b ) ;"))
-        .collect();
-    let list: Vec<&str> = list.iter().map(String::as_str).collect();
-    let body = pins(&[("a", "M1", 0, 0), ("b", "M1", 1000, 0)]) + &nets(&list);
+    let mut body = String::from("PINS 10 ;\n");
+    let mut records = Vec::new();
+    for at in 0..5 {
+        for (pin, x) in [("a", 0), ("b", 1000)] {
+            body += &format!(
+                "- {pin}{at} + NET n{at} + LAYER M1 ( -10 -10 ) ( 10 10 ) + PLACED ( {x} 0 ) N ;\n"
+            );
+        }
+        records.push(format!("- n{at} ( PIN a{at} ) ( PIN b{at} ) ;"));
+    }
+    body += "END PINS\n";
+    body += &nets(&records.iter().map(String::as_str).collect::<Vec<_>>());
     let run = || run_with("bounded", "", &body, r#", "max_findings": 2"#);
     let report = run();
     let part = part(&report, "nets_routed");
     assert_eq!(part.findings.len(), 2);
-    // Each of the five nets is open and shares both pins with the others.
+    // Each of the five nets is open and its pin metal shorts it to the other four.
     assert_eq!(part.omitted, 8);
     assert_eq!(report.to_json(), run().to_json());
 }

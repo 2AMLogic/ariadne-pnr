@@ -1,0 +1,1573 @@
+//! The routing flow on the SKY130-like routing fixture: GCell guides in
+//! database units, detailed routes inside them, the `+ ROUTED` wiring in the
+//! DEF, and three independent judges of that wiring: `ariadne-check`, an
+//! OpenROAD import and a `klt drc` deck on a stream of the DEF's route
+//! geometry. The tests that name [`with_openroad`], [`with_klt`] and
+//! [`with_drc`] need those tools on `PATH`; without them they print `SKIPPED`
+//! and return, which is not evidence of a verdict.
+
+use ariadne_pnr::check::{self, Gate, Status};
+use ariadne_pnr::def::{self, Route, RoutePoint, RouteSegment, RouteStatus};
+use ariadne_pnr::gds::{self, LayerMap, Stream};
+use ariadne_pnr::lef;
+use ariadne_pnr::route::flow::{self, Error, Options, Routed};
+use ariadne_pnr::route::global::{self, Edge, EdgeKind, Node, Routing as Coarse, Schedule};
+use ariadne_pnr::route::{inputs, supply};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const TECH: &str = include_str!("fixtures/sky130_like/technology.lef");
+const CELLS: &str = include_str!("fixtures/routed/macros.lef");
+const DEF: &str = include_str!("fixtures/routed/design.def");
+const TIGHT: &str = include_str!("fixtures/routed/tight.def");
+const LAYER_MAP: &str = include_str!("fixtures/routed/layer_map.json");
+const RULES: &str = include_str!("fixtures/routed/route.rules");
+const DECK: &str = include_str!("fixtures/routed/route.drc");
+const IMPORT: &str = include_str!("routed-import.tcl");
+/// The obstacle of the fixture on every signal layer, in database units.
+const OBSTACLE: [i64; 4] = [5600, 0, 7700, 2700];
+/// The signal layers of the fixture: each one's GDSII layer and LEF name.
+const SIGNAL_LAYERS: [(i16, &str); 4] = [(1, "Lok"), (3, "S1"), (5, "S2"), (7, "S3")];
+
+fn library() -> lef::Technology {
+    library_with_tech(TECH)
+}
+
+fn library_with_tech(tech: &str) -> lef::Technology {
+    let mut library = lef::parse(tech).expect("the technology LEF reads");
+    library
+        .macros
+        .extend(lef::parse(CELLS).expect("the cell LEF reads").macros);
+    library
+}
+
+fn design(text: &str) -> def::Design {
+    def::parse(text).expect("the DEF reads")
+}
+
+fn routed() -> Routed {
+    flow::route(&design(DEF), &library(), &Options::default()).expect("the fixture routes")
+}
+
+fn written(design: &def::Design) -> String {
+    def::write(design).expect("the DEF writes")
+}
+
+fn routed_text() -> String {
+    written(&routed().design)
+}
+
+fn map() -> LayerMap {
+    LayerMap::parse_json(LAYER_MAP).expect("the layer map reads")
+}
+
+fn stream(text: &str) -> Stream {
+    gds::route_geometry(&design(text), &library(), &map()).expect("the DEF streams")
+}
+
+fn temp(name: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("ariadne-route-flow-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    dir
+}
+
+fn on_path(tool: &str, flag: &str) -> bool {
+    Command::new(tool)
+        .arg(flag)
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn with_openroad() -> bool {
+    let ready = on_path("openroad", "-version");
+    if !ready {
+        eprintln!("SKIPPED: this test needs openroad on PATH and it is not installed");
+    }
+    ready
+}
+
+fn with_klt() -> bool {
+    let ready = on_path("klt", "--version");
+    if !ready {
+        eprintln!("SKIPPED: this test needs klt on PATH and it is not installed");
+    }
+    ready
+}
+
+/// `klt drc` on a deck given by file needs `klt` and a standalone `klayout`.
+fn with_drc() -> bool {
+    let ready = with_klt() && on_path("klayout", "-v");
+    if !ready {
+        eprintln!("SKIPPED: this test needs klt and a standalone klayout on PATH");
+    }
+    ready
+}
+
+/// The `nets_routed` gate of `ariadne-check` on the DEF `text`, with the
+/// tools named as absent so that only the DEF checks judge.
+fn nets_routed(dir: &Path, text: &str) -> Gate {
+    std::fs::write(dir.join("technology.lef"), TECH).expect("the LEF writes");
+    std::fs::write(dir.join("macros.lef"), CELLS).expect("the LEF writes");
+    std::fs::write(dir.join("routed.def"), text).expect("the DEF writes");
+    let request = r#"{ "schema":"ariadne-pnr/check-request/1", "top":"AriadneRouted",
+        "inputs":{"netlist":"none.v","def":"routed.def","lef":["technology.lef","macros.lef"],
+                  "liberty":["none.lib"]},
+        "submission":{"def":"routed.def","netlist":"none.v"},
+        "tools":{"yosys":{"binary":"ariadne-no-yosys"}, "klt":{"binary":"ariadne-no-klt"},
+                 "openroad":{"binary":"ariadne-no-openroad"}} }"#;
+    let report = check::run(&check::parse_request(request, dir).expect("the request reads"));
+    report
+        .gates
+        .into_iter()
+        .find(|gate| gate.name == "nets_routed")
+        .expect("the gate")
+}
+
+fn codes(gate: &Gate, status: Status, code: &str) -> usize {
+    gate.checks
+        .iter()
+        .map(|check| check.status())
+        .zip(gate.checks.iter())
+        .filter(|(found, _)| *found == status)
+        .flat_map(|(_, check)| check.findings.iter().map(move |f| (check, f)))
+        .filter(|(_, f)| f.code == code)
+        .count()
+}
+
+/// A `+ ROUTED` wire of one point on `net`, through `edit`.
+fn add_wire(text: &str, net: &str, layer: &str, from: (i64, i64), to: (i64, i64)) -> String {
+    let mut design = design(text);
+    let point = |location| RoutePoint {
+        location,
+        extension: Some(0),
+        vias: Vec::new(),
+        patches: Vec::new(),
+    };
+    design
+        .nets
+        .iter_mut()
+        .find(|known| known.name == net)
+        .expect("the net")
+        .routes
+        .push(Route {
+            status: RouteStatus::Routed,
+            segments: vec![RouteSegment {
+                layer: layer.to_owned(),
+                width: None,
+                taper: None,
+                shape: None,
+                points: vec![point(from), point(to)],
+            }],
+        });
+    written(&design)
+}
+
+/// Remove the vias of the emitted net while preserving every wire on its
+/// stated layer. A path consisting solely of a via has no remaining geometry.
+fn without_vias(text: &str, net: &str) -> String {
+    let mut design = design(text);
+    let record = design
+        .nets
+        .iter_mut()
+        .find(|known| known.name == net)
+        .unwrap();
+    for route in &mut record.routes {
+        for segment in &mut route.segments {
+            for point in &mut segment.points {
+                point.vias.clear();
+            }
+        }
+        route
+            .segments
+            .retain(|s| s.points.len() > 1 || !s.points[0].patches.is_empty());
+    }
+    record.routes.retain(|r| !r.segments.is_empty());
+    written(&design)
+}
+
+/// The signal-net rectangles on a signal layer that meet the obstacle. The
+/// supply rails cross it.
+fn through_obstacle(stream: &Stream) -> Vec<(String, i16)> {
+    stream
+        .shapes
+        .iter()
+        .filter(|shape| {
+            let [x0, y0, x1, y1] = shape.rect;
+            let [a, b, c, d] = OBSTACLE;
+            !["vdd", "vss"].contains(&shape.net.as_str())
+                && SIGNAL_LAYERS.iter().any(|(layer, _)| *layer == shape.layer)
+                && x0 < c
+                && a < x1
+                && y0 < d
+                && b < y1
+        })
+        .map(|shape| (shape.net.clone(), shape.layer))
+        .collect()
+}
+
+#[test]
+fn guides_are_the_dbu_cells_of_each_coarse_edge() {
+    let supply = supply::supply(&design(DEF), &library(), 1).expect("the supply derives");
+    assert_eq!(supply.layers(), ["Lok", "S1", "S2", "S3"]);
+    assert_eq!((supply.x_lines()[1], supply.y_lines()[1]), (700, 700));
+    let cell = |x, y, layer| Node { x, y, layer };
+    let wire = |from, kind| Edge { from, kind };
+    // S1 is vertical: its edge joins rows 3 and 4 of column 2.
+    // S2 is horizontal: its edge joins columns 2 and 3 of row 3.
+    let coarse = Coarse {
+        converged: true,
+        iterations: 1,
+        routes: vec![vec![
+            wire(cell(2, 3, 1), EdgeKind::Wire),
+            wire(cell(2, 3, 2), EdgeKind::Wire),
+            wire(cell(2, 3, 1), EdgeKind::Via),
+        ]],
+        edge_use: Vec::new(),
+        total_overuse: 0,
+        overused_edges: 0,
+        worst_edges: Vec::new(),
+        history: Vec::new(),
+        history_dropped: 0,
+        wirelength: 2,
+        vias: 1,
+    };
+    let candidates = [BTreeSet::from([
+        cell(2, 3, 1),
+        cell(2, 4, 1),
+        cell(5, 0, 2),
+    ])];
+    let guides = flow::guides(&supply, &candidates, &coarse).unwrap();
+    let rect = |x0, y0, x1, y1| ariadne_pnr::route::detailed::Rect { x0, y0, x1, y1 };
+    assert_eq!(
+        guides.nets[0],
+        [
+            flow::GuideCell {
+                layer: 1,
+                rect: rect(1400, 2100, 2100, 2800)
+            },
+            flow::GuideCell {
+                layer: 1,
+                rect: rect(1400, 2800, 2100, 3500)
+            },
+            flow::GuideCell {
+                layer: 2,
+                rect: rect(1400, 2100, 2100, 2800)
+            },
+            flow::GuideCell {
+                layer: 2,
+                rect: rect(2100, 2100, 2800, 2800)
+            },
+            flow::GuideCell {
+                layer: 2,
+                rect: rect(3500, 0, 4200, 700)
+            },
+        ]
+    );
+    assert_eq!(guides.region(0).len(), 5);
+    assert_eq!(
+        guides.cells_by_layer(supply.layers()),
+        [("S1".to_owned(), 2), ("S2".to_owned(), 3)]
+    );
+}
+
+#[test]
+fn guide_handoffs_require_one_guide_per_net() {
+    use ariadne_pnr::route::detailed::DetailedError;
+
+    let design = design(DEF);
+    let lib = library();
+    let inputs = inputs::derive(&design, &lib).unwrap();
+    let supply = supply::supply(&design, &lib, 1).unwrap();
+    let routed = flow::route(&design, &lib, &Options::default()).unwrap();
+    let regions = routed.guides.layered(&inputs, &supply).unwrap();
+    let options = Options::default().detailed;
+    assert_eq!(inputs.nets.len(), 5);
+    for count in [0, 1, 4, 6] {
+        let candidates = vec![BTreeSet::new(); count];
+        assert_eq!(
+            flow::guides(&supply, &candidates, &routed.coarse),
+            Err(Error::CandidateSetCount {
+                routes: 5,
+                candidate_sets: count
+            })
+        );
+        let partial = flow::Guides {
+            nets: vec![routed.guides.nets[0].clone(); count],
+        };
+        let error = DetailedError::GuideCount {
+            nets: 5,
+            guides: count,
+        };
+        assert_eq!(partial.layered(&inputs, &supply), Err(error.clone()));
+        assert_eq!(
+            inputs.route_guided(&vec![regions[0].clone(); count], &options),
+            Err(error)
+        );
+    }
+    let mut missing = regions;
+    missing[1].clear();
+    assert_eq!(
+        inputs.route_guided(&missing, &options),
+        Err(DetailedError::EmptyGuide { net: 1 })
+    );
+    assert!(inputs.route(&options).unwrap().success);
+}
+
+#[test]
+fn guides_reject_cells_and_edges_outside_the_supplied_grid() {
+    let lib = library();
+    let routed = routed();
+    let mut coarse = routed.coarse;
+    let changed = design(&DEF.replace("X 0 DO 13 STEP 700", "X 0 DO 7 STEP 1400"));
+    let supply = supply::supply(&changed, &lib, 1).unwrap();
+    let inputs = inputs::derive(&changed, &lib).unwrap();
+    let mut candidates: Vec<BTreeSet<Node>> = inputs
+        .nets
+        .iter()
+        .map(|net| {
+            net.terminals
+                .iter()
+                .flat_map(|terminal| &terminal.access)
+                .map(|access| {
+                    let (x, y) = supply.cell(access.node.x, access.node.y).unwrap();
+                    Node {
+                        x,
+                        y,
+                        layer: supply.layer(inputs.layer_name(access.node.layer)).unwrap(),
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    // The expanded guide also checks its input if callers reuse GuideCells
+    // from the old grid, or provide an out-of-range layer themselves.
+    assert!(matches!(
+        routed.guides.layered(&inputs, &supply),
+        Err(ariadne_pnr::route::detailed::DetailedError::BadRect { .. })
+    ));
+    assert_eq!(candidates.len(), coarse.routes.len());
+    assert!(matches!(
+        flow::guides(&supply, &candidates, &coarse),
+        Err(Error::GuideEdgeOutsideGrid { .. })
+    ));
+    for tree in &mut coarse.routes {
+        tree.clear();
+    }
+    let cell = |x, y, layer| Node { x, y, layer };
+    for outside in [
+        cell(6, 0, 0),
+        cell(0, 9, 0),
+        cell(0, 0, 4),
+        cell(usize::MAX, 0, 1),
+    ] {
+        candidates[1].insert(outside);
+        assert_eq!(
+            flow::guides(&supply, &candidates, &coarse),
+            Err(Error::GuideCandidateOutsideGrid {
+                net: 1,
+                cell: outside
+            })
+        );
+        candidates[1].remove(&outside);
+    }
+    let mut guides = flow::guides(&supply, &candidates, &coarse).unwrap();
+    assert!(guides.layered(&inputs, &supply).is_ok());
+    guides.nets[1][0].layer = supply.layers().len();
+    assert_eq!(
+        guides.layered(&inputs, &supply),
+        Err(ariadne_pnr::route::detailed::DetailedError::BadRect { net: 1, rect: 0 })
+    );
+    for (from, kind) in [
+        (cell(5, 0, 2), EdgeKind::Wire), // horizontal edge past the last column
+        (cell(0, 8, 1), EdgeKind::Wire), // vertical edge past the last row
+        (cell(0, 0, 3), EdgeKind::Via),  // no layer above the last
+        (cell(0, 0, usize::MAX), EdgeKind::Via),
+        (cell(usize::MAX, 0, 2), EdgeKind::Wire),
+    ] {
+        let edge = Edge { from, kind };
+        coarse.routes[2] = vec![edge];
+        assert_eq!(
+            flow::guides(&supply, &candidates, &coarse),
+            Err(Error::GuideEdgeOutsideGrid { net: 2, edge })
+        );
+    }
+}
+
+/// The GCell columns 8 to 10 hold no coarse capacity on any signal layer
+/// across the obstacle's rows, while the columns beside it keep theirs. Lok
+/// has no `TRACKS` statement and no capacity anywhere.
+#[test]
+fn the_obstacle_leaves_no_capacity_on_its_layers() {
+    let supply = supply::supply(&design(DEF), &library(), 1).expect("the supply derives");
+    for (_, name) in SIGNAL_LAYERS {
+        let layer = supply.layer(name).expect("the layer is in the stack");
+        let vertical = supply.grid().direction(layer) == Some(global::Direction::Vertical);
+        let (inside, beside) = if vertical {
+            (Node { x: 8, y: 1, layer }, Node { x: 8, y: 5, layer })
+        } else {
+            (Node { x: 8, y: 1, layer }, Node { x: 4, y: 1, layer })
+        };
+        let wire = |from| Edge {
+            from,
+            kind: EdgeKind::Wire,
+        };
+        assert_eq!(supply.grid().capacity(wire(inside)), Some(0), "{name}");
+        let capacity = supply
+            .grid()
+            .capacity(wire(beside))
+            .expect("an edge of the grid");
+        if name == "Lok" {
+            assert_eq!(capacity, 0);
+        } else {
+            assert!(capacity > 0, "{name}");
+        }
+    }
+}
+
+#[test]
+fn the_flow_routes_the_fixture_and_its_report_is_deterministic() {
+    let first = routed();
+    let text = written(&first.design);
+    assert_eq!(text, routed_text(), "a second run writes the same DEF");
+    assert_eq!(first.report.to_json(), routed().report.to_json());
+    let report = &first.report;
+    assert_eq!((report.grid.columns, report.grid.rows), (12, 9));
+    assert_eq!(
+        report.grid.layers,
+        (4, ["Lok", "S1", "S2", "S3"].map(String::from).to_vec())
+    );
+    assert!(
+        report.coarse.iterations >= 1
+            && report.coarse.history.0.len() as u32 == report.coarse.iterations
+    );
+    assert_eq!(
+        report.coarse.history.0.last().map(|i| i.overused_edges),
+        Some(0)
+    );
+    assert_eq!(
+        report.detailed.history.0.last().map(|i| i.violations),
+        Some(0)
+    );
+    assert_eq!((report.violations, report.nets_omitted), (0, 0));
+    let nets: Vec<_> = report.nets.iter().map(|net| net.name.as_str()).collect();
+    assert_eq!(nets, ["n1", "n2", "n3", "n4", "n5"]);
+    assert_eq!(
+        report.nets[3].by_layer,
+        [("S1".to_owned(), 770), ("S2".to_owned(), 4200)]
+    );
+    let n1 = &report.nets[0];
+    assert_eq!(n1.guide_cells, 27);
+    assert_eq!(n1.terminals, 3, "the multi-pin net");
+    assert!(
+        n1.by_layer.len() >= 2,
+        "a multilayer route: {:?}",
+        n1.by_layer
+    );
+    assert!(
+        n1.by_via.iter().any(|(via, _)| via == "S1_Cut1_S2"),
+        "{:?}",
+        n1.by_via
+    );
+    assert!(
+        report.nets[4].wires == 0,
+        "a net of one terminal is not wired"
+    );
+    let (wirelength, by_layer, vias, by_via) = report.totals();
+    assert_eq!(
+        wirelength,
+        report.nets.iter().map(|net| net.wirelength).sum::<u64>()
+    );
+    assert_eq!(vias, report.nets.iter().map(|net| net.vias).sum::<u64>());
+    // No TRACKS names Lok, so no coarse edge and no pin is on it, and the
+    // detailed route may not use it either.
+    let used: Vec<_> = by_layer.iter().map(|(layer, _)| layer.as_str()).collect();
+    assert!(!used.contains(&"Lok"), "{used:?}");
+    assert_eq!(by_via.iter().map(|(_, count)| *count).sum::<u64>(), vias);
+    let json = report.to_json();
+    for expected in [
+        "\"schema\":\"ariadne-pnr/route/1\"",
+        "\"wirelength\":23520",
+        "\"violations\":0",
+        "\"unrouted\":0",
+    ] {
+        assert!(json.contains(expected), "{expected}: {json}");
+    }
+    // The written wiring reads back with everything else unchanged.
+    let back = design(&text);
+    let input = design(DEF);
+    assert_eq!(back.components, input.components);
+    assert_eq!(back.pins, input.pins);
+    assert_eq!(back.special_nets, input.special_nets);
+    assert_eq!(back.blockages, input.blockages);
+    for (net, was) in back.nets.iter().zip(&input.nets) {
+        assert_eq!((&net.name, &net.connections), (&was.name, &was.connections));
+    }
+    let vias: usize = back
+        .nets
+        .iter()
+        .flat_map(|net| &net.routes)
+        .map(|route| route.segments.len())
+        .sum();
+    assert!(vias >= report.nets.iter().map(|net| net.wires).sum::<usize>());
+    assert!(back.nets.iter().all(|net| net
+        .routes
+        .iter()
+        .all(|route| route.status == RouteStatus::Routed)));
+}
+
+#[test]
+fn the_detour_stays_clear_of_the_obstacle_and_a_seeded_wire_through_it_fails() {
+    let first = routed();
+    let lines = supply::supply(&design(DEF), &library(), 1)
+        .expect("the supply derives")
+        .x_lines()
+        .to_vec();
+    // The coarse tree of n1 reaches the columns right of the obstacle, which
+    // it can only cross by leaving rows 1 to 2.
+    assert!(
+        first.coarse.routes[0]
+            .iter()
+            .any(|edge| lines[edge.from.x] >= OBSTACLE[2]),
+        "{:?}",
+        first.coarse.routes[0]
+    );
+    let shapes = stream(&written(&first.design));
+    assert!(shapes.of_net("n1").count() > 3);
+    assert!(through_obstacle(&shapes).is_empty());
+    let seeded = add_wire(
+        &written(&first.design),
+        "n5",
+        "S2",
+        (6000, 1000),
+        (7000, 1000),
+    );
+    assert_eq!(through_obstacle(&stream(&seeded)), [("n5".to_owned(), 5)]);
+}
+
+#[test]
+fn a_non_converged_coarse_route_is_a_bounded_failure() {
+    let options = Options {
+        global: Schedule {
+            max_iterations: 5,
+            present_factor: 0,
+            history_increment: 0,
+            ..Schedule::default()
+        },
+        ..Options::default()
+    };
+    let error = flow::route(&design(TIGHT), &library(), &options).expect_err("two nets, one edge");
+    let Error::NotConverged {
+        iterations,
+        overused_edges,
+        total_overuse,
+        worst_edges,
+    } = &error
+    else {
+        panic!("{error}");
+    };
+    assert_eq!((*iterations, *overused_edges, *total_overuse), (5, 1, 1));
+    assert_eq!(worst_edges.len(), 1);
+    assert_eq!((worst_edges[0].1, worst_edges[0].2), (2, 1));
+    assert_eq!(
+        worst_edges[0].0,
+        Edge {
+            from: Node {
+                x: 0,
+                y: 1,
+                layer: 1
+            },
+            kind: EdgeKind::Wire
+        }
+    );
+    let text = format!("{error}");
+    assert!(
+        text.contains("did not converge in 5 iterations") && text.contains("used 2 of 1"),
+        "{text}"
+    );
+    // The schedule's default converges nothing here either: the edge is the
+    // only way for both nets.
+    assert!(matches!(
+        flow::route(&design(TIGHT), &library(), &Options::default()),
+        Err(Error::NotConverged { .. })
+    ));
+}
+
+#[test]
+fn the_checker_passes_nets_routed_and_finds_a_dropped_via_and_a_short() {
+    let dir = temp("check");
+    let text = routed_text();
+    let gate = nets_routed(&dir, &text);
+    assert_eq!(gate.status(), Status::Pass, "{:?}", gate.checks);
+    assert!(gate
+        .checks
+        .iter()
+        .any(|check| check.name == "def_geometry" && check.status() == Status::Pass));
+    assert!(gate
+        .checks
+        .iter()
+        .any(|check| check.name == "wired" && check.status() == Status::Pass));
+    let open = nets_routed(&dir, &without_vias(&text, "n3"));
+    assert_eq!(open.status(), Status::Fail, "{:?}", open.checks);
+    assert!(
+        codes(&open, Status::Fail, "net_open") >= 1,
+        "{:?}",
+        open.checks
+    );
+    let short = nets_routed(
+        &dir,
+        &add_wire(&text, "n3", "S1", (1890, 2000), (1890, 2200)),
+    );
+    assert_eq!(short.status(), Status::Fail);
+    assert!(
+        codes(&short, Status::Fail, "net_short") >= 1,
+        "{:?}",
+        short.checks
+    );
+    std::fs::remove_dir_all(&dir).expect("the directory goes");
+}
+
+#[test]
+fn openroad_imports_the_routed_def() {
+    if !with_openroad() {
+        return;
+    }
+    let dir = temp("openroad");
+    std::fs::write(dir.join("technology.lef"), TECH).expect("the LEF writes");
+    std::fs::write(dir.join("macros.lef"), CELLS).expect("the LEF writes");
+    std::fs::write(dir.join("routed.def"), routed_text()).expect("the DEF writes");
+    std::fs::write(dir.join("routed-import.tcl"), IMPORT).expect("the script writes");
+    let output = Command::new("openroad")
+        .current_dir(&dir)
+        .args(["-no_init", "-exit", "routed-import.tcl"])
+        .output()
+        .expect("openroad runs");
+    std::fs::remove_dir_all(&dir).expect("the directory goes");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{text}");
+    assert!(
+        text.contains("ARIADNE IMPORT OK regular_nets=5 special_nets=2 connections=28"),
+        "{text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.contains("[WARNING") || line.contains("[ERROR")),
+        "{text}"
+    );
+}
+
+/// The stream: every layer of the map carries a rectangle, and `klt layers`
+/// reads the same layers from the file.
+#[test]
+fn the_stream_covers_every_layer_of_the_coverage_claim() {
+    let shapes = stream(&routed_text());
+    let layers = shapes.layers();
+    for (lef, layer, datatype) in map().entries() {
+        assert!(
+            layers
+                .iter()
+                .any(|((l, d), count)| l == layer && d == datatype && *count > 0),
+            "no shape on {lef}"
+        );
+    }
+    assert_eq!(layers.len(), map().entries().len());
+    let bytes = shapes.gdsii().expect("the stream writes");
+    assert_eq!(
+        bytes,
+        shapes.gdsii().expect("the stream writes again"),
+        "not deterministic"
+    );
+    if !with_klt() {
+        return;
+    }
+    let dir = temp("layers");
+    std::fs::write(dir.join("routed.gds"), &bytes).expect("the stream writes");
+    let output = Command::new("klt")
+        .args(["layers", "routed.gds", "--format", "json"])
+        .current_dir(&dir)
+        .output()
+        .expect("klt runs");
+    std::fs::remove_dir_all(&dir).expect("the directory goes");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = Json::parse(&String::from_utf8_lossy(&output.stdout)).expect("the report reads");
+    let listed: BTreeSet<(i64, i64)> = report
+        .at("layers")
+        .items()
+        .map(|layer| (layer.at("layer").int(), layer.at("datatype").int()))
+        .collect();
+    let written: BTreeSet<(i64, i64)> = layers
+        .into_iter()
+        .map(|((layer, datatype), _)| (i64::from(layer), i64::from(datatype)))
+        .collect();
+    assert_eq!(listed, written);
+}
+
+#[test]
+fn klt_drc_passes_the_routed_stream_and_fails_a_seeded_fault() {
+    if !with_drc() {
+        return;
+    }
+    let dir = temp("drc");
+    let text = routed_text();
+    let clean = stream(&text);
+    std::fs::write(
+        dir.join("clean.gds"),
+        clean.gdsii().expect("the stream writes"),
+    )
+    .expect("the file writes");
+    // Coincident points draw a width square. Its left edge at 1970 is 10
+    // DBU from the right edge of n1's S1 wire at 1960 (required gap 70).
+    let fault = stream(&text.replace(
+        "- n5 ( u0 A ) ;",
+        "- n5 ( u0 A ) + ROUTED S1 ( 2040 2200 ) ( 2040 2200 ) ;",
+    ));
+    assert_eq!(clean.of_net("n5").count() + 1, fault.of_net("n5").count());
+    std::fs::write(
+        dir.join("fault.gds"),
+        fault.gdsii().expect("the stream writes"),
+    )
+    .expect("the file writes");
+    std::fs::write(dir.join("route.drc"), DECK).expect("the deck writes");
+    std::fs::write(dir.join("route.rules"), RULES).expect("the manifest writes");
+    let rules: Vec<&str> = RULES
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let run = |layout: &str, control: Option<&str>| {
+        let mut command = Command::new("klt");
+        command.args([
+            "drc",
+            layout,
+            "--engine",
+            "klayout",
+            "--deck-file",
+            "route.drc",
+            "--expect-rule-categories-file",
+            "route.rules",
+            "--format",
+            "json",
+        ]);
+        if let Some(control) = control {
+            command.args(["--negative-control", control]);
+        }
+        let output = command.current_dir(&dir).output().expect("klt drc runs");
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Json::parse(&stdout).unwrap_or_else(|why| panic!("no report ({why}): {stdout}{stderr}"))
+    };
+    let clean = run("clean.gds", Some("fault.gds"));
+    assert_eq!(clean.at("status").str(), "clean");
+    assert_eq!(clean.at("violation_count").int(), 0);
+    let coverage = clean.at("coverage");
+    let checked: BTreeSet<&str> = coverage
+        .at("rules_checked")
+        .items()
+        .map(|rule| rule.str())
+        .collect();
+    let skipped = coverage.at("skipped");
+    assert_eq!(checked, rules.iter().copied().collect());
+    assert!(
+        skipped.items().next().is_none() && coverage.at("rules_skipped").items().next().is_none()
+    );
+    assert!(coverage.at("known").boolean());
+    let assertion = clean.at("coverage_assertion");
+    assert_eq!(
+        (
+            assertion.at("satisfied").boolean(),
+            assertion.at("kind").str()
+        ),
+        (true, "expected_rule_category_names")
+    );
+    assert_eq!(clean.at("negative_control").at("status").str(), "passed");
+    // The same square as a `RECT` patch, in both X-corner orders.
+    for (file, rect) in [
+        ("ordered.gds", "-70 -70 70 70"),
+        ("reversed.gds", "70 -70 -70 70"),
+    ] {
+        let patch = stream(&text.replace(
+            "- n5 ( u0 A ) ;",
+            &format!("- n5 ( u0 A ) + ROUTED S1 ( 2040 2200 0 ) RECT ( {rect} ) ;"),
+        ));
+        std::fs::write(dir.join(file), patch.gdsii().expect("the stream writes"))
+            .expect("the file writes");
+        let report = run("clean.gds", Some(file));
+        assert_eq!(
+            report.at("negative_control").at("status").str(),
+            "passed",
+            "{rect}"
+        );
+    }
+    for name in ["klt_version", "klayout_version"] {
+        assert!(!clean.at("provenance").at(name).str().is_empty());
+    }
+    let hash = clean
+        .at("provenance")
+        .at("deck")
+        .at("content_hash")
+        .str()
+        .to_owned();
+    assert!(hash.starts_with("sha256:"), "{hash}");
+    let fault = run("fault.gds", None);
+    assert_eq!(fault.at("status").str(), "violations");
+    assert!(
+        fault.at("rule_counts").at("s1.space.1").int() >= 1,
+        "{}",
+        fault.at("rule_counts").show()
+    );
+    let checked: BTreeSet<&str> = fault
+        .at("coverage")
+        .at("rules_checked")
+        .items()
+        .map(|rule| rule.str())
+        .collect();
+    assert_eq!(checked, rules.iter().copied().collect());
+    // Keep n3's 170-by-170 pads. With a 26-by-26 cut its right margin
+    // is 85 - (dx + 13) DBU. Move a cut entirely off both pads as well.
+    for (file, dx, dy, status) in [
+        ("displaced.gds", 400, 300, "violations"),
+        ("margin-4.gds", 68, 0, "violations"),
+        ("margin-5.gds", 67, 0, "clean"),
+    ] {
+        let via = format!(
+            "VIAS 1 ; - shifted + RECT S1 ( -85 -85 ) ( 85 85 )
+            + RECT Cut1 ( {} {} ) ( {} {} ) + RECT S2 ( -85 -85 ) ( 85 85 ) ; END VIAS",
+            dx - 13,
+            dy - 13,
+            dx + 13,
+            dy + 13
+        );
+        let layout = text
+            .replace("NETS 5 ;", &format!("{via}\nNETS 5 ;"))
+            .replace("( 3150 1820 0 ) S1_Cut1_S2", "( 3150 1820 0 ) shifted");
+        let stream = stream(&layout);
+        let cut = [3137 + dx, 1807 + dy, 3163 + dx, 1833 + dy];
+        assert!(stream
+            .of_net("n3")
+            .any(|shape| shape.layer == 4 && shape.rect == cut));
+        std::fs::write(dir.join(file), stream.gdsii().unwrap()).unwrap();
+        let report = run(file, None);
+        assert_eq!(report.at("status").str(), status, "{file}");
+        if status == "violations" {
+            for rule in ["s1.cut1.enclosure.1", "s2.cut1.enclosure.1"] {
+                assert!(
+                    report.at("rule_counts").at(rule).int() > 0,
+                    "{file}: {rule}"
+                );
+            }
+        }
+    }
+    let control = run("clean.gds", Some("displaced.gds"));
+    assert_eq!(control.at("negative_control").at("status").str(), "passed");
+    std::fs::remove_dir_all(&dir).expect("the directory goes");
+}
+
+/// A JSON reader for the `klt` reports: enough for the members these tests
+/// read, with objects and arrays in document order.
+#[derive(Debug, Clone)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn parse(text: &str) -> Result<Self, String> {
+        let bytes: Vec<char> = text.chars().collect();
+        let mut at = 0;
+        let value = Self::value(&bytes, &mut at)?;
+        Self::space(&bytes, &mut at);
+        if at == bytes.len() {
+            Ok(value)
+        } else {
+            Err(format!("trailing input at {at}"))
+        }
+    }
+
+    fn space(bytes: &[char], at: &mut usize) {
+        while bytes.get(*at).is_some_and(|c| c.is_whitespace()) {
+            *at += 1;
+        }
+    }
+
+    fn value(bytes: &[char], at: &mut usize) -> Result<Self, String> {
+        Self::space(bytes, at);
+        match bytes.get(*at) {
+            Some('{') => {
+                *at += 1;
+                let mut members = Vec::new();
+                Self::space(bytes, at);
+                if bytes.get(*at) == Some(&'}') {
+                    *at += 1;
+                    return Ok(Self::Object(members));
+                }
+                loop {
+                    let key = match Self::value(bytes, at)? {
+                        Self::String(key) => key,
+                        _ => return Err("a key that is not a string".to_owned()),
+                    };
+                    Self::space(bytes, at);
+                    if bytes.get(*at) != Some(&':') {
+                        return Err("expected :".to_owned());
+                    }
+                    *at += 1;
+                    members.push((key, Self::value(bytes, at)?));
+                    Self::space(bytes, at);
+                    match bytes.get(*at) {
+                        Some(',') => *at += 1,
+                        Some('}') => {
+                            *at += 1;
+                            return Ok(Self::Object(members));
+                        }
+                        _ => return Err("expected , or }".to_owned()),
+                    }
+                }
+            }
+            Some('[') => {
+                *at += 1;
+                let mut items = Vec::new();
+                Self::space(bytes, at);
+                if bytes.get(*at) == Some(&']') {
+                    *at += 1;
+                    return Ok(Self::Array(items));
+                }
+                loop {
+                    items.push(Self::value(bytes, at)?);
+                    Self::space(bytes, at);
+                    match bytes.get(*at) {
+                        Some(',') => *at += 1,
+                        Some(']') => {
+                            *at += 1;
+                            return Ok(Self::Array(items));
+                        }
+                        _ => return Err("expected , or ]".to_owned()),
+                    }
+                }
+            }
+            Some('"') => {
+                *at += 1;
+                let mut text = String::new();
+                loop {
+                    match bytes.get(*at) {
+                        Some('"') => {
+                            *at += 1;
+                            return Ok(Self::String(text));
+                        }
+                        Some('\\') => {
+                            *at += 1;
+                            let escaped = bytes.get(*at).ok_or("an unfinished escape")?;
+                            text.push(match escaped {
+                                'n' => '\n',
+                                't' => '\t',
+                                'r' => '\r',
+                                other => *other,
+                            });
+                            *at += 1;
+                        }
+                        Some(character) => {
+                            text.push(*character);
+                            *at += 1;
+                        }
+                        None => return Err("an unfinished string".to_owned()),
+                    }
+                }
+            }
+            Some(_) => {
+                let start = *at;
+                while bytes
+                    .get(*at)
+                    .is_some_and(|c| !matches!(c, ',' | '}' | ']' | ' ') && !c.is_whitespace())
+                {
+                    *at += 1;
+                }
+                let token: String = bytes[start..*at].iter().collect();
+                match token.as_str() {
+                    "null" => Ok(Self::Null),
+                    "true" => Ok(Self::Bool(true)),
+                    "false" => Ok(Self::Bool(false)),
+                    _ => token
+                        .parse()
+                        .ok()
+                        .map(Self::Number)
+                        .ok_or_else(|| format!("bad token {token}")),
+                }
+            }
+            None => Err("an unfinished value".to_owned()),
+        }
+    }
+
+    fn at(&self, key: &str) -> &Json {
+        self.at_opt(key)
+            .unwrap_or_else(|| panic!("no member {key}: {}", self.show()))
+    }
+
+    fn at_opt(&self, key: &str) -> Option<&Json> {
+        match self {
+            Self::Object(members) => members
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value),
+            _ => None,
+        }
+    }
+
+    fn items(&self) -> std::slice::Iter<'_, Json> {
+        match self {
+            Self::Array(items) => items.iter(),
+            _ => panic!("not an array: {}", self.show()),
+        }
+    }
+
+    fn str(&self) -> &str {
+        match self {
+            Self::String(text) => text,
+            _ => panic!("not a string: {}", self.show()),
+        }
+    }
+
+    fn int(&self) -> i64 {
+        match self {
+            Self::Number(value) => *value as i64,
+            _ => panic!("not a number: {}", self.show()),
+        }
+    }
+
+    fn boolean(&self) -> bool {
+        match self {
+            Self::Bool(value) => *value,
+            _ => panic!("not a boolean: {}", self.show()),
+        }
+    }
+
+    fn show(&self) -> String {
+        match self {
+            Self::Null => "null".to_owned(),
+            Self::Bool(value) => value.to_string(),
+            Self::Number(value) => value.to_string(),
+            Self::String(text) => format!("{text:?}"),
+            Self::Array(items) => format!("[{} items]", items.len()),
+            Self::Object(members) => format!(
+                "{{{}}}",
+                members
+                    .iter()
+                    .map(|(key, _)| key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        }
+    }
+}
+
+#[test]
+fn emitted_metal_stays_in_the_union_of_its_layers_guide_cells() {
+    let first = routed();
+    let supply = supply::supply(&design(DEF), &library(), 1).unwrap();
+    let inputs = inputs::derive(&design(DEF), &library()).unwrap();
+    let guides = first.guides.layered(&inputs, &supply).unwrap();
+    let geometry = stream(&written(&first.design));
+    let xs = supply.x_lines();
+    let ys = supply.y_lines();
+    for (net, guide) in inputs.nets.iter().zip(&guides) {
+        for shape in geometry.of_net(&net.name) {
+            let Some(&(_, layer)) = SIGNAL_LAYERS
+                .iter()
+                .find(|(number, _)| *number == shape.layer)
+            else {
+                continue; // Cut layers have no GCell plane.
+            };
+            let [x0, y0, x1, y1] = shape.rect;
+            assert!(xs[0] <= x0 && x1 <= xs[xs.len() - 1]);
+            assert!(ys[0] <= y0 && y1 <= ys[ys.len() - 1]);
+            // Guides follow grid lines. Every GCell whose interior meets
+            // this metal must be open on this layer, even between stops.
+            for x in xs.windows(2).filter(|x| x[0] < x1 && x0 < x[1]) {
+                for y in ys.windows(2).filter(|y| y[0] < y1 && y0 < y[1]) {
+                    assert!(
+                        guide
+                            .iter()
+                            .any(|(on, rect)| inputs.layer_name(*on) == layer
+                                && rect.contains(x[0], y[0])
+                                && rect.contains(x[1], y[1])),
+                        "{shape:?} outside the {layer} guide in {x:?} x {y:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `DEF` with `n4` declared in `SPECIALNETS` alone, `regular` in its former
+/// place and its pin at `pin`.
+fn n4_special(regular: &str, pin: &str) -> String {
+    DEF.replace("    - n4 ( PIN in_a ) ( u7 A ) ;\n", regular)
+        .replace(
+            "SPECIALNETS 2 ;\n",
+            "SPECIALNETS 3 ;\n    - n4 ( PIN in_a ) ( u7 A ) + USE SIGNAL ;\n",
+        )
+        .replace(
+            "NETS 5 ;\n    - n1",
+            &format!("NETS {} ;\n    - n1", 4 + regular.lines().count()),
+        )
+        .replace("( 210 3710 )", pin)
+}
+
+#[test]
+fn a_special_only_signal_net_is_required_and_written_in_section_order() {
+    let options = Options::default();
+    let blocked = design(&n4_special("", "( 6400 1520 )"));
+    match flow::route(&blocked, &library(), &options) {
+        Err(Error::Unrouted { left_out, .. }) => assert_eq!(left_out, ["n4"]),
+        other => panic!("an inaccessible n4 is not a success: {other:?}"),
+    }
+    let open = design(&n4_special("    - vdd + USE SIGNAL ;\n", "( 210 3710 )"));
+    let routed = flow::route(&open, &library(), &options).expect("it routes");
+    let back = design(&written(&routed.design));
+    let n4 = back.nets.iter().find(|net| net.name == "n4").expect("n4");
+    assert!(!n4.routes.is_empty());
+    assert_eq!(back.special_nets, open.special_nets);
+}
+
+#[test]
+fn routing_and_connectivity_include_assignments_from_pins() {
+    let lib = library();
+    let dir = temp("pin-assignments");
+    let implicit = DEF.replace("( PIN in_a ) ( u7 A )", "( u7 A )");
+    let pins_only = "VERSION 5.8 ; DESIGN AriadneRouted ; UNITS DISTANCE MICRONS 1000 ;
+        DIEAREA ( 0 0 ) ( 8400 6300 ) ;
+        GCELLGRID X 0 DO 13 STEP 700 ; GCELLGRID Y 0 DO 10 STEP 700 ;
+        TRACKS X 210 DO 20 STEP 420 LAYER S1 S3 ; TRACKS Y 140 DO 22 STEP 280 LAYER S2 ;
+        BLOCKAGES 1 ; - LAYER S2 RECT ( 5600 0 ) ( 7700 2700 ) ; END BLOCKAGES
+        PINS 2 ;
+        - in_a + NET n4 + LAYER S2 ( -70 -70 ) ( 70 70 ) + PLACED ( 1050 6020 ) N ;
+        - other + NET n4 + LAYER S2 ( -70 -70 ) ( 70 70 ) + PLACED ( 3150 6020 ) N ;
+        END PINS END DESIGN";
+    for (text, in_a) in [(implicit.as_str(), "210 3710"), (pins_only, "1050 6020")] {
+        let parsed = def::validate(text, &lib).unwrap();
+        let routed = flow::route(&parsed, &lib, &Options::default()).unwrap();
+        let n4 = routed
+            .report
+            .nets
+            .iter()
+            .find(|net| net.name == "n4")
+            .unwrap();
+        assert_eq!(n4.terminals, 2);
+        assert!(n4.wires > 0);
+        let mut emitted = def::validate(&written(&routed.design), &lib).unwrap();
+        assert_eq!(emitted.pins, parsed.pins);
+        assert_eq!(nets_routed(&dir, &written(&emitted)).status(), Status::Pass);
+        emitted
+            .nets
+            .iter_mut()
+            .find(|net| net.name == "n4")
+            .unwrap()
+            .routes
+            .clear();
+        let open = nets_routed(&dir, &written(&emitted));
+        for code in ["net_open", "net_unrouted"] {
+            assert!(
+                open.checks
+                    .iter()
+                    .flat_map(|check| &check.findings)
+                    .any(|finding| finding.subject == "n4" && finding.code == code),
+                "{:?}",
+                open.checks
+            );
+        }
+        let blocked = def::validate(&text.replace(in_a, "6400 1520"), &lib).unwrap();
+        let Err(Error::Unrouted {
+            left_out, findings, ..
+        }) = flow::route(&blocked, &lib, &Options::default())
+        else {
+            panic!("in_a cannot be reached");
+        };
+        assert_eq!(left_out, ["n4"]);
+        assert_eq!(findings, ["net n4: PIN in_a"]);
+    }
+    // One physical pin cannot join two nets with conflicting declarations.
+    let conflict = DEF.replace("in_a + NET n4", "in_a + NET other");
+    let Err(Error::Unrouted {
+        left_out, findings, ..
+    }) = flow::route(
+        &def::validate(&conflict, &lib).unwrap(),
+        &lib,
+        &Options::default(),
+    )
+    else {
+        panic!("in_a is assigned to a different net");
+    };
+    assert_eq!(left_out, ["n4"]);
+    assert_eq!(findings, ["net n4: PIN in_a"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_supply_by_effective_use_is_not_a_required_signal_net() {
+    let text = DEF.replace("NETS 5 ;\n", "NETS 6 ;\n").replace(
+        "    - n5 ( u0 A ) ;\n",
+        "    - n5 ( u0 A ) ;\n    - vdd ( u0 VPWR ) ( u1 VPWR ) ;\n",
+    );
+    flow::route(&design(&text), &library(), &Options::default()).expect("vdd is power");
+}
+
+/// A via and wires whose rectangles are computed by hand: every dimension in
+/// database units, half a width past an implicit end, a square at a special
+/// bend and nothing past a stated zero extension.
+#[test]
+fn the_stream_draws_generated_vias_wire_ends_and_bends_at_full_scale() {
+    let text = DEF.replace(
+        "NETS 5 ;\n    - n1 ( u0 Y ) ( u1 A ) ( PIN out_y ) ;",
+        "VIAS 1 ;\n    - cut26 + VIARULE r + CUTSIZE 26 26 + LAYERS S1 Cut1 S2 \
+         + CUTSPACING 40 40 + ENCLOSURE 10 10 20 20 ;\nEND VIAS\n\
+         NETS 5 ;\n    - n1 ( u0 Y ) ( u1 A ) ( PIN out_y ) \
+         + ROUTED S1 ( 1000 2000 ) ( 1000 3000 ) NEW S1 ( 4000 2000 ) cut26 ;",
+    );
+    let rects = |shapes: &Stream, net: &str| -> Vec<[i64; 4]> {
+        shapes.of_net(net).map(|shape| shape.rect).collect()
+    };
+    let shapes = stream(&text);
+    assert_eq!(
+        rects(&shapes, "n1"),
+        [
+            [930, 1930, 1070, 3070],
+            [3987, 1987, 4013, 2013],
+            [3977, 1977, 4023, 2023],
+            [3967, 1967, 4033, 2033],
+        ]
+    );
+    for (path, expected) in [
+        (
+            "( 100 150 ) ( 200 150 ) ( 200 250 )",
+            vec![
+                [100, 100, 200, 200],
+                [150, 100, 250, 200],
+                [150, 150, 250, 250],
+            ],
+        ),
+        (
+            "( 100 150 ) ( 200 150 0 ) ( 200 250 )",
+            vec![[100, 100, 200, 200], [150, 150, 250, 250]],
+        ),
+    ] {
+        let text = DEF.replace(
+            "+ ROUTED S2 140 ( 140 2730 ) ( 8260 2730 )",
+            &format!("+ ROUTED S2 100 {path}\n      NEW S2 140 ( 140 2730 ) ( 8260 2730 )"),
+        );
+        let drawn = rects(&stream(&text), "vdd");
+        assert_eq!(drawn[..expected.len()], expected[..], "{path}");
+    }
+}
+
+#[test]
+fn retained_wiring_cannot_use_a_known_illegal_via() {
+    // The cut is 400 DBU to the right and 300 above its pads.
+    let invalid = "- shift + RECT S1 ( -85 -85 ) ( 85 85 )
+        + RECT Cut1 ( 387 287 ) ( 413 313 ) + RECT S2 ( -85 -85 ) ( 85 85 ) ;";
+    let lib = library();
+    let baseline = routed().report;
+    for count in [1, inputs::MAX_FINDINGS + 1] {
+        let defs = (0..count)
+            .map(|i| invalid.replace("shift", &format!("shift{i}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sample = DEF.replace(
+            "NETS 5 ;",
+            &format!("VIAS {count} ;\n{defs}\nEND VIAS\nNETS 5 ;"),
+        );
+        let report = flow::route(&design(&sample), &lib, &Options::default())
+            .unwrap()
+            .report;
+        let json = Json::parse(&report.to_json()).unwrap();
+        let totals = json.at("totals");
+        assert_eq!(totals.at("violations").int(), 0);
+        assert_eq!(totals.at("unverified").int(), baseline.unverified as i64);
+        assert_eq!(totals.at("unused_illegal_vias").int(), count as i64);
+        assert!(report
+            .findings
+            .iter()
+            .any(|line| line.contains("illegal shift0:")));
+        assert_eq!(
+            report.findings.len() + report.dropped_findings,
+            baseline.findings.len() + baseline.dropped_findings + count
+        );
+
+        // The last definition can lie beyond the diagnostic sample.
+        let name = format!("shift{}", count - 1);
+        for (net, placed) in [
+            (
+                "n5",
+                sample.replace(
+                    "- n5 ( u0 A ) ;",
+                    &format!("- n5 ( u0 A ) + ROUTED S1 ( 7140 3500 ) {name} ;"),
+                ),
+            ),
+            (
+                "vss",
+                sample.replace(
+                    "+ USE GROUND",
+                    &format!("+ USE GROUND + FIXED S1 140 ( 7140 3500 ) {name}"),
+                ),
+            ),
+        ] {
+            assert_eq!(
+                flow::route(&design(&placed), &lib, &Options::default()),
+                Err(Error::IllegalViaPlacement {
+                    net: net.to_owned(),
+                    via: name.clone(),
+                    location: (7140, 3500),
+                    code: "via_enclosure",
+                })
+            );
+        }
+    }
+}
+
+/// A 40-DBU pad overhang exposes an outgoing half-width extension (70 DBU)
+/// that the fixture's ordinary 85-DBU pad covers.
+#[test]
+fn via_wire_ends_match_the_checked_route_and_the_independent_def_reader() {
+    let tech = TECH.replace(
+        "RECT ( -0.085 -0.085 ) ( 0.085 0.085 ) ;\nEND S1_Cut1_S2",
+        "RECT ( -0.040 -0.070 ) ( 0.040 0.070 ) ;\nEND S1_Cut1_S2",
+    );
+    let lib = library_with_tech(&tech);
+    let input = add_wire(DEF, "n5", "S2", (2035, 1820), (2175, 1820));
+    let routed = flow::route(&design(&input), &lib, &Options::default()).unwrap();
+    let text = written(&routed.design);
+    let explicit = "NEW S2 ( 2310 1820 0 )";
+    assert!(text.contains(explicit), "{text}");
+
+    // Join the paths again. Varying the incoming extension on S1 must
+    // leave the implicit half-width extension on S2 alone.
+    let implicit = text.replacen(explicit, "", 1);
+    let extended = implicit.replace("( 2310 1820 0 ) S1_Cut1_S2", "( 2310 1820 110 ) S1_Cut1_S2");
+    let dir = temp("via-ends");
+    std::fs::write(dir.join("technology.lef"), tech).unwrap();
+    std::fs::write(dir.join("macros.lef"), CELLS).unwrap();
+    std::fs::write(dir.join("layer_map.json"), LAYER_MAP).unwrap();
+    std::fs::write(
+        dir.join("compare.py"),
+        include_str!("compare-route-geometry.py"),
+    )
+    .unwrap();
+    let external = on_path("klayout", "-v");
+    if !external {
+        eprintln!("SKIPPED: comparing DEF and GDS requires klayout on PATH");
+    }
+    for (text, s1_end, s2_start, clearance) in [
+        (text, 1820, 2310, 95),
+        (implicit, 1820, 2240, 65),
+        (extended, 1930, 2240, 65),
+    ] {
+        let design = design(&text);
+        let stream = gds::route_geometry(&design, &lib, &map()).unwrap();
+        let incoming = [2240, 1530, 2380, s1_end];
+        let outgoing = [s2_start, 1750, 3150, 1890];
+        assert!(stream
+            .of_net("n3")
+            .any(|s| s.layer == 3 && s.rect == incoming));
+        let physical = inputs::derive(&design, &lib).unwrap();
+        for (layer, rect) in [("S1", incoming), ("S2", outgoing)] {
+            let doubled = rect.map(|x| i128::from(x) * 2);
+            assert!(physical
+                .obstacles
+                .iter()
+                .any(|obs| obs.net.as_deref() == Some("n3")
+                    && obs.layer == layer
+                    && obs.rect == doubled));
+        }
+        let s2: Vec<_> = stream.of_net("n3").filter(|s| s.layer == 5).collect();
+        assert!(s2.iter().any(|s| s.rect == outgoing));
+        let left = s2.iter().map(|s| s.rect[0]).min().unwrap();
+        assert_eq!(left - 2175, clearance);
+        if external {
+            std::fs::write(dir.join("routed.def"), text).unwrap();
+            std::fs::write(dir.join("routed.gds"), stream.gdsii().unwrap()).unwrap();
+            let output = Command::new("klayout")
+                .args(["-b", "-r", "compare.py"])
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("DEF and GDS route geometry agree"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_single_pin_with_two_ports_needs_both_ports_reachable() {
+    let text = DEF
+        .replace("( PIN in_a ) ( u7 A )", "( PIN in_a )")
+        .replace(
+            "+ LAYER S1 ( -70 -70 ) ( 70 70 )\n      + PLACED ( 210 3710 ) N",
+            "+ PORT + LAYER S1 ( -70 -70 ) ( 70 70 ) + PLACED ( 210 3710 ) N\n\
+         + PORT + LAYER S1 ( -70 -70 ) ( 70 70 ) + PLACED ( 6400 1520 ) N",
+        );
+    let lib = library();
+    for blocked in [text.clone(), text.replace(" + PLACED ( 6400 1520 ) N", "")] {
+        let design = def::validate(&blocked, &lib).unwrap();
+        let Err(Error::Unrouted {
+            left_out, findings, ..
+        }) = flow::route(&design, &lib, &Options::default())
+        else {
+            panic!("the second port of in_a cannot be reached");
+        };
+        assert_eq!(left_out, ["n4"]);
+        assert_eq!(findings, ["net n4: PIN in_a PORT 2"]);
+    }
+    let port = "+ PORT + LAYER S1 ( -70 -70 ) ( 70 70 ) + PLACED ( 6400 1520 ) N";
+    let blocked_count = inputs::MAX_FINDINGS + 3;
+    let many = text.replace(port, &format!("{port} ").repeat(blocked_count));
+    let Err(Error::Unrouted {
+        left_out,
+        findings,
+        dropped_findings,
+        ..
+    }) = flow::route(
+        &def::validate(&many, &lib).unwrap(),
+        &lib,
+        &Options::default(),
+    )
+    else {
+        panic!("all the extra ports are blocked");
+    };
+    assert_eq!(left_out, ["n4"]);
+    assert_eq!(findings.len(), flow::MAX_ERROR_ITEMS);
+    assert_eq!(dropped_findings, blocked_count - findings.len());
+
+    // A single inaccessible physical port has no other port to join.
+    let single = DEF
+        .replace("( PIN in_a ) ( u7 A )", "( PIN in_a )")
+        .replace("210 3710", "6400 1520");
+    flow::route(
+        &def::validate(&single, &lib).unwrap(),
+        &lib,
+        &Options::default(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn either_corner_order_of_a_rect_patch_streams_the_same_metal() {
+    let path = |rect: &str| {
+        DEF.replace(
+            "- n5 ( u0 A ) ;",
+            &format!("- n5 ( u0 A ) + ROUTED S1 ( 2040 2200 0 ) RECT ( {rect} ) ;"),
+        )
+    };
+    for rect in [
+        "-70 -70 70 70",
+        "70 -70 -70 70",
+        "-70 70 70 -70",
+        "70 70 -70 -70",
+    ] {
+        let shapes = stream(&path(rect));
+        let drawn: Vec<_> = shapes.of_net("n5").map(|s| (s.layer, s.rect)).collect();
+        assert_eq!(drawn, [(3, [1970, 2130, 2110, 2270])], "{rect}");
+    }
+}
+
+#[test]
+fn coincident_wire_points_stream_only_when_the_geometry_is_determined() {
+    let path = |ends: &str| {
+        DEF.replace(
+            "- n5 ( u0 A ) ;",
+            &format!("- n5 ( u0 A ) + ROUTED S1 {ends} ;"),
+        )
+    };
+    for ends in [
+        "( 1200 2200 ) ( 1200 2200 )",
+        "( 1200 2200 70 ) ( 1200 2200 )",
+    ] {
+        let shapes = stream(&path(ends));
+        let drawn: Vec<_> = shapes.of_net("n5").map(|s| (s.layer, s.rect)).collect();
+        assert_eq!(drawn, [(3, [1130, 2130, 1270, 2270])]);
+    }
+    assert_eq!(
+        stream(&path("( 1200 2200 0 ) ( 1200 2200 0 )"))
+            .of_net("n5")
+            .count(),
+        0
+    );
+    assert!(matches!(
+        gds::route_geometry(
+            &design(&path("( 1200 2200 0 ) ( 1200 2200 )")),
+            &library(),
+            &map()
+        ),
+        Err(gds::StreamError::Unsupported(_, _))
+    ));
+}
+
+#[test]
+fn sparse_stops_cannot_bridge_a_gap_in_the_layer_guide_with_an_access_patch() {
+    let text = "VERSION 5.8 ; DESIGN gap ; UNITS DISTANCE MICRONS 1000 ;
+        DIEAREA ( 0 0 ) ( 6400 1000 ) ;
+        GCELLGRID X 0 DO 17 STEP 400 ;
+        GCELLGRID Y 0 DO 2 STEP 1000 ;
+        TRACKS X 200 DO 2 STEP 6000 LAYER S1 S3 ;
+        TRACKS Y 500 DO 1 STEP 1000 LAYER Lok S2 ;
+        PINS 2 ;
+        - a + NET n + LAYER Lok ( -85 -85 ) ( 85 85 ) + LAYER S2 ( -85 -85 ) ( 85 85 )
+          + PLACED ( 200 500 ) N ;
+        - b + NET n + LAYER Lok ( -85 -85 ) ( 85 85 ) + LAYER S2 ( -85 -85 ) ( 85 85 )
+          + PLACED ( 6200 500 ) N ;
+        END PINS
+        NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS
+        SPECIALNETS 1 ; - rail + USE POWER + ROUTED Lok 170 ( 3000 500 ) ( 3400 500 ) ;
+        END SPECIALNETS END DESIGN";
+    let lib = library();
+    let design = def::validate(text, &lib).unwrap();
+    match flow::route(&design, &lib, &Options::default()) {
+        Err(Error::Unrouted { .. }) => {}
+        Ok(routed) => panic!("crossed the gap: {}", written(&routed.design)),
+        Err(other) => panic!("{other}"),
+    }
+    // Four 1600-DBU columns make the two expanded S2 guides meet at
+    // X=3200. Neither guide alone covers the long patch.
+    let wide = text.replace("17 STEP 400", "5 STEP 1600");
+    let routed = flow::route(
+        &def::validate(&wide, &lib).unwrap(),
+        &lib,
+        &Options::default(),
+    )
+    .unwrap();
+    let wiring = &routed.design.nets[0].routes;
+    assert!(
+        wiring
+            .iter()
+            .flat_map(|r| &r.segments)
+            .filter(|s| s.layer == "S2")
+            .flat_map(|s| &s.points)
+            .flat_map(|p| p.patches.iter().map(move |r| [
+                p.location.0 + r[0],
+                p.location.1 + r[1],
+                p.location.0 + r[2],
+                p.location.1 + r[3]
+            ]))
+            .any(|r| r == [200, 430, 6115, 570]),
+        "{wiring:?}"
+    );
+}
