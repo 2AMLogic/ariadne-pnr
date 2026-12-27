@@ -537,7 +537,12 @@ Yosys as above, `klt 0.10.11.dev1010+ge19c26bd1055`, OpenROAD
 merging `main` at `0badc25`, with the bus bit and supply net tests, the target
 has 64 tests, which passed in 320 s with the same command, none skipped, on a
 16-vCPU Linux host with Yosys and OpenROAD as above, `klt
-0.10.11.dev1159+gdfacaa51dee3` and the `klayout` application `0.30.12`:
+0.10.11.dev1159+gdfacaa51dee3` and the `klayout` application `0.30.12`. After
+merging `main` at `c368672`, with the changed-logic test after a register
+(#165), the target has 79 tests, which passed in 511 s with the same command,
+none skipped, on a 16-vCPU Linux host with Yosys and OpenROAD as above, `klt
+0.10.14.dev1239+ga53d10ccab03` and the `klayout` application `0.30.12`, under
+a load average of 20 to 55:
 
 | Test | Result |
 |---|---|
@@ -565,6 +570,7 @@ has 64 tests, which passed in 320 s with the same command, none skipped, on a
 | `q[1]` moved in the DEF | `inputs_unchanged` `fail`, `port_moved` |
 | `u_dff1` retyped to a flop with a clear | `inputs_unchanged` `fail`, `sequential_instance_retyped` |
 | `u_inv0` made a buffer | `equivalence` `fail`, `not_equivalent`, counterexample confirmed by simulation |
+| `u_inv2` made a buffer, the inverter after a register (`klt 0.10.14.dev1239+ga53d10ccab03`) | `equivalence` `fail`, `not_equivalent`, counterexample confirmed by simulation, first at cycle 1 |
 | a DEF net rewired; a DEF cell changed | `def_netlist_agree` `fail`, `net_missing_from_netlist` and `net_missing_from_def`; `instance_model_differs` |
 | both buses renumbered `[2:1]`; both renumbered `[1:2]`, in the netlists and in both DEFs | `inputs_unchanged`, `def_netlist_agree`, `equivalence` all `pass` |
 | on the `[2:1]` fixture, `n_3` wired to `PIN d[1]` instead of `PIN d[2]` | `def_netlist_agree` `fail`, one `net_missing_from_netlist` and one `net_missing_from_def`; `equivalence` `pass` |
@@ -614,12 +620,22 @@ the layout draws on `M2` and the DEF on `M1`, since OpenROAD's
 or adds one bar. `tests/check_wiring.rs` holds `def_geometry` on small
 designs of its own, with no external tool.
 
-A change that only shows after a register, such as an inverter made a buffer
-on a flop's output, came back `inconclusive` from `klt equiv` on this
-fixture: its counterexample search starts from an all-zero state and its
-simulation did not reproduce the trace. The checker reports that
-`unverified`. The changed-logic fixture puts the change before a register,
-where `klt equiv` returns a confirmed `counterexample`.
+A change that only shows after a register, an inverter made a buffer on the
+output of a flop (`u_inv2`), is a confirmed `counterexample` from `klt equiv`
+on this fixture, and `equivalence` fails as `not_equivalent`: checked on
+2026-12-27 with `klt 0.10.14.dev1239+ga53d10ccab03` (#165). Before the replay
+fixes of [klayout-tools#10930](https://github.com/2AMLogic/klayout-tools/issues/10930)
+and [klayout-tools#10948](https://github.com/2AMLogic/klayout-tools/issues/10948)
+it came back `inconclusive` and the checker reported it `unverified`: the
+replay testbench declared a two-bit port one bit wide and changed the data in
+the clock edge's own time step, so its simulation never reproduced the
+solver's trace. A `klt` from before them still does, and `with_tools()` skips
+only when `yosys` or `klt` is missing, so on such a host this test fails
+rather than skips. The change before a register (`u_inv0`) was confirmed
+throughout. On a
+design with a reset, a trace that ends before it defines the registers is
+still not reproduced, and the checker reports `unverified`
+([`checker-baselines.md`](checker-baselines.md#seeded-faults)).
 
 ### The metrics
 
