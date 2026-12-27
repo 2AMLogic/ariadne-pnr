@@ -5,8 +5,10 @@
 //! [`with_klayout`] a standalone `klayout` application; without them they
 //! print `SKIPPED` and return, which is not evidence of a verdict.
 use ariadne_pnr::check::{self, Gate, Report, Request, Status};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 const FIXTURE: &str = "tests/fixtures/check";
 const FILES: [&str; 11] = [
@@ -52,8 +54,22 @@ fn with_openroad() -> bool {
     ready
 }
 
-/// A copy of the fixture in a fresh temporary directory.
+/// Every fixture name [`fixture`] has allocated in this process.
+fn allocated() -> &'static Mutex<BTreeSet<String>> {
+    static ALLOCATED: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    ALLOCATED.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+/// A copy of the fixture in a fresh temporary directory under `name`, which
+/// no earlier [`fixture`] call in this process may have taken: tests run in
+/// parallel share the process, so a second copy would overwrite the first's
+/// edits.
 fn fixture(name: &str) -> PathBuf {
+    let fresh = allocated()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(name.to_owned());
+    assert!(fresh, "the fixture {name:?} is taken twice in this process");
     let dir =
         std::env::temp_dir().join(format!("ariadne-check-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -326,6 +342,27 @@ fn with(document: &str, member: &str) -> String {
         .strip_suffix('}')
         .expect("the document ends in }}");
     format!("{body}, {member}}}")
+}
+
+#[test]
+fn a_fixture_name_is_allocated_once_per_process() {
+    let dir = fixture("allocated-twice");
+    edit(&dir, "output.def", "NETS 8 ;", "NETS 9 ;");
+    let edited = std::fs::read_to_string(dir.join("output.def")).expect("the edited copy");
+
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let again = std::panic::catch_unwind(|| fixture("allocated-twice"));
+    std::panic::set_hook(hook);
+
+    let panic = again.expect_err("a second request for the name fails");
+    let message = panic.downcast_ref::<String>().expect("a panic message");
+    assert!(message.contains("allocated-twice"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("output.def")).expect("the first copy"),
+        edited,
+        "the first copy keeps its edit"
+    );
 }
 
 #[test]
@@ -3324,7 +3361,7 @@ fn faults_seeded_in_the_repaired_def_fail_the_supplies() {
     assert_eq!(gate(&report, "nets_routed").status(), Status::Pass);
 
     // A bar of VGND over the via of n_1.
-    let dir = fixture("supply-short");
+    let dir = fixture("supply-short-routed");
     edit(
         &dir,
         "routed.def",
