@@ -43,6 +43,11 @@ gitignored.
       esac
     done <<<"$AGY_CMDS"
   else
+    # The copy-installed reader needs Python 3; without it startup is silent.
+    if ! python3 -I -c 'import itertools, json, os, stat, sys, time' >/dev/null 2>&1; then
+      echo "handoff preflight: python3 is unavailable, so startup will not announce the note. Install Python 3 or add it to PATH." >&2
+      exit 1
+    fi
     while IFS= read -r c; do
       case "$c" in
         */guard-agy-bridge.sh)
@@ -54,6 +59,11 @@ gitignored.
   exit 1
 )
 ```
+
+If `python3` is unavailable in a copy install, install it or add it to `PATH`,
+then re-run the preflight; reinstalling Repo Skills does not provide it. To
+proceed without it (`--force`), read the note by hand after relaunching:
+`cat .claude/handoff.md`.
 
 If the entry or its command is missing, disabled, or stale, re-run the
 installer in the consumer's copy or linked mode with `--no-codex` omitted.

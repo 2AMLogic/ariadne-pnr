@@ -1,3 +1,8 @@
 # Keep the local-only note reader until the installed Repo Skills release
 # checks the Git index and opens both path components without following links.
 .claude/skills/repo/hooks/session-start-handoff.sh
+# The preflights check that reader's Python 3 prerequisite. Drop with the above.
+.claude/commands/repo/handoff.md
+.claude/skills/repo/references/handoff-runtimes.md
+.agents/skills/repo-handoff/SKILL.md
+.agents/skills/repo/references/handoff-runtimes.md

@@ -145,6 +145,11 @@ jq -e -r --arg d "$D" --arg re 'session-start-handoff\.sh' '
 #    ${CLAUDE_PROJECT_DIR} to the repo root, THEN test it.
 test -x .claude/skills/repo/hooks/session-start-handoff.sh
 
+# 3p. Copy mode, unless 2b matched: that installed script needs Python 3, and
+#     without it startup is silent.
+python3 -I -c 'import itertools, json, os, stat, sys, time' >/dev/null 2>&1 ||
+  { echo "handoff preflight: python3 is unavailable, so startup will not announce the note. Install Python 3 or add it to PATH." >&2; false; }
+
 # 3L. Linked consumer only — replaces the line above. The dispatcher and the
 #     handoff script it delegates to, then each foreign reader 2L listed as in
 #     3: expand ${CLAUDE_PROJECT_DIR} to the repo root, THEN test it.
@@ -232,6 +237,7 @@ the wrong one:
 | Failing check | Repair |
 |---|---|
 | No script at the installed path, or not executable | `install.sh` re-copies it |
+| 3p: `python3` is unavailable | Install Python 3 or add it to `PATH` — `install.sh` does not provide it. Under `--force`, read the note by hand |
 | 2b matched, but the *foreign* script is missing or not executable | By hand (above) |
 | No `.claude/settings.json` at all | `install.sh` creates and wires one |
 | No wiring at all (2a and 2b both fail) | `install.sh` merges it |
@@ -412,12 +418,13 @@ On Antigravity (`agy update`) or Codex, use that runtime's row in
 `.claude/skills/repo/references/handoff-runtimes.md` (or
 `.agents/skills/repo/references/handoff-runtimes.md`).
 
-Under `--force` past a failed step-0 preflight, replace the announcement
+Under `--force` past a failed step-0 preflight (a missing `python3` included),
+replace the announcement
 comment lines with the truth — the note will not be announced, and the
 operator has to open it by hand:
 
 ```
-# NO SessionStart hook is wired in this repo: the note will NOT be announced.
+# The handoff preflight failed: the note will NOT be announced.
 # After relaunching, read it yourself:  cat .claude/handoff.md
 ```
 

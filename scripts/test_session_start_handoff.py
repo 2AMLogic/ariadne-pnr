@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -28,9 +29,9 @@ class SessionStartHandoff(unittest.TestCase):
         self.note = self.checkout / ".claude/handoff.md"
         self.note.parent.mkdir()
 
-    def startup(self, role=""):
+    def startup(self, role="", bridge=BRIDGE):
         result = subprocess.run(
-            [BRIDGE],
+            [bridge],
             input=json.dumps({"hookEventName": "SessionStart", "cwd": str(self.checkout)}),
             env={**self.env, "LOOM_ROLE": role, "REPO_HANDOFF_SIBLING_ROOT": ""},
             capture_output=True, text=True, check=True, timeout=10,
@@ -81,6 +82,54 @@ class SessionStartHandoff(unittest.TestCase):
         self.assertIn("OVERSIZE", message)
         self.assertIn("  - Floorplan\n  - Review", message)
         self.assertNotIn("body text", message)
+
+    def install_reader(self):
+        for name in (".agents/hooks.json", ".claude/skills/repo/hooks/guard-agy-bridge.sh",
+                     ".claude/skills/repo/hooks/session-start-handoff.sh"):
+            target = self.checkout / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / name, target)
+
+    def path_without_python(self):
+        tools = self.fixture / "tools"
+        tools.mkdir()
+        for name in ("bash", "git", "jq", "cat", "dirname", "date", "mkdir"):
+            (tools / name).symlink_to(shutil.which(name))
+        return str(tools)
+
+    def preflights(self):
+        """The published Python-dependent check for each runtime and surface."""
+        for surface in (".claude", ".agents"):
+            text = (ROOT / surface / "skills/repo/references/handoff-runtimes.md").read_text()
+            yield f"antigravity {surface}", re.search(r"```bash\n(\(\n.*?\n\))\n```", text, re.S)[1]
+        for name in (".claude/commands/repo/handoff.md", ".agents/skills/repo-handoff/SKILL.md"):
+            text = (ROOT / name).read_text()
+            yield f"claude {name}", re.search(r"^# 3p\..*?; false; \}$", text, re.S | re.M)[0]
+
+    def check_preflights(self, path):
+        for label, script in self.preflights():
+            with self.subTest(label):
+                yield subprocess.run(
+                    ["bash", "-c", script], cwd=self.checkout, env={**self.env, "PATH": path},
+                    capture_output=True, text=True, timeout=10,
+                )
+
+    def test_preflight_with_python(self):
+        self.install_reader()
+        for result in self.check_preflights(self.env["PATH"]):
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_preflight_without_python(self):
+        self.install_reader()
+        self.note.write_text("Resume floorplan review.\n")
+        path = self.path_without_python()
+        for result in self.check_preflights(path):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("python3 is unavailable", result.stderr)
+        # The condition the preflight reports: the registered reader stays silent.
+        bridge = self.checkout / BRIDGE.relative_to(ROOT)
+        self.env["PATH"] = path
+        self.assertEqual(self.startup(bridge=bridge), {})
 
 
 if __name__ == "__main__":
