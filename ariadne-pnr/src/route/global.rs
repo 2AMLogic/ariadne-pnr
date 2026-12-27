@@ -246,7 +246,7 @@ impl Grid {
         self.layers.len()
     }
 
-    fn contains(&self, node: Node) -> bool {
+    pub(super) fn contains(&self, node: Node) -> bool {
         node.x < self.width && node.y < self.height && node.layer < self.layers.len()
     }
 
@@ -282,19 +282,25 @@ impl Grid {
         }
     }
 
-    fn find_edge(&self, edge: Edge) -> Option<usize> {
-        let from = edge.from;
-        if !self.contains(from) {
+    /// The far endpoint when both cells of this edge belong to the grid.
+    pub(super) fn edge_end(&self, edge: Edge) -> Option<Node> {
+        let mut end = edge.from;
+        if !self.contains(end) {
             return None;
         }
-        let exists = match edge.kind {
-            EdgeKind::Via => from.layer + 1 < self.layers.len(),
-            EdgeKind::Wire => match self.layers[from.layer] {
-                Direction::Horizontal => from.x + 1 < self.width,
-                Direction::Vertical => from.y + 1 < self.height,
+        match edge.kind {
+            EdgeKind::Via => end.layer += 1,
+            EdgeKind::Wire => match self.layers[end.layer] {
+                Direction::Horizontal => end.x += 1,
+                Direction::Vertical => end.y += 1,
             },
-        };
-        exists.then(|| Self::edge_index(self.index(from), edge.kind))
+        }
+        self.contains(end).then_some(end)
+    }
+
+    fn find_edge(&self, edge: Edge) -> Option<usize> {
+        self.edge_end(edge)?;
+        Some(Self::edge_index(self.index(edge.from), edge.kind))
     }
 
     /// The neighbours of a cell, each with the index of the joining edge.

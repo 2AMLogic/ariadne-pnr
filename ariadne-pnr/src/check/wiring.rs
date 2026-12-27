@@ -15,6 +15,7 @@
 //! past each end by the extension the point states, else the `WIREEXT` of its
 //! nondefault rule, else half its width. A special wire (“Special Nets”,
 //! special wiring) ends at its points unless the point states an extension.
+//! After a via the outgoing layer starts with its default extension.
 //!
 //! The shapes of one `PORT` of a macro pin, and of one port of a top-level
 //! pin, are one terminal: LEF 5.8 “Macro” (pin statement) calls them
@@ -655,14 +656,20 @@ impl<'a> Builder<'a> {
                         "a wire runs neither horizontally nor vertically".to_owned(),
                     ));
                 }
-                let reach = |end: &crate::def::RoutePoint, is_end: bool| match end.extension {
+                let reach = |extension, at_pin_end: bool| match extension {
                     Some(extension) => 2 * i128::from(extension),
                     None if special => 0,
-                    None if self.bare_ends && is_end && end.vias.is_empty() => 0,
+                    None if self.bare_ends && at_pin_end => 0,
                     None => rule_extension.map_or(half, |value| 2 * i128::from(value)),
                 };
-                let before = reach(from, index == 1);
-                let after = reach(point, index + 1 == segment.points.len());
+                let before = reach(
+                    from.outgoing_extension(),
+                    index == 1 && from.vias.is_empty(),
+                );
+                let after = reach(
+                    point.extension,
+                    index + 1 == segment.points.len() && point.vias.is_empty(),
+                );
                 let wire = if here.1 == there.1 {
                     let (low, high) = if there.0 < here.0 {
                         (there.0 - before, here.0 + after)

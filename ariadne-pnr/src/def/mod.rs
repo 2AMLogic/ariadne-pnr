@@ -655,6 +655,19 @@ pub struct RoutePoint {
     pub patches: Vec<[Dbu; 4]>,
 }
 
+impl RoutePoint {
+    /// The explicit extension at the start of the next stroke. A via ends
+    /// the run on this point's layer. Its far side starts a new run with
+    /// that layer's default extension (DEF 5.8, NETS regular wiring).
+    pub(crate) fn outgoing_extension(&self) -> Option<Dbu> {
+        if self.vias.is_empty() {
+            self.extension
+        } else {
+            None
+        }
+    }
+}
+
 /// The width rule a regular wire names after its layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Taper {

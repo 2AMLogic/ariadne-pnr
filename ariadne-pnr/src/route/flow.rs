@@ -28,7 +28,8 @@
 //! The flow refuses a signal net left out of routing when its physical
 //! terminals cannot be resolved or two or more ports must be joined.
 //! Existing signal wiring acts as an obstacle to the new routes. The flow
-//! preserves it without extending a partly routed net.
+//! preserves it without extending a partly routed net. Retained wiring
+//! that places a known-illegal via is [`Error::IllegalViaPlacement`].
 //!
 //! # Guides
 //!
@@ -50,10 +51,10 @@
 //! The wires and vias of a net form a graph whose nodes are the track
 //! crossings the route visits. Each maximal chain of the graph, extended
 //! while an end node has one remaining edge, is one wire of the DEF: its
-//! points state extension 0, so a wire's metal is exactly the rectangle the
-//! detailed router checked, and a via at a point is the via of the edge the
-//! chain crosses there, named as the LEF or the DEF names it. The drawn
-//! rectangles of a terminal attachment are `RECT` patches of a one-point
+//! runs on each layer state extension 0 at both ends. A via ends its run.
+//! A following run starts with `NEW` and an explicit, flush point on the
+//! destination layer. This draws the rectangle the detailed router checked.
+//! The drawn rectangles of a terminal attachment are `RECT` patches of a one-point
 //! wire on the attachment's layer. A net declared only in `SPECIALNETS` or
 //! `PINS` gets a `NETS` record for its wiring.
 //!
@@ -74,7 +75,7 @@
 //! the same JSON byte for byte.
 
 use super::detailed::{self, Finding, Move, Options as DetailedOptions, Rect, Routing as Detailed};
-use super::global::{self, Edge, EdgeKind, Node as Cell, RouteError, Routing as Coarse, Schedule};
+use super::global::{self, Edge, Node as Cell, RouteError, Routing as Coarse, Schedule};
 use super::inputs::{self, Inputs};
 use super::supply::{self, Supply, SupplyError};
 use crate::def::{
@@ -118,6 +119,17 @@ impl Default for Options {
 pub enum Error {
     /// The detailed inputs do not derive.
     Inputs(inputs::Error),
+    /// Retained regular or special wiring places a via that failed a modelled rule.
+    IllegalViaPlacement {
+        /// The net containing the reference.
+        net: String,
+        /// The referenced via definition.
+        via: String,
+        /// The DEF placement in database units.
+        location: (i64, i64),
+        /// The failed input check, as in [`inputs::Finding::code`].
+        code: &'static str,
+    },
     /// The GCell grid, tracks or obstacles do not yield a capacity grid.
     Supply(SupplyError),
     /// A terminal's candidate lies outside the GCell grid, or its layer is
@@ -137,6 +149,10 @@ pub enum Error {
         /// Number of per-net candidate sets supplied.
         candidate_sets: usize,
     },
+    /// A guide candidate is outside the supplied GCell grid.
+    GuideCandidateOutsideGrid { net: usize, cell: Cell },
+    /// A coarse tree edge has no such pair of endpoints on the supplied grid.
+    GuideEdgeOutsideGrid { net: usize, edge: Edge },
     /// The coarse route still exceeds a capacity after its last iteration.
     NotConverged {
         /// The iterations run.
@@ -173,6 +189,15 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Inputs(error) => write!(f, "the routing inputs do not derive: {error}"),
+            Self::IllegalViaPlacement {
+                net,
+                via,
+                location: (x, y),
+                code,
+            } => write!(
+                f,
+                "net {net} places illegal via {via} at ({x}, {y}) ({code})"
+            ),
             Self::Supply(error) => write!(f, "the GCell grid yields no capacity grid: {error}"),
             Self::PinOffGrid { net, terminal } => write!(
                 f,
@@ -185,6 +210,14 @@ impl fmt::Display for Error {
             } => write!(
                 f,
                 "received {candidate_sets} candidate-cell sets for {routes} coarse routes"
+            ),
+            Self::GuideCandidateOutsideGrid { net, cell } => write!(
+                f,
+                "guide candidate {cell:?} of net {net} is outside the GCell grid"
+            ),
+            Self::GuideEdgeOutsideGrid { net, edge } => write!(
+                f,
+                "guide edge {edge:?} of net {net} is outside the GCell grid"
             ),
             Self::NotConverged {
                 iterations,
@@ -264,37 +297,36 @@ impl Guides {
     ) -> Result<Vec<Vec<(usize, Rect)>>, detailed::DetailedError> {
         inputs.check_guide_count(self.nets.len())?;
         let (xs, ys, layers) = (supply.x_lines(), supply.y_lines(), supply.layers());
-        let below = |lines: &[i64], at: i64| {
-            let found = lines.partition_point(|&line| line < at);
-            lines[found.saturating_sub(1)]
-        };
-        let above = |lines: &[i64], at: i64| {
-            let found = lines.partition_point(|&line| line <= at);
-            lines[found.min(lines.len() - 1)]
+        // Each unexpanded interval is one cell of this grid. Find its
+        // immediate neighbours, clipping the expansion at the die boundary.
+        let grow = |lines: &[i64], lo, hi| {
+            let i = lines.binary_search(&lo).ok()?;
+            (lines.get(i + 1) == Some(&hi)).then(|| {
+                (
+                    lines[i.saturating_sub(1)],
+                    lines[(i + 2).min(lines.len() - 1)],
+                )
+            })
         };
         let graph: BTreeMap<&str, usize> = (0..inputs.layers.len())
             .map(|layer| (inputs.layer_name(layer), layer))
             .collect();
-        Ok(self
-            .nets
-            .iter()
-            .map(|cells| {
-                cells
-                    .iter()
-                    .filter_map(|cell| {
-                        let layer = *graph.get(layers[cell.layer].as_str())?;
-                        let Rect { x0, y0, x1, y1 } = cell.rect;
-                        let grown = Rect {
-                            x0: below(xs, x0),
-                            y0: below(ys, y0),
-                            x1: above(xs, x1),
-                            y1: above(ys, y1),
-                        };
-                        Some((layer, grown))
-                    })
-                    .collect()
-            })
-            .collect())
+        let mut regions = Vec::with_capacity(self.nets.len());
+        for (net, cells) in self.nets.iter().enumerate() {
+            let mut region = Vec::with_capacity(cells.len());
+            for (rect, cell) in cells.iter().enumerate() {
+                let invalid = || detailed::DetailedError::BadRect { net, rect };
+                let layer = layers.get(cell.layer).ok_or_else(invalid)?;
+                let Rect { x0, y0, x1, y1 } = cell.rect;
+                let (x0, x1) = grow(xs, x0, x1).ok_or_else(invalid)?;
+                let (y0, y1) = grow(ys, y0, y1).ok_or_else(invalid)?;
+                if let Some(&layer) = graph.get(layer.as_str()) {
+                    region.push((layer, Rect { x0, y0, x1, y1 }));
+                }
+            }
+            regions.push(region);
+        }
+        Ok(regions)
     }
 
     /// The number of cells by layer name over every net, in stack order.
@@ -314,7 +346,8 @@ impl Guides {
 /// `supply`: one per net, from the tree of each net in `coarse` and its
 /// cells in `candidates`. A wire edge gives its two cells on its layer, a
 /// via edge its cell on both layers. A count mismatch returns
-/// [`Error::CandidateSetCount`].
+/// [`Error::CandidateSetCount`]. An out-of-grid candidate or tree edge
+/// returns the net index and the offending cell or edge.
 pub fn guides(
     supply: &Supply,
     candidates: &[BTreeSet<Cell>],
@@ -328,7 +361,8 @@ pub fn guides(
     }
     let (xs, ys) = (supply.x_lines(), supply.y_lines());
     let mut nets = Vec::with_capacity(coarse.routes.len());
-    for (edges, cells) in coarse.routes.iter().zip(candidates) {
+    let grid = supply.grid();
+    for (net, (edges, cells)) in coarse.routes.iter().zip(candidates).enumerate() {
         let cell_box = |Cell { x, y, layer }| GuideCell {
             layer,
             rect: Rect {
@@ -338,19 +372,19 @@ pub fn guides(
                 y1: ys[y + 1],
             },
         };
-        let mut found: BTreeSet<_> = cells.iter().copied().map(cell_box).collect();
-        for edge in edges {
-            let from = edge.from;
-            let mut to = from;
-            match edge.kind {
-                EdgeKind::Via => to.layer += 1,
-                EdgeKind::Wire => match supply.grid().direction(from.layer) {
-                    Some(global::Direction::Horizontal) => to.x += 1,
-                    _ => to.y += 1,
-                },
+        let mut found = BTreeSet::new();
+        for &cell in cells {
+            if !grid.contains(cell) {
+                return Err(Error::GuideCandidateOutsideGrid { net, cell });
             }
-            found.insert(cell_box(from));
-            found.insert(cell_box(to));
+            found.insert(cell_box(cell));
+        }
+        for &edge in edges {
+            let end = grid
+                .edge_end(edge)
+                .ok_or(Error::GuideEdgeOutsideGrid { net, edge })?;
+            found.insert(cell_box(edge.from));
+            found.insert(cell_box(end));
         }
         nets.push(found.into_iter().collect());
     }
@@ -375,6 +409,7 @@ pub struct Routed {
 /// written. See the [module documentation](self) for the stages.
 pub fn route(design: &Design, technology: &Technology, options: &Options) -> Result<Routed, Error> {
     let inputs = inputs::derive(design, technology).map_err(Error::Inputs)?;
+    check_retained_vias(design, &inputs.illegal_vias)?;
     if !inputs.omitted.nets.is_empty() {
         let missing = inputs.omitted;
         return Err(Error::Unrouted {
@@ -465,6 +500,38 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
     })
 }
 
+/// A rejected definition is unavailable for new routing. If the input
+/// already uses it, the output would retain that violation. Report the first
+/// placement even when its definition's diagnostic fell outside the sample.
+fn check_retained_vias(
+    design: &Design,
+    illegal: &BTreeMap<String, &'static str>,
+) -> Result<(), Error> {
+    if illegal.is_empty() {
+        return Ok(());
+    }
+    for net in design.nets.iter().chain(&design.special_nets) {
+        for point in net
+            .routes
+            .iter()
+            .flat_map(|r| &r.segments)
+            .flat_map(|s| &s.points)
+        {
+            for via in &point.vias {
+                if let Some(&code) = illegal.get(&via.name) {
+                    return Err(Error::IllegalViaPlacement {
+                        net: net.name.clone(),
+                        via: via.name.clone(),
+                        location: point.location,
+                        code,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Append an empty `NETS` record named `name`, and its place in the section
 /// order: after the last regular record, so no `NETS` section is added. The
 /// record states no `USE`, so the place leaves every effective use as it was.
@@ -528,10 +595,8 @@ fn straightened(points: Vec<RoutePoint>) -> Vec<RoutePoint> {
             (Some(before), Some(first)) => {
                 let (a, b, c) = (first.location, before.location, point.location);
                 before.vias.is_empty()
-                    && (a.0 - b.0).signum() == (b.0 - c.0).signum()
-                    && (a.0 - b.0).is_negative() == (b.0 - c.0).is_negative()
-                    && (a.1 - b.1).signum() == (b.1 - c.1).signum()
-                    && (a.1 - b.1).is_negative() == (b.1 - c.1).is_negative()
+                    && a.0.cmp(&b.0) == b.0.cmp(&c.0)
+                    && a.1.cmp(&b.1) == b.1.cmp(&c.1)
             }
             _ => false,
         };
@@ -578,6 +643,16 @@ fn point(x: i64, y: i64, patches: &[[i64; 4]]) -> RoutePoint {
         extension: Some(0),
         vias: Vec::new(),
         patches: patches.to_vec(),
+    }
+}
+
+fn segment(layer: &str, points: Vec<RoutePoint>) -> RouteSegment {
+    RouteSegment {
+        layer: layer.to_owned(),
+        width: None,
+        taper: None,
+        shape: None,
+        points,
     }
 }
 
@@ -640,18 +715,17 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
             at.entry(link.0).or_default().push(link);
             at.entry(link.1).or_default().push(link);
         }
-        let mut segments = Vec::new();
+        let mut wires = Vec::new();
         for (node, patches) in &access {
-            segments.push(RouteSegment {
-                layer: inputs.layer_name(node.0).to_owned(),
-                width: None,
-                taper: None,
-                shape: None,
-                points: vec![point(node.1, node.2, patches)],
+            wires.push(Route {
+                status: RouteStatus::Routed,
+                segments: vec![segment(
+                    inputs.layer_name(node.0),
+                    vec![point(node.1, node.2, patches)],
+                )],
             });
         }
         let mut remaining: BTreeSet<(Key, Key)> = links.keys().copied().collect();
-        let mut chains = Vec::new();
         while let Some(first) = remaining.pop_first() {
             let mut chain = vec![first];
             let mut back = Vec::new();
@@ -672,6 +746,7 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
             let ordered = back.iter().rev().map(|(link, _)| *link).chain(chain);
             let mut points = vec![point(start.1, start.2, &[])];
             let mut current = start;
+            let mut segments = Vec::new();
             for link in ordered {
                 let next = other(link, current);
                 if let Link::Via(via) = links[&link] {
@@ -679,29 +754,22 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
                         name: inputs.vias[via].name.clone(),
                         orientation: None,
                     });
+                    segments.push(segment(inputs.layer_name(current.0), straightened(points)));
+                    points = vec![point(next.1, next.2, &[])];
                 } else {
                     points.push(point(next.1, next.2, &[]));
                 }
                 current = next;
             }
-            chains.push(RouteSegment {
-                layer: inputs.layer_name(start.0).to_owned(),
-                width: None,
-                taper: None,
-                shape: None,
-                points: straightened(points),
+            if points.len() > 1 {
+                segments.push(segment(inputs.layer_name(current.0), straightened(points)));
+            }
+            wires.push(Route {
+                status: RouteStatus::Routed,
+                segments,
             });
         }
-        out.push(
-            segments
-                .into_iter()
-                .chain(chains)
-                .map(|segment| Route {
-                    status: RouteStatus::Routed,
-                    segments: vec![segment],
-                })
-                .collect(),
-        );
+        out.push(wires);
     }
     Ok(out)
 }
@@ -782,14 +850,18 @@ pub struct Report {
     pub guides: Vec<(String, usize)>,
     /// The detailed route.
     pub detailed: DetailedReport,
-    /// What the inputs could not enforce, as `status code subject: message`,
-    /// then what the detailed stage could not verify.
+    /// Input diagnostics as `status subject: message`, followed by what the
+    /// detailed stage could not verify.
     pub findings: Vec<String>,
     /// The findings beyond the bounds of the inputs and the detailed route.
     pub dropped_findings: usize,
     /// The violations the detailed route left: always zero in a report,
     /// since a route with one is [`Error::Unrouted`].
     pub violations: usize,
+    /// Unsupported and unverified findings, including omitted diagnostics.
+    pub unverified: usize,
+    /// Illegal via definitions excluded from the graph and unused by the design.
+    pub unused_illegal_vias: usize,
     /// Each routed net. [`Report::to_json`] lists at most
     /// [`MAX_REPORT_NETS`] of them and counts the rest as omitted.
     pub nets: Vec<NetReport>,
@@ -882,6 +954,8 @@ impl Report {
             // stage still reports, listed or dropped, is unverified.
             dropped_findings: inputs.dropped_findings + routing.dropped_findings,
             violations: 0,
+            unverified: inputs.unverified + routing.findings.len() + routing.dropped_findings,
+            unused_illegal_vias: inputs.illegal_vias.len(),
             nets,
             nets_omitted: 0,
         }
@@ -1066,7 +1140,9 @@ impl Report {
         w.key("unrouted");
         w.int(0);
         w.key("unverified");
-        w.usize(self.findings.len() + self.dropped_findings);
+        w.usize(self.unverified);
+        w.key("unused_illegal_vias");
+        w.usize(self.unused_illegal_vias);
         w.end_object();
         w.end_object();
         out
@@ -1112,6 +1188,8 @@ mod tests {
             findings: Vec::new(),
             dropped_findings: 0,
             violations: 0,
+            unverified: 0,
+            unused_illegal_vias: 0,
             nets: vec![net; MAX_REPORT_NETS + 1],
             nets_omitted: 0,
         };

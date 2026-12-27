@@ -31,7 +31,11 @@ const OBSTACLE: [i64; 4] = [5600, 0, 7700, 2700];
 const SIGNAL_LAYERS: [(i16, &str); 4] = [(1, "Lok"), (3, "S1"), (5, "S2"), (7, "S3")];
 
 fn library() -> lef::Technology {
-    let mut library = lef::parse(TECH).expect("the technology LEF reads");
+    library_with_tech(TECH)
+}
+
+fn library_with_tech(tech: &str) -> lef::Technology {
+    let mut library = lef::parse(tech).expect("the technology LEF reads");
     library
         .macros
         .extend(lef::parse(CELLS).expect("the cell LEF reads").macros);
@@ -161,78 +165,26 @@ fn add_wire(text: &str, net: &str, layer: &str, from: (i64, i64), to: (i64, i64)
     written(&design)
 }
 
-/// A wire of the points so far on `layer`, leaving `points` empty.
-fn run(layer: &str, points: &mut Vec<RoutePoint>) -> RouteSegment {
-    RouteSegment {
-        layer: layer.to_owned(),
-        width: None,
-        taper: None,
-        shape: None,
-        points: std::mem::take(points),
-    }
-}
-
-/// The DEF with every via of `net` left out: each wire of the net is cut
-/// where a via stood, and the part beyond continues as a wire of the layer
-/// the via led to, so two metals meet at nothing. That is what a reader
-/// sees when a necessary via is missing.
+/// Remove the vias of the emitted net while preserving every wire on its
+/// stated layer. A path consisting solely of a via has no remaining geometry.
 fn without_vias(text: &str, net: &str) -> String {
     let mut design = design(text);
-    let library = library();
-    let vias: Vec<(String, String, String)> = library
-        .vias
-        .iter()
-        .filter_map(|via| {
-            let conductors: Vec<&str> = via
-                .layers
-                .iter()
-                .filter(|entry| {
-                    library
-                        .layers
-                        .iter()
-                        .find(|known| known.name == entry.name)
-                        .is_some_and(|layer| !matches!(layer.kind, lef::LayerKind::Cut(_)))
-                })
-                .map(|entry| entry.name.as_str())
-                .collect();
-            let [from, .., to] = conductors.as_slice() else {
-                return None;
-            };
-            Some((via.name.clone(), (*from).to_owned(), (*to).to_owned()))
-        })
-        .collect();
     let record = design
         .nets
         .iter_mut()
         .find(|known| known.name == net)
-        .expect("the net");
+        .unwrap();
     for route in &mut record.routes {
-        let mut segments = Vec::new();
-        for segment in &route.segments {
-            let mut layer = segment.layer.clone();
-            let mut points = Vec::new();
-            for point in &segment.points {
-                let mut bare = point.clone();
-                bare.vias.clear();
-                points.push(bare);
-                if let Some(via) = point.vias.first() {
-                    let (_, from, to) = vias
-                        .iter()
-                        .find(|(name, ..)| *name == via.name)
-                        .expect("a LEF via");
-                    if let Some(next) = [from, to]
-                        .into_iter()
-                        .find(|conductor| conductor.as_str() != layer)
-                    {
-                        segments.push(run(&layer, &mut points));
-                        layer = next.to_owned();
-                    }
-                }
+        for segment in &mut route.segments {
+            for point in &mut segment.points {
+                point.vias.clear();
             }
-            segments.push(run(&layer, &mut points));
         }
-        route.segments = segments;
+        route
+            .segments
+            .retain(|s| s.points.len() > 1 || !s.points[0].patches.is_empty());
     }
+    record.routes.retain(|r| !r.segments.is_empty());
     written(&design)
 }
 
@@ -362,6 +314,86 @@ fn guide_handoffs_require_one_guide_per_net() {
         Err(DetailedError::EmptyGuide { net: 1 })
     );
     assert!(inputs.route(&options).unwrap().success);
+}
+
+#[test]
+fn guides_reject_cells_and_edges_outside_the_supplied_grid() {
+    let lib = library();
+    let routed = routed();
+    let mut coarse = routed.coarse;
+    let changed = design(&DEF.replace("X 0 DO 13 STEP 700", "X 0 DO 7 STEP 1400"));
+    let supply = supply::supply(&changed, &lib, 1).unwrap();
+    let inputs = inputs::derive(&changed, &lib).unwrap();
+    let mut candidates: Vec<BTreeSet<Node>> = inputs
+        .nets
+        .iter()
+        .map(|net| {
+            net.terminals
+                .iter()
+                .flat_map(|terminal| &terminal.access)
+                .map(|access| {
+                    let (x, y) = supply.cell(access.node.x, access.node.y).unwrap();
+                    Node {
+                        x,
+                        y,
+                        layer: supply.layer(inputs.layer_name(access.node.layer)).unwrap(),
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    // The expanded guide also checks its input if callers reuse GuideCells
+    // from the old grid, or provide an out-of-range layer themselves.
+    assert!(matches!(
+        routed.guides.layered(&inputs, &supply),
+        Err(ariadne_pnr::route::detailed::DetailedError::BadRect { .. })
+    ));
+    assert_eq!(candidates.len(), coarse.routes.len());
+    assert!(matches!(
+        flow::guides(&supply, &candidates, &coarse),
+        Err(Error::GuideEdgeOutsideGrid { .. })
+    ));
+    for tree in &mut coarse.routes {
+        tree.clear();
+    }
+    let cell = |x, y, layer| Node { x, y, layer };
+    for outside in [
+        cell(6, 0, 0),
+        cell(0, 9, 0),
+        cell(0, 0, 4),
+        cell(usize::MAX, 0, 1),
+    ] {
+        candidates[1].insert(outside);
+        assert_eq!(
+            flow::guides(&supply, &candidates, &coarse),
+            Err(Error::GuideCandidateOutsideGrid {
+                net: 1,
+                cell: outside
+            })
+        );
+        candidates[1].remove(&outside);
+    }
+    let mut guides = flow::guides(&supply, &candidates, &coarse).unwrap();
+    assert!(guides.layered(&inputs, &supply).is_ok());
+    guides.nets[1][0].layer = supply.layers().len();
+    assert_eq!(
+        guides.layered(&inputs, &supply),
+        Err(ariadne_pnr::route::detailed::DetailedError::BadRect { net: 1, rect: 0 })
+    );
+    for (from, kind) in [
+        (cell(5, 0, 2), EdgeKind::Wire), // horizontal edge past the last column
+        (cell(0, 8, 1), EdgeKind::Wire), // vertical edge past the last row
+        (cell(0, 0, 3), EdgeKind::Via),  // no layer above the last
+        (cell(0, 0, usize::MAX), EdgeKind::Via),
+        (cell(usize::MAX, 0, 2), EdgeKind::Wire),
+    ] {
+        let edge = Edge { from, kind };
+        coarse.routes[2] = vec![edge];
+        assert_eq!(
+            flow::guides(&supply, &candidates, &coarse),
+            Err(Error::GuideEdgeOutsideGrid { net: 2, edge })
+        );
+    }
 }
 
 /// The GCell columns 8 to 10 hold no coarse capacity on any signal layer
@@ -1239,6 +1271,149 @@ fn the_stream_draws_generated_vias_wire_ends_and_bends_at_full_scale() {
         let drawn = rects(&stream(&text), "vdd");
         assert_eq!(drawn[..expected.len()], expected[..], "{path}");
     }
+}
+
+#[test]
+fn retained_wiring_cannot_use_a_known_illegal_via() {
+    // The cut is 400 DBU to the right and 300 above its pads.
+    let invalid = "- shift + RECT S1 ( -85 -85 ) ( 85 85 )
+        + RECT Cut1 ( 387 287 ) ( 413 313 ) + RECT S2 ( -85 -85 ) ( 85 85 ) ;";
+    let lib = library();
+    let baseline = routed().report;
+    for count in [1, inputs::MAX_FINDINGS + 1] {
+        let defs = (0..count)
+            .map(|i| invalid.replace("shift", &format!("shift{i}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sample = DEF.replace(
+            "NETS 5 ;",
+            &format!("VIAS {count} ;\n{defs}\nEND VIAS\nNETS 5 ;"),
+        );
+        let report = flow::route(&design(&sample), &lib, &Options::default())
+            .unwrap()
+            .report;
+        let json = Json::parse(&report.to_json()).unwrap();
+        let totals = json.at("totals");
+        assert_eq!(totals.at("violations").int(), 0);
+        assert_eq!(totals.at("unverified").int(), baseline.unverified as i64);
+        assert_eq!(totals.at("unused_illegal_vias").int(), count as i64);
+        assert!(report
+            .findings
+            .iter()
+            .any(|line| line.contains("illegal shift0:")));
+        assert_eq!(
+            report.findings.len() + report.dropped_findings,
+            baseline.findings.len() + baseline.dropped_findings + count
+        );
+
+        // The last definition can lie beyond the diagnostic sample.
+        let name = format!("shift{}", count - 1);
+        for (net, placed) in [
+            (
+                "n5",
+                sample.replace(
+                    "- n5 ( u0 A ) ;",
+                    &format!("- n5 ( u0 A ) + ROUTED S1 ( 7140 3500 ) {name} ;"),
+                ),
+            ),
+            (
+                "vss",
+                sample.replace(
+                    "+ USE GROUND",
+                    &format!("+ USE GROUND + FIXED S1 140 ( 7140 3500 ) {name}"),
+                ),
+            ),
+        ] {
+            assert_eq!(
+                flow::route(&design(&placed), &lib, &Options::default()),
+                Err(Error::IllegalViaPlacement {
+                    net: net.to_owned(),
+                    via: name.clone(),
+                    location: (7140, 3500),
+                    code: "via_enclosure",
+                })
+            );
+        }
+    }
+}
+
+/// A 40-DBU pad overhang exposes an outgoing half-width extension (70 DBU)
+/// that the fixture's ordinary 85-DBU pad covers.
+#[test]
+fn via_wire_ends_match_the_checked_route_and_the_independent_def_reader() {
+    let tech = TECH.replace(
+        "RECT ( -0.085 -0.085 ) ( 0.085 0.085 ) ;\nEND S1_Cut1_S2",
+        "RECT ( -0.040 -0.070 ) ( 0.040 0.070 ) ;\nEND S1_Cut1_S2",
+    );
+    let lib = library_with_tech(&tech);
+    let input = add_wire(DEF, "n5", "S2", (2035, 1820), (2175, 1820));
+    let routed = flow::route(&design(&input), &lib, &Options::default()).unwrap();
+    let text = written(&routed.design);
+    let explicit = "NEW S2 ( 2310 1820 0 )";
+    assert!(text.contains(explicit), "{text}");
+
+    // Join the paths again. Varying the incoming extension on S1 must
+    // leave the implicit half-width extension on S2 alone.
+    let implicit = text.replacen(explicit, "", 1);
+    let extended = implicit.replace("( 2310 1820 0 ) S1_Cut1_S2", "( 2310 1820 110 ) S1_Cut1_S2");
+    let dir = temp("via-ends");
+    std::fs::write(dir.join("technology.lef"), tech).unwrap();
+    std::fs::write(dir.join("macros.lef"), CELLS).unwrap();
+    std::fs::write(dir.join("layer_map.json"), LAYER_MAP).unwrap();
+    std::fs::write(
+        dir.join("compare.py"),
+        include_str!("compare-route-geometry.py"),
+    )
+    .unwrap();
+    let external = on_path("klayout", "-v");
+    if !external {
+        eprintln!("SKIPPED: comparing DEF and GDS requires klayout on PATH");
+    }
+    for (text, s1_end, s2_start, clearance) in [
+        (text, 1820, 2310, 95),
+        (implicit, 1820, 2240, 65),
+        (extended, 1930, 2240, 65),
+    ] {
+        let design = design(&text);
+        let stream = gds::route_geometry(&design, &lib, &map()).unwrap();
+        let incoming = [2240, 1530, 2380, s1_end];
+        let outgoing = [s2_start, 1750, 3150, 1890];
+        assert!(stream
+            .of_net("n3")
+            .any(|s| s.layer == 3 && s.rect == incoming));
+        let physical = inputs::derive(&design, &lib).unwrap();
+        for (layer, rect) in [("S1", incoming), ("S2", outgoing)] {
+            let doubled = rect.map(|x| i128::from(x) * 2);
+            assert!(physical
+                .obstacles
+                .iter()
+                .any(|obs| obs.net.as_deref() == Some("n3")
+                    && obs.layer == layer
+                    && obs.rect == doubled));
+        }
+        let s2: Vec<_> = stream.of_net("n3").filter(|s| s.layer == 5).collect();
+        assert!(s2.iter().any(|s| s.rect == outgoing));
+        let left = s2.iter().map(|s| s.rect[0]).min().unwrap();
+        assert_eq!(left - 2175, clearance);
+        if external {
+            std::fs::write(dir.join("routed.def"), text).unwrap();
+            std::fs::write(dir.join("routed.gds"), stream.gdsii().unwrap()).unwrap();
+            let output = Command::new("klayout")
+                .args(["-b", "-r", "compare.py"])
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("DEF and GDS route geometry agree"),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

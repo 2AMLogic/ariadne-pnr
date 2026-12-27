@@ -521,6 +521,10 @@ pub struct Inputs {
     /// that keeps it from routing is left out.
     pub nets: Vec<NetInput>,
     pub(super) omitted: Omissions,
+    /// Rejected via definitions, including those beyond the finding sample.
+    pub(super) illegal_vias: BTreeMap<String, &'static str>,
+    /// Unsupported or unverified checks before truncation.
+    pub(super) unverified: usize,
     /// At most [`MAX_FINDINGS`], in declaration order.
     pub findings: Vec<Finding>,
     pub dropped_findings: usize,
@@ -1223,10 +1227,21 @@ struct Derive<'a> {
 struct Findings {
     items: Vec<Finding>,
     dropped: usize,
+    illegal_vias: BTreeMap<String, &'static str>,
+    unverified: usize,
 }
 
 impl Findings {
     fn push(&mut self, finding: Finding) {
+        match finding.status {
+            Status::Illegal => {
+                self.illegal_vias
+                    .entry(finding.subject.clone())
+                    .or_insert(finding.code);
+            }
+            Status::Unsupported | Status::Unverified => self.unverified += 1,
+            Status::Inaccessible => {}
+        }
         if self.items.len() < MAX_FINDINGS {
             self.items.push(finding);
         } else {
@@ -2027,6 +2042,8 @@ impl<'a> Derive<'a> {
             reused_vias,
             nets,
             omitted: self.omitted,
+            illegal_vias: self.findings.illegal_vias,
+            unverified: self.findings.unverified,
             findings: self.findings.items,
             dropped_findings: self.findings.dropped,
         })
@@ -3302,20 +3319,15 @@ impl<'a> Derive<'a> {
                         self.zero_length_wire(record, special, size, layer, [from, point], net)?;
                     }
                     Ok(size) => {
-                        let previous_delta = incoming
-                            .filter(|(previous_layer, _)| *previous_layer == layer)
-                            .map(|(_, delta)| delta);
-                        incoming = self
-                            .draw_wire(
-                                record,
-                                special,
-                                size,
-                                layer,
-                                [from, point],
-                                net,
-                                previous_delta,
-                            )?
-                            .map(|delta| (layer, delta));
+                        incoming = self.draw_wire(
+                            record,
+                            special,
+                            size,
+                            layer,
+                            [from, point],
+                            net,
+                            incoming,
+                        )?;
                     }
                     Err(problem) => {
                         self.add(
@@ -3331,6 +3343,7 @@ impl<'a> Derive<'a> {
                 }
             }
             for via in &point.vias {
+                incoming = None;
                 layer = self.place_via(via, point.location, layer, &record.name, net)?;
             }
             for [x1, y1, x2, y2] in &point.patches {
@@ -3398,7 +3411,9 @@ impl<'a> Derive<'a> {
         net: Option<&'a str>,
     ) -> Result<(), Error> {
         let half = i128::from(width);
-        let [a, b] = ends.map(|p| end_reach(p, width, special, rule_extension));
+        let [from, to] = ends;
+        let [a, b] = [from.outgoing_extension(), to.extension]
+            .map(|extension| end_reach(extension, width, special, rule_extension));
         let reach = a.max(b);
         if reach <= 0 {
             return Ok(());
@@ -4141,7 +4156,7 @@ struct Stroke {
 /// stated extension, else none on a special wire, else the rule's extension
 /// or half the width.
 pub(crate) fn end_reach(
-    point: &RoutePoint,
+    extension: Option<i64>,
     width: i64,
     special: bool,
     rule_extension: Option<i64>,
@@ -4151,7 +4166,7 @@ pub(crate) fn end_reach(
     } else {
         rule_extension.map_or(i128::from(width), |v| 2 * i128::from(v))
     };
-    point.extension.map_or(default, |v| 2 * i128::from(v))
+    extension.map_or(default, |v| 2 * i128::from(v))
 }
 
 /// Rectangles for one nonzero Manhattan stroke, including its path join.
@@ -4171,7 +4186,7 @@ fn existing_wire(
         return None;
     };
     let half = i128::from(width);
-    let reach = |p: &RoutePoint| end_reach(p, width, special, rule_extension);
+    let reach = |extension| end_reach(extension, width, special, rule_extension);
     let forward = start < end;
     // Resolve the previous stroke onto the current axes. No join is needed
     // at a path end, an explicit extension, or an ordinary regular wire.
@@ -4187,12 +4202,12 @@ fn existing_wire(
     let before = if along != 0 && (along > 0) != forward {
         half
     } else {
-        reach(from)
+        reach(from.outgoing_extension())
     };
     let (lo, hi) = if forward {
-        (start - before, end + reach(to))
+        (start - before, end + reach(to.extension))
     } else {
-        (end - reach(to), start + before)
+        (end - reach(to.extension), start + before)
     };
     let body = match axis {
         Axis::X => [lo, cross - half, hi, cross + half],

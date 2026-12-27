@@ -454,7 +454,7 @@ pub enum DetailedError {
         terminal: usize,
     },
     /// The rectangle has `x0 > x1` or `y0 > y1`, or a coordinate beyond
-    /// [`MAX_COORDINATE`].
+    /// [`MAX_COORDINATE`], or it names an invalid layer or GCell in a guide.
     BadRect {
         /// Index of the net.
         net: usize,

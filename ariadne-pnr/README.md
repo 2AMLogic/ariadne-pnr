@@ -52,8 +52,11 @@ of grid edges into closed rectangles in database units, and `route::inputs`
 routes each net inside its guide on its track graph, each layer held to its
 own guide cells grown by one GCell. The module
 documentation gives the stages, the guides, the wiring it writes and what
-each refusal names; a coarse route that does not converge or a terminal the
-detailed route leaves unjoined is an error and no DEF is written.
+each refusal names. The flow returns an error if the coarse route fails to
+converge, a required terminal stays unjoined, or retained wiring instantiates
+a known-illegal via. The via error names the net, via, DEF coordinates and failed check.
+The report counts unused illegal definitions under `totals.unused_illegal_vias`
+and unsupported or unverified checks under `totals.unverified`.
 
 The fixture under `tests/fixtures/routed` is a purpose-built derivative of
 the SKY130-like set: a cell whose two signal pins sit on S1 tracks, a fixed
@@ -101,6 +104,11 @@ cargo test -p ariadne-pnr --test route_flow -- --nocapture
   with the width of the layer its path started on and wires drawn at half
   their coordinates, before either reached a commit. The stream carries
   shapes on all seven layers, which `klt layers` reads back from the file.
+  The via-end regression narrows an S2 pad and puts another net beside it.
+  After the via, the writer starts a `NEW S2` path with zero extension. The
+  clearance is 95 DBU. Continuing implicitly at the via gives 65 DBU against
+  the 70-DBU spacing rule. For each encoding the test compares all seven GDS
+  layers with KLayout’s direct DEF import.
   `route.drc` is an original deck of the LEF's own values, run as `klt drc
   clean.gds --engine klayout --deck-file route.drc
   --expect-rule-categories-file route.rules --negative-control fault.gds

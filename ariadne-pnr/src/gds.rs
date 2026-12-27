@@ -24,7 +24,9 @@
 //! coincident points give no unique rectangle and are refused. A `RECT`
 //! patch uses the layer in effect after its point's vias. A via is drawn with the rectangles of its DEF
 //! or LEF definition, turned by its orientation, and the wire goes on from
-//! the via's other conductor. A `TAPERRULE`, a nondefault rule, a polygon, a
+//! the via's other conductor. An implicit continuation starts with the new
+//! layer's default extension. A `NEW` path may state its own extension.
+//! A `TAPERRULE`, a nondefault rule, a polygon, a
 //! via `PATTERN` or a cut array beyond 4 096 cuts, a diagonal wire and an
 //! edge on half a database unit are refused as [`StreamError::Unsupported`]
 //! or [`StreamError::Inexact`]: nothing is approximated.
@@ -281,8 +283,8 @@ pub fn route_geometry(
         for segment in record.routes.iter().flat_map(|route| &route.segments) {
             let mut layer = layer_of(&segment.layer)?;
             let mut previous: Option<&RoutePoint> = None;
-            // The layer and direction of the last stroke, for its join.
-            let mut incoming: Option<(usize, (i128, i128))> = None;
+            // The direction of the preceding stroke in the same run.
+            let mut incoming = None;
             for point in &segment.points {
                 let here = (
                     2 * i128::from(point.location.0),
@@ -290,16 +292,10 @@ pub fn route_geometry(
                 );
                 if let Some(from) = previous {
                     let width = wire_width(record, segment, special, technology, scale, layer)?;
-                    for rect in wire_rectangles(
-                        &record.name,
-                        layer,
-                        [from, point],
-                        width,
-                        special,
-                        &mut incoming,
-                    )?
-                    .into_iter()
-                    .flatten()
+                    for rect in
+                        wire_rectangles(&record.name, [from, point], width, special, &mut incoming)?
+                            .into_iter()
+                            .flatten()
                     {
                         draw(
                             &mut stream,
@@ -336,6 +332,7 @@ pub fn route_geometry(
                             placed,
                         )?;
                     }
+                    incoming = None;
                     layer = next;
                 }
                 for [dx1, dy1, dx2, dy2] in &point.patches {
@@ -363,26 +360,25 @@ pub fn route_geometry(
 }
 
 /// The join and body of one DEF stroke, in doubled database units. A pair
-/// of coincident points has no axis and preserves the previous direction.
+/// of coincident points on a run has no axis and preserves its direction.
 fn wire_rectangles(
     net: &str,
-    layer: usize,
     [from, to]: [&RoutePoint; 2],
     width: i64,
     special: bool,
-    incoming: &mut Option<(usize, (i128, i128))>,
+    incoming: &mut Option<(i128, i128)>,
 ) -> Result<[Option<Rect>; 2], StreamError> {
     let doubled = |(x, y)| (2 * i128::from(x), 2 * i128::from(y));
     let (x0, y0) = doubled(from.location);
     let (x1, y1) = doubled(to.location);
     let delta = (x1 - x0, y1 - y0);
     let half = i128::from(width);
-    let reach = |end: &RoutePoint| match end.extension {
+    let reach = |extension| match extension {
         Some(extension) => 2 * i128::from(extension),
         None if special => 0,
         None => half,
     };
-    let (mut before, after) = (reach(from), reach(to));
+    let (mut before, after) = (reach(from.outgoing_extension()), reach(to.extension));
     let square = [x0 - half, y0 - half, x0 + half, y0 + half];
     let unsupported = |reason| StreamError::Unsupported(reason, format!("net {net}"));
     if delta == (0, 0) {
@@ -398,9 +394,7 @@ fn wire_rectangles(
         return Err(unsupported("a wire that is not horizontal or vertical"));
     }
     let mut join = None;
-    if let Some((_, last)) =
-        incoming.filter(|(on, _)| *on == layer && special && from.extension.is_none())
-    {
+    if let Some(last) = incoming.filter(|_| special && from.extension.is_none()) {
         if (last.0 == 0) != (delta.0 == 0) {
             let length = |(x, y): (i128, i128)| x.abs() + y.abs();
             if length(last) < half || length(delta) < half {
@@ -413,7 +407,7 @@ fn wire_rectangles(
             before = half;
         }
     }
-    *incoming = Some((layer, delta));
+    *incoming = Some(delta);
     let extent = |start: i128, end: i128| {
         if start < end {
             (start - before, end + after)
