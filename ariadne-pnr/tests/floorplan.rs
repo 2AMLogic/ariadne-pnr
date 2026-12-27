@@ -642,6 +642,12 @@ fn fixture() -> (Design, Technology, Request) {
 /// Runs the command on the fixture into `dir`, and returns the DEF and
 /// report paths.
 fn cli(dir: &Path, budget: u64) -> (PathBuf, PathBuf) {
+    cli_on(dir, &Path::new(FIXTURE).join("design.def"), budget)
+}
+
+/// Runs the command on the fixture's library and `def` into `dir`, and
+/// returns the DEF and report paths.
+fn cli_on(dir: &Path, def: &Path, budget: u64) -> (PathBuf, PathBuf) {
     let def_out = dir.join("out.def");
     let report = dir.join("report.json");
     let mut request: String = read("request.json");
@@ -654,7 +660,7 @@ fn cli(dir: &Path, budget: u64) -> (PathBuf, PathBuf) {
         .arg("--lef")
         .arg(Path::new(FIXTURE).join("technology.lef"))
         .arg("--def")
-        .arg(Path::new(FIXTURE).join("design.def"))
+        .arg(def)
         .arg("--request")
         .arg(&request_path)
         .arg("--def-out")
@@ -1386,6 +1392,59 @@ fn cli_output_is_deterministic_and_matches_the_expected_bytes() {
     assert_eq!(output.status.code(), Some(1));
     assert!(!def_out.exists());
     assert!(String::from_utf8_lossy(&output.stderr).contains("\"class\":\"budget_exhausted\""));
+}
+
+#[test]
+fn the_die_is_read_from_two_corners_in_either_order_or_a_closed_ring() {
+    let (design, technology, request) = fixture();
+    let expected = floorplan(&design, &technology, &request)
+        .unwrap()
+        .report
+        .to_json();
+    let def = read("design.def");
+    let corners = "DIEAREA ( 0 0 ) ( 14000 30000 ) ;";
+    assert!(def.contains(corners));
+    // The upper right corner comes first.
+    let reversed = def.replace(corners, "DIEAREA ( 14000 30000 ) ( 0 0 ) ;");
+    let design = def::validate(&reversed, &technology).unwrap();
+    let report = floorplan(&design, &technology, &request).unwrap().report;
+    assert_eq!(report.to_json(), expected);
+    // The command writes the same bytes for a closed ring, apart from the
+    // outline it was given.
+    let ring = "DIEAREA ( 0 0 ) ( 14000 0 ) ( 14000 30000 ) ( 0 30000 ) ( 0 0 ) ;";
+    let dir = scratch("ring");
+    let input = dir.join("ring.def");
+    std::fs::write(&input, def.replace(corners, ring)).unwrap();
+    let (def_out, report) = cli_on(&dir, &input, 0);
+    assert_eq!(
+        std::fs::read(def_out).unwrap(),
+        read("expected.def").replace(corners, ring).as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(report).unwrap(),
+        read("expected.json").as_bytes()
+    );
+
+    // Without a point, or taken across the diagonal, an outline is no
+    // rectangle; of one point, it is one without area, which holds no core.
+    let (mut design, _, _) = fixture();
+    for (points, error) in [
+        (vec![], FloorplanError::Input(InputError::UnsupportedDie)),
+        (
+            vec![(0, 0), (14000, 30000), (14000, 0), (0, 30000)],
+            FloorplanError::Input(InputError::UnsupportedDie),
+        ),
+        (
+            vec![(0, 0)],
+            FloorplanError::Input(InputError::CoreOutsideDie),
+        ),
+    ] {
+        design.die_area = Some(DieArea { points });
+        assert_eq!(
+            floorplan(&design, &technology, &request).unwrap_err(),
+            error
+        );
+    }
 }
 
 #[test]

@@ -664,6 +664,9 @@ fn a_die_ring_must_follow_the_perimeter_of_its_rectangle_once() {
     same(&[a, (400, 0), b, c, d]);
     refused(&[a, b, c, d, a, b, c, d]);
     refused(&[a, b, (400, 0), b, c, d]);
+    // An outline without a point, or of one point, names no rectangle.
+    refused(&[]);
+    refused(&[a]);
 }
 
 /// What `site_intervals`, `legalize` and `verify` each answer for a design

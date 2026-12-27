@@ -163,6 +163,62 @@ impl DieArea {
         }
         Ok(())
     }
+
+    /// The bounding box of the outline: its lower left and its upper right
+    /// corner. `None` for an outline without a point. An outline of one
+    /// point, or on one line, gives a box without area.
+    pub fn bounds(&self) -> Option<[(Dbu, Dbu); 2]> {
+        let mut points = self.points.iter().copied();
+        let first = points.next()?;
+        Some(points.fold([first; 2], |[low, high], point| {
+            [
+                (low.0.min(point.0), low.1.min(point.1)),
+                (high.0.max(point.0), high.1.max(point.1)),
+            ]
+        }))
+    }
+
+    /// Whether the outline is the rectangle `bounds`, as [`Self::bounds`]
+    /// gives it: two opposite corners, in either order, or a ring that
+    /// follows the perimeter of the box once in either direction.
+    ///
+    /// The order of a ring matters. The four corners of a box taken across a
+    /// diagonal are a crossed outline, not that box. A repeated point or a
+    /// point inside an edge leaves the outline as it is. A box without area
+    /// passes as well: each reader of the die says what such an outline
+    /// means to it.
+    pub(crate) fn is_rectangle(&self, [(x0, y0), (x1, y1)]: [(Dbu, Dbu); 2]) -> bool {
+        if self.points.len() == 2 {
+            return true;
+        }
+        let (width, height) = (
+            i128::from(x1) - i128::from(x0),
+            i128::from(y1) - i128::from(y0),
+        );
+        if width == 0 || height == 0 {
+            return true;
+        }
+        let mut traveled = 0_i128;
+        for ((ax, ay), (bx, by)) in self.points.iter().zip(self.points.iter().cycle().skip(1)) {
+            let (dx, dy) = (
+                i128::from(*bx) - i128::from(*ax),
+                i128::from(*by) - i128::from(*ay),
+            );
+            let edge = match (dx, dy) {
+                (0, 0) => continue,
+                (_, 0) if *ay == y0 => dx,
+                (0, _) if *ax == x1 => dy,
+                (_, 0) if *ay == y1 => -dx,
+                (0, _) if *ax == x0 => -dy,
+                _ => return false,
+            };
+            if traveled != 0 && traveled.signum() != edge.signum() {
+                return false;
+            }
+            traveled += edge;
+        }
+        traveled.abs() == 2 * (width + height)
+    }
 }
 
 /// A `ROW` statement: a stripe of one site, repeated by `DO` and `STEP`.

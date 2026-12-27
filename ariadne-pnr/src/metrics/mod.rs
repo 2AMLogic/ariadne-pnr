@@ -1006,52 +1006,16 @@ fn die_envelope(design: &Design) -> Result<Envelope, MetricsError> {
             "the design declares no DIEAREA; supply an envelope",
         ));
     };
-    let points = &die.points;
-    let rectangle = match points.as_slice() {
-        [a, b] => Some(Envelope::new(a.0, a.1, b.0, b.1)),
-        _ => {
-            let x0 = points.iter().map(|p| p.0).min().unwrap_or(0);
-            let x1 = points.iter().map(|p| p.0).max().unwrap_or(0);
-            let y0 = points.iter().map(|p| p.1).min().unwrap_or(0);
-            let y1 = points.iter().map(|p| p.1).max().unwrap_or(0);
-            let envelope = Envelope::new(x0, y0, x1, y1);
-            is_rectangle(points, envelope).then_some(envelope)
-        }
-    };
-    rectangle.ok_or_else(|| {
-        MetricsError::single(
-            Code::PolygonalDieUnsupported,
-            "DIEAREA",
-            "the die is not a rectangle; supply a rectangular envelope",
-        )
-    })
-}
-
-/// A rectangular ring follows the box's perimeter once in either direction.
-/// The legalizer reads the die with the same check.
-pub(crate) fn is_rectangle(points: &[(i64, i64)], envelope: Envelope) -> bool {
-    let (width, height) = envelope.size();
-    if width == 0 || height == 0 {
-        return true; // Each caller handles a box without area itself.
-    }
-    let mut traveled = 0_i128;
-    for ((ax, ay), (bx, by)) in points.iter().zip(points.iter().cycle().skip(1)) {
-        let (dx, dy) = (
-            i128::from(*bx) - i128::from(*ax),
-            i128::from(*by) - i128::from(*ay),
-        );
-        let edge = match (dx, dy) {
-            (0, 0) => continue,
-            (_, 0) if *ay == envelope.y0 => dx,
-            (0, _) if *ax == envelope.x1 => dy,
-            (_, 0) if *ay == envelope.y1 => -dx,
-            (0, _) if *ax == envelope.x0 => -dy,
-            _ => return false,
-        };
-        if traveled != 0 && traveled.signum() != edge.signum() {
-            return false;
-        }
-        traveled += edge;
-    }
-    traveled.abs() == 2 * (width + height)
+    // An outline without a point is the envelope of the origin, without
+    // area: the grid reports it as it reports any other envelope without area.
+    let bounds @ [(x0, y0), (x1, y1)] = die.bounds().unwrap_or([(0, 0); 2]);
+    die.is_rectangle(bounds)
+        .then_some(Envelope::new(x0, y0, x1, y1))
+        .ok_or_else(|| {
+            MetricsError::single(
+                Code::PolygonalDieUnsupported,
+                "DIEAREA",
+                "the die is not a rectangle; supply a rectangular envelope",
+            )
+        })
 }
