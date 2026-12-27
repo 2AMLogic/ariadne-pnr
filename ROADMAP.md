@@ -60,8 +60,8 @@ have no code.
   exist. Nothing has needed the spec route so far.
 - No timing input exists: nothing reads Liberty, and no interchange with
   `chronos` or `pex` is defined.
-- The crate version is `0.0.0` ([`Cargo.toml`](Cargo.toml)); nothing is
-  released.
+- The crate version is `0.1.0` ([`Cargo.toml`](Cargo.toml)); it is not yet
+  published on crates.io (#233).
 
 ## Now
 
