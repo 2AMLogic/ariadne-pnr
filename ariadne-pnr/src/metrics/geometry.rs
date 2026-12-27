@@ -10,7 +10,7 @@ use super::steiner;
 use super::{
     Code, Collector, GroupSplit, HalfDbu, MetricDiagnostic, NetMetrics, Operations, Wirelength,
 };
-use crate::def::{Connection, Design, Orientation, Pin, PinShape, Placement, Position};
+use crate::def::{Connection, Design, Orientation, Pin, Placement, Position};
 use crate::geometry::DbuScale;
 use crate::lef::{Macro, Shape, Technology};
 use std::collections::{HashMap, HashSet};
@@ -190,7 +190,7 @@ impl Scale {
                 .iter()
                 .flat_map(|port| &port.geometry)
                 .flat_map(|layer| &layer.shapes)
-                .flat_map(vertices)
+                .flat_map(Shape::vertices)
             {
                 let (x, y) = (self.convert(x, &subject)?, self.convert(y, &subject)?);
                 region = Some(match region {
@@ -216,15 +216,6 @@ impl Scale {
             declared,
         })
     }
-}
-
-/// The vertices of a LEF shape, in LEF DBU.
-fn vertices(shape: &Shape) -> impl Iterator<Item = (i64, i64)> {
-    let corners: Vec<_> = match shape {
-        Shape::Rect(first, second) => vec![*first, *second],
-        Shape::Polygon(points) => points.clone(),
-    };
-    corners.into_iter()
 }
 
 /// The macros a design instantiates, converted to DEF DBU, and the models
@@ -313,13 +304,10 @@ pub fn pin_bounds(pin: &Pin) -> Result<[i128; 4], &'static str> {
             | Placement::Cover(position) => position,
         };
         let points = port.shapes.iter().flat_map(|shape| {
-            let corners: Vec<_> = match shape {
-                PinShape::Rect { corners, .. } => corners.to_vec(),
-                PinShape::Polygon { points, .. } => points.clone(),
-            };
-            corners
-                .into_iter()
-                .map(|(x, y)| (i128::from(x), i128::from(y)))
+            shape
+                .vertices()
+                .iter()
+                .map(|&(x, y)| (i128::from(x), i128::from(y)))
         });
         let region = Region::of_points(points).ok_or("a port of this pin has no shape")?;
         let region = region.rotated(position.orientation).moved((

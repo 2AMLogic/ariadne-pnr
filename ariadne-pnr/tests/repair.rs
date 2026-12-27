@@ -1862,3 +1862,52 @@ fn does_not_return_a_repeater_that_shorts_a_wire() {
         "{error}"
     );
 }
+
+/// The input pin of a repeater as a diamond of the box its rectangle has:
+/// each vertex is the only extreme of its side, so a box that missed one
+/// would move the repeater.
+fn diamond_input(body: &str) -> String {
+    body.replace(
+        "RECT 0.100 0.900 0.250 1.050",
+        "POLYGON 0.175 0.900 0.250 0.975 0.175 1.050 0.100 0.975",
+    )
+}
+
+#[test]
+fn places_repeaters_by_the_box_of_a_polygon_input() {
+    let design = chain_design();
+    let guidance = Guidance::parse(CHAIN).unwrap();
+    let of_rectangles = repair::repair(&design, &library(), &guidance, &options()).unwrap();
+    let of_polygons = repair::repair(
+        &design,
+        &library_with("RBUF_4", diamond_input),
+        &guidance,
+        &options(),
+    )
+    .unwrap();
+    assert_eq!(
+        def::write(&of_polygons.design).unwrap(),
+        def::write(&of_rectangles.design).unwrap()
+    );
+    assert_eq!(of_polygons.report.to_json(), of_rectangles.report.to_json());
+}
+
+#[test]
+fn does_not_replace_a_cell_whose_polygon_supply_pin_reaches_a_wire() {
+    let mut design = upsizing_design();
+    supplied(&mut design, (0, 225), (40_000, 225));
+    let mut signal = net("other", vec![]);
+    signal.routes.push(supply_wire((600, 1225), (2400, 1225)));
+    design.nets.push(signal);
+    // A diamond from its top vertex at y = 1225, the only one that reaches
+    // the other wire, down to the rail at y = 225.
+    let technology = library_with("RBUF_2", |body| {
+        body.replace(
+            "RECT 0 0.15 1 0.30",
+            "POLYGON 0.5 1.225 1 0.725 0.5 0.225 0 0.725",
+        )
+    });
+    let guidance = Guidance::parse(UPSIZING).unwrap();
+    let repaired = repair::repair(&design, &technology, &guidance, &options()).unwrap();
+    assert_ne!(model(&repaired.design, "u1"), "RBUF_2");
+}

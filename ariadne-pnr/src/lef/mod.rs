@@ -621,6 +621,16 @@ pub enum Shape {
 }
 
 impl Shape {
+    /// The vertices of the shape in LEF DBU, in order: the two stored
+    /// opposite corners of a rectangle, or the points of the polygon.
+    pub(crate) fn vertices(&self) -> impl Iterator<Item = (Dbu, Dbu)> + '_ {
+        let (first, rest) = match self {
+            Self::Rect(first, second) => (Some(*first), std::slice::from_ref(second)),
+            Self::Polygon(points) => (points.first().copied(), points.get(1..).unwrap_or_default()),
+        };
+        first.into_iter().chain(rest.iter().copied())
+    }
+
     pub(crate) fn validate_geometry(&self) -> Result<(), WriteError> {
         self.validate_area()?;
         let Self::Polygon(points) = self else {

@@ -380,6 +380,15 @@ pub enum PinShape {
 }
 
 impl PinShape {
+    /// The vertices of the shape in DEF DBU, in order: the two stored
+    /// opposite corners of a rectangle, or the points of the polygon.
+    pub(crate) fn vertices(&self) -> &[(Dbu, Dbu)] {
+        match self {
+            Self::Rect { corners, .. } => corners,
+            Self::Polygon { points, .. } => points,
+        }
+    }
+
     fn validate(&self) -> Result<(), WriteError> {
         if let Self::Polygon { points, .. } = self {
             validate_pin_polygon(points)?;
