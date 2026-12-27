@@ -3,7 +3,8 @@
 [`ariadne-check`](checker.md) run end to end on two open designs placed and
 routed by OpenROAD on `sky130A` / `sky130_fd_sc_hd` (#83, part of #78).
 Recorded on 2026-12-25, and both baselines rebuilt and re-run the same day
-with `stack.wells` set (#174).
+with `stack.wells` set (#174). The SERV seeded faults were re-run on
+2026-12-27 with `klt 0.10.14.dev1239+ga53d10ccab03` (#165).
 
 ## Result
 
@@ -29,7 +30,8 @@ found each. `stack.wells` set aside 4716 and 53558 well pins, so these passes
 say nothing about well ties.
 
 Seeded into the SERV baseline, each of the six faults of #83 is caught by the
-expected gate ([Seeded faults](#seeded-faults)).
+expected gate, and three more changed gates are held `unverified` at
+`equivalence` ([Seeded faults](#seeded-faults)).
 
 ## Designs
 
@@ -91,6 +93,14 @@ from one baseline build to the next.
 | Yosys | `0.67+post` |
 | OpenROAD | `26Q3-1510-g6cb3f2b704`, image `openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b` |
 | `ariadne-check` | a release build of the branch for #174, on top of `2ffd51d` |
+
+The re-run of 2026-12-27 was on a host of the same kind, with a load average
+of 20 to 55, with `klt 0.10.14.dev1239+ga53d10ccab03`, which the manifest now
+pins as `klt 0.10.14`, and Yosys and OpenROAD as above: a release build of
+the branch for #165, on top of `c368672`. The SERV baseline was rebuilt for
+it; `klt place-and-route` took 312 s, and `ariadne-check` 116 s and 143 s on
+the baseline, whose gates and verdict were the same, and 90 s to 149 s on
+each fault.
 
 ## Run time and memory
 
@@ -177,7 +187,10 @@ designs be measured; that has not been run.
 
 Each fault goes into a fresh copy of the SERV submission
 ([`faults.py`](../scripts/checker/faults.py)). A gate counts as catching it
-when it is `fail` and reports a code the baseline's report did not.
+when it is `fail` and reports a code the baseline's report did not. The
+three changed gates that `klt equiv` cannot confirm are held instead: for
+them the gate counts when it is `unverified` and reports a code the baseline
+did not, since a changed function must never pass.
 
 | Fault | Seeded | Expected gate | Caught by |
 |---|---|---|---|
@@ -186,14 +199,54 @@ when it is `fail` and reports a code the baseline's report did not.
 | Overlapping cell | one NAND placed on another | `placement_legal` | `placement_legal` (`overlap`), and `nets_routed` |
 | Removed flip-flop | `alu._30_` removed from the netlist and the DEF | `inputs_unchanged` | `inputs_unchanged` (`sequential_instance_removed`) |
 | Changed logic function | the `nor2b` driving `o_ibus_cyc` made an `or2b` | `equivalence` | `equivalence` (`not_equivalent`), and the placement, routing and power gates |
+| NAND made NOR | `alu._22_`, `sky130_fd_sc_hd__nand2_1` made `nor2_1` | `equivalence` | none: `equivalence` `unverified` (`inconclusive`). `nets_routed` and `power_connected` fail on the new cell's footprint |
+| AND made OR | `bufreg._30_`, `sky130_fd_sc_hd__and2_1` made `or2_1` | `equivalence` | none: the same at `equivalence`. `nets_routed` fails on the footprint |
+| Inverter made buffer | `_3_`, `sky130_fd_sc_hd__inv_1` made `buf_1` | `equivalence` | none: the same at `equivalence`. `nets_routed` fails on the footprint |
 | Moved port | `o_wreg1[5]` moved by 1 um | `inputs_unchanged` | `inputs_unchanged` (`port_moved`), and `nets_routed` |
 
 **The changed-logic row is narrower than it reads.** `klt equiv` confirms a
-counterexample by simulating from registers that are `x`, and reports
-`inconclusive` when that does not reproduce it (#165). On SERV, a NAND made a
-NOR, an AND made an OR and an inverter made a buffer each came back
-`unverified`: not a `pass`, but not a `fail` either. The seed here complements
-the gate that drives `o_ibus_cyc`, whose value is defined in that simulation.
+counterexample by simulating the solver's trace from registers that are `x`,
+and reports `inconclusive` when that does not reproduce it (#165). The seed
+in that row complements the gate that drives `o_ibus_cyc`, and the replay
+reproduces its difference. The three rows after it change the first gate of
+their kind in the netlist, `alu._22_`, `bufreg._30_` and `_3_`, and are not
+caught. Re-run on 2026-12-27 with
+`klt 0.10.14.dev1239+ga53d10ccab03`, which has the replay fixes of
+[klayout-tools#10930](https://github.com/2AMLogic/klayout-tools/issues/10930)
+and [klayout-tools#10948](https://github.com/2AMLogic/klayout-tools/issues/10948),
+with Yosys `0.67+post`, Icarus Verilog 13.0 and the OpenROAD above, on the
+baseline rebuilt the same day. `klt equiv`, run on the netlists of each
+fault as the checker runs it, reports:
+
+| Fault | The solver's trace | The replay |
+|---|---|---|
+| NAND made NOR | `clk` 1 1 0 1, `i_rst` 0 1 1 1 | no port differs; of 201 output bits, 10, 10, 11 and 137 are defined in cycles 1 to 4 |
+| AND made OR | `clk` 0 0 1 0, `i_rst` 0 0 1 1; `o_wdata0` at cycle 3 | no port differs; 10, 10, 101 and 101 bits defined |
+| Inverter made buffer | `clk` 0 1 0 1, `i_rst` 0 0 1 0 | no port differs; 9, 37, 38 and 135 bits defined |
+
+Each run ends `counterexample_not_reproduced`. Stage 2 finds its trace from
+the all-zero register state; `i_rst` is first asserted in cycle 2 or 3 of
+four, and the outputs only become defined in the last one or two cycles, so
+no port differs on any replayed cycle.
+[klayout-tools#11563](https://github.com/2AMLogic/klayout-tools/issues/11563)
+carries a self-contained reproduction. Each run also reports
+`equiv_transition_unsupported` on an ambiguous register map, 1 gold and 2
+gate registers sharing a stable name, which
+[klayout-tools#11227](https://github.com/2AMLogic/klayout-tools/issues/11227)
+tracks; that leaves the decision to stage 2 either way. So `equivalence` is
+`unverified` for a changed gate on this design, not a `pass` and not a
+`fail`. The same three kinds of change came back `unverified` on 2026-12-25
+as well, with instances that were not recorded. On the small fixture of
+`checker.md` the replay now confirms an inverter made a buffer after a
+register.
+
+Reproduce with the three commands under
+[Reproducing](#reproducing); the last is:
+
+```
+python3 scripts/checker/run.py faults serv --work /tmp/checker \
+  --checker target/release/ariadne-check
+```
 
 ## Faults in the checker found by these runs
 
@@ -223,4 +276,4 @@ For these baselines in particular:
 - **The DEF's routing is not compared with the GDS**, which is what the layout
   gates judge (#151).
 - **Function beyond register correspondence**, and, as above, a change that
-  `klt equiv` cannot reproduce is `unverified`.
+  `klt equiv` cannot reproduce by simulation is `unverified`.

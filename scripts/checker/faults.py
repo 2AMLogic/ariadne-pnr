@@ -1,5 +1,6 @@
 """Seeds one fault at a time into a copy of a baseline submission and holds
-the checker to the gate that must catch it. Run by `run.py faults`."""
+the checker to the gate that must catch it, or hold it `unverified` where
+`klt equiv` cannot confirm it. Run by `run.py faults`."""
 
 import json
 import re
@@ -143,6 +144,33 @@ COMPLEMENTS = {
     "or2b": ("nor2b", "X", "Y"),
 }
 
+# A gate and another of the same drive strength whose function differs from
+# it (#165): for a two-input gate, only where its inputs do.
+DIFFERENT = {
+    "nand2": ("nor2", "Y", "Y"),
+    "and2": ("or2", "X", "X"),
+    "inv": ("buf", "Y", "X"),
+}
+
+
+def retype(directory, cell, name, statement, other, pin, other_pin):
+    """Make `name`, a `cell` of one function, the `other` one in the netlist
+    and in the DEF, its output `pin` becoming `other_pin`."""
+    new = re.sub(r"__[a-z0-9]+_", f"__{other}_", cell)
+    swapped = statement.replace(cell, new).replace(f".{pin}(", f".{other_pin}(")
+    netlist = (directory / "output.v").read_text()
+    (directory / "output.v").write_text(replace_once(netlist, statement, swapped))
+    text = (directory / "routed.def").read_text()
+    record = dict(records(text, "COMPONENTS"))[name]
+    changed = replace_once(text, record, record.replace(cell, new))
+    changed, found = re.subn(
+        rf"\( {re.escape(name)} {pin} \)", f"( {name} {other_pin} )", changed
+    )
+    if found != 1:
+        sys.exit(f"expected one DEF connection of {name} {pin}, found {found}")
+    (directory / "routed.def").write_text(changed)
+    return new
+
 
 def changed_logic(directory):
     """Complement the gate that drives the output the manifest names, so that
@@ -150,7 +178,6 @@ def changed_logic(directory):
     by simulation from registers that are `x`, so the output has to be one
     whose value is defined there."""
     netlist = (directory / "output.v").read_text()
-    text = (directory / "routed.def").read_text()
     top = json.loads((directory / "request.json").read_text())["top"]
     port = next(
         d["changed_logic_output"]
@@ -161,19 +188,33 @@ def changed_logic(directory):
         for cell, name, statement in instances(netlist, rf"{kind}_\d+"):
             if not re.search(rf"\.{pin}\(\\?{re.escape(port)} *\)", statement):
                 continue
-            new = re.sub(rf"__{kind}_", f"__{other}_", cell)
-            swapped = statement.replace(cell, new).replace(f".{pin}(", f".{other_pin}(")
-            (directory / "output.v").write_text(replace_once(netlist, statement, swapped))
-            record = dict(records(text, "COMPONENTS"))[name]
-            changed = replace_once(text, record, record.replace(cell, new))
-            changed, found = re.subn(
-                rf"\( {re.escape(name)} {pin} \)", f"( {name} {other_pin} )", changed
-            )
-            if found != 1:
-                sys.exit(f"expected one DEF connection of {name} {pin}, found {found}")
-            (directory / "routed.def").write_text(changed)
+            new = retype(directory, cell, name, statement, other, pin, other_pin)
             return f"{name} {cell} driving {port} became {new}"
     sys.exit(f"no gate with a complement drives {port}")
+
+
+def first_of_kind(directory, kind):
+    """Make the first gate of `kind` in the netlist the gate `DIFFERENT`
+    names."""
+    other, pin, other_pin = DIFFERENT[kind]
+    netlist = (directory / "output.v").read_text()
+    cell, name, statement = next(instances(netlist, rf"{kind}_\d+"), (None,) * 3)
+    if cell is None:
+        sys.exit(f"no {kind} instance in the netlist")
+    new = retype(directory, cell, name, statement, other, pin, other_pin)
+    return f"{name} {cell} became {new}"
+
+
+def nand_made_nor(directory):
+    return first_of_kind(directory, "nand2")
+
+
+def and_made_or(directory):
+    return first_of_kind(directory, "and2")
+
+
+def inverter_made_buffer(directory):
+    return first_of_kind(directory, "inv")
 
 
 def moved_port(directory):
@@ -194,14 +235,20 @@ def moved_port(directory):
     return f"moved pin {name} to ( {x} {y} )"
 
 
-# Each fault and the gates that may be the one to catch it.
+# Each fault, the gates that may be the one to catch it and the status those
+# gates may have instead of `fail`. `klt equiv` cannot confirm three changed
+# gates by simulation (#165), so `equivalence` holds them `unverified`: never
+# a `pass`.
 FAULTS = [
-    (open_net, ["nets_routed"]),
-    (short, ["drc_clean", "nets_routed"]),
-    (overlap, ["placement_legal"]),
-    (removed_flip_flop, ["inputs_unchanged"]),
-    (changed_logic, ["equivalence"]),
-    (moved_port, ["inputs_unchanged"]),
+    (open_net, ["nets_routed"], "fail"),
+    (short, ["drc_clean", "nets_routed"], "fail"),
+    (overlap, ["placement_legal"], "fail"),
+    (removed_flip_flop, ["inputs_unchanged"], "fail"),
+    (changed_logic, ["equivalence"], "fail"),
+    (nand_made_nor, ["equivalence"], "unverified"),
+    (and_made_or, ["equivalence"], "unverified"),
+    (inverter_made_buffer, ["equivalence"], "unverified"),
+    (moved_port, ["inputs_unchanged"], "fail"),
 ]
 
 
@@ -210,7 +257,7 @@ def run(design, work, checker):
     driver.openroad_shim(work)
     clean = driver.statuses(json.loads((baseline / "report.json").read_text()))
     results, missed = [], []
-    for seed, expected in FAULTS:
+    for seed, expected, held in FAULTS:
         directory = work / design / "faults" / seed.__name__
         shutil.rmtree(directory, ignore_errors=True)
         shutil.copytree(baseline, directory, ignore=shutil.ignore_patterns("logs", "report.json"))
@@ -219,17 +266,19 @@ def run(design, work, checker):
         report = json.loads(out)
         gates = driver.statuses(report)
         # A gate catches a fault when it fails and says something that the
-        # baseline's report did not.
+        # baseline's report did not. A fault named with `unverified` is held
+        # the same way at that status, since it must never pass.
         caught = [
             gate
             for gate, (status, codes) in gates.items()
-            if status == "fail" and set(codes) - set(clean[gate][1])
+            if status in ("fail", held) and set(codes) - set(clean[gate][1])
         ]
         results.append(
             {
                 "fault": seed.__name__,
                 "seeded": what,
                 "expected": expected,
+                "status": {g: gates[g][0] for g in caught},
                 "caught_by": {g: gates[g][1] for g in caught},
                 "verdict": report["verdict"],
                 "run": step,

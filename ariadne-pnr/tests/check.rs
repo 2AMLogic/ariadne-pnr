@@ -777,6 +777,28 @@ fn a_changed_logic_function_fails_equivalence() {
 }
 
 #[test]
+fn a_changed_logic_function_after_a_register_fails_equivalence() {
+    if !with_tools() {
+        return;
+    }
+    let dir = fixture("logic-after-register");
+    edit(&dir, "output.v", "LC_INV_1 u_inv2", "LC_BUF_1 u_inv2");
+    edit(&dir, "output.def", "u_inv2 LC_INV_1", "u_inv2 LC_BUF_1");
+    let report = check::run(&request(&dir, "", ""));
+    let equivalence = gate(&report, "equivalence");
+    assert_eq!(
+        equivalence.status(),
+        Status::Fail,
+        "{:?}",
+        equivalence.checks
+    );
+    assert!(has(equivalence, Status::Fail, "not_equivalent", "top"));
+    assert_eq!(gate(&report, "inputs_unchanged").status(), Status::Pass);
+    assert_eq!(gate(&report, "def_netlist_agree").status(), Status::Pass);
+    assert_eq!(report.verdict(), Status::Fail);
+}
+
+#[test]
 fn a_def_that_disagrees_with_the_netlist_fails_agreement() {
     if !with_tools() {
         return;

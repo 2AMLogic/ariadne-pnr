@@ -1,6 +1,6 @@
 {
   "tools": {
-    "klt": "klt 0.10.12",
+    "klt": "klt 0.10.14",
     "yosys": "Yosys 0.67",
     "openroad": "26Q3-1510",
     "openroad_image": "openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b",
