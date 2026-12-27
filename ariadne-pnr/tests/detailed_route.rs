@@ -995,6 +995,13 @@ fn a_crossing_makes_the_first_net_move() {
             x1: 2,
             y1: 1,
         },
+        // The horizontal move between B's two vertical runs.
+        Rect {
+            x0: 1,
+            y0: 1,
+            x1: 2,
+            y1: 1,
+        },
         Rect {
             x0: 1,
             y0: 1,
@@ -1966,4 +1973,26 @@ fn bad_nets_and_options_are_typed_errors() {
         );
     }
     assert!(run(&[], &options).is_ok());
+}
+
+#[test]
+fn a_sparse_wire_needs_continuous_guide_coverage_on_its_layer() {
+    let graph = Graph::new(&[horizontal(&[500], &[200, 6200], 1)], &[], &[], &[]).unwrap();
+    let mut signal = net(&[(200, 500), (6200, 500)]);
+    let span = |x0, x1| {
+        (
+            0,
+            Rect {
+                x0,
+                y0: 400,
+                x1,
+                y1: 600,
+            },
+        )
+    };
+    signal.layer_guide = vec![span(5600, 6400), span(0, 800)];
+    let run = |signal| route(&graph, &[signal], &Options::default()).unwrap();
+    assert!(!run(signal.clone()).success);
+    signal.layer_guide.push(span(800, 5600));
+    assert_eq!(run(signal).routes[0], [wire(200, 500, 6200)]);
 }

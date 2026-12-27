@@ -40,6 +40,93 @@ The import check reads the fixture as committed and rewrites nothing. The GF180-
 
 `cargo test -p ariadne-pnr --test def_constraints` has OpenROAD read a written DEF with blockages, regions, groups and component options, and fails on any `WARNING` or `ERROR` line. OpenROAD `26Q3-1510-g6cb3f2b704` refuses `+ EEQMASTER` and `+ ROUTEHALO` on a component and `+ MASK` on a blockage as unsupported, so the test takes those three out first; `component_options_read_in_any_order_and_round_trip` and `blockages_regions_and_groups_round_trip` cover them. The same version omits `EXCEPTPGNET` and layer blockage polygons from a DEF it writes.
 
+## Routing
+
+`ariadne_pnr::route::flow::route` takes a placed DEF design with its LEF
+library and returns the design with the `+ ROUTED` wiring of every signal
+net added and a report of the schema `ariadne-pnr/route/1`. Each terminal of
+a net is one GCell of the DEF's `GCELLGRID`, `route::global` routes the
+cells on the capacity grid `route::supply` derives from the tracks, the
+blockages and the fixed macros, `route::flow::guides` turns each net's tree
+of grid edges into closed rectangles in database units, and `route::inputs`
+routes each net inside its guide on its track graph, each layer held to its
+own guide cells grown by one GCell. The module
+documentation gives the stages, the guides, the wiring it writes and what
+each refusal names. The flow returns an error if the coarse route fails to
+converge, a required terminal stays unjoined, or retained wiring instantiates
+a known-illegal via. The via error names the net, via, DEF coordinates and failed check.
+The report counts unused illegal definitions under `totals.unused_illegal_vias`
+and unsupported or unverified checks under `totals.unverified`.
+
+The fixture under `tests/fixtures/routed` is a purpose-built derivative of
+the SKY130-like set: a cell whose two signal pins sit on S1 tracks, a fixed
+block, two top-level pins, four multi-terminal signal nets and one
+single-terminal signal net. An obstacle spans GCell columns 8 to 10 and
+rows 0 to 3 on every signal layer. Supply stripes in `SPECIALNETS` include
+one tap down to Lok.
+No `TRACKS` statement names Lok, so no signal wire is on it. `tests/route_flow.rs`
+routes it and judges the wiring four ways. Run it with:
+
+```
+cargo test -p ariadne-pnr --test route_flow -- --nocapture
+```
+
+- **The flow.** Repeated runs produce byte-identical DEF and JSON. The
+  three-terminal net `n1` changes layer through `S1_Cut1_S2` and has 27
+  distinct (layer, column, row) guide cells before expansion. A top-level pin assigned only in `PINS` is a terminal,
+  including on a net that has no connectivity record. The route for
+  `n4` uses 770 DBU on S1 and 4,200 DBU on S2. In `tight.def`, two nets
+  must cross the only edge between their rows. After five iterations
+  `Error::NotConverged` identifies that edge with usage 2 and capacity 1.
+- **The detour.** The obstacle leaves capacity zero on every signal layer
+  across its GCells, the coarse tree of `n1` reaches the columns right of
+  it, and no rectangle of the emitted route geometry meets it; a wire of
+  `n5` seeded through it fails the same check.
+- **`ariadne-check`** on the written DEF, with the tools named as absent so
+  that only the DEF checks judge: the **`nets_routed`** gate passes both of
+  its checks, `wired` and `def_geometry`, and `power_connected` passes too;
+  the other gates are `unverified` for want of a netlist and tools, which is
+  not a verdict on them. With every via of `n3` left out, so that its
+  metals meet at nothing, `def_geometry` fails `net_open`; with a wire of
+  `n3` laid over `n1`'s S1 wire it fails `net_short`.
+- **OpenROAD** reads `technology.lef`, `macros.lef` and the written DEF with
+  `tests/routed-import.tcl` and prints `ARIADNE IMPORT OK
+  regular_nets=5 special_nets=2 connections=28`, with no warning or error
+  line (OpenROAD `26Q3-1510-g6cb3f2b704`, `Created 5 nets and 8
+  connections`, `Created 2 special nets and 18 connections`).
+- **`klt drc`** on a stream of the written DEF's route geometry.
+  `ariadne_pnr::gds::route_geometry` reads the DEF's regular and special
+  wiring alone and draws each wire with its layer's `WIDTH`, each via with
+  its definition and each `RECT` patch, on the layers of
+  `tests/fixtures/routed/layer_map.json`; `Stream::gdsii` writes the GDSII.
+  It reads no router state, so a wrong coordinate in the DEF reaches the
+  stream: the deck below flagged two streamer faults that way, a wire drawn
+  with the width of the layer its path started on and wires drawn at half
+  their coordinates, before either reached a commit. The stream carries
+  shapes on all seven layers, which `klt layers` reads back from the file.
+  The via-end regression narrows an S2 pad and puts another net beside it.
+  After the via, the writer starts a `NEW S2` path with zero extension. The
+  clearance is 95 DBU. Continuing implicitly at the via gives 65 DBU against
+  the 70-DBU spacing rule. For each encoding the test compares all seven GDS
+  layers with KLayout’s direct DEF import.
+  `route.drc` is an original deck of the LEF's own values, run as `klt drc
+  clean.gds --engine klayout --deck-file route.drc
+  --expect-rule-categories-file route.rules --negative-control fault.gds
+  --format json`: the widths and spacings of `Lok`, `S1`, `S2` and `S3`, the
+  spacings of `Kontakt`, `Cut1` and `Cut2`, and `S1` and `S2` enclosing
+  `Cut1` by the smaller of its two overhangs, 13 rules. With `klt
+  0.10.14.dev872+gb24345ab1309` and KLayout `0.30.12`, the clean layout
+  passes all 13 rules with zero violations and no skipped rules. The report
+  records the satisfied coverage assertion, the passed negative control
+  and the deck hash in `provenance.deck`. In `fault.gds`, two coincident S1
+  points of `n5` draw a 140-DBU square 10 DBU from `n1`. The deck reports
+  one `s1.space.1` violation against the 70-DBU spacing rule. Moving a cut
+  of `n3` by (+400, +300) DBU while keeping its pads in place triggers
+  both `s1.cut1.enclosure.1` and `s2.cut1.enclosure.1`. The same rules
+  flag a 4-DBU margin and accept the required 5 DBU. The stream
+  contains route geometry only. The deck checks the enclosures declared
+  for Cut1. Kontakt and Cut2 declare none.
+
 ## Checker
 
 `ariadne-check REQUEST` judges a finished place-and-route submission against

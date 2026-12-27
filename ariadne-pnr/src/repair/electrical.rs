@@ -178,8 +178,8 @@ fn wire_pieces<'a>(
                     }
                 };
                 let (behind, ahead) = (
-                    end_reach(point, width, special, None),
-                    end_reach(next, width, special, None),
+                    end_reach(point.outgoing_extension(), width, special, None),
+                    end_reach(next.extension, width, special, None),
                 );
                 let may = along(behind.max(half), ahead.max(half));
                 // A diagonal wire is not a rectangle: nothing of it is sure.

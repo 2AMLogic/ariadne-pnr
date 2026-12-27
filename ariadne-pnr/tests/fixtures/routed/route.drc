@@ -1,0 +1,37 @@
+# An original deck for the route geometry of the SKY130-like routing
+# fixture, in the layer map of layer_map.json. `klt drc --engine klayout
+# --deck-file` runs it as
+#
+#   klayout -b -r route.drc -rd input=<layout> -rd report=<file>.lyrdb
+#
+# The report is named in the two-argument form, report(description, file).
+# Every rule is a plain value of the fixture's technology.lef: the WIDTH and
+# SPACING of its four routing layers, the SPACING of its two cut layers, and
+# the smaller overhang of Cut1's ENCLOSURE 0.005 0.008 on each of the two
+# metals around it. Kontakt and Cut2 declare no ENCLOSURE, so no rule here
+# covers their enclosure. Nothing comes from another tool's deck.
+source($input)
+report("ariadne route deck", $report)
+lok = input(1, 0)
+kontakt = input(2, 0)
+s1 = input(3, 0)
+cut1 = input(4, 0)
+s2 = input(5, 0)
+cut2 = input(6, 0)
+s3 = input(7, 0)
+lok.width(0.17.um).output("lok.width.1", "Lok width < 0.17")
+lok.space(0.06.um).output("lok.space.1", "Lok spacing < 0.06")
+kontakt.space(0.028.um).output("kontakt.space.1", "Kontakt spacing < 0.028")
+s1.width(0.14.um).output("s1.width.1", "S1 width < 0.14")
+s1.space(0.07.um).output("s1.space.1", "S1 spacing < 0.07")
+cut1.space(0.04.um).output("cut1.space.1", "Cut1 spacing < 0.04")
+# Every cut plus its required overhang must be covered, including cuts
+# that have no intersection with either conductor.
+cut1_with_margin = cut1.sized(0.005.um)
+(cut1_with_margin - s1).output("s1.cut1.enclosure.1", "S1 does not cover Cut1 with its 0.005 overhang")
+(cut1_with_margin - s2).output("s2.cut1.enclosure.1", "S2 does not cover Cut1 with its 0.005 overhang")
+s2.width(0.14.um).output("s2.width.1", "S2 width < 0.14")
+s2.space(0.07.um).output("s2.space.1", "S2 spacing < 0.07")
+cut2.space(0.04.um).output("cut2.space.1", "Cut2 spacing < 0.04")
+s3.width(0.30.um).output("s3.width.1", "S3 width < 0.30")
+s3.space(0.14.um).output("s3.space.1", "S3 spacing < 0.14")

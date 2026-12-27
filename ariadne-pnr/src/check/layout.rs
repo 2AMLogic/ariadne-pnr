@@ -12,7 +12,8 @@
 use super::json::Value;
 use super::{Failure, Finding, Gate, Part, Status};
 use crate::def::{
-    Component, Connection, Design, Net, Pin as DefPin, PinShape, Placement, Use, EVERY_COMPONENT,
+    Component, Connection, Design, PhysicalNet, Pin as DefPin, PinName, PinShape, Placement, Use,
+    EVERY_COMPONENT,
 };
 use crate::geometry::on_component;
 use crate::lef::{LayerKind, PinUse, Shape, Technology};
@@ -118,34 +119,47 @@ pub(crate) fn nets_routed(
     let mut gate = Gate::new("nets_routed");
     let mut part = Part::new("wired", limit);
     if let Some(submission) = super::gates::load(&mut part, "submission_def", &sides.submission) {
-        for net in &submission.nets {
-            if matches!(net.purpose, Some(Use::Power) | Some(Use::Ground)) {
-                part.count("supply", 1);
+        for net in submission.physical_nets() {
+            if net.is_supply() {
+                // The wired check counts supply records only in the regular NETS section.
+                if net
+                    .records
+                    .iter()
+                    .any(|(_, kind)| *kind == crate::def::NetKind::Regular)
+                {
+                    part.count("supply", 1);
+                }
                 continue;
             }
-            let wildcard = net.names_every_component();
-            if net.connections.len() < 2 && !wildcard {
+            let count = net.connections().count();
+            let wildcard = net
+                .records
+                .iter()
+                .any(|(record, _)| record.names_every_component());
+            if count < 2 && !wildcard {
                 part.count("single_pin", 1);
                 continue;
             }
-            if net.routes.iter().any(|route| !route.segments.is_empty()) {
+            if net
+                .records
+                .iter()
+                .flat_map(|(record, _)| &record.routes)
+                .any(|route| !route.segments.is_empty())
+            {
                 part.count("routed", 1);
-            } else if net.connections.len() < 2 {
+            } else if count < 2 {
                 part.add(Finding::new(
                     Status::Unverified,
                     "wildcard_unrouted",
-                    &net.name,
+                    net.name,
                     "the net carries no wiring and a ( * pin ) connection, whose pin count this gate does not expand",
                 ));
             } else {
                 part.add(Finding::new(
                     Status::Fail,
                     "net_unrouted",
-                    &net.name,
-                    format!(
-                        "the net joins {} connections and carries no wiring",
-                        net.connections.len()
-                    ),
+                    net.name,
+                    format!("the net joins {count} connections and carries no wiring"),
                 ));
             }
         }
@@ -895,8 +909,7 @@ fn ask(
     reach: &mut Reach,
     limit: usize,
     scale: i64,
-    net: &Net,
-    supply: bool,
+    net: &PhysicalNet<'_>,
     pin: &str,
     points: Result<Points, Failure>,
 ) {
@@ -927,8 +940,8 @@ fn ask(
                     microns(point.y, 2 * i128::from(scale))
                 ));
                 reach.endpoints.push(Endpoint {
-                    net: net.name.clone(),
-                    supply,
+                    net: net.name.to_owned(),
+                    supply: net.is_supply(),
                     pin: pin.to_owned(),
                     probe,
                 });
@@ -957,26 +970,28 @@ pub(crate) fn probes(
             .macro_by_name(&component.model)
             .is_some_and(|macro_| macro_.pins.iter().any(|candidate| candidate.name == pin))
     };
-    // The first component of a name, looked up once per connection.
+    // Preserve the first declaration of a name for endpoint lookup.
     let mut components: HashMap<&str, &Component> = HashMap::new();
     for component in &design.components {
         components
             .entry(component.name.as_str())
             .or_insert(component);
     }
-    for net in design.nets.iter().chain(&design.special_nets) {
-        let supply = matches!(net.purpose, Some(Use::Power) | Some(Use::Ground));
-        for connection in &net.connections {
+    let mut pins = HashMap::new();
+    for pin in &design.pins {
+        pins.entry(pin.name.as_str()).or_insert(pin);
+    }
+    for net in design.physical_nets() {
+        for connection in net.connections() {
             match connection {
-                Connection::Component { component, pin } if component == EVERY_COMPONENT => {
+                PinName::Component(EVERY_COMPONENT, pin) => {
                     if let Some(found) = design.wildcard_components(pin, declares) {
                         for component in found {
                             ask(
                                 reach,
                                 limit,
                                 scale.dbu_per_micron(),
-                                net,
-                                supply,
+                                &net,
                                 &format!("{}/{}", component.name, pin),
                                 component_points(technology, component, pin, stack),
                             );
@@ -985,7 +1000,7 @@ pub(crate) fn probes(
                         cannot_ask(
                             reach,
                             limit,
-                            &net.name,
+                            net.name,
                             Failure {
                                 code: "wildcard_matches_nothing",
                                 message: format!(
@@ -995,9 +1010,9 @@ pub(crate) fn probes(
                         );
                     }
                 }
-                Connection::Component { component, pin } => {
+                PinName::Component(component, pin) => {
                     let points = components
-                        .get(component.as_str())
+                        .get(component)
                         .ok_or_else(|| Failure {
                             code: "component_unknown",
                             message: format!("the DEF has no component {component}"),
@@ -1007,17 +1022,14 @@ pub(crate) fn probes(
                         reach,
                         limit,
                         scale.dbu_per_micron(),
-                        net,
-                        supply,
+                        &net,
                         &format!("{component}/{pin}"),
                         points,
                     );
                 }
-                Connection::Pin(name) => {
-                    let points = design
-                        .pins
-                        .iter()
-                        .find(|known| known.name == *name)
+                PinName::Top(name) => {
+                    let points = pins
+                        .get(name)
                         .ok_or_else(|| Failure {
                             code: "pin_unknown",
                             message: format!("the DEF has no top-level pin {name}"),
@@ -1027,8 +1039,7 @@ pub(crate) fn probes(
                         reach,
                         limit,
                         scale.dbu_per_micron(),
-                        net,
-                        supply,
+                        &net,
                         &format!("PIN {name}"),
                         points,
                     );

@@ -9,6 +9,7 @@ use ariadne_pnr::check;
 use ariadne_pnr::def;
 use ariadne_pnr::lef;
 use ariadne_pnr::route::detailed::{Direction, Move, Node, Options};
+use ariadne_pnr::route::flow;
 use ariadne_pnr::route::inputs::{
     derive, Access, AccessKind, Error, Inputs, Source, Status, MAX_FINDINGS,
 };
@@ -1751,11 +1752,11 @@ fn selected_access_wires_at_a_shared_node_are_routed_metal() {
         assert_eq!(route.len(), 2);
         assert!(route.iter().all(|m| matches!(m, Move::Access(_))));
     }
-    // Removing the second connection leaves the first pair legally joined
-    // by its two selected stubs, with no ordinary wire or via.
+    // Keep b's pins as supply obstacles. Only a needs routing, and its
+    // selected stubs join the pins with no ordinary wire or via.
     let single = design.replace(
-        "NETS 2 ; - a ( PIN left ) ( PIN right ) ; - b ( PIN bottom ) ( PIN top ) ;",
-        "NETS 1 ; - a ( PIN left ) ( PIN right ) ;",
+        "- b ( PIN bottom ) ( PIN top ) ;",
+        "- b ( PIN bottom ) ( PIN top ) + USE POWER ;",
     );
     let routed = derive_from(&single, SPARSE)
         .unwrap()
@@ -1813,14 +1814,17 @@ fn a_reserved_via_stays_with_its_owner_when_the_owner_selects_another_access() {
 
 #[test]
 fn separate_def_and_macro_ports_need_separate_connections() {
-    let sections = "TRACKS X 100 DO 3 STEP 1000 LAYER V ;
+    let top_pin = "- p + NET n + PORT + LAYER H ( -10 -10 ) ( 10 10 ) + PLACED ( 100 100 ) N
+                    + PORT + LAYER H ( -10 -10 ) ( 10 10 ) + PLACED ( 2100 2100 ) N ;";
+    let sections = format!(
+        "TRACKS X 100 DO 3 STEP 1000 LAYER V ;
         TRACKS Y 100 DO 3 STEP 1000 LAYER H ;
         PINS 2 ;
-        - p + NET n + PORT + LAYER H ( -10 -10 ) ( 10 10 ) + PLACED ( 100 100 ) N
-                    + PORT + LAYER H ( -10 -10 ) ( 10 10 ) + PLACED ( 2100 2100 ) N ;
+        {top_pin}
         - q + NET n + LAYER H ( -10 -10 ) ( 10 10 ) + PLACED ( 100 100 ) N ;
         END PINS
-        NETS 1 ; - n ( PIN p ) ( PIN q ) ; END NETS END DESIGN";
+        NETS 1 ; - n ( PIN p ) ( PIN q ) ; END NETS END DESIGN"
+    );
     let design = format!("{HEADER}{sections}");
     let inputs = derive_from(&design, SPARSE).unwrap();
     assert!(inputs.findings.is_empty());
@@ -1839,8 +1843,9 @@ fn separate_def_and_macro_ports_need_separate_connections() {
     let design = design
         .replace(
             "PINS 2 ;",
-            "COMPONENTS 1 ; - c Split + PLACED ( 0 0 ) N ; END COMPONENTS PINS 2 ;",
+            "COMPONENTS 1 ; - c Split + PLACED ( 0 0 ) N ; END COMPONENTS PINS 1 ;",
         )
+        .replace(top_pin, "")
         .replace("n ( PIN p )", "n ( c p )");
     let macro_inputs = derive_from(&design, &tech).unwrap();
     assert_eq!(macro_inputs.nets[0].terminals.len(), 3);
@@ -4047,6 +4052,68 @@ fn an_offset_pin_gets_a_full_width_landing_at_the_end_of_its_track_stub() {
         let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
         assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
     }
+}
+
+/// `GCELLGRID` statements of square cells covering at least 1100 units.
+fn gcells(step: i64) -> String {
+    let lines = 1100 / step + 1;
+    format!("GCELLGRID X 0 DO {lines} STEP {step} ; GCELLGRID Y 0 DO {lines} STEP {step} ; ")
+}
+
+#[test]
+fn the_flow_holds_via_pads_to_the_layer_guide() {
+    // The H pad spans X = 200 to 800 about the only crossing, (500, 500).
+    let tech = SPARSE.replace(
+        "RECT ( -0.030 -0.030 ) ( 0.030 0.030 )",
+        "RECT ( -0.300 -0.030 ) ( 0.300 0.030 )",
+    );
+    let library = lef::parse(&tech).unwrap();
+    let route = |step| {
+        let design = format!(
+            "{HEADER}{}TRACKS X 500 DO 1 STEP 1000 LAYER V ;
+            TRACKS Y 500 DO 1 STEP 1000 LAYER H ;
+            PINS 2 ;
+            - a + NET n + LAYER H ( -5 -5 ) ( 5 5 ) + FIXED ( 450 500 ) N ;
+            - b + NET n + LAYER V ( -5 -5 ) ( 5 5 ) + FIXED ( 500 450 ) N ; END PINS
+            NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN",
+            gcells(step)
+        );
+        let design = def::validate(&design, &library).unwrap();
+        flow::route(&design, &library, &flow::Options::default())
+    };
+    // The guides grown by one cell are [400, 700]: the pad leaves them.
+    assert!(matches!(route(100), Err(flow::Error::Unrouted { .. })));
+    // Cells of 300 units open [0, 900], which holds the pad.
+    let routed = route(300).expect("the pad fits");
+    assert_eq!(routed.report.totals().2, 1);
+}
+
+#[test]
+fn the_flow_reports_unverified_spacing_as_unverified_not_violated() {
+    let tech = SPARSE.replace(
+        "RECT ( -0.030 -0.030 ) ( 0.030 0.030 )",
+        "RECT ( -0.010 -0.010 ) ( 0.010 0.010 )",
+    );
+    let library = lef::parse(&tech).unwrap();
+    let pins = HV_PINS.replace(
+        "( PIN b ) ;",
+        "( PIN b ) + ROUTED H ( 70 119 0 ) ( 90 119 ) ( 90 100 0 ) ;",
+    );
+    let design = format!("{HEADER}{}{ONE_CROSSING}{pins}", gcells(100));
+    let design = def::validate(&design, &library).unwrap();
+    let report = flow::route(&design, &library, &flow::Options::default())
+        .unwrap()
+        .report;
+    assert_eq!(
+        report.findings,
+        ["unverified net n layer H: possible same-net spacing gap"]
+    );
+    assert_eq!((report.violations, report.dropped_findings), (0, 0));
+    let json = report.to_json();
+    assert!(
+        json.contains("\"violations\":0,\"unrouted\":0,\"unverified\":1"),
+        "{json}"
+    );
 }
 
 #[test]

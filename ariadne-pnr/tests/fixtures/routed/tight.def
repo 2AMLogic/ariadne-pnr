@@ -1,0 +1,26 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN AriadneTight ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 2100 2100 ) ;
+
+# One S1 track per GCell column and no track of any other layer, so the only
+# coarse edges with capacity are vertical. Both nets must cross the edge
+# between rows 1 and 2 of column 0, whose capacity is one.
+GCELLGRID X 0 DO 4 STEP 700 ;
+GCELLGRID Y 0 DO 4 STEP 700 ;
+TRACKS X 210 DO 3 STEP 700 LAYER S1 ;
+
+PINS 4 ;
+    - pa + NET n_a + LAYER S1 ( -70 -70 ) ( 70 70 ) + PLACED ( 210 350 ) N ;
+    - pb + NET n_a + LAYER S1 ( -70 -70 ) ( 70 70 ) + PLACED ( 210 1680 ) N ;
+    - pc + NET n_b + LAYER S1 ( -70 -70 ) ( 70 70 ) + PLACED ( 210 1050 ) N ;
+    - pd + NET n_b + LAYER S1 ( -70 -70 ) ( 70 70 ) + PLACED ( 210 1950 ) N ;
+END PINS
+
+NETS 2 ;
+    - n_a ( PIN pa ) ( PIN pb ) ;
+    - n_b ( PIN pc ) ( PIN pd ) ;
+END NETS
+END DESIGN

@@ -186,7 +186,7 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | | `connectivity` | Every regular DEF net joins the same endpoints as a netlist net and the other way round. A net declared `USE POWER` or `USE GROUND` that joins no signal pin is instead set aside and counted as `supply_nets_set_aside`. Net names are not compared. A `( * pinName )` connection stands for that pin of every component whose Liberty cell declares it, except a pin a net names outright, in `NETS` or in `SPECIALNETS`; one whose pin no component's cell declares is `unverified` as `wildcard_matches_nothing`, and a component it may stand for whose Liberty cell is not described is `unverified` as `wildcard_cell_unknown`, with no net failed on it |
 | `equivalence` | `yosys-sequential` | `klt equiv` proves the submitted netlist equivalent to the input. `equivalent` passes; a `counterexample` that the engine's simulation reproduced fails; a counterexample nobody reproduced, `inconclusive`, a scope error, a timeout or a missing `klt` is `unverified` |
 | `placement_legal` | `check_placement` | OpenROAD's `check_placement` on the submitted DEF and LEF files finds nothing: no cell unplaced (`unplaced`), off a site (`off_site`), outside the rows (`outside_rows`), overlapping another (`overlap`, naming both cells) or violating its padding (`padding`). A legal placement counts `instances`. Without OpenROAD, or with a version that differs from its pin, `unverified` |
-| `nets_routed` | `wired` | Every regular net with two or more connections carries wiring (`+ ROUTED`, `+ FIXED` or `+ COVER`); one without fails as `net_unrouted`. Nets of one connection are counted `single_pin` (a lone `( * pinName )` is not one: unwired, it is `unverified` as `wildcard_unrouted`), a regular net of `USE POWER` or `GROUND` is left to the power gate and counted `supply`, and a routed net counts `routed` |
+| `nets_routed` | `wired` | Every signal net with two or more distinct connections across `NETS`, `SPECIALNETS` and top-level `PINS + NET` assignments carries wiring (`+ ROUTED`, `+ FIXED` or `+ COVER`); one without fails as `net_unrouted`. Nets of one connection are counted `single_pin` (a lone `( * pinName )` is not one: unwired, it is `unverified` as `wildcard_unrouted`), a regular net of `USE POWER` or `GROUND` is left to the power gate and counted `supply`, and a routed net counts `routed` |
 | | `klt_components` | Only when the request names a `stack`. `klt components` on `submission.gds` is asked which component one point of each shape of every pin's geometry lies on, on the conductor the stack maps the shape's layer to. The pins of every signal net must lie on one component, and no other net's pin on it. A net whose pins lie apart, or lie on no conductor at all, fails as `net_open`, naming up to three pins and the component each lies on beside the one the rest share; a net that shares a component with another fails as `net_short`. A pin that cannot be asked about, because its component is unplaced, its layer is not in the stack or its cell is not described, is `unverified`, as are a missing layout or `klt`, a `klt` of another version than its pin, and a run that fails |
 | | `def_geometry` | The DEF's wiring of every signal net, drawn as metal ([below](#the-def-geometry-check)), joins the net's pins and touches no other net. A net whose pins fall into more than one group fails as `net_open`, naming up to three pins outside the largest group; one that meets another net fails as `net_short`, naming up to three nets and where they first meet. A net with a part that cannot be drawn is `unverified` and never `net_open`, though what was drawn can still be shorted |
 | `power_connected` | `pins` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`, either outright or as `( * pinName )`, and so is every such top-level pin. An outright connection takes precedence over a wildcard one. A pin no net names fails as `power_pin_disconnected`; one on a net of another use, or of no declared use, as `power_pin_wrong_use`. Each pin counts `pins` and each matched one `connected` |
@@ -254,6 +254,8 @@ tool. It draws, in integers of half a database unit:
   their orientation.
 - **Pins**: the LEF pin shapes under each component's placement, in any of
   the eight orientations, and the shapes of each port of a top-level pin.
+  A top-level pin belongs to the net in its `PINS + NET` declaration, even
+  when the net has no corresponding `( PIN name )` connection.
   `( * pinName )` stands for the components it does at `connectivity`.
 
 **Joining.** Two shapes of one net on one layer are joined when they overlap
@@ -474,7 +476,7 @@ others it found, mean on two real designs.
   `klt drc`'s deck happens to check.
 - **Spacing and width in the DEF.** `def_geometry` judges what the DEF's
   metal joins and touches, not spacing, width, enclosure or any other design
-  rule, and not resistance. Cell obstructions and pins that no net names are
+  rule, and not resistance. Cell obstructions and unconnected component pins are
   not drawn, so a wire over either is not reported.
 - **The DEF against the layout.** Nothing compares the wires of
   `submission.gds` with those of the DEF. OpenROAD's `check_power_grid -net`

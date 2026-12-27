@@ -47,7 +47,8 @@
 //! [`Schedule::max_iterations`]. In the second case the routes of the last
 //! iteration are returned with [`Routing::converged`] false. Negotiation is a
 //! heuristic: a non-converged result does not prove that no legal routing
-//! exists.
+//! exists. [`Routing::history`] holds the overuse at the end of the first
+//! [`MAX_HISTORY`] iterations and [`Routing::history_dropped`] the rest.
 //!
 //! # Determinism
 //!
@@ -76,6 +77,8 @@ pub const MAX_FACTOR: u32 = 1_000_000;
 pub const MAX_GROWTH: u32 = 16;
 /// The most edges listed in [`Routing::worst_edges`].
 pub const MAX_WORST_EDGES: usize = 100;
+/// The most iterations listed in [`Routing::history`].
+pub const MAX_HISTORY: usize = 100;
 /// The capacity of a via edge until it is set: more than [`MAX_NETS`].
 pub const UNLIMITED: u32 = u32::MAX;
 
@@ -89,7 +92,7 @@ pub enum Direction {
 }
 
 /// A cell on a layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Node {
     /// Column, from 0.
     pub x: usize,
@@ -233,7 +236,17 @@ impl Grid {
         self.find_edge(edge).map(|index| self.capacity[index])
     }
 
-    fn contains(&self, node: Node) -> bool {
+    /// The preferred direction of a layer, or `None` outside the stack.
+    pub fn direction(&self, layer: usize) -> Option<Direction> {
+        self.layers.get(layer).copied()
+    }
+
+    /// The number of layers.
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub(super) fn contains(&self, node: Node) -> bool {
         node.x < self.width && node.y < self.height && node.layer < self.layers.len()
     }
 
@@ -269,19 +282,25 @@ impl Grid {
         }
     }
 
-    fn find_edge(&self, edge: Edge) -> Option<usize> {
-        let from = edge.from;
-        if !self.contains(from) {
+    /// The far endpoint when both cells of this edge belong to the grid.
+    pub(super) fn edge_end(&self, edge: Edge) -> Option<Node> {
+        let mut end = edge.from;
+        if !self.contains(end) {
             return None;
         }
-        let exists = match edge.kind {
-            EdgeKind::Via => from.layer + 1 < self.layers.len(),
-            EdgeKind::Wire => match self.layers[from.layer] {
-                Direction::Horizontal => from.x + 1 < self.width,
-                Direction::Vertical => from.y + 1 < self.height,
+        match edge.kind {
+            EdgeKind::Via => end.layer += 1,
+            EdgeKind::Wire => match self.layers[end.layer] {
+                Direction::Horizontal => end.x += 1,
+                Direction::Vertical => end.y += 1,
             },
-        };
-        exists.then(|| Self::edge_index(self.index(from), edge.kind))
+        }
+        self.contains(end).then_some(end)
+    }
+
+    fn find_edge(&self, edge: Edge) -> Option<usize> {
+        self.edge_end(edge)?;
+        Some(Self::edge_index(self.index(edge.from), edge.kind))
     }
 
     /// The neighbours of a cell, each with the index of the joining edge.
@@ -374,6 +393,17 @@ impl EdgeUse {
     }
 }
 
+/// The overuse at the end of one iteration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Iteration {
+    /// The iteration, from 1.
+    pub iteration: u32,
+    /// The number of overused edges.
+    pub overused_edges: usize,
+    /// The sum of the overuse of all edges.
+    pub total_overuse: u64,
+}
+
 /// The result of a run. Edge lists are ordered by the lower end's layer, `y`
 /// and `x`, a wire before a via, except [`Routing::worst_edges`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,6 +424,11 @@ pub struct Routing {
     /// At most [`MAX_WORST_EDGES`] overused edges, largest overuse first and
     /// then in edge order.
     pub worst_edges: Vec<EdgeUse>,
+    /// The overuse at the end of the first iterations, at most
+    /// [`MAX_HISTORY`] of them.
+    pub history: Vec<Iteration>,
+    /// The iterations beyond [`MAX_HISTORY`].
+    pub history_dropped: usize,
     /// Wire edges summed over all nets, in grid steps.
     pub wirelength: u64,
     /// Via edges summed over all nets.
@@ -411,6 +446,8 @@ pub fn route(grid: &Grid, nets: &[Vec<Node>], schedule: &Schedule) -> Result<Rou
     let mut search = Search::new(grid.cells());
     let mut present = schedule.present_factor;
     let mut iterations = 0;
+    let mut trace: Vec<Iteration> = Vec::new();
+    let mut history_dropped = 0;
     loop {
         iterations += 1;
         for (net, route) in routes.iter_mut().enumerate() {
@@ -430,11 +467,23 @@ pub fn route(grid: &Grid, nets: &[Vec<Node>], schedule: &Schedule) -> Result<Rou
             }
         }
         let mut overused = false;
+        let (mut edges, mut total) = (0usize, 0u64);
         for (edge, (&used, &capacity)) in usage.iter().zip(&grid.capacity).enumerate() {
             if used > capacity {
                 overused = true;
+                edges += 1;
+                total += u64::from(used - capacity);
                 history[edge] += u64::from(schedule.history_increment) * u64::from(used - capacity);
             }
+        }
+        if trace.len() == MAX_HISTORY {
+            history_dropped += 1;
+        } else {
+            trace.push(Iteration {
+                iteration: iterations,
+                overused_edges: edges,
+                total_overuse: total,
+            });
         }
         if !overused || iterations == schedule.max_iterations {
             break;
@@ -443,7 +492,14 @@ pub fn route(grid: &Grid, nets: &[Vec<Node>], schedule: &Schedule) -> Result<Rou
             .saturating_mul(schedule.present_growth)
             .min(schedule.present_max);
     }
-    Ok(report(grid, &routes, &usage, iterations))
+    Ok(report(
+        grid,
+        &routes,
+        &usage,
+        iterations,
+        trace,
+        history_dropped,
+    ))
 }
 
 /// Check the nets and return the cell index of every pin.
@@ -478,7 +534,14 @@ fn validate_nets(grid: &Grid, nets: &[Vec<Node>]) -> Result<Vec<Vec<usize>>, Rou
         .collect()
 }
 
-fn report(grid: &Grid, routes: &[Vec<usize>], usage: &[u32], iterations: u32) -> Routing {
+fn report(
+    grid: &Grid,
+    routes: &[Vec<usize>],
+    usage: &[u32],
+    iterations: u32,
+    history: Vec<Iteration>,
+    history_dropped: usize,
+) -> Routing {
     let edge_use: Vec<EdgeUse> = usage
         .iter()
         .enumerate()
@@ -520,6 +583,8 @@ fn report(grid: &Grid, routes: &[Vec<usize>], usage: &[u32], iterations: u32) ->
         total_overuse,
         overused_edges,
         worst_edges,
+        history,
+        history_dropped,
         wirelength: count(0),
         vias: count(1),
     }
