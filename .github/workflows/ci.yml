@@ -53,6 +53,16 @@ jobs:
       - run: rustup show active-toolchain
       - run: cargo test --workspace
 
+  package:
+    name: package and downstream consumer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - name: cargo package -p ariadne-pnr, then a consumer crate outside the workspace
+        run: scripts/package-check.sh
+
   licence:
     name: licence
     runs-on: ubuntu-24.04
