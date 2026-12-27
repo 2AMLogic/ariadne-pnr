@@ -330,11 +330,17 @@ impl Guidance {
     /// or out-of-range `criticality`, a net bit listed twice. The net names
     /// are matched to a design by [`weights`](Self::weights), not here.
     pub fn parse(text: &str) -> Result<Self, GuidanceError> {
+        Self::read(text, MAX_BYTES).map(|(guidance, _)| guidance)
+    }
+
+    /// [`parse`] with the JSON document it judged, for a reader of the
+    /// members the contract leaves unread.
+    pub(crate) fn parse_with_document(text: &str) -> Result<(Self, Value), GuidanceError> {
         Self::read(text, MAX_BYTES)
     }
 
-    /// [`parse`] under a byte limit of its own.
-    fn read(text: &str, max_bytes: usize) -> Result<Self, GuidanceError> {
+    /// [`parse`] under a byte limit of its own, with the document read.
+    fn read(text: &str, max_bytes: usize) -> Result<(Self, Value), GuidanceError> {
         if text.len() > max_bytes {
             return Err(GuidanceError::single(
                 GuidanceCode::TooLarge,
@@ -407,14 +413,15 @@ impl Guidance {
             None => found.push(GuidanceCode::MalformedDocument, "nets", "must be an array"),
         }
         found.finish()?;
-        Ok(Self {
+        let guidance = Self {
             design: document
                 .get("design")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             truncated,
             nets,
-        })
+        };
+        Ok((guidance, document))
     }
 
     /// The net records of `records` in order, each defect of one pushed to
@@ -895,7 +902,7 @@ mod tests {
     #[test]
     fn bounds_the_document_size_before_parsing() {
         let text = document(&[record("a", "0.5")]);
-        assert_eq!(Guidance::read(&text, text.len()).unwrap().nets().len(), 1);
+        assert_eq!(Guidance::read(&text, text.len()).unwrap().0.nets().len(), 1);
         // Not JSON either, so the bound is judged before a byte is parsed.
         let error = Guidance::read("x", 0).unwrap_err();
         assert_eq!(
@@ -907,6 +914,24 @@ mod tests {
             Guidance::parse(&oversized).unwrap_err().diagnostics[0].code,
             GuidanceCode::TooLarge
         );
+    }
+
+    #[test]
+    fn hands_the_judged_document_to_its_reader() {
+        let text = document(&[record("a", "0.5")]);
+        let (guidance, document) = Guidance::parse_with_document(&text).unwrap();
+        assert_eq!(guidance, Guidance::parse(&text).unwrap());
+        assert_eq!(document.get("design").and_then(Value::as_str), Some("top"));
+        assert_eq!(
+            document
+                .get("nets")
+                .and_then(Value::as_array)
+                .map(<[_]>::len),
+            Some(1)
+        );
+        // A refused document gives its reader nothing.
+        assert!(Guidance::parse_with_document("{}").is_err());
+        assert!(Guidance::parse_with_document("x").is_err());
     }
 
     #[test]

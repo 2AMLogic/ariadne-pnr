@@ -4,10 +4,8 @@
 //! states the contract; [`crate::place::guidance`] judges the document,
 //! its version and the records of `nets`.
 use super::{Code, Diagnostic, Items};
-use crate::check::json::{self, Value};
-use crate::place::guidance::{
-    Guidance as PlacementGuidance, GuidanceCode, GuidanceDiagnostic, GuidanceError,
-};
+use crate::check::json::Value;
+use crate::place::guidance::{Guidance as PlacementGuidance, GuidanceError};
 
 /// The limit a violation breaks, as the guidance spells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,21 +214,7 @@ impl Guidance {
     /// it: a document too large, malformed, of another version or with a
     /// defective `nets` record or `summary.nets_truncated`.
     pub fn parse(text: &str) -> Result<Self, GuidanceError> {
-        let placement = PlacementGuidance::parse(text)?;
-        // The placement contract has read the document already.
-        let document = match json::parse(text) {
-            Ok(document) => document,
-            Err(message) => {
-                return Err(GuidanceError {
-                    diagnostics: vec![GuidanceDiagnostic {
-                        code: GuidanceCode::MalformedJson,
-                        subject: "document".to_owned(),
-                        message,
-                    }],
-                    omitted: 0,
-                });
-            }
-        };
+        let (placement, document) = PlacementGuidance::parse_with_document(text)?;
         let mut diagnostics = Items::default();
         let nets =
             document
