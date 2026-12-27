@@ -224,6 +224,7 @@ use crate::def::{
     PinShape, Placement, Position, RoutePoint, RouteSegment, Taper, Use, ViaDefinition,
     ViaGeometry, ViaReference,
 };
+use crate::geometry::on_component;
 use crate::lef::{
     self, AxisValues, LayerGeometry, LayerKind, OmissionContext, Shape, Side, Technology,
 };
@@ -1411,27 +1412,6 @@ fn append_tracks(
     *remaining -= count;
     positions.extend((0..count).map(|i| (first + i as i128 * i128::from(step)) as i64));
     Ok(())
-}
-
-/// The LEF point of a component's macro in the layout, twice the DEF units.
-fn on_component(
-    position: Position,
-    size: (i64, i64),
-    origin: (i64, i64),
-    point: (i128, i128),
-) -> (i128, i128) {
-    let (x, y) = (
-        point.0 + 2 * i128::from(origin.0),
-        point.1 + 2 * i128::from(origin.1),
-    );
-    let (x, y) = position.orientation.rotate(x, y);
-    let (ax, ay) = position
-        .orientation
-        .anchor((i128::from(size.0), i128::from(size.1)));
-    (
-        x + 2 * (i128::from(position.location.0) + ax),
-        y + 2 * (i128::from(position.location.1) + ay),
-    )
 }
 
 /// Positive area or a shared edge conducts on the same metal layer.
@@ -2925,7 +2905,15 @@ impl<'a> Derive<'a> {
                 );
                 continue;
             };
-            let place = |point| on_component(position, size, macro_.origin, point);
+            let place = |point| {
+                on_component(
+                    position.orientation,
+                    position.location,
+                    size,
+                    macro_.origin,
+                    point,
+                )
+            };
             for pin in &macro_.pins {
                 let name = PinName::Component(&component.name, &pin.name);
                 let net = self

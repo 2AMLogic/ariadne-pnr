@@ -934,11 +934,11 @@ fn oriented_pin_offset(
     size: (f64, f64),
     pos: Position,
 ) -> (f64, f64) {
-    let cx = 0.5 * (bounds[0] + bounds[2]) + origin.0;
-    let cy = 0.5 * (bounds[1] + bounds[3]) + origin.1;
-    let (rx, ry) = pos.orientation.rotate(cx, cy);
-    let (ax, ay) = pos.orientation.anchor(size);
-    (ax + rx, ay + ry)
+    let centre = (
+        0.5 * (bounds[0] + bounds[2]) + origin.0,
+        0.5 * (bounds[1] + bounds[3]) + origin.1,
+    );
+    pos.orientation.place(size, centre)
 }
 
 fn top_pin_bounds(pin: &def::Pin) -> Option<[i64; 4]> {

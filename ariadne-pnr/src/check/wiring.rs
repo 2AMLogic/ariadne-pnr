@@ -21,12 +21,13 @@
 //! strongly connected. Separate ports are separate terminals, joined only by
 //! drawn metal.
 
-use super::layout::{joined, microns, on_component, set_aside, Stack};
+use super::layout::{joined, microns, set_aside, Stack};
 use super::{Finding, Part, Status};
 use crate::def::{
     Connection, Design, Net, Pin as DefPin, PinShape, Placement, RouteSegment, Taper, Use,
     ViaDefinition, ViaGeometry, ViaReference,
 };
+use crate::geometry::on_component;
 use crate::lef::{LayerKind, Macro, PinUse, Shape, Technology};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -256,7 +257,8 @@ impl<'a> Builder<'a> {
         })?;
         let place = |x: i64, y: i64| {
             on_component(
-                position,
+                position.orientation,
+                position.location,
                 size,
                 macro_.origin,
                 (2 * i128::from(x), 2 * i128::from(y)),
