@@ -22,7 +22,7 @@ pub struct OwnedInterval {
 
 /// Which regions confine which movable cells.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Confinement {
+pub(crate) struct Confinement {
     /// Per region, whether it is a `FENCE`, which no non-member may enter.
     pub exclusive: Vec<bool>,
     /// Per component, the `FENCE` or inclusive region that confines it,
@@ -31,7 +31,10 @@ pub struct Confinement {
 }
 
 /// The regions of `design`, from its resolved membership.
-pub fn confinement(design: &Design, membership: &crate::def::RegionMembership) -> Confinement {
+pub(crate) fn confinement(
+    design: &Design,
+    membership: &crate::def::RegionMembership,
+) -> Confinement {
     Confinement::with(design, membership)
 }
 
@@ -60,16 +63,10 @@ impl Confinement {
         }
     }
 
-    /// Whether the movable `component` may take sites in an interval that
-    /// `owners` contain: a confined cell only inside its own region, an
-    /// unconfined cell anywhere, and neither inside a fence other than its
-    /// own.
-    pub fn admits(&self, component: usize, owners: &[usize]) -> bool {
-        self.admits_class(self.confined[component], owners)
-    }
-
-    /// [`Confinement::admits`] for the cells confined to `class`, or the
-    /// unconfined ones.
+    /// Whether the cells confined to `class`, or the unconfined ones when it
+    /// is `None`, may take sites in an interval that `owners` contain: a
+    /// confined cell only inside its own region, an unconfined cell anywhere,
+    /// and neither inside a fence other than its own.
     pub(crate) fn admits_class(&self, class: Option<usize>, owners: &[usize]) -> bool {
         class.is_none_or(|region| owners.contains(&region))
             && owners
@@ -807,21 +804,6 @@ pub fn owned_site_intervals(
     owned_intervals(design, &model)
 }
 
-/// Whether the rows have room for the movable cells of `design`, as
-/// [`legalize`](super::legalize) checks before assigning them.
-///
-/// # Errors
-///
-/// As [`owned_site_intervals`], a shortfall of sites for a region or for the
-/// unconfined cells, and a cell wider than every run of sites it may take.
-pub fn check_region_capacity(
-    design: &Design,
-    technology: &crate::lef::Technology,
-) -> Result<(), LegalizeError> {
-    let membership = design.region_membership()?;
-    RegionSites::build(design, technology)?.check_capacity(&membership)
-}
-
 /// A single carving of the physical rows, also used to check their capacity.
 pub(crate) struct RegionSites<'a> {
     model: Model<'a>,
@@ -829,13 +811,6 @@ pub(crate) struct RegionSites<'a> {
 }
 
 impl<'a> RegionSites<'a> {
-    pub(crate) fn build(
-        design: &'a Design,
-        technology: &'a crate::lef::Technology,
-    ) -> Result<Self, LegalizeError> {
-        Self::from_model(Model::build(design, technology)?)
-    }
-
     /// The rows of the model's design, carved by its regions.
     pub(crate) fn from_model(model: Model<'a>) -> Result<Self, LegalizeError> {
         let intervals = owned_intervals(model.design, &model)?;

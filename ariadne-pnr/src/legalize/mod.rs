@@ -268,11 +268,11 @@ use abacus::free_intervals;
 pub(crate) use abacus::legalize_with;
 pub use abacus::{empty_site_intervals, legalize, site_intervals, Legalized, SiteInterval, Stats};
 pub(crate) use regions::{
-    allowed_rows, region_compliance_with, RegionSites, RowCapacity, HORIZONTAL, ORIENTATION_MASKS,
+    allowed_rows, confinement, region_compliance_with, RegionSites, RowCapacity, HORIZONTAL,
+    ORIENTATION_MASKS,
 };
 pub use regions::{
-    check_region_capacity, confinement, owned_site_intervals, region_compliance, Confinement,
-    OwnedInterval, RegionCompliance, Regions, MAX_REGIONS,
+    owned_site_intervals, region_compliance, OwnedInterval, RegionCompliance, Regions, MAX_REGIONS,
 };
 pub(crate) use verify::verify_with;
 pub use verify::{verify, Verification, Violation, ViolationKind, MAX_VIOLATIONS};
