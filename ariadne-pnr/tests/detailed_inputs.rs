@@ -1752,11 +1752,11 @@ fn selected_access_wires_at_a_shared_node_are_routed_metal() {
         assert_eq!(route.len(), 2);
         assert!(route.iter().all(|m| matches!(m, Move::Access(_))));
     }
-    // Removing the second connection leaves the first pair legally joined
-    // by its two selected stubs, with no ordinary wire or via.
+    // Keep b's pins as supply obstacles. Only a needs routing, and its
+    // selected stubs join the pins with no ordinary wire or via.
     let single = design.replace(
-        "NETS 2 ; - a ( PIN left ) ( PIN right ) ; - b ( PIN bottom ) ( PIN top ) ;",
-        "NETS 1 ; - a ( PIN left ) ( PIN right ) ;",
+        "- b ( PIN bottom ) ( PIN top ) ;",
+        "- b ( PIN bottom ) ( PIN top ) + USE POWER ;",
     );
     let routed = derive_from(&single, SPARSE)
         .unwrap()
@@ -1814,14 +1814,17 @@ fn a_reserved_via_stays_with_its_owner_when_the_owner_selects_another_access() {
 
 #[test]
 fn separate_def_and_macro_ports_need_separate_connections() {
-    let sections = "TRACKS X 100 DO 3 STEP 1000 LAYER V ;
+    let top_pin = "- p + NET n + PORT + LAYER H ( -10 -10 ) ( 10 10 ) + PLACED ( 100 100 ) N
+                    + PORT + LAYER H ( -10 -10 ) ( 10 10 ) + PLACED ( 2100 2100 ) N ;";
+    let sections = format!(
+        "TRACKS X 100 DO 3 STEP 1000 LAYER V ;
         TRACKS Y 100 DO 3 STEP 1000 LAYER H ;
         PINS 2 ;
-        - p + NET n + PORT + LAYER H ( -10 -10 ) ( 10 10 ) + PLACED ( 100 100 ) N
-                    + PORT + LAYER H ( -10 -10 ) ( 10 10 ) + PLACED ( 2100 2100 ) N ;
+        {top_pin}
         - q + NET n + LAYER H ( -10 -10 ) ( 10 10 ) + PLACED ( 100 100 ) N ;
         END PINS
-        NETS 1 ; - n ( PIN p ) ( PIN q ) ; END NETS END DESIGN";
+        NETS 1 ; - n ( PIN p ) ( PIN q ) ; END NETS END DESIGN"
+    );
     let design = format!("{HEADER}{sections}");
     let inputs = derive_from(&design, SPARSE).unwrap();
     assert!(inputs.findings.is_empty());
@@ -1840,8 +1843,9 @@ fn separate_def_and_macro_ports_need_separate_connections() {
     let design = design
         .replace(
             "PINS 2 ;",
-            "COMPONENTS 1 ; - c Split + PLACED ( 0 0 ) N ; END COMPONENTS PINS 2 ;",
+            "COMPONENTS 1 ; - c Split + PLACED ( 0 0 ) N ; END COMPONENTS PINS 1 ;",
         )
+        .replace(top_pin, "")
         .replace("n ( PIN p )", "n ( c p )");
     let macro_inputs = derive_from(&design, &tech).unwrap();
     assert_eq!(macro_inputs.nets[0].terminals.len(), 3);

@@ -24,8 +24,8 @@
 use super::layout::{joined, microns, set_aside, Stack};
 use super::{Finding, Part, Status};
 use crate::def::{
-    Connection, Design, Net, Pin as DefPin, PinShape, Placement, RouteSegment, Taper, Use,
-    ViaDefinition, ViaGeometry, ViaReference,
+    Design, Net, NetKind, PhysicalNet, Pin as DefPin, PinName, PinShape, Placement, RouteSegment,
+    Taper, ViaDefinition, ViaGeometry, ViaReference,
 };
 use crate::geometry::on_component;
 use crate::lef::{LayerKind, Macro, PinUse, Shape, Technology};
@@ -130,7 +130,6 @@ struct Terminal {
 struct Judged<'a> {
     name: &'a str,
     supply: bool,
-    records: Vec<(&'a Net, bool)>,
     terminals: Vec<Terminal>,
     /// Why part of the net was not built: the first few, and how many.
     unbuilt: Vec<Finding>,
@@ -370,53 +369,49 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn connections(&mut self, at: usize, net: &mut Judged<'a>) {
-        let records = net.records.clone();
+    fn connections(&mut self, at: usize, net: &mut Judged<'a>, physical: &PhysicalNet<'a>) {
         let mut done: BTreeSet<(&str, &str)> = BTreeSet::new();
-        for connection in records.iter().flat_map(|(record, _)| &record.connections) {
+        for connection in physical.connections() {
             match connection {
-                Connection::Pin(name) => {
-                    if done.insert(("", name)) {
-                        if let Err(why) = self.top_pin(at, net, name) {
-                            self.unbuilt(net, &format!("PIN {name}"), why);
-                        }
+                PinName::Top(name) => {
+                    if let Err(why) = self.top_pin(at, net, name) {
+                        self.unbuilt(net, &format!("PIN {name}"), why);
                     }
                 }
-                Connection::Component { component, pin } => {
-                    let components = match connection.wildcard_pin() {
-                        None => vec![component.as_str()],
-                        Some(_) => {
-                            let macros = &self.macros;
-                            let found = self.design.wildcard_components(pin, |component, pin| {
-                                macros
-                                    .get(component.model.as_str())
-                                    .is_some_and(|m| m.pins.iter().any(|known| known.name == pin))
-                            });
-                            let subject = format!("( * {pin} )");
-                            if let Some(unknown) = self
-                                .design
-                                .components
-                                .iter()
-                                .find(|c| !self.macros.contains_key(c.model.as_str()))
-                            {
+                PinName::Component(component, pin) => {
+                    let components = if component == crate::def::EVERY_COMPONENT {
+                        let macros = &self.macros;
+                        let found = self.design.wildcard_components(pin, |component, pin| {
+                            macros
+                                .get(component.model.as_str())
+                                .is_some_and(|m| m.pins.iter().any(|known| known.name == pin))
+                        });
+                        let subject = format!("( * {pin} )");
+                        if let Some(unknown) = self
+                            .design
+                            .components
+                            .iter()
+                            .find(|c| !self.macros.contains_key(c.model.as_str()))
+                        {
+                            let why = (
+                                "cell_unknown",
+                                format!("the LEF files do not describe {}", unknown.model),
+                            );
+                            self.unbuilt(net, &subject, why);
+                        }
+                        match found {
+                            Some(found) => found.iter().map(|c| c.name.as_str()).collect(),
+                            None => {
                                 let why = (
-                                    "cell_unknown",
-                                    format!("the LEF files do not describe {}", unknown.model),
+                                    "wildcard_matches_nothing",
+                                    format!("no component's LEF cell declares the pin {pin}"),
                                 );
                                 self.unbuilt(net, &subject, why);
-                            }
-                            match found {
-                                Some(found) => found.iter().map(|c| c.name.as_str()).collect(),
-                                None => {
-                                    let why = (
-                                        "wildcard_matches_nothing",
-                                        format!("no component's LEF cell declares the pin {pin}"),
-                                    );
-                                    self.unbuilt(net, &subject, why);
-                                    Vec::new()
-                                }
+                                Vec::new()
                             }
                         }
+                    } else {
+                        vec![component]
                     };
                     for component in components {
                         if done.insert((component, pin)) {
@@ -704,8 +699,9 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn wiring(&mut self, at: usize, net: &mut Judged<'a>) {
-        for (record, special) in net.records.clone() {
+    fn wiring(&mut self, at: usize, net: &mut Judged<'a>, physical: &PhysicalNet<'a>) {
+        for &(record, kind) in &physical.records {
+            let special = kind == NetKind::Special;
             for segment in record.routes.iter().flat_map(|route| &route.segments) {
                 net.regular_wiring |= !special;
                 if let Err(why) = self.segment(at, record, special, segment) {
@@ -820,28 +816,6 @@ impl Drawing<'_> {
     }
 }
 
-fn nets_of(design: &Design) -> Vec<Judged<'_>> {
-    let mut nets: Vec<Judged<'_>> = Vec::new();
-    let mut index: HashMap<&str, usize> = HashMap::new();
-    let records = design
-        .nets
-        .iter()
-        .map(|net| (net, false))
-        .chain(design.special_nets.iter().map(|net| (net, true)));
-    for (record, special) in records {
-        let at = *index.entry(&record.name).or_insert_with(|| {
-            nets.push(Judged {
-                name: &record.name,
-                ..Judged::default()
-            });
-            nets.len() - 1
-        });
-        nets[at].supply |= matches!(record.purpose, Some(Use::Power) | Some(Use::Ground));
-        nets[at].records.push((record, special));
-    }
-    nets
-}
-
 fn draw<'a>(
     design: &'a Design,
     technology: &'a Technology,
@@ -877,10 +851,16 @@ fn draw<'a>(
         shapes: Vec::new(),
         seen: HashMap::new(),
     };
-    let mut nets = nets_of(design);
-    for (at, net) in nets.iter_mut().enumerate() {
-        builder.connections(at, net);
-        builder.wiring(at, net);
+    let mut nets = Vec::new();
+    for (at, physical) in design.physical_nets().into_iter().enumerate() {
+        let mut net = Judged {
+            name: physical.name,
+            supply: physical.is_supply(),
+            ..Judged::default()
+        };
+        builder.connections(at, &mut net, &physical);
+        builder.wiring(at, &mut net, &physical);
+        nets.push(net);
         if builder.shapes.len() > MAX_SHAPES {
             return Err((
                 "shape_limit",

@@ -70,7 +70,8 @@ cargo test -p ariadne-pnr --test route_flow -- --nocapture
 
 - **The flow.** Repeated runs produce byte-identical DEF and JSON. The
   three-terminal net `n1` changes layer through `S1_Cut1_S2` and has 27
-  distinct (layer, column, row) guide cells before expansion. The route for
+  distinct (layer, column, row) guide cells before expansion. A top-level pin assigned only in `PINS` is a terminal,
+  including on a net that has no connectivity record. The route for
   `n4` uses 770 DBU on S1 and 4,200 DBU on S2. In `tight.def`, two nets
   must cross the only edge between their rows. After five iterations
   `Error::NotConverged` identifies that edge with usage 2 and capacity 1.
@@ -106,12 +107,15 @@ cargo test -p ariadne-pnr --test route_flow -- --nocapture
   --format json`: the widths and spacings of `Lok`, `S1`, `S2` and `S3`, the
   spacings of `Kontakt`, `Cut1` and `Cut2`, and `S1` and `S2` enclosing
   `Cut1` by the smaller of its two overhangs, 13 rules. With `klt
-  0.10.14.dev870+ga5ca5dc629d4` and KLayout `0.30.12`, the clean layout
+  0.10.14.dev872+gb24345ab1309` and KLayout `0.30.12`, the clean layout
   passes all 13 rules with zero violations and no skipped rules. The report
   records the satisfied coverage assertion, the passed negative control
   and the deck hash in `provenance.deck`. In `fault.gds`, two coincident S1
   points of `n5` draw a 140-DBU square 10 DBU from `n1`. The deck reports
-  one `s1.space.1` violation against the 70-DBU spacing rule. The stream
+  one `s1.space.1` violation against the 70-DBU spacing rule. Moving a cut
+  of `n3` by (+400, +300) DBU while keeping its pads in place triggers
+  both `s1.cut1.enclosure.1` and `s2.cut1.enclosure.1`. The same rules
+  flag a 4-DBU margin and accept the required 5 DBU. The stream
   contains route geometry only. The deck checks the enclosures declared
   for Cut1. Kontakt and Cut2 declare none.
 

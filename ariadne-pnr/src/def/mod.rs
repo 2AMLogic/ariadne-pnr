@@ -493,7 +493,85 @@ impl Net {
     }
 }
 
+/// An endpoint named in a connectivity record or assigned by a top-level pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum PinName<'a> {
+    Top(&'a str),
+    Component(&'a str, &'a str),
+}
+
+impl<'a> From<&'a Connection> for PinName<'a> {
+    fn from(connection: &'a Connection) -> Self {
+        match connection {
+            Connection::Pin(pin) => Self::Top(pin),
+            Connection::Component { component, pin } => Self::Component(component, pin),
+        }
+    }
+}
+
+/// The declarations of one physical net, including assignments in PINS.
+pub(crate) struct PhysicalNet<'a> {
+    pub name: &'a str,
+    purpose: Option<Use>,
+    pub records: Vec<(&'a Net, NetKind)>,
+    assigned_pins: Vec<&'a str>,
+}
+
+impl<'a> PhysicalNet<'a> {
+    pub fn is_supply(&self) -> bool {
+        matches!(self.purpose, Some(Use::Power | Use::Ground))
+    }
+
+    /// Distinct endpoint declarations in record order, followed by any added by PINS.
+    pub fn connections(&self) -> impl Iterator<Item = PinName<'a>> + '_ {
+        let mut seen = HashSet::new();
+        self.records
+            .iter()
+            .flat_map(|(record, _)| record.connections.iter().map(PinName::from))
+            .chain(self.assigned_pins.iter().map(|pin| PinName::Top(pin)))
+            .filter(move |pin| seen.insert(*pin))
+    }
+}
+
 impl Design {
+    /// Group NETS, SPECIALNETS and PINS by net name, in first-appearance
+    /// order across those sections. Keep the parsed records intact for writing.
+    pub(crate) fn physical_nets(&self) -> Vec<PhysicalNet<'_>> {
+        let uses = effective_net_uses(&self.nets, &self.special_nets, &self.net_order);
+        let mut nets = Vec::new();
+        let mut indices = HashMap::new();
+        let records = self
+            .nets
+            .iter()
+            .map(|net| (net, NetKind::Regular))
+            .chain(self.special_nets.iter().map(|net| (net, NetKind::Special)));
+        for name in records
+            .clone()
+            .map(|(net, _)| net.name.as_str())
+            .chain(self.pins.iter().map(|pin| pin.net.as_str()))
+        {
+            indices.entry(name).or_insert_with(|| {
+                let index = nets.len();
+                nets.push(PhysicalNet {
+                    name,
+                    purpose: uses.get(name).copied(),
+                    records: Vec::new(),
+                    assigned_pins: Vec::new(),
+                });
+                index
+            });
+        }
+        for (net, kind) in records {
+            nets[indices[net.name.as_str()]].records.push((net, kind));
+        }
+        for pin in &self.pins {
+            nets[indices[pin.net.as_str()]]
+                .assigned_pins
+                .push(&pin.name);
+        }
+        nets
+    }
+
     /// The components that a `( * pin )` connection stands for on a net of
     /// this design, in `COMPONENTS` order: every component whose cell
     /// declares the pin, less one whose pin a net names outright, in `NETS`

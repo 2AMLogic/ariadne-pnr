@@ -406,6 +406,18 @@ pub enum DetailedError {
     SelfConflict(Move),
     /// More than [`MAX_NETS`] nets.
     TooManyNets,
+    /// The guided handoff did not supply one list per net.
+    GuideCount {
+        /// Number of input nets.
+        nets: usize,
+        /// Number of per-net guides supplied.
+        guides: usize,
+    },
+    /// A net in the guided handoff has no guide rectangles.
+    EmptyGuide {
+        /// Index of the net.
+        net: usize,
+    },
     /// The net lists no terminal.
     EmptyNet {
         /// Index of the net.
@@ -496,6 +508,10 @@ impl fmt::Display for DetailedError {
             Self::NoSuchMove(m) => write!(f, "the graph has no move {m:?}"),
             Self::SelfConflict(m) => write!(f, "move {m:?} conflicts with itself"),
             Self::TooManyNets => write!(f, "more than {MAX_NETS} nets"),
+            Self::GuideCount { nets, guides } => {
+                write!(f, "received {guides} guides for {nets} nets")
+            }
+            Self::EmptyGuide { net } => write!(f, "net {net} has no guide rectangles"),
             Self::EmptyNet { net } => write!(f, "net {net} has no terminal"),
             Self::TooManyTerminals => write!(f, "more than {MAX_TERMINALS} terminals"),
             Self::EmptyTerminal { net, terminal } => {

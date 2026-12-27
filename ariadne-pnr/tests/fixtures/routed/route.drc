@@ -25,8 +25,11 @@ kontakt.space(0.028.um).output("kontakt.space.1", "Kontakt spacing < 0.028")
 s1.width(0.14.um).output("s1.width.1", "S1 width < 0.14")
 s1.space(0.07.um).output("s1.space.1", "S1 spacing < 0.07")
 cut1.space(0.04.um).output("cut1.space.1", "Cut1 spacing < 0.04")
-s1.enclosing(cut1, 0.005.um).output("s1.cut1.enclosure.1", "S1 encloses Cut1 by less than 0.005")
-s2.enclosing(cut1, 0.005.um).output("s2.cut1.enclosure.1", "S2 encloses Cut1 by less than 0.005")
+# Every cut plus its required overhang must be covered, including cuts
+# that have no intersection with either conductor.
+cut1_with_margin = cut1.sized(0.005.um)
+(cut1_with_margin - s1).output("s1.cut1.enclosure.1", "S1 does not cover Cut1 with its 0.005 overhang")
+(cut1_with_margin - s2).output("s2.cut1.enclosure.1", "S2 does not cover Cut1 with its 0.005 overhang")
 s2.width(0.14.um).output("s2.width.1", "S2 width < 0.14")
 s2.space(0.07.um).output("s2.space.1", "S2 spacing < 0.07")
 cut2.space(0.04.um).output("cut2.space.1", "Cut2 spacing < 0.04")

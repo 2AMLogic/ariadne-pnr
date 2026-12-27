@@ -54,8 +54,8 @@
 //! detailed router checked, and a via at a point is the via of the edge the
 //! chain crosses there, named as the LEF or the DEF names it. The drawn
 //! rectangles of a terminal attachment are `RECT` patches of a one-point
-//! wire on the attachment's layer. A net declared in `SPECIALNETS` alone
-//! gets a `NETS` record that carries its wiring and no connection.
+//! wire on the attachment's layer. A net declared only in `SPECIALNETS` or
+//! `PINS` gets a `NETS` record for its wiring.
 //!
 //! # Report
 //!
@@ -130,6 +130,13 @@ pub enum Error {
     },
     /// The coarse router refused the grid, a schedule or a pin.
     Global(RouteError),
+    /// The guide handoff needs one candidate-cell set per coarse tree.
+    CandidateSetCount {
+        /// Number of coarse trees.
+        routes: usize,
+        /// Number of per-net candidate sets supplied.
+        candidate_sets: usize,
+    },
     /// The coarse route still exceeds a capacity after its last iteration.
     NotConverged {
         /// The iterations run.
@@ -172,6 +179,13 @@ impl fmt::Display for Error {
                 "a candidate of terminal {terminal} of net {net} lies outside the GCell grid"
             ),
             Self::Global(error) => write!(f, "the coarse router refused the design: {error}"),
+            Self::CandidateSetCount {
+                routes,
+                candidate_sets,
+            } => write!(
+                f,
+                "received {candidate_sets} candidate-cell sets for {routes} coarse routes"
+            ),
             Self::NotConverged {
                 iterations,
                 overused_edges,
@@ -243,7 +257,12 @@ impl Guides {
     /// [`Inputs::route_guided`]: each rectangle grown to the next line of the
     /// GCell grid of `supply` on every side, on its own layer. A layer with no
     /// cell of a net is closed to it. See the [module documentation](super::flow#guides).
-    pub fn layered(&self, inputs: &Inputs, supply: &Supply) -> Vec<Vec<(usize, Rect)>> {
+    pub fn layered(
+        &self,
+        inputs: &Inputs,
+        supply: &Supply,
+    ) -> Result<Vec<Vec<(usize, Rect)>>, detailed::DetailedError> {
+        inputs.check_guide_count(self.nets.len())?;
         let (xs, ys, layers) = (supply.x_lines(), supply.y_lines(), supply.layers());
         let below = |lines: &[i64], at: i64| {
             let found = lines.partition_point(|&line| line < at);
@@ -256,7 +275,8 @@ impl Guides {
         let graph: BTreeMap<&str, usize> = (0..inputs.layers.len())
             .map(|layer| (inputs.layer_name(layer), layer))
             .collect();
-        self.nets
+        Ok(self
+            .nets
             .iter()
             .map(|cells| {
                 cells
@@ -274,7 +294,7 @@ impl Guides {
                     })
                     .collect()
             })
-            .collect()
+            .collect())
     }
 
     /// The number of cells by layer name over every net, in stack order.
@@ -293,8 +313,19 @@ impl Guides {
 /// The guides in database units of a coarse route on the GCell grid of
 /// `supply`: one per net, from the tree of each net in `coarse` and its
 /// cells in `candidates`. A wire edge gives its two cells on its layer, a
-/// via edge its cell on both layers.
-pub fn guides(supply: &Supply, candidates: &[BTreeSet<Cell>], coarse: &Coarse) -> Guides {
+/// via edge its cell on both layers. A count mismatch returns
+/// [`Error::CandidateSetCount`].
+pub fn guides(
+    supply: &Supply,
+    candidates: &[BTreeSet<Cell>],
+    coarse: &Coarse,
+) -> Result<Guides, Error> {
+    if candidates.len() != coarse.routes.len() {
+        return Err(Error::CandidateSetCount {
+            routes: coarse.routes.len(),
+            candidate_sets: candidates.len(),
+        });
+    }
     let (xs, ys) = (supply.x_lines(), supply.y_lines());
     let mut nets = Vec::with_capacity(coarse.routes.len());
     for (edges, cells) in coarse.routes.iter().zip(candidates) {
@@ -323,7 +354,7 @@ pub fn guides(supply: &Supply, candidates: &[BTreeSet<Cell>], coarse: &Coarse) -
         }
         nets.push(found.into_iter().collect());
     }
-    Guides { nets }
+    Ok(Guides { nets })
 }
 
 /// A routed design and the report of its routing.
@@ -405,8 +436,8 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
                 .collect(),
         });
     }
-    let guides = guides(&supply, &candidates, &coarse);
-    let regions = guides.layered(&inputs, &supply);
+    let guides = guides(&supply, &candidates, &coarse)?;
+    let regions = guides.layered(&inputs, &supply).map_err(Error::Detailed)?;
     let routing = inputs
         .route_guided(&regions, &options.detailed)
         .map_err(Error::Detailed)?;

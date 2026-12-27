@@ -287,7 +287,7 @@ fn guides_are_the_dbu_cells_of_each_coarse_edge() {
         cell(2, 4, 1),
         cell(5, 0, 2),
     ])];
-    let guides = flow::guides(&supply, &candidates, &coarse);
+    let guides = flow::guides(&supply, &candidates, &coarse).unwrap();
     let rect = |x0, y0, x1, y1| ariadne_pnr::route::detailed::Rect { x0, y0, x1, y1 };
     assert_eq!(
         guides.nets[0],
@@ -319,6 +319,49 @@ fn guides_are_the_dbu_cells_of_each_coarse_edge() {
         guides.cells_by_layer(supply.layers()),
         [("S1".to_owned(), 2), ("S2".to_owned(), 3)]
     );
+}
+
+#[test]
+fn guide_handoffs_require_one_guide_per_net() {
+    use ariadne_pnr::route::detailed::DetailedError;
+
+    let design = design(DEF);
+    let lib = library();
+    let inputs = inputs::derive(&design, &lib).unwrap();
+    let supply = supply::supply(&design, &lib, 1).unwrap();
+    let routed = flow::route(&design, &lib, &Options::default()).unwrap();
+    let regions = routed.guides.layered(&inputs, &supply).unwrap();
+    let options = Options::default().detailed;
+    assert_eq!(inputs.nets.len(), 5);
+    for count in [0, 1, 4, 6] {
+        let candidates = vec![BTreeSet::new(); count];
+        assert_eq!(
+            flow::guides(&supply, &candidates, &routed.coarse),
+            Err(Error::CandidateSetCount {
+                routes: 5,
+                candidate_sets: count
+            })
+        );
+        let partial = flow::Guides {
+            nets: vec![routed.guides.nets[0].clone(); count],
+        };
+        let error = DetailedError::GuideCount {
+            nets: 5,
+            guides: count,
+        };
+        assert_eq!(partial.layered(&inputs, &supply), Err(error.clone()));
+        assert_eq!(
+            inputs.route_guided(&vec![regions[0].clone(); count], &options),
+            Err(error)
+        );
+    }
+    let mut missing = regions;
+    missing[1].clear();
+    assert_eq!(
+        inputs.route_guided(&missing, &options),
+        Err(DetailedError::EmptyGuide { net: 1 })
+    );
+    assert!(inputs.route(&options).unwrap().success);
 }
 
 /// The GCell columns 8 to 10 hold no coarse capacity on any signal layer
@@ -760,6 +803,43 @@ fn klt_drc_passes_the_routed_stream_and_fails_a_seeded_fault() {
         .map(|rule| rule.str())
         .collect();
     assert_eq!(checked, rules.iter().copied().collect());
+    // Keep n3's 170-by-170 pads. With a 26-by-26 cut its right margin
+    // is 85 - (dx + 13) DBU. Move a cut entirely off both pads as well.
+    for (file, dx, dy, status) in [
+        ("displaced.gds", 400, 300, "violations"),
+        ("margin-4.gds", 68, 0, "violations"),
+        ("margin-5.gds", 67, 0, "clean"),
+    ] {
+        let via = format!(
+            "VIAS 1 ; - shifted + RECT S1 ( -85 -85 ) ( 85 85 )
+            + RECT Cut1 ( {} {} ) ( {} {} ) + RECT S2 ( -85 -85 ) ( 85 85 ) ; END VIAS",
+            dx - 13,
+            dy - 13,
+            dx + 13,
+            dy + 13
+        );
+        let layout = text
+            .replace("NETS 5 ;", &format!("{via}\nNETS 5 ;"))
+            .replace("( 3150 1820 0 ) S1_Cut1_S2", "( 3150 1820 0 ) shifted");
+        let stream = stream(&layout);
+        let cut = [3137 + dx, 1807 + dy, 3163 + dx, 1833 + dy];
+        assert!(stream
+            .of_net("n3")
+            .any(|shape| shape.layer == 4 && shape.rect == cut));
+        std::fs::write(dir.join(file), stream.gdsii().unwrap()).unwrap();
+        let report = run(file, None);
+        assert_eq!(report.at("status").str(), status, "{file}");
+        if status == "violations" {
+            for rule in ["s1.cut1.enclosure.1", "s2.cut1.enclosure.1"] {
+                assert!(
+                    report.at("rule_counts").at(rule).int() > 0,
+                    "{file}: {rule}"
+                );
+            }
+        }
+    }
+    let control = run("clean.gds", Some("displaced.gds"));
+    assert_eq!(control.at("negative_control").at("status").str(), "passed");
     std::fs::remove_dir_all(&dir).expect("the directory goes");
 }
 
@@ -967,7 +1047,7 @@ fn emitted_metal_stays_in_the_union_of_its_layers_guide_cells() {
     let first = routed();
     let supply = supply::supply(&design(DEF), &library(), 1).unwrap();
     let inputs = inputs::derive(&design(DEF), &library()).unwrap();
-    let guides = first.guides.layered(&inputs, &supply);
+    let guides = first.guides.layered(&inputs, &supply).unwrap();
     let geometry = stream(&written(&first.design));
     let xs = supply.x_lines();
     let ys = supply.y_lines();
@@ -1029,6 +1109,79 @@ fn a_special_only_signal_net_is_required_and_written_in_section_order() {
     let n4 = back.nets.iter().find(|net| net.name == "n4").expect("n4");
     assert!(!n4.routes.is_empty());
     assert_eq!(back.special_nets, open.special_nets);
+}
+
+#[test]
+fn routing_and_connectivity_include_assignments_from_pins() {
+    let lib = library();
+    let dir = temp("pin-assignments");
+    let implicit = DEF.replace("( PIN in_a ) ( u7 A )", "( u7 A )");
+    let pins_only = "VERSION 5.8 ; DESIGN AriadneRouted ; UNITS DISTANCE MICRONS 1000 ;
+        DIEAREA ( 0 0 ) ( 8400 6300 ) ;
+        GCELLGRID X 0 DO 13 STEP 700 ; GCELLGRID Y 0 DO 10 STEP 700 ;
+        TRACKS X 210 DO 20 STEP 420 LAYER S1 S3 ; TRACKS Y 140 DO 22 STEP 280 LAYER S2 ;
+        BLOCKAGES 1 ; - LAYER S2 RECT ( 5600 0 ) ( 7700 2700 ) ; END BLOCKAGES
+        PINS 2 ;
+        - in_a + NET n4 + LAYER S2 ( -70 -70 ) ( 70 70 ) + PLACED ( 1050 6020 ) N ;
+        - other + NET n4 + LAYER S2 ( -70 -70 ) ( 70 70 ) + PLACED ( 3150 6020 ) N ;
+        END PINS END DESIGN";
+    for (text, in_a) in [(implicit.as_str(), "210 3710"), (pins_only, "1050 6020")] {
+        let parsed = def::validate(text, &lib).unwrap();
+        let routed = flow::route(&parsed, &lib, &Options::default()).unwrap();
+        let n4 = routed
+            .report
+            .nets
+            .iter()
+            .find(|net| net.name == "n4")
+            .unwrap();
+        assert_eq!(n4.terminals, 2);
+        assert!(n4.wires > 0);
+        let mut emitted = def::validate(&written(&routed.design), &lib).unwrap();
+        assert_eq!(emitted.pins, parsed.pins);
+        assert_eq!(nets_routed(&dir, &written(&emitted)).status(), Status::Pass);
+        emitted
+            .nets
+            .iter_mut()
+            .find(|net| net.name == "n4")
+            .unwrap()
+            .routes
+            .clear();
+        let open = nets_routed(&dir, &written(&emitted));
+        for code in ["net_open", "net_unrouted"] {
+            assert!(
+                open.checks
+                    .iter()
+                    .flat_map(|check| &check.findings)
+                    .any(|finding| finding.subject == "n4" && finding.code == code),
+                "{:?}",
+                open.checks
+            );
+        }
+        let blocked = def::validate(&text.replace(in_a, "6400 1520"), &lib).unwrap();
+        let Err(Error::Unrouted {
+            left_out, findings, ..
+        }) = flow::route(&blocked, &lib, &Options::default())
+        else {
+            panic!("in_a cannot be reached");
+        };
+        assert_eq!(left_out, ["n4"]);
+        assert_eq!(findings, ["net n4: PIN in_a"]);
+    }
+    // One physical pin cannot join two nets with conflicting declarations.
+    let conflict = DEF.replace("in_a + NET n4", "in_a + NET other");
+    let Err(Error::Unrouted {
+        left_out, findings, ..
+    }) = flow::route(
+        &def::validate(&conflict, &lib).unwrap(),
+        &lib,
+        &Options::default(),
+    )
+    else {
+        panic!("in_a is assigned to a different net");
+    };
+    assert_eq!(left_out, ["n4"]);
+    assert_eq!(findings, ["net n4: PIN in_a"]);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
