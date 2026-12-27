@@ -49,3 +49,15 @@ fn a_pin_without_ports_has_no_box() {
     pin.ports.clear();
     assert_eq!(pin_bounds(&pin), Err("the pin has no port geometry"));
 }
+
+#[test]
+fn a_port_of_only_an_empty_polygon_has_no_box() {
+    // DEF reads no polygon of fewer than three points: built by hand.
+    let mut pin = two_port_pin();
+    pin.ports[0].shapes = vec![def::PinShape::Polygon {
+        layer: "M1".into(),
+        rule: None,
+        points: vec![],
+    }];
+    assert_eq!(pin_bounds(&pin), Err("a port of this pin has no shape"));
+}

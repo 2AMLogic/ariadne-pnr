@@ -430,16 +430,11 @@ impl<'a> Geometry<'a> {
         pins.chain(obstructions)
             .flat_map(|(pin, supply, layer)| {
                 layer.shapes.iter().filter_map(move |shape| {
-                    let corners: Vec<(i64, i64)> = match shape {
-                        Shape::Rect(first, second) => vec![*first, *second],
-                        Shape::Polygon(points) => points.clone(),
-                    };
-                    let points: Option<Vec<_>> = corners.into_iter().map(place).collect();
                     Some(Metal {
                         pin,
                         supply,
                         layer: layer.layer.as_str(),
-                        rect: bounds(&points?)?,
+                        rect: bounds(shape.vertices().map(place))?,
                     })
                 })
             })
@@ -588,35 +583,19 @@ impl<'a> Geometry<'a> {
     pub(super) fn pin_offset(&self, cell: &str, pin: &str) -> Option<(i128, i128)> {
         let macro_ = self.macros.get(cell).copied().flatten()?;
         let convert = |value: i64| self.lef_scale.convert_to(self.def_scale, i128::from(value));
-        let (mut low, mut high) = (Option::<(i128, i128)>::None, Option::<(i128, i128)>::None);
-        for declared in macro_.pins.iter().filter(|declared| declared.name == pin) {
-            for shape in declared
-                .ports
-                .iter()
-                .flat_map(|port| &port.geometry)
-                .flat_map(|layer| &layer.shapes)
-            {
-                let corners: Vec<(i64, i64)> = match shape {
-                    Shape::Rect(first, second) => vec![*first, *second],
-                    Shape::Polygon(points) => points.clone(),
-                };
-                for (x, y) in corners {
-                    let (x, y) = (convert(x)?, convert(y)?);
-                    low = Some(match low {
-                        None => (x, y),
-                        Some((low_x, low_y)) => (low_x.min(x), low_y.min(y)),
-                    });
-                    high = Some(match high {
-                        None => (x, y),
-                        Some((high_x, high_y)) => (high_x.max(x), high_y.max(y)),
-                    });
-                }
-            }
-        }
-        let (low, high) = (low?, high?);
+        let points = macro_
+            .pins
+            .iter()
+            .filter(|declared| declared.name == pin)
+            .flat_map(|declared| &declared.ports)
+            .flat_map(|port| &port.geometry)
+            .flat_map(|layer| &layer.shapes)
+            .flat_map(Shape::vertices)
+            .map(|(x, y)| Some((convert(x)?, convert(y)?)));
+        let [low_x, low_y, high_x, high_y] = bounds(points)?;
         Some((
-            low.0 + high.0 + 2 * convert(macro_.origin.0)?,
-            low.1 + high.1 + 2 * convert(macro_.origin.1)?,
+            low_x + high_x + 2 * convert(macro_.origin.0)?,
+            low_y + high_y + 2 * convert(macro_.origin.1)?,
         ))
     }
 
@@ -717,14 +696,15 @@ pub(super) enum Role {
     Signal(PinDirection),
 }
 
-/// The bounding rectangle of `points`, `None` for none.
-fn bounds(points: &[(i128, i128)]) -> Option<[i128; 4]> {
-    Some([
-        points.iter().map(|point| point.0).min()?,
-        points.iter().map(|point| point.1).min()?,
-        points.iter().map(|point| point.0).max()?,
-        points.iter().map(|point| point.1).max()?,
-    ])
+/// The bounding rectangle of the converted points, `None` for none of them
+/// or for one that does not convert.
+fn bounds(points: impl Iterator<Item = Option<(i128, i128)>>) -> Option<[i128; 4]> {
+    let mut points = points;
+    let (x, y) = points.next()??;
+    points.try_fold([x, y, x, y], |[low_x, low_y, high_x, high_y], point| {
+        let (x, y) = point?;
+        Some([low_x.min(x), low_y.min(y), high_x.max(x), high_y.max(y)])
+    })
 }
 
 /// The Steiner tree of `points`, rooted at `root`: its length and its

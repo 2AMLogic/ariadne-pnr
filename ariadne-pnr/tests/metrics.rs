@@ -1916,6 +1916,34 @@ fn a_lef_at_another_scale_gives_the_same_def_units() {
     assert_eq!(code_of(&error), vec![Code::MissingDefScale]);
 }
 
+/// A polygon port converts its vertices in file order: the first that is not
+/// a whole DEF DBU is the one reported, against its pin.
+#[test]
+fn an_off_grid_polygon_vertex_is_reported_first_and_against_its_pin() {
+    // At 2000 per micron the vertices are (7, 400), (400, 400), (400, 0),
+    // (0, 0) and (0, 393) LEF DBU: 7 and 393 are 3.5 and 196.5 DEF DBU.
+    let library = technology(
+        2000,
+        "MACRO poly CLASS CORE ; SIZE 1 BY 1 ;\n\
+         PIN P PORT LAYER m1 ; POLYGON 0.0035 0.2 0.2 0.2 0.2 0 0 0 0 0.1965 ; END END P\n\
+         END poly\n",
+    );
+    let design = parse_design(
+        1000,
+        &format!(
+            "{}\n{}",
+            die(40000, 40000),
+            components_section(1, "- p poly + PLACED ( 1000 1000 ) N ;")
+        ),
+    );
+    let error = evaluate(&library, &design, &grid(2, 1), None).unwrap_err();
+    assert_eq!(code_of(&error), vec![Code::InexactScaleConversion]);
+    assert_eq!(error.diagnostics[0].subject, "poly.P");
+    let message = &error.diagnostics[0].message;
+    assert!(message.contains("7 LEF DBU"), "{message}");
+    assert!(!message.contains("393"), "{message}");
+}
+
 fn scratch(name: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!(
         "ariadne-metrics-test-{}-{name}",
