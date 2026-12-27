@@ -1,0 +1,3 @@
+# Keep the local-only note reader until the installed Repo Skills release
+# checks the Git index and opens both path components without following links.
+.claude/skills/repo/hooks/session-start-handoff.sh

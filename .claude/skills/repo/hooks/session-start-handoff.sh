@@ -104,7 +104,7 @@ MAX_SIBLING_DIRS=64
 MAX_BODY_BYTES=10240
 MAX_HEADERS=9
 
-SCRIPT_DIR="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
+SCRIPT_DIR="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd 2>/dev/null || echo ".")"
 
 # =============================================================================
 # LINKED-MODE RUNTIME OUTPUT (INSTALLER-CONTRACT.md L4, repo#880) — the same
@@ -392,15 +392,12 @@ if [[ -n "${LOOM_ROLE:-}" ]]; then
     exit 0
 fi
 
-# Resolve the repo root from cwd (handles worktrees). Fall back to cwd itself
-# when it is not a git repo, mirroring the original proposal's
-# `root=$(git rev-parse --show-toplevel) || root=$PWD`.
+# Only a Git checkout can establish that the note is ignored and untracked.
 [[ -n "$CWD" && -d "$CWD" ]] || exit 0
-REPO_ROOT=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null) || REPO_ROOT=""
-[[ -n "$REPO_ROOT" ]] || REPO_ROOT="$CWD"
+REPO_ROOT=$(git -C "$CWD" rev-parse --show-toplevel 2>/dev/null) || exit 0
 
 NOTE="$REPO_ROOT/.claude/handoff.md"
-if [[ ! -f "$NOTE" || ! -r "$NOTE" ]]; then
+if [[ -L "$REPO_ROOT/.claude" || -L "$NOTE" || ! -f "$NOTE" || ! -r "$NOTE" ]]; then
     # No note HERE. Before going silent, the opt-in sibling scan (issue #257)
     # gets a chance to say whether there is one somewhere else - path and age
     # only. Unset root => sibling_context prints nothing => unchanged silence.
@@ -410,8 +407,46 @@ if [[ ! -f "$NOTE" || ! -r "$NOTE" ]]; then
     exit 0
 fi
 
-AGE_H=$(note_age_hours "$NOTE") || AGE_H=""
-[[ "$AGE_H" =~ ^[0-9]+$ ]] || { log_hook_error "could not stat mtime of $NOTE - emitting no context"; exit 0; }
+cd -- "$REPO_ROOT" || exit 0
+# check-ignore consults the index by default, so a force-added note also fails.
+git check-ignore -q -- .claude/handoff.md 2>/dev/null || exit 0
+
+# Bash redirections follow links. Open the directory and file with O_NOFOLLOW,
+# then use that same file descriptor for the type, age, size, and contents.
+if ! command -v python3 >/dev/null; then
+    log_hook_error "python3 not found in PATH - skipping the handoff note"
+    exit 0
+fi
+SNAPSHOT=$(python3 -I - "$MAX_BODY_BYTES" "$MAX_HEADERS" 2>/dev/null <<'PY'
+import itertools
+import json
+import os
+import stat
+import sys
+import time
+
+limit, max_headers = map(int, sys.argv[1:])
+directory = os.open(".claude", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+fd = os.open("handoff.md", flags, dir_fd=directory)
+os.close(directory)
+with os.fdopen(fd, "rb") as note:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        sys.exit(1)
+    if info.st_size <= limit:
+        text = note.read(limit + 1)
+        if len(text) > limit:
+            sys.exit(1)
+    else:
+        headers = (line for line in note if line.startswith((b"# ", b"## ")))
+        text = b"".join(itertools.islice(headers, max_headers))
+    age = max(0, (int(time.time()) - int(info.st_mtime)) // 3600)
+    print(json.dumps({"age": age, "bytes": info.st_size, "text": text.decode("utf-8", "replace")}))
+PY
+) || exit 0
+read -r AGE_H NOTE_BYTES < <(jq -r '[.age, .bytes] | @tsv' <<<"$SNAPSHOT") || exit 0
+NOTE_TEXT=$(jq -r '.text' <<<"$SNAPSHOT") || exit 0
 AGE_LABEL=$(age_label "$AGE_H")
 
 CONTEXT="A /repo:handoff note is pending in this repository.
@@ -431,34 +466,25 @@ fi
 # Above the cap, fall back to that outline plus an explicit oversize warning so a
 # pathological note cannot bloat every launch. The read-in-full / one-shot
 # directive below is appended in BOTH branches.
-NOTE_BYTES=$(wc -c < "$NOTE" 2>/dev/null | tr -d '[:space:]') || NOTE_BYTES=""
-[[ "$NOTE_BYTES" =~ ^[0-9]+$ ]] || NOTE_BYTES=0
-
 if (( NOTE_BYTES <= MAX_BODY_BYTES )); then
-    # Full body inline. `|| BODY=""` keeps a read failure on the fail-open path.
-    BODY=$(cat "$NOTE" 2>/dev/null) || BODY=""
     CONTEXT="$CONTEXT
 
 The full note follows between the markers - read it now:
 
 ----- BEGIN HANDOFF NOTE -----
-$BODY
+$NOTE_TEXT
 ----- END HANDOFF NOTE -----"
 else
-    # Oversize fallback: headers only. `|| true` because grep exits 1 when the
-    # note has no headers at all (a valid, non-error state) and head closing the
-    # pipe early can surface as a non-zero status.
-    HEADERS=$(grep -E '^#{1,2} ' "$NOTE" 2>/dev/null | head -n "$MAX_HEADERS" | sed 's/^#* *//' || true)
     CONTEXT="$CONTEXT
   OVERSIZE: this note is ${NOTE_BYTES} bytes, above the ${MAX_BODY_BYTES}-byte
             inline cap, so only its section headers are shown below. Open the
             note and read it in full now - the actionable detail is in the body,
             not these headers."
-    if [[ -n "$HEADERS" ]]; then
+    if [[ -n "$NOTE_TEXT" ]]; then
         CONTEXT="$CONTEXT
 
 Sections:
-$(printf '%s\n' "$HEADERS" | sed 's/^/  - /')"
+$(printf '%s\n' "$NOTE_TEXT" | sed 's/^#* */  - /')"
     fi
 fi
 

@@ -106,6 +106,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: Session handoff hook
+        run: python3 scripts/test_session_start_handoff.py -v
       - name: Install tclsh for report_rows.tcl
         run: sudo apt-get update -qq && sudo apt-get install -y -qq tcl
       - name: Parsers and DEF-unit derivation
