@@ -7,3 +7,7 @@
 .claude/skills/repo/references/handoff-runtimes.md
 .agents/skills/repo-handoff/SKILL.md
 .agents/skills/repo/references/handoff-runtimes.md
+# Keep the tooling-branch check and the retry after a skipped preview until
+# upstream's landing-checkout selection does both.
+.claude/skills/repo/references/update-tools-update.md
+.agents/skills/repo/references/update-tools-update.md

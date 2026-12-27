@@ -235,7 +235,8 @@ the wrong one:
 
 | Failing check | Repair |
 |---|---|
-| No script at the installed path, or not executable | `install.sh` re-copies it |
+| No script at the installed path | `git restore --source=HEAD -- .claude/skills/repo/hooks/session-start-handoff.sh` restores the tracked copy. `.repo/resync-ignore` pins it, so `install.sh` leaves it missing |
+| Script at the installed path is not executable | `chmod +x .claude/skills/repo/hooks/session-start-handoff.sh` |
 | 3p: `python3` is unavailable | Install Python 3 or add it to `PATH` — `install.sh` does not provide it. Under `--force`, read the note by hand |
 | 2b matched, but the *foreign* script is missing or not executable | By hand (above) |
 | No `.claude/settings.json` at all | `install.sh` creates and wires one |

@@ -170,6 +170,25 @@ class SessionStartHandoff(unittest.TestCase):
         self.assert_preflights(0)
         self.assertEqual(self.startup(), {})
 
+    def test_restore_missing_pinned_reader(self):
+        reader = ".claude/skills/repo/hooks/session-start-handoff.sh"
+        self.assertIn(reader, (ROOT / ".repo/resync-ignore").read_text().splitlines())
+        subprocess.run(["git", "add", "--", reader], cwd=self.checkout, env=self.env, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+             "commit", "-qm", "reader"],
+            cwd=self.checkout, env=self.env, check=True,
+        )
+        for name in (HANDOFF_COMMAND, HANDOFF_SKILL):
+            with self.subTest(name):
+                repair = re.search(
+                    r"^\| No script at the installed path \| `(git restore [^`]+)`",
+                    (ROOT / name).read_text(), re.M,
+                )[1]
+                (self.checkout / reader).unlink()
+                subprocess.run(["bash", "-c", repair], cwd=self.checkout, env=self.env, check=True)
+                self.assertTrue(os.access(self.checkout / reader, os.X_OK))
+
     def test_preflight_without_python(self):
         self.note.write_text("Resume floorplan review.\n")
         path = self.path_without_python()

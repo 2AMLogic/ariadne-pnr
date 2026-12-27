@@ -187,6 +187,7 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
       exit 1
     fi
     WT="$(printf '%s\n' "$WT_JSON" | jq -r '.worktreePath // empty' 2>/dev/null)"
+    EXPECTED_BRANCH="feature/$WANT_BRANCH"
   else
     # No issue number in scope (the normal case for an ad hoc
     # /repo:update-tools run): a plain worktree following the same
@@ -196,8 +197,26 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
     # takes the name literally — no prefix is applied on this path.
     WT_ROOT="<this-repo>/.loom/worktrees"; [ -d "<this-repo>/.loom" ] || WT_ROOT="/tmp"
     WT="$WT_ROOT/tooling-update-<tool>-<new>"
-    git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT" \
-      || { echo "ERROR: could not create the tooling worktree $WT — stopping before any update." >&2; exit 1; }
+    EXPECTED_BRANCH="$WANT_BRANCH"
+    # An earlier run that was skipped or aborted leaves the branch and worktree
+    # behind. Reuse them only when they hold no work: clean, and no commit that
+    # origin/$DEFAULT lacks. Anything else stops here, untouched.
+    if [ -e "$WT" ]; then
+      git -C <this-repo> worktree list --porcelain | grep -xF "worktree $(cd "$WT" && pwd -P)" >/dev/null \
+        && [ "$(git -C "$WT" symbolic-ref --short HEAD 2>/dev/null)" = "$WANT_BRANCH" ] \
+        && [ -z "$(git -C "$WT" status --porcelain)" ] \
+        && git -C "$WT" merge-base --is-ancestor HEAD "origin/$DEFAULT" \
+        && git -C "$WT" merge --ff-only --quiet "origin/$DEFAULT" \
+        || { echo "ERROR: $WT already exists and is not an unused tooling worktree — finish or remove it, then rerun. Stopping before any update." >&2; exit 1; }
+    elif git -C <this-repo> show-ref --verify --quiet "refs/heads/$WANT_BRANCH"; then
+      git -C <this-repo> merge-base --is-ancestor "$WANT_BRANCH" "origin/$DEFAULT" \
+        && git -C <this-repo> worktree add "$WT" "$WANT_BRANCH" \
+        && git -C "$WT" merge --ff-only --quiet "origin/$DEFAULT" \
+        || { echo "ERROR: branch $WANT_BRANCH already exists and could not be reused — stopping before any update." >&2; exit 1; }
+    else
+      git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT" \
+        || { echo "ERROR: could not create the tooling worktree $WT — stopping before any update." >&2; exit 1; }
+    fi
   fi
   # Either arm: $WT must be an existing checkout that is its own repo root.
   # `git -C` on any other existing directory under <this-repo> walks UP into
@@ -212,8 +231,13 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
   # $WANT_BRANCH for the push or the PR — ask the worktree what it is
   # actually on, which also covers worktree.sh's "directory already exists"
   # fast path (it reuses that worktree's current branch, typically
-  # `feature/issue-$ISSUE_NUMBER`, and creates nothing new):
+  # `feature/issue-$ISSUE_NUMBER`, and creates nothing new). Any branch but the
+  # tooling one holds other work, so never commit the update on it:
   BRANCH="$(git -C "$WT" symbolic-ref --short HEAD)"
+  if [ "$BRANCH" != "$EXPECTED_BRANCH" ]; then
+    echo "ERROR: '$WT' is on '$BRANCH', not '$EXPECTED_BRANCH' — stopping before any update. Unset ISSUE_NUMBER to use a separate tooling checkout." >&2
+    exit 1
+  fi
   LAND="$WT"
 fi
 ```

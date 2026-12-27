@@ -79,7 +79,13 @@ installer in the consumer's copy or linked mode with `--no-codex` omitted.
 If the installer skipped local hooks because the workspace shares its hook
 configuration, make the copy-installed hook scripts trackable and reinstall.
 For a missing or outdated linked channel, repair the host payload or
-activate a compatible version in the recorded channel. If
+activate a compatible version in the recorded channel.
+
+In copy mode the installer does not restore a missing
+`.claude/skills/repo/hooks/session-start-handoff.sh`, because
+`.repo/resync-ignore` pins it. Restore this repository's tracked copy with
+`git restore --source=HEAD -- .claude/skills/repo/hooks/session-start-handoff.sh`.
+Reinstalling still repairs the unpinned bridge and hook wiring. If
 `.agents/hooks.json` fails validation, correct it to contain one JSON object.
 
 ## Version check (step 3)
