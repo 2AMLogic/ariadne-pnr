@@ -72,7 +72,8 @@
 
 use crate::check::json::{self, Value};
 use crate::def::Design;
-use crate::metrics::json::Writer;
+use crate::metrics::json::diagnostic_error_json;
+use crate::metrics::write_diagnostics;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -173,11 +174,7 @@ impl fmt::Display for GuidanceDiagnostic {
 
 impl fmt::Display for GuidanceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} diagnostic(s)", self.diagnostics.len() + self.omitted)?;
-        for diagnostic in &self.diagnostics {
-            write!(f, "\n{diagnostic}")?;
-        }
-        Ok(())
+        write_diagnostics(f, &self.diagnostics, self.omitted)
     }
 }
 
@@ -199,31 +196,13 @@ impl GuidanceError {
     /// The error as JSON: the schema, then `error` with `diagnostics` (each
     /// `code`, `subject` and `message`) and `omitted`.
     pub fn to_json(&self) -> String {
-        let mut out = String::new();
-        let mut w = Writer::new(&mut out);
-        w.begin_object();
-        w.key("schema");
-        w.string(SCHEMA);
-        w.key("error");
-        w.begin_object();
-        w.key("diagnostics");
-        w.begin_array();
-        for diagnostic in &self.diagnostics {
-            w.begin_object();
-            w.key("code");
-            w.string(diagnostic.code.as_str());
-            w.key("subject");
-            w.string(&diagnostic.subject);
-            w.key("message");
-            w.string(&diagnostic.message);
-            w.end_object();
-        }
-        w.end_array();
-        w.key("omitted");
-        w.usize(self.omitted);
-        w.end_object();
-        w.end_object();
-        out
+        diagnostic_error_json(
+            SCHEMA,
+            self.diagnostics
+                .iter()
+                .map(|d| (d.code.as_str(), d.subject.as_str(), d.message.as_str())),
+            self.omitted,
+        )
     }
 }
 
