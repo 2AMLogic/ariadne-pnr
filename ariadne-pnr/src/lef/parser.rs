@@ -235,29 +235,20 @@ impl<'a> Parser<'a> {
         if run_lengths.is_empty() {
             return Err(self.tokens.peek().span.error("no parallel run length"));
         }
-        let number = |text: &str| {
-            text.as_bytes()
-                .first()
-                .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-'))
-        };
         let mut rows = Vec::new();
         while self.tokens.eat("WIDTH") {
             let min_width = self.distance()?;
-            let mut ahead = self.tokens.clone();
-            let mut numbers = 0;
-            while number(ahead.peek().text) {
-                ahead.next();
-                numbers += 1;
-            }
-            let max_width = if numbers == run_lengths.len() + 1 {
-                Some(self.distance()?)
-            } else {
-                None
-            };
-            let mut spacings = Vec::with_capacity(run_lengths.len());
-            for _ in 0..run_lengths.len() {
+            let mut spacings = Vec::new();
+            while !self.tokens.peek().is_keyword("WIDTH") && self.tokens.peek().text != ";" {
                 spacings.push(self.distance()?);
             }
+            let max_width = match spacings.len().checked_sub(run_lengths.len()) {
+                Some(0) => None,
+                Some(1) => Some(spacings.remove(0)),
+                _ => return Err(self.tokens.peek().span.error(
+                    "SPACINGTABLE needs one spacing per run length after the row width or width range",
+                )),
+            };
             rows.push(SpacingRow {
                 min_width,
                 max_width,
@@ -744,6 +735,7 @@ impl<'a> Parser<'a> {
                 "SPACING" if self.modelled_spacing(&[]) => spacing.push(self.distance()?),
                 "SPACINGTABLE" if self.tokens.peek().is_keyword("PARALLELRUNLENGTH") => {
                     let table = self.spacing_table()?;
+                    table.validate().map_err(|reason| key.span.error(reason))?;
                     set_once(&mut spacing_table, key, table)?
                 }
                 _ => {

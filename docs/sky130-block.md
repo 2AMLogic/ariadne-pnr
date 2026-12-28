@@ -8,7 +8,7 @@ the block and stops at routing with a typed error**, recorded below with its
 cause. Two engine defects found on the way are fixed, each with a
 regression test; the one that remains is filed as its own issue.
 
-Recorded on 2026-12-28 on `main` at `23e127d`, on an 8-vCPU AWS dispatch
+Recorded on 2026-12-28 with the experiment at `01551cf` (base `23e127d`), on an 8-vCPU AWS dispatch
 worker shared with other work, so the times below are not a performance
 claim about any tool.
 
@@ -36,9 +36,9 @@ as the [baselines](checker-baselines.md#reproducing) do. The work directory
 takes the PDK copies and must be outside the repository.
 
 ```
-cargo build --release -p ariadne-pnr --example place_route
+cargo build --release -p ariadne-pnr --example place_route --bin ariadne-check
 python3 scripts/checker/run.py engine counter --work /tmp/ariadne-block \
-    --engine target/release/examples/place_route
+    --engine target/release/examples/place_route --checker target/release/ariadne-check
 ```
 
 The command runs the checker's floorplan steps (`synthesize`, `flatten`,
@@ -46,16 +46,19 @@ The command runs the checker's floorplan steps (`synthesize`, `flatten`,
 program `ariadne-pnr/examples/place_route.rs`, which reads the LEF pair
 with `lef::parse` and `lef::load_cells`, places and routes with both
 stages' default options, and exits 1 with the stage's typed error on
-standard error in its `Display` and `Debug` forms. Everything is recorded
-in `/tmp/ariadne-block/counter/engine.json`; a typed error of the engine is
-an outcome of the run, so the script exits 0.
+standard error in its `Display` and `Debug` forms. The latest completed attempt is recorded in
+`/tmp/ariadne-block/counter/engine.json`. Its `run_directory` names the
+attempt under `counter/engine-runs/`, with logs and DEFs in `build/` and
+checker inputs in `submission/`. A typed placement or routing stop exits 0.
+A process or I/O failure exits nonzero and leaves the previous result in
+place. The baseline and its `check` command use `counter/submission/`.
 
 `place_route` is a harness, not a command: no command places or routes a
 DEF yet (#250). Had the design routed, the same command would have merged
 the routed DEF with the cells' GDS views (`klt place-and-route --from-def`),
 extracted its SPEF with OpenRCX (`extract-spef-def.tcl`), read it back with
-OpenROAD (`import-def.tcl`), and judged it with `ariadne-check` when
-`--checker` is given. Those steps were not reached from the engine's DEF.
+OpenROAD (`import-def.tcl`), and judged it with the supplied `ariadne-check`.
+Those steps were not reached from the engine's DEF.
 Each was run by hand on OpenROAD's routed DEF of the same block, where it
 does what it says: the merge writes `counter_from_def.gds` in 4.8 s and
 reports `min_area_repair` clean and the other repairs skipped; OpenRCX
@@ -117,10 +120,13 @@ Every routing layer of the SKY130 technology LEF declares its spacing as a
 replaces left in comments; the reader kept plain `SPACING` alone and counted
 the table as omitted, so `route::inputs` left every routing layer out of the
 graph. The reader now keeps a `SPACINGTABLE PARALLELRUNLENGTH` with its
-run lengths and `WIDTH` rows ([`lef::SpacingTable`]), writes it back, and
-`route::inputs` takes from it the spacing of the layer's own width at the
-longest run: 0.17 um on `li1`, 0.14 um on `met1` and `met2`, 0.3 um on
-`met3` and `met4`, 1.6 um on `met5`. The `INFLUENCE`, `TWOWIDTHS` and
+run lengths and `WIDTH` rows in `lef::SpacingTable` and writes it back.
+At the default wire width the table gives 0.17 um on `li1`, 0.14 um on
+`met1` and `met2`, 0.3 um on `met3` and `met4`, and 1.6 um on `met5`.
+The corrected router searches to the largest spacing on the layer and
+uses both shapes' widths to check clearance. It takes the largest spacing
+over the applicable widths and all run lengths, including plain rules.
+The `INFLUENCE`, `TWOWIDTHS` and
 `ORTHOGONAL` tables stay omitted. Tests: `a_spacingtable_of_parallel_run_lengths_is_kept_and_written_back`
 in `tests/lef_omissions.rs`, `a_spacingtable_of_parallel_run_lengths_is_the_layer_spacing`
 in `tests/detailed_inputs.rs`, and the installed pair check of
@@ -134,23 +140,22 @@ in `tests/detailed_inputs.rs`, and the installed pair check of
 whole die and finds the pairs of moves that would conflict, through a
 spatial index of cells. The build is bounded by `MAX_SHAPE_PROBES`,
 8 × 2²² = 33 554 432 probes, each probe being one index entry a shape's
-clearance box meets. On this design the graph holds 537 716 shapes in
-225 097 moves, and the build needs:
+clearance box meets. The measurements below are from `01551cf`, which used
+the default wire width for that search. On that revision the graph held 537 716 shapes in
+225 097 moves. The build needed the following probe counts.
 
 | Index | Probes |
 |---|---|
 | one cell size for every layer, the coarsest track step (`met5`, 3.4 um) as its floor, as before | 401 079 756 |
 | a cell size per layer, floored at that layer's own track step | 70 025 525 |
 
-The second row is the fix made here: `Bins` sizes the cells of each layer
-alone, so a coarse layer's step no longer puts every shape of a fine layer
-beside hundreds of others. On this stack it removes 83 percent of the
-probes; it is a regression test in `src/route/inputs.rs`
-(`bins_floor_the_cells_of_each_layer_by_its_own_step`). The first row is
-what the same DEF cost before it.
+On that run, sizing bins per layer reduced the probe count by 83 percent.
+A coarse layer's track step had previously put hundreds of shapes in each
+fine-layer bin. The regression test is
+`bins_floor_the_cells_of_each_layer_by_its_own_step` in `src/route/inputs.rs`.
 
-What remains is filed as #255: the budget admits 62 probes per shape here,
-and the per-layer index needs 130. The shapes are dense because every
+Issue #255 tracks the remaining work. At the recorded revision the budget
+admitted 62 probes per shape and the per-layer index needed 130. The shapes are dense because every
 crossing of two routable layers carries a via move and every wire segment
 between two crossings a wire move of two or three shapes, over six routing
 layers at pitches of 0.34 to 0.46 um: on `met1`, 128 535 shapes over a

@@ -241,13 +241,42 @@ pub struct RoutingLayer {
 /// of a width that run side by side for at least a length.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpacingTable {
-    /// The least parallel run length of each column; the first is 0.
+    /// The least parallel run length of each column, in increasing order.
     pub run_lengths: Vec<Dbu>,
     /// One `WIDTH` row, in declaration order.
     pub rows: Vec<SpacingRow>,
 }
 
 impl SpacingTable {
+    /// Check the public model before using the table to emit LEF or route metal.
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.run_lengths.is_empty() || self.rows.is_empty() {
+            return Err("SPACINGTABLE needs at least one run length and one WIDTH row");
+        }
+        if self.run_lengths[0] < 0 || self.run_lengths.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("SPACINGTABLE run lengths must be nonnegative and increasing");
+        }
+        if self
+            .rows
+            .windows(2)
+            .any(|w| w[0].min_width >= w[1].min_width)
+        {
+            return Err("SPACINGTABLE WIDTH rows must be in increasing order");
+        }
+        for row in &self.rows {
+            if row.min_width < 0 || row.max_width.is_some_and(|max| max < row.min_width) {
+                return Err("SPACINGTABLE widths must be nonnegative and ordered");
+            }
+            if row.spacings.len() != self.run_lengths.len() {
+                return Err("SPACINGTABLE needs one spacing per run length in every WIDTH row");
+            }
+            if row.spacings.iter().any(|&spacing| spacing < 0) {
+                return Err("SPACINGTABLE spacings must be nonnegative");
+            }
+        }
+        Ok(())
+    }
+
     /// The largest spacing of the row that applies to a wire of `width`:
     /// the row with the greatest `min_width` not above it, or the first row
     /// when every row starts above it. The row's greatest value is taken

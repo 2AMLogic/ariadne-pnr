@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -202,14 +203,14 @@ def only(pattern, directory):
     return found[-1]
 
 
-def prepare(design, work):
+def prepare(design, work, directory):
     """The files every step reads: the pinned RTL, the PDK files copied into
     the submission directory outside the repository, `physical.lib`, the
     requests and the scripts. Returns the build and submission directories."""
     spec = MANIFEST["designs"][design]
-    run = work / design / "build"
+    run = directory / "build"
     fetch(design, run)
-    submission = work / design / "submission"
+    submission = directory / "submission"
     submission.mkdir(parents=True, exist_ok=True)
     openroad_shim(work)
 
@@ -248,12 +249,12 @@ def synthesize(run, submission, work, steps):
     return synthesized
 
 
-def floorplan(design, work):
+def floorplan(design, work, directory):
     """The four steps to the reference floorplan DEF: synthesize, flatten,
     `klt place-and-route` to the floorplan stage and `place-pins.tcl`. Returns
     the build directory, the steps with their measurements and the synthesis
     report."""
-    run, submission = prepare(design, work)
+    run, submission = prepare(design, work, directory)
     steps = {}
     synthesized = synthesize(run, submission, work, steps)
     top = MANIFEST["designs"][design]["top"]
@@ -272,7 +273,7 @@ def floorplan(design, work):
 def baseline(design, work):
     spec = MANIFEST["designs"][design]
     top = spec["top"]
-    run, steps, synthesized = floorplan(design, work)
+    run, steps, synthesized = floorplan(design, work, work / design)
     submission = work / design / "submission"
     shutil.rmtree(run / ".klt/place-and-route")
     par = ["klt", "place-and-route", "--backend", "local", "--threads", str(THREADS), "--format", "json"]
@@ -374,8 +375,6 @@ def main():
     return faults.run(args.design, work, checker)
 
 
-
-
 def gcell_grid(text, x_step, y_step):
     """`text` with a `GCELLGRID` on each axis added before the first
     component, if it declares none. The grid starts at the die's origin and
@@ -396,14 +395,25 @@ def gcell_grid(text, x_step, y_step):
 
 
 def engine(design, work, engine_binary, checker):
-    """The checker's floorplan steps, then this engine's placement and
-    routing of that DEF, judged like a submission when it routes. Every
-    outcome is written to `<work>/<design>/engine.json`; a typed error of
-    the engine is a result, not a failure of the script."""
+    """Run each attempt in a fresh directory and publish its completed outcome."""
+    runs = work / design / "engine-runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=runs))
+    summary = engine_attempt(design, work, attempt, engine_binary, checker)
+    summary["run_directory"] = str(attempt.relative_to(work / design))
+    result = json.dumps(summary, indent=2) + "\n"
+    # Readers see one complete result, even when attempts overlap.
+    pending = attempt / "engine.json.tmp"
+    pending.write_text(result)
+    pending.replace(work / design / "engine.json")
+    print(result, end="")
+
+
+def engine_attempt(design, work, attempt, engine_binary, checker):
     spec = MANIFEST["designs"][design]
     top = spec["top"]
-    run, steps, synthesized = floorplan(design, work)
-    submission = work / design / "submission"
+    run, steps, synthesized = floorplan(design, work, attempt)
+    submission = attempt / "submission"
     gcell = [round(um * 1000) for um in spec["gcell_um"]]
     floor = (run / "floorplan.def").read_text()
     (run / "routable.def").write_text(gcell_grid(floor, *gcell))
@@ -431,23 +441,21 @@ def engine(design, work, engine_binary, checker):
     with open(logs / "engine.out", "wb") as out, open(logs / "engine.err", "wb") as err:
         status = subprocess.run(command, cwd=run, env=environment(work), stdout=out, stderr=err).returncode
     steps["engine"] = {"exit": status}
-    if status == 2:
-        sys.exit(f"the engine refused its arguments; see {logs}/engine.err")
     summary = {
         "design": design,
         "top": top,
         "synthesized_cells": synthesized["instance_count"],
-        "gcell_um": list(gcell),
+        "gcell_um": spec["gcell_um"],
         "steps": steps,
         "engine_exit": status,
     }
-    error = (logs / "engine.err").read_text()
     if status != 0:
-        summary["outcome"] = "stopped"
-        summary["error"] = error.strip().splitlines()
-        (work / design / "engine.json").write_text(json.dumps(summary, indent=2) + "\n")
-        print(json.dumps(summary, indent=2))
-        return
+        error = (logs / "engine.err").read_text(errors="replace")
+        stage = re.match(r"place_route: (place|route): ", error)
+        if status == 1 and stage and f"\n{stage[1]} (Debug): " in error:
+            summary.update(outcome="stopped", stage=stage[1], error=error.strip().splitlines())
+            return summary
+        sys.exit(f"the engine exited {status}; see {logs}/engine.err")
 
     summary["outcome"] = "routed"
     placement = json.loads((run / "place.json").read_text())
@@ -500,7 +508,7 @@ def engine(design, work, engine_binary, checker):
     shutil.copyfile(run / "rcx.spef", submission / "output.spef")
     (submission / "request.json").write_text(json.dumps(request(top), indent=2) + "\n")
 
-    # OpenROAD reads the routed DEF: no warning or error line is accepted.
+    # Record diagnostics from reading the routed DEF back into OpenROAD.
     os.environ["OPENROAD_CHECKER_TECH_LEF"] = str(submission / "tech.lef")
     os.environ["OPENROAD_CHECKER_CELL_LEF"] = str(submission / "cells.lef")
     os.environ["OPENROAD_CHECKER_DEF"] = str(run / "routed.def")
@@ -528,9 +536,7 @@ def engine(design, work, engine_binary, checker):
             ],
         }
         (submission / "report.json").write_text(one)
-    summary["steps"] = steps
-    (work / design / "engine.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps(summary, indent=2))
+    return summary
 
 
 if __name__ == "__main__":

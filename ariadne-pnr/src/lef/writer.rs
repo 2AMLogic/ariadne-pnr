@@ -8,6 +8,10 @@ use std::fmt;
 pub enum WriteError {
     InvalidName(String),
     InvalidLefScale(i64),
+    InvalidSpacingTable {
+        layer: String,
+        reason: &'static str,
+    },
     DuplicateLayer(String),
     DuplicateSite(String),
     DuplicateMacro(String),
@@ -47,6 +51,7 @@ impl fmt::Display for WriteError {
             Self::InvalidLefScale(scale) => {
                 write!(f, "{scale} is not a LEF 5.8 database conversion factor")
             }
+            Self::InvalidSpacingTable { layer, reason } => write!(f, "layer {layer}: {reason}"),
             Self::DuplicateLayer(name) => write!(f, "duplicate LAYER {name}"),
             Self::DuplicateSite(name) => write!(f, "duplicate SITE {name}"),
             Self::DuplicateMacro(name) => write!(f, "duplicate MACRO {name}"),
@@ -140,7 +145,7 @@ pub fn write(tech: &Technology) -> Result<String, WriteError> {
         }
         lines.push(format!("LAYER {name}"));
         match &layer.kind {
-            LayerKind::Routing(wire) => routing(&mut lines, wire, tech.scale)?,
+            LayerKind::Routing(wire) => routing(&mut lines, name, wire, tech.scale)?,
             LayerKind::Cut(cut) => cut_layer(&mut lines, cut, tech.scale)?,
             LayerKind::Masterslice => lines.push("  TYPE MASTERSLICE ;".into()),
             LayerKind::Overlap => lines.push("  TYPE OVERLAP ;".into()),
@@ -217,6 +222,7 @@ fn checked_name(name: &str) -> Result<&str, WriteError> {
 
 fn routing(
     lines: &mut Vec<String>,
+    name: &str,
     wire: &RoutingLayer,
     scale: DbuScale,
 ) -> Result<(), WriteError> {
@@ -247,6 +253,12 @@ fn routing(
         lines.push(format!("  SPACING {} ;", scale.format_microns(spacing)?));
     }
     if let Some(table) = &wire.spacing_table {
+        table
+            .validate()
+            .map_err(|reason| WriteError::InvalidSpacingTable {
+                layer: name.to_owned(),
+                reason,
+            })?;
         let lengths = table
             .run_lengths
             .iter()
@@ -255,7 +267,6 @@ fn routing(
             .join(" ");
         lines.push(format!("  SPACINGTABLE PARALLELRUNLENGTH {lengths}"));
         let decimal = |n| scale.format_microns(n);
-        let last = table.rows.len() - 1;
         for (i, row) in table.rows.iter().enumerate() {
             let mut text = format!("    WIDTH {}", decimal(row.min_width)?);
             if let Some(max) = row.max_width {
@@ -264,7 +275,10 @@ fn routing(
             for &spacing in &row.spacings {
                 text.push_str(&format!(" {}", decimal(spacing)?));
             }
-            lines.push(if i == last { format!("{text} ;") } else { text });
+            if i + 1 == table.rows.len() {
+                text.push_str(" ;");
+            }
+            lines.push(text);
         }
     }
     Ok(())

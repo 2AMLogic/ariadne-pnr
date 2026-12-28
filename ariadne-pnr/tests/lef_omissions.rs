@@ -1305,6 +1305,58 @@ fn a_spacingtable_of_parallel_run_lengths_is_kept_and_written_back() {
 }
 
 #[test]
+fn invalid_spacing_tables_are_rejected_in_lef_text_and_public_models() {
+    let text = library(
+        RoutingLayer,
+        "SPACINGTABLE PARALLELRUNLENGTH 0 WIDTH 0 0.2 ;",
+    );
+    for bad in [
+        "PARALLELRUNLENGTH -1 WIDTH 0 0.2",
+        "PARALLELRUNLENGTH 1 0 WIDTH 0 0.2 0.2",
+        "PARALLELRUNLENGTH 0 WIDTH -1 0.2",
+        "PARALLELRUNLENGTH 0 WIDTH 1 0.5 0.2",
+        "PARALLELRUNLENGTH 0 WIDTH 1 0.2 WIDTH 0 0.1",
+        "PARALLELRUNLENGTH 0 WIDTH 0 -2",
+    ] {
+        let error = lef::parse(&text.replace("PARALLELRUNLENGTH 0 WIDTH 0 0.2", bad)).unwrap_err();
+        assert!(error.message.contains("SPACINGTABLE"), "{error:?}");
+    }
+
+    let valid = lef::parse(&text).unwrap();
+    for (lengths, widths) in [
+        (vec![0], vec![]),
+        (vec![], vec![vec![]]),
+        (vec![0], vec![vec![]]),
+        (vec![0], vec![vec![10, 20]]),
+        (vec![0, 10], vec![vec![10, -2]]),
+    ] {
+        let mut tech = valid.clone();
+        let layer = tech
+            .layers
+            .iter_mut()
+            .find(|layer| layer.name == "Wire")
+            .unwrap();
+        let LayerKind::Routing(wire) = &mut layer.kind else {
+            panic!("routing layer")
+        };
+        wire.spacing_table = Some(lef::SpacingTable {
+            run_lengths: lengths,
+            rows: widths
+                .into_iter()
+                .map(|spacings| SpacingRow {
+                    min_width: 0,
+                    max_width: None,
+                    spacings,
+                })
+                .collect(),
+        });
+        assert!(
+            matches!(lef::write(&tech), Err(WriteError::InvalidSpacingTable { layer, .. }) if layer == "Wire")
+        );
+    }
+}
+
+#[test]
 fn modelled_spacing_and_resistance_forms_are_kept_and_not_counted() {
     // Routing sheet resistance is outside the model. The lumped resistance
     // of a fixed via and the per-cut resistance of a generated rule are in it.
