@@ -29,6 +29,10 @@
 //!
 //! # GCell grid and cells
 //!
+//! [`supply`] reads the grid the design declares. For a design that declares
+//! none, [`derived_gcell_grids`] gives one; [`super::flow::route`] applies
+//! it.
+//!
 //! Each `GCELLGRID` contributes `DO` lines at `start + k * step` for
 //! `0 <= k < DO` and must declare at least two lines. The lines of an axis
 //! are sorted and deduplicated into [`Supply::x_lines`] and [`Supply::y_lines`]. Column
@@ -202,6 +206,9 @@ pub const MAX_TRACKS: usize = 1 << 20;
 // A cell's free tracks are at most MAX_TRACKS, so they fit a capacity.
 const _: () = assert!(MAX_TRACKS <= u32::MAX as usize);
 
+/// The track steps a derived GCell spans on each axis.
+pub const DERIVED_GCELL_TRACKS: Dbu = 3;
+
 /// Whether the `OBS` of a `PLACED` component removes tracks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PlacedObstructions {
@@ -278,6 +285,25 @@ pub enum SupplyError {
     },
     /// A `GCELLGRID` declares fewer than two lines or a nonpositive step.
     InvalidGcellGrid {
+        /// The axis.
+        axis: Axis,
+    },
+    /// A grid is to be derived and the design has no `DIEAREA`.
+    MissingDieArea,
+    /// A grid is to be derived and the bounds of the `DIEAREA` have no
+    /// extent along the axis.
+    EmptyDie {
+        /// The axis.
+        axis: Axis,
+    },
+    /// A grid is to be derived, no GCell size is given and neither the rows
+    /// nor the track steps give one along the axis.
+    MissingGcellPitch {
+        /// The axis.
+        axis: Axis,
+    },
+    /// The GCell size the caller gave is not positive.
+    InvalidGcellSize {
         /// The axis.
         axis: Axis,
     },
@@ -488,6 +514,24 @@ impl fmt::Display for SupplyError {
             Self::InvalidGcellGrid { axis } => write!(
                 f,
                 "a GCELLGRID along {} declares fewer than two lines or a nonpositive step",
+                axis_name(*axis)
+            ),
+            Self::MissingDieArea => {
+                f.write_str("the design has no GCELLGRID and no DIEAREA to derive one from")
+            }
+            Self::EmptyDie { axis } => write!(
+                f,
+                "the DIEAREA has no extent along {} to derive a GCELLGRID in",
+                axis_name(*axis)
+            ),
+            Self::MissingGcellPitch { axis } => write!(
+                f,
+                "the design has no GCELLGRID, and no rows or TRACKS give a GCell size along {}",
+                axis_name(*axis)
+            ),
+            Self::InvalidGcellSize { axis } => write!(
+                f,
+                "the GCell size along {} is not positive",
                 axis_name(*axis)
             ),
             Self::InvalidDieArea { error } => write!(f, "invalid DIEAREA ({error})"),
@@ -796,6 +840,132 @@ fn lines(grids: &[GcellGrid], axis: Axis) -> Result<Vec<Dbu>, SupplyError> {
         return Err(SupplyError::MissingGcellGrid { axis });
     }
     Ok(lines.into_iter().collect())
+}
+
+/// Require a GCell size the caller gave, `(x, y)`, to be positive.
+pub(super) fn check_gcell_size((x, y): (Dbu, Dbu)) -> Result<(), SupplyError> {
+    for (axis, size) in [(Axis::X, x), (Axis::Y, y)] {
+        if size <= 0 {
+            return Err(SupplyError::InvalidGcellSize { axis });
+        }
+    }
+    Ok(())
+}
+
+/// The `GCELLGRID` statements of a design that declares none, those of `X`
+/// before those of `Y`. `size` is the GCell size `(x, y)` in DEF database
+/// units.
+///
+/// Without a `size`, the GCell width is [`DERIVED_GCELL_TRACKS`] times the
+/// smallest positive step of the `TRACKS` along `X`, and the height as many
+/// times the smallest positive step of those along `Y`, but no more than the
+/// row pitch: the smallest distance between two distinct `ROW` origins along
+/// `y`. A design with no track step along `Y` takes the row pitch as the
+/// height. The cells are small on purpose: a net whose terminals fall in one
+/// cell has a guide on its pin layers alone.
+///
+/// On each axis the lines start at the lower edge of the bounds of the
+/// `DIEAREA`, one step apart, and end on its upper edge. A die that is not a
+/// whole number of steps widens the last cell by the remainder, so that cell
+/// is shorter than two steps; a die shorter than one step is one cell. The
+/// uniform lines are one statement and a widened last cell is a second one.
+///
+/// Cells are half open, so a track or a point on the upper or right edge of
+/// the die stays outside the grid. An outline that does not contain the
+/// rectangle of the lines is refused as
+/// [`SupplyError::GcellGridOutsideDie`].
+pub fn derived_gcell_grids(
+    design: &Design,
+    size: Option<(Dbu, Dbu)>,
+) -> Result<Vec<GcellGrid>, SupplyError> {
+    if let Some(size) = size {
+        check_gcell_size(size)?;
+    }
+    let die = design
+        .die_area
+        .as_ref()
+        .ok_or(SupplyError::MissingDieArea)?;
+    die.validate()
+        .map_err(|error| SupplyError::InvalidDieArea { error })?;
+    let [low, high] = die.bounds().ok_or(SupplyError::MissingDieArea)?;
+    let step = |axis| match (size, axis) {
+        (Some((x, _)), Axis::X) => Ok(x),
+        (Some((_, y)), Axis::Y) => Ok(y),
+        (None, _) => default_step(design, axis).ok_or(SupplyError::MissingGcellPitch { axis }),
+    };
+    let mut grids = Vec::new();
+    for (axis, start, end) in [(Axis::X, low.0, high.0), (Axis::Y, low.1, high.1)] {
+        span_grids(axis, start, end, step(axis)?, &mut grids)?;
+    }
+    let x_lines = lines(&grids, Axis::X)?;
+    let y_lines = lines(&grids, Axis::Y)?;
+    check_die(die, &x_lines, &y_lines)?;
+    Ok(grids)
+}
+
+/// The GCell size along `axis` the rows and tracks give, as
+/// [`derived_gcell_grids`] documents it.
+fn default_step(design: &Design, axis: Axis) -> Option<Dbu> {
+    let tracks = design
+        .tracks
+        .iter()
+        .filter(|tracks| tracks.axis == axis && tracks.step > 0)
+        .map(|tracks| tracks.step)
+        .min()
+        .map(|step| step.saturating_mul(DERIVED_GCELL_TRACKS));
+    if axis == Axis::X {
+        return tracks;
+    }
+    let origins: BTreeSet<Dbu> = design.rows.iter().map(|row| row.origin.1).collect();
+    let pitch = origins
+        .iter()
+        .zip(origins.iter().skip(1))
+        .map(|(&below, &above)| above.saturating_sub(below))
+        .min();
+    tracks.into_iter().chain(pitch).min()
+}
+
+/// Append the statements whose lines run from `start` to `end`, `step`
+/// apart, the last cell taking the remainder.
+fn span_grids(
+    axis: Axis,
+    start: Dbu,
+    end: Dbu,
+    step: Dbu,
+    grids: &mut Vec<GcellGrid>,
+) -> Result<(), SupplyError> {
+    let extent = i128::from(end) - i128::from(start);
+    if extent <= 0 {
+        return Err(SupplyError::EmptyDie { axis });
+    }
+    let cells = (extent / i128::from(step)).max(1);
+    if cells > MAX_CELLS as i128 {
+        return Err(SupplyError::Route(RouteError::GridTooLarge));
+    }
+    let mut push = |start: i128, count: i128, step: i128| {
+        let narrow = |value: i128| {
+            Dbu::try_from(value).map_err(|_| SupplyError::Overflow {
+                subject: format!("the GCELLGRID along {}", axis_name(axis)),
+            })
+        };
+        grids.push(GcellGrid {
+            axis,
+            start: narrow(start)?,
+            count: narrow(count)?,
+            step: narrow(step)?,
+        });
+        Ok(())
+    };
+    let (start, step) = (i128::from(start), i128::from(step));
+    if extent == cells * step {
+        return push(start, cells + 1, step);
+    }
+    // The line where the widened last cell begins.
+    let last = start + (cells - 1) * step;
+    if cells > 1 {
+        push(start, cells, step)?;
+    }
+    push(last, 2, i128::from(end) - last)
 }
 
 /// Require the rectangle of the GCell grid lines to lie inside the die.

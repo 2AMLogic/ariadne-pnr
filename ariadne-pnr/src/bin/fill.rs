@@ -15,7 +15,6 @@
 #[path = "cli/mod.rs"]
 mod cli;
 
-use ariadne_pnr::def;
 use ariadne_pnr::legalize::fill;
 use std::process::ExitCode;
 
@@ -48,11 +47,8 @@ fn run(args: &Args) -> Result<(), cli::Failure> {
     let library = args.files.library()?;
     let design = args.files.design(&library)?;
     let filled = fill(&design, &library, &args.fillers).map_err(cli::stage)?;
-    let def = def::write(&filled.design)
-        .map_err(|error| cli::Failure::Output(format!("cannot write the DEF: {error}")))?;
     cli::emit(
-        &args.files.def_out,
-        &def,
+        &[(&args.files.def_out, &filled.design)],
         args.files.output.as_deref(),
         &filled.report.to_json(),
     )
@@ -77,7 +73,7 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    let files = common.finish()?;
+    let files = common.finish(None)?;
     if fillers.is_empty() {
         return Err("--filler is required".to_owned());
     }

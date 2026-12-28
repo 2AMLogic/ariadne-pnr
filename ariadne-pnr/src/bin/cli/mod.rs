@@ -1,6 +1,7 @@
-//! What the stage commands (`ariadne-place`, `ariadne-cts`, `ariadne-route`
-//! and `ariadne-fill`) share: the arguments every design takes, the reading of
-//! its LEF files and its DEF, and the writing of its outputs as one set.
+//! What the stage commands (`ariadne-place-pins`, `ariadne-place`,
+//! `ariadne-cts`, `ariadne-route` and `ariadne-fill`) share: the arguments every
+//! design takes, the reading of its LEF files and its DEF, and the writing of
+//! its outputs as one set.
 //! Each command includes it with `#[path = "cli/mod.rs"] mod cli;`, as the
 //! tests include their `common.rs`.
 #![allow(dead_code)]
@@ -104,9 +105,9 @@ impl Common {
         Ok(true)
     }
 
-    /// The common arguments once the command line is read: every one of
-    /// them is required but `--output`, and the two outputs must differ.
-    pub fn finish(self) -> Result<Files, String> {
+    /// Checks required inputs and distinct destinations, including the optional
+    /// stage-specific output, once every flag has been read.
+    pub fn finish(self, extra: Option<(&str, &Path)>) -> Result<Files, String> {
         let missing = |flag: &str| format!("{flag} is required");
         if self.lefs.is_empty() {
             return Err(missing("--lef"));
@@ -117,9 +118,14 @@ impl Common {
             def_out: self.def_out.ok_or_else(|| missing("--def-out"))?,
             output: self.output,
         };
-        let def_out = destination(&files.def_out);
-        if files.output.as_deref().map(destination) == Some(def_out) {
-            return Err("--def-out and --output must name different files".to_owned());
+        let mut names = std::collections::HashMap::new();
+        for (flag, path) in std::iter::once(("--def-out", files.def_out.as_path()))
+            .chain(files.output.as_deref().map(|p| ("--output", p)))
+            .chain(extra)
+        {
+            if let Some(first) = names.insert(destination(path), flag) {
+                return Err(format!("{first} and {flag} must name different files"));
+            }
         }
         Ok(files)
     }
@@ -141,28 +147,48 @@ impl Files {
     /// The library of the `--lef` files: the technology is read with
     /// [`lef::parse`] and every other file is a cell LEF whose macros
     /// [`lef::load_cells`] appends to it.
-    pub fn library(&self) -> Result<Technology, Failure> {
-        let mut paths = self.lefs.iter();
-        let first = paths.next().expect("--lef is required");
-        let mut library = lef::parse(&read(first)?)
-            .map_err(|diagnostic| unreadable(first, &diagnostic.to_string()))?;
-        for path in paths {
-            lef::load_cells(&read(path)?, &mut library)
-                .map_err(|diagnostic| unreadable(path, &diagnostic.to_string()))?;
-        }
-        Ok(library)
+    pub fn library(&self) -> Result<Technology, InputError> {
+        library(&self.lefs)
     }
 
     /// The design of `--def`, read with [`def::validate`] against `library`.
-    pub fn design(&self, library: &Technology) -> Result<Design, Failure> {
+    pub fn design(&self, library: &Technology) -> Result<Design, InputError> {
         def::validate(&read(&self.def)?, library)
             .map_err(|diagnostic| unreadable(&self.def, &diagnostic.to_string()))
     }
 }
 
-/// A file that does not read, as an input failure.
-pub fn unreadable(path: &Path, message: &str) -> Failure {
-    Failure::Input(format!("{}: {message}", show(path)))
+/// Reads one technology LEF and appends the macros from each subsequent LEF.
+pub fn library(paths: &[PathBuf]) -> Result<Technology, InputError> {
+    let mut paths = paths.iter();
+    let first = paths.next().expect("--lef is required");
+    let mut library = lef::parse(&read(first)?)
+        .map_err(|diagnostic| unreadable(first, &diagnostic.to_string()))?;
+    for path in paths {
+        lef::load_cells(&read(path)?, &mut library)
+            .map_err(|diagnostic| unreadable(path, &diagnostic.to_string()))?;
+    }
+    Ok(library)
+}
+
+/// A path and its diagnostic, for either a stage message or a metrics JSON error.
+#[derive(Debug)]
+pub struct InputError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl From<InputError> for Failure {
+    fn from(error: InputError) -> Self {
+        Self::Input(format!("{}: {}", show(&error.path), error.message))
+    }
+}
+
+pub fn unreadable(path: &Path, message: &str) -> InputError {
+    InputError {
+        path: path.to_owned(),
+        message: message.to_owned(),
+    }
 }
 
 /// The path as the user wrote it.
@@ -171,7 +197,7 @@ pub fn show(path: &Path) -> String {
 }
 
 /// Reads a text file, or says it cannot be read.
-pub fn read(path: &Path) -> Result<String, Failure> {
+pub fn read(path: &Path) -> Result<String, InputError> {
     std::fs::read_to_string(path)
         .map_err(|error| unreadable(path, &format!("cannot read the file: {error}")))
 }
@@ -218,13 +244,19 @@ fn destination(path: &Path) -> PathBuf {
     }
 }
 
-/// Writes the DEF and the report of one run, each with a final newline. The
-/// DEF goes to `def_out`; the report goes to `output`, or to standard output
-/// without one. Either way the outputs are one set: when the report cannot
-/// be written, to its file or to standard output, `def_out` is put back as
-/// it was before the run.
-pub fn emit(def_out: &Path, def: &str, output: Option<&Path>, report: &str) -> Result<(), Failure> {
-    let mut outputs = vec![(def_out.to_path_buf(), format!("{def}\n"))];
+/// Publishes the DEFs and report as one set. If the report goes to stdout
+/// and that write fails, restores every DEF to its pre-run state.
+pub fn emit(
+    designs: &[(&Path, &Design)],
+    output: Option<&Path>,
+    report: &str,
+) -> Result<(), Failure> {
+    let mut outputs = Vec::new();
+    for (path, design) in designs {
+        let def = def::write(design)
+            .map_err(|error| Failure::Output(format!("cannot write the DEF: {error}")))?;
+        outputs.push((path.to_path_buf(), format!("{def}\n")));
+    }
     if let Some(path) = output {
         outputs.push((path.to_path_buf(), format!("{report}\n")));
     }
@@ -333,6 +365,22 @@ pub fn publish(
                 )))
             }
             Err(error) => return Err(Failure::Output(cannot_write(path, &error))),
+        }
+    }
+    // Separate directory entries can still refer to the same existing file.
+    // Check while holding the destination locks and before changing any file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut files = std::collections::HashSet::new();
+        for (path, _) in outputs {
+            let existing = metadata(path).map_err(|e| Failure::Output(cannot_write(path, &e)))?;
+            if existing.is_some_and(|m| !files.insert((m.dev(), m.ino()))) {
+                return Err(Failure::Output(cannot_write(
+                    path,
+                    &"outputs must name different files",
+                )));
+            }
         }
     }
     for (path, text) in outputs {
