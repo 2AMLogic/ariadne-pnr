@@ -623,7 +623,8 @@ from the result, run `ariadne-place-pins`, and evaluate both DEFs with
 
 ## Stage commands
 
-`ariadne-place`, `ariadne-cts` and `ariadne-route` run placement, clock-tree
+`ariadne-place`, `ariadne-repair`, `ariadne-cts` and `ariadne-route` run
+placement, electrical repair, clock-tree
 buffering and routing from files, so a design goes through the flow from a
 script. Each takes a technology LEF beside one or more separate cell LEFs
 (`--lef` repeats; the first file is the technology and the others are read
@@ -649,7 +650,8 @@ that could not be written exits 3. Two runs on one input give byte-identical
 files. `tests/commands.rs` runs each
 command on a committed fixture and holds its DEF and report to the library
 call on the same inputs byte for byte, checks the flow from file to file
-through `place` then `cts`, and exercises every exit status. Run it with:
+through `place` then `cts` and through `place`, `repair`, `cts` and `route`,
+and exercises every exit status. Run it with:
 
 ```
 cargo test -p ariadne-pnr --test commands
@@ -670,6 +672,30 @@ cargo run -p ariadne-pnr --bin ariadne-place -- \
     --lef tests/fixtures/cts/technology.lef --lef tests/fixtures/cts/macros.lef \
     --def tests/fixtures/cts/design.def \
     --def-out placed.def --global-def-out global.def --output place.json --seed 7
+```
+
+**Electrical repair.** `ariadne-repair` runs `repair::repair` on a placed DEF,
+before routing, since repair never edits a routed net. `--request` is an
+`ariadne-pnr/repair-request/1` document, the file form of `RepairOptions` that
+`RepairOptions::parse_json` reads: `wire_capacitance_ff_per_dbu`;
+`pin_capacitance_ff`, an array of `{ cell, pin, capacitance_ff }`;
+`port_capacitance_ff`, an array of `{ pin, capacitance_ff }`;
+`max_capacitance_ff`, an array of `{ cell, capacitance_ff }`; and
+`max_wire_length_dbu` and `max_fanout`. The three arrays and two limits may be
+absent or `null`. A load with no declared capacitance is not an error: its net
+is reported `unverified`, as by the library. An unknown key, a key, pin or cell
+named twice, a wrong type, a non-finite number or a missing required member
+exits 1, as does a number out of range. `--guidance` is the Chronos timing
+guidance of the [repair](#electrical-repair) section; it is required. The
+report is `ariadne-pnr/repair/1`, and exit status 0 means the pass ran: read the
+report for what is left unrepaired.
+
+```
+cargo run -p ariadne-pnr --bin ariadne-repair -- \
+    --lef tests/fixtures/sky130_like/technology.lef --lef tests/fixtures/routed/macros.lef \
+    --def tests/fixtures/flow/design.def \
+    --request tests/fixtures/flow/repair.json --guidance tests/fixtures/flow/guidance.json \
+    --def-out repaired.def --output repair.json
 ```
 
 **Clock-tree buffering.** The request is an `ariadne-pnr/cts-request/1`
@@ -762,5 +788,3 @@ filled one:
 ```
 cargo test -p ariadne-pnr --test fill
 ```
-
-Electrical repair has no command yet: `RepairOptions` has no file form.
