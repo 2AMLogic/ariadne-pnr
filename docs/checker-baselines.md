@@ -156,6 +156,11 @@ hold no run time or memory figure.
 | `max_capacitance_violations` | unverified | unverified |
 | `max_transition_violations` | unverified | unverified |
 
+The checker measures `cell_area_um2` on the **routed submission** by
+summing the LEF footprints of components with a signal, analog or clock pin.
+The [SERV placement benchmark](placement-serv-sky130.md#input) measures
+the 591 movable cells in the floorplan before routing (7484.6784 um²).
+
 The seven `unverified` ones are `spef_annotation_incomplete`, linked to
 [klayout-tools#11187](https://github.com/2AMLogic/klayout-tools/issues/11187).
 

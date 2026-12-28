@@ -40,7 +40,7 @@ class EngineRun(unittest.TestCase):
         return {"instance_count": 50}
 
     @staticmethod
-    def measured(name, command, build, work):
+    def measured(name, command, build, work, *, extra_env=None):
         if name == "place_pins":
             (build / "floorplan.def").write_text("DIEAREA ( 0 0 ) ( 4000 6000 ) ;\nCOMPONENTS 0 ;")
         elif name == "extract_spef":

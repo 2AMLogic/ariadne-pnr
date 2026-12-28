@@ -219,7 +219,7 @@ as a knob to tune per floorplan rather than as a default. The metrics of
 each run come from `ariadne_pnr::metrics`, whose `tightness`, `empty_sites`
 and `groups` objects report those quantities on any placed design.
 
-On a real design, the `place_def` example places the SERV floorplan DEF of
+On a real design, `ariadne-place` places the SERV floorplan DEF of
 the checker baseline on `sky130A` / `sky130_fd_sc_hd` through `place` and
 `legalize::verify`; OpenROAD `check_placement` finds no violation in the
 written DEF, and `ariadne-metrics`, whose `--lef` takes the technology LEF
@@ -543,8 +543,8 @@ report on standard output, is written. A failure puts the earlier files
 back and leaves no file of the run; a run that is killed while publishing is
 not rolled back, and text a failing standard output already accepted cannot
 be taken back. An output path must be absent or a regular file (a directory,
-FIFO, device or symbolic link is refused), and `--def-out` and `--output`
-must not be two spellings of one file. A file
+FIFO, device or symbolic link is refused). All requested output paths must
+be distinct, including hard links to the same file on Unix. A file
 that replaces another keeps its permission bits and group (access control
 lists and ownership are not carried over). While a run publishes, it holds an
 advisory lock beside each output path, and a second run that would write one
@@ -567,13 +567,16 @@ names (`--seed`, `--target-density`, `--overflow-threshold`,
 `--max-iterations`, `--max-records`, `--periphery-bias`,
 `--cohesion-weight`, `--guide-weight`, `--critical-net-weight`) and
 `--guidance FILE` reads an `ariadne-pnr/chronos-guidance/1` document. The
-report is the `ariadne-pnr/global-place/2` telemetry.
+`ariadne-pnr/global-place/3` report includes convergence telemetry,
+legalization displacement and operation counts, and the result of verifying
+the legalized design. Use `--global-def-out` for the pre-legalization
+positions rounded to DEF units, suitable for `ariadne-metrics --reference`.
 
 ```
 cargo run -p ariadne-pnr --bin ariadne-place -- \
     --lef tests/fixtures/cts/technology.lef --lef tests/fixtures/cts/macros.lef \
     --def tests/fixtures/cts/design.def \
-    --def-out placed.def --output place.json --seed 7
+    --def-out placed.def --global-def-out global.def --output place.json --seed 7
 ```
 
 **Clock-tree buffering.** The request is an `ariadne-pnr/cts-request/1`

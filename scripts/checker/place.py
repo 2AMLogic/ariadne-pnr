@@ -4,7 +4,6 @@ measures both with `ariadne-metrics`. `docs/placement-serv-sky130.md`
 records the results. Run by `run.py place`."""
 
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -84,26 +83,28 @@ def version(work, *command):
 
 
 def place_engine(placer, lef, floorplan, directory, out, work, name):
-    """One run of the engine's `place_def` example into a fresh directory."""
+    """Run ariadne-place once and read its verified placement report."""
     directory.mkdir()
-    _, summary = driver.measured(
+    step, _ = driver.measured(
         name,
         [
             str(placer),
             *lef_arguments(lef),
             "--def",
             str(floorplan),
-            "--output",
+            "--def-out",
             str(directory / "placed.def"),
-            "--global-output",
+            "--global-def-out",
             str(directory / "global.def"),
-            "--report",
+            "--output",
             str(directory / "telemetry.json"),
         ],
         out,
         work,
     )
-    return json.loads(summary)
+    report = json.loads((directory / "telemetry.json").read_text())
+    fields = ("movable", "stop", "iterations", "final_overflow", "final_hpwl", "legalization", "verification")
+    return {"elapsed_s": step["seconds"], **{key: report[key] for key in fields}}
 
 
 def measure(metrics, lef, directory, out, work, name):
@@ -173,24 +174,30 @@ def run(design, work, placer, metrics):
         "summary": first,
     }
     if not identical:
-        sys.exit("two runs of place_def wrote different DEF files")
+        sys.exit("two runs of ariadne-place wrote different DEF files")
 
     openroad = out / "openroad"
     openroad.mkdir()
-    for variable, value in (
-        ("LEF", " ".join(str(path) for path in lef)),
-        ("DEF", floorplan),
-        ("GLOBAL", openroad / "global.def"),
-        ("OUT", openroad / "placed.def"),
-    ):
-        os.environ[f"OPENROAD_CHECKER_{variable}"] = str(value)
-    _, log = driver.measured("place-openroad", ["openroad", "-no_init", "-exit", "place.tcl"], out, work)
+    lef_env = {"OPENROAD_CHECKER_LEF": " ".join(str(path) for path in lef)}
+    _, log = driver.measured(
+        "place-openroad", ["openroad", "-no_init", "-exit", "place.tcl"], out, work,
+        extra_env=lef_env | {
+            "OPENROAD_CHECKER_DEF": str(floorplan),
+            "OPENROAD_CHECKER_GLOBAL": str(openroad / "global.def"),
+            "OPENROAD_CHECKER_OUT": str(openroad / "placed.def"),
+        },
+    )
     summary["openroad"] = {"sha256": driver.sha256(openroad / "placed.def"), "reported": openroad_times(log)}
 
     for name, directory in (("engine", engine), ("openroad", openroad)):
-        os.environ["OPENROAD_CHECKER_DEF"] = str(directory / "placed.def")
+        placed = directory / "placed.def"
+        components = def_count(placed.read_text(), "COMPONENTS")
+        expected = summary["floorplan"]["components"]
+        if components != expected:
+            sys.exit(f"{placed} declares {components} components, floorplan has {expected}")
         _, log = driver.measured(
-            f"check-{name}", ["openroad", "-no_init", "-exit", "check-placement.tcl"], out, work
+            f"check-{name}", ["openroad", "-no_init", "-exit", "check-placement.tcl"], out, work,
+            extra_env=lef_env | {"OPENROAD_CHECKER_DEF": str(placed)},
         )
         summary[name]["check_placement"] = check_verdict(log)
         summary[name]["metrics"] = measure(metrics, lef, directory, out, work, f"metrics-{name}")

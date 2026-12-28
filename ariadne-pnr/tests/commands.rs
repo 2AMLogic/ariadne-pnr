@@ -207,7 +207,11 @@ fn place_writes_what_the_library_writes_from_a_technology_and_a_cell_lef() {
             .flag("--seed", "7")
             .flag("--target-density", "0.9")
     };
-    let run = command().outputs(&def_out, Some(&output)).run();
+    let global_out = dir.join("global.def");
+    let run = command()
+        .flag("--global-def-out", &global_out)
+        .outputs(&def_out, Some(&output))
+        .run();
     assert_eq!(run.status, 0, "{}", run.stderr);
     assert!(run.stdout.is_empty());
 
@@ -220,7 +224,36 @@ fn place_writes_what_the_library_writes_from_a_technology_and_a_cell_lef() {
     let placed =
         place(&read_design(CTS_DESIGN, &library), &library, &options).expect("the fixture places");
     assert_eq!(read(&def_out), written(&placed.legalized.design));
-    let report = format!("{}\n", placed.global.telemetry.to_json());
+    let global = read_design(&global_out, &library);
+    assert_eq!(
+        global.components.len(),
+        placed.legalized.design.components.len()
+    );
+    for (component, legalized) in global
+        .components
+        .iter()
+        .zip(&placed.legalized.design.components)
+    {
+        assert_eq!(component.name, legalized.name);
+        match (component.placement, legalized.placement) {
+            (def::Placement::Placed(pos), def::Placement::Placed(legal)) => {
+                let (x, y) = placed.global.targets[&component.name];
+                assert_eq!(pos.location, (x.round() as i64, y.round() as i64));
+                assert_eq!(pos.orientation, legal.orientation);
+            }
+            (a, b) => assert_eq!(a, b),
+        }
+    }
+    let checked = legalize::verify(&placed.legalized.design, &library).unwrap();
+    let report = format!("{}\n", placed.report_json(&checked));
+    assert!(report.starts_with(r#"{"schema":"ariadne-pnr/global-place/3","#));
+    assert!(report.contains(r#""legalization":{"cells":17,"obstacles":4,"#));
+    let stats = &placed.legalized.stats;
+    assert!(report.contains(&format!(
+        r#""squared_displacement":{},"l1_displacement":{}"#,
+        stats.squared_displacement, stats.l1_displacement
+    )));
+    assert!(report.contains(r#""verification":{"legal":true,"placed":21,"violations":0,"#));
     assert_eq!(read(&output), report);
     assert!(
         report.contains(r#""seed":7,"target_density":0.9,"#),
@@ -539,6 +572,30 @@ fn an_output_that_cannot_be_written_leaves_no_file_of_the_run() {
         assert_eq!(entries(&locked), Vec::<String>::new());
     }
     std::fs::remove_dir_all(&locked).unwrap();
+}
+
+#[test]
+fn a_failed_rerun_keeps_all_prior_placement_outputs() {
+    let dir = scratch("place-rerun");
+    let placed = dir.join("placed.def");
+    let global = dir.join("global.def");
+    let report = dir.join("report.json");
+    let command = || CommandLine::place().flag("--global-def-out", &global);
+    let first = command().outputs(&placed, Some(&report)).run();
+    assert_eq!(first.status, 0, "{}", first.stderr);
+    let before = [read(&placed), read(&global), read(&report)];
+
+    let missing = dir.join("missing/report.json");
+    for destination in [&placed, &dir.join("new.def")] {
+        let run = command()
+            .flag("--seed", "7")
+            .outputs(destination, Some(&missing))
+            .run();
+        assert_eq!(run.status, 3, "{}", run.stderr);
+        assert!(run.stdout.is_empty());
+        assert_eq!([read(&placed), read(&global), read(&report)], before);
+        assert_eq!(entries(&dir), ["global.def", "placed.def", "report.json"]);
+    }
 }
 
 #[test]
@@ -900,6 +957,35 @@ fn two_spellings_of_one_destination_are_a_usage_error() {
     assert!(entries(&dir).is_empty());
 }
 
+#[test]
+fn global_output_must_differ_from_both_other_outputs() {
+    let dir = scratch("global-alias");
+    let (def_out, report) = earlier_pair(&dir);
+    for alias in [&def_out, &report] {
+        let run = CommandLine::place()
+            .flag("--global-def-out", alias)
+            .outputs(&def_out, Some(&report))
+            .run();
+        assert_eq!(run.status, 2, "{}", run.stderr);
+        assert!(run.stderr.contains("must name different files"));
+    }
+    #[cfg(unix)]
+    {
+        let alias = dir.join("global.def");
+        std::fs::hard_link(&report, &alias).unwrap();
+        let run = CommandLine::place()
+            .flag("--global-def-out", &alias)
+            .outputs(&def_out, Some(&report))
+            .run();
+        assert_eq!(run.status, 3, "{}", run.stderr);
+        assert!(run.stderr.contains("must name different files"));
+        assert_eq!(read(&alias), "old report");
+        assert_eq!(entries(&dir), ["global.def", "out.def", "report.json"]);
+    }
+    assert_eq!(read(&def_out), "old DEF");
+    assert_eq!(read(&report), "old report");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_report_standard_output_refuses_keeps_the_earlier_def() {
@@ -912,6 +998,8 @@ fn a_report_standard_output_refuses_keeps_the_earlier_def() {
             .args(lef_def(&[CTS_TECH, CTS_CELLS], CTS_DESIGN))
             .arg("--def-out")
             .arg(def_out)
+            .arg("--global-def-out")
+            .arg(def_out.with_file_name("global.def"))
             .stdout(full)
             .output()
             .unwrap()

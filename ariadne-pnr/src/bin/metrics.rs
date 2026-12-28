@@ -8,7 +8,7 @@
 //!
 //! The first `--lef` file is the technology LEF and each further one a cell
 //! LEF whose macros join the first file's library, the order
-//! [`lef::parse`] and [`lef::load_cells`] read and the `lef` list of a check
+//! [`ariadne_pnr::lef::parse`] and [`ariadne_pnr::lef::load_cells`] read and the `lef` list of a check
 //! request names them.
 //!
 //! The report goes to standard output, or to `--output`. A failure goes to
@@ -17,9 +17,12 @@
 //! "message"}], "omitted": n}}`. The exit status is 0 for a report, 1 for a
 //! failure and 2 for a usage error.
 
+#[path = "cli/mod.rs"]
+mod cli;
+
 use ariadne_pnr::def;
-use ariadne_pnr::lef;
 use ariadne_pnr::metrics::{self, Code, Envelope, MetricsError, MetricsOptions, Reference};
+use cli::show;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -56,16 +59,10 @@ struct Args {
 /// Reads the LEF and DEF files, evaluates and writes the report.
 fn run(args: &Args) -> Result<(), MetricsError> {
     let started = Instant::now();
-    let library = read_library(&args.lef)?;
-    let design = def::parse(&read(&args.def)?).map_err(|diagnostic| {
-        MetricsError::single(Code::InvalidInput, show(&args.def), diagnostic.to_string())
-    })?;
+    let library = cli::library(&args.lef).map_err(invalid_input)?;
+    let design = read_design(&args.def)?;
     let reference = match &args.reference {
-        Some(path) => Some(Reference::from_design(&def::parse(&read(path)?).map_err(
-            |diagnostic| {
-                MetricsError::single(Code::InvalidInput, show(path), diagnostic.to_string())
-            },
-        )?)?),
+        Some(path) => Some(Reference::from_design(&read_design(path)?)?),
         None => None,
     };
     let report = metrics::evaluate(&design, &library, &args.options, reference.as_ref())?;
@@ -86,33 +83,14 @@ fn run(args: &Args) -> Result<(), MetricsError> {
     Ok(())
 }
 
-/// The library of the LEF files: the technology of the first, with the
-/// macros of each further one appended.
-fn read_library(paths: &[PathBuf]) -> Result<lef::Technology, MetricsError> {
-    let (first, rest) = paths.split_first().expect("--lef is required");
-    let mut library = lef::parse(&read(first)?).map_err(|diagnostic| {
-        MetricsError::single(Code::InvalidInput, show(first), diagnostic.to_string())
-    })?;
-    for path in rest {
-        lef::load_cells(&read(path)?, &mut library).map_err(|diagnostic| {
-            MetricsError::single(Code::InvalidInput, show(path), diagnostic.to_string())
-        })?;
-    }
-    Ok(library)
+fn read_design(path: &Path) -> Result<def::Design, MetricsError> {
+    let text = cli::read(path).map_err(invalid_input)?;
+    def::parse(&text)
+        .map_err(|error| MetricsError::single(Code::InvalidInput, show(path), error.to_string()))
 }
 
-fn show(path: &Path) -> String {
-    path.display().to_string()
-}
-
-fn read(path: &Path) -> Result<String, MetricsError> {
-    std::fs::read_to_string(path).map_err(|error| {
-        MetricsError::single(
-            Code::InvalidInput,
-            show(path),
-            format!("cannot read the file: {error}"),
-        )
-    })
+fn invalid_input(error: cli::InputError) -> MetricsError {
+    MetricsError::single(Code::InvalidInput, show(&error.path), error.message)
 }
 
 fn parse_args() -> Result<Args, String> {

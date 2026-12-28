@@ -96,7 +96,7 @@ def environment(work, peak=None):
     return env
 
 
-def measured(name, command, cwd, work, allowed=(0,)):
+def measured(name, command, cwd, work, allowed=(0,), *, extra_env=None):
     """Run one step, returning its wall time, the peak resident set of its
     largest host process and the peak memory of its OpenROAD containers."""
     logs = cwd / "logs"
@@ -108,7 +108,7 @@ def measured(name, command, cwd, work, allowed=(0,)):
         status = subprocess.run(
             ["/usr/bin/time", "-f", "%e %M", "-o", str(times), *command],
             cwd=cwd,
-            env=environment(work, peak),
+            env=environment(work, peak) | (extra_env or {}),
             stdout=out,
             stderr=err,
         ).returncode
@@ -263,10 +263,12 @@ def floorplan(design, work, directory):
     # `klt place-and-route` to the floorplan stage, then `place-pins.tcl` on
     # its checkpoint: `floorplan.def`, with every port placed.
     steps["floorplan"], _ = measured("floorplan", [*PLACE_AND_ROUTE, "floorplan.json"], run, work)
-    os.environ["OPENROAD_CHECKER_DB"] = str(run / f".klt/place-and-route/{top}_floorplan.odb")
-    os.environ["OPENROAD_CHECKER_OUT"] = str(run / "floorplan.def")
     steps["place_pins"], _ = measured(
-        "place_pins", ["openroad", "-no_init", "-exit", "place-pins.tcl"], run, work
+        "place_pins", ["openroad", "-no_init", "-exit", "place-pins.tcl"], run, work,
+        extra_env={
+            "OPENROAD_CHECKER_DB": str(run / f".klt/place-and-route/{top}_floorplan.odb"),
+            "OPENROAD_CHECKER_OUT": str(run / "floorplan.def"),
+        },
     )
     return run, steps, synthesized
 
@@ -356,7 +358,7 @@ def main():
     parser.add_argument("--work", type=Path, required=True, help="directory for every output")
     parser.add_argument("--checker", type=Path, help="the ariadne-check binary")
     parser.add_argument("--engine", type=Path, help="the place_route example binary")
-    parser.add_argument("--placer", type=Path, help="the place_def example, a release build")
+    parser.add_argument("--placer", type=Path, help="the ariadne-place binary, a release build")
     parser.add_argument("--metrics", type=Path, help="the ariadne-metrics binary")
     args = parser.parse_args()
     work = args.work.resolve()

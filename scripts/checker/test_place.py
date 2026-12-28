@@ -75,22 +75,32 @@ class PlaceCommand(unittest.TestCase):
         floorplan = build / "floorplan.def"
         lefs = [str(submission / name) for name in ("tech.lef", "cells.lef")]
 
-        def measured(name, command, cwd, work):
+        reference_def = FLOORPLAN
+
+        def measured(name, command, cwd, work, *, extra_env=None):
             if name == "floorplan":
                 return {}, ""
             if name == "place_pins":
-                Path(os.environ["OPENROAD_CHECKER_OUT"]).write_text(FLOORPLAN)
+                Path(extra_env["OPENROAD_CHECKER_OUT"]).write_text(FLOORPLAN)
                 return {}, ""
             if name in ("place-engine", "place-engine-repeat"):
                 self.assertEqual(
                     command[1:7], ["--lef", lefs[0], "--lef", lefs[1], "--def", str(floorplan)]
                 )
-                Path(command[command.index("--output") + 1]).write_bytes(floorplan.read_bytes())
-                return {}, '{"elapsed_s": 0.1}'
+                self.assertEqual(Path(command[0]).name, "ariadne-place")
+                for flag in ("--def-out", "--global-def-out"):
+                    Path(command[command.index(flag) + 1]).write_bytes(floorplan.read_bytes())
+                report = {
+                    "movable": 591, "stop": "overflow_reached", "iterations": 174,
+                    "final_overflow": 0.1, "final_hpwl": 10, "legalization": {"cells": 591},
+                    "verification": {"placed": 591, "violations": 0},
+                }
+                Path(command[command.index("--output") + 1]).write_text(json.dumps(report))
+                return {"seconds": 0.1}, ""
             if name == "place-openroad":
-                self.assertEqual(os.environ["OPENROAD_CHECKER_LEF"], " ".join(lefs))
-                self.assertEqual(os.environ["OPENROAD_CHECKER_DEF"], str(floorplan))
-                Path(os.environ["OPENROAD_CHECKER_OUT"]).write_bytes(floorplan.read_bytes())
+                self.assertEqual(extra_env["OPENROAD_CHECKER_LEF"], " ".join(lefs))
+                self.assertEqual(extra_env["OPENROAD_CHECKER_DEF"], str(floorplan))
+                Path(extra_env["OPENROAD_CHECKER_OUT"]).write_text(reference_def)
                 return {}, PLACED
             if name in ("check-engine", "check-openroad"):
                 return {}, PASSED
@@ -99,9 +109,10 @@ class PlaceCommand(unittest.TestCase):
             Path(command[command.index("--output") + 1]).write_text(json.dumps(report))
             return {}, ""
 
-        args = ["run.py", "place", "serv", "--work", str(work), "--placer", "place_def", "--metrics", "metrics"]
+        args = ["run.py", "place", "serv", "--work", str(work), "--placer", "ariadne-place", "--metrics", "metrics"]
         self.enterContext(patch.object(sys, "argv", args))
-        self.enterContext(patch.dict(os.environ))
+        self.enterContext(patch.dict(os.environ, OPENROAD_CHECKER_DEF="caller.def"))
+        original_env = dict(os.environ)
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         prepare = self.enterContext(patch.object(place.driver, "prepare", return_value=(build, submission)))
         self.enterContext(patch.object(place.driver, "synthesize", return_value={}))
@@ -109,13 +120,20 @@ class PlaceCommand(unittest.TestCase):
         self.enterContext(patch.object(place, "version", return_value="test"))
         place.driver.main()
 
+        self.assertEqual(dict(os.environ), original_env)
         prepare.assert_called_once_with("serv", work, design)
         summary = json.loads((design / "placement" / "placement.json").read_text())
         self.assertEqual(summary["top"], "serv_top")
         self.assertEqual(summary["floorplan"]["sha256"], place.driver.sha256(floorplan))
         self.assertTrue(summary["engine"]["repeat_identical"])
+        self.assertEqual(summary["engine"]["summary"]["verification"]["placed"], 591)
+        self.assertEqual(summary["engine"]["repeat_elapsed_s"], 0.1)
         for tool in ("engine", "openroad"):
             self.assertEqual(summary[tool]["check_placement"]["verdict"], "passed")
+
+        reference_def = FLOORPLAN.replace("COMPONENTS 591", "COMPONENTS 0")
+        with self.assertRaisesRegex(SystemExit, "declares 0 components, floorplan has 591"):
+            place.driver.main()
 
 
 class CheckVerdict(unittest.TestCase):

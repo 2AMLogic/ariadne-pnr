@@ -1,9 +1,9 @@
 # SERV on SKY130, placed by the engine and checked by OpenROAD
 
-The SERV floorplan DEF of the [checker baseline](checker-baselines.md), every
-component unplaced, placed by `ariadne_pnr::place::global::place` and by
-OpenROAD, each result held to OpenROAD `check_placement` and measured by
-`ariadne-metrics` (#251). Recorded on 2026-12-28.
+On 2026-12-28, `ariadne-place` and OpenROAD each placed all 591 unplaced
+components in the SERV checker floorplan. OpenROAD checked both placements
+and `ariadne-metrics` measured them against their global positions. The
+floorplan comes from the [checker baseline](checker-baselines.md).
 
 ## Result
 
@@ -38,7 +38,7 @@ does.
 | HPWL of the global result, the placer's own figure | 15,376,331 (the telemetry's `final_hpwl`) | 17,324,200 (`original HPWL` in its Placement Analysis) |
 | Legalized HPWL, the tool's own figure | 16,950,280 (`ariadne-metrics` on the written DEF) | 19,231,700 (`legalized HPWL` in its Placement Analysis) |
 | Displacement, the tool's own figure | L1 sum 1,907,698.09 (`Legalized::stats`, against the exact targets) | sum 2204.7 um, mean 3.7 um, max 21.2 um (its Placement Analysis) |
-| Placement run time | 0.196 s, 0.200 s and 0.252 s | Global 0.137 s, 0.138 s and 0.135 s. Global DEF write and detailed placement 0.013 s, 0.014 s and 0.014 s, respectively |
+| Elapsed time in runs 1, 2 and 3 | Whole command 0.39, 0.27, 0.28 s | Global placement 0.242, 0.394, 0.273 s. Detailed placement 0.010, 0.028, 0.011 s |
 
 The two HPWL figures of the global results come from each placer's own pin
 model and are not compared. OpenROAD's own displacement figure is not L1
@@ -61,31 +61,28 @@ how much that setting moves the result:
 | Legalization displacement, L1 sum | 996,519 | 2,635,648 |
 | max | 5,560 | 25,426 |
 | Stop | `overflow_reached` at iteration 199 | iteration 340 |
-| Placement run time | 0.200 s | Global 0.148 s. Global DEF write and detailed placement 0.029 s |
+| Elapsed time | Whole command 0.26 s | Global placement 0.241 s. Detailed placement 0.041 s |
 
 Both are legal (`legalize::verify` for the engine; `check_placement` for
 OpenROAD). At OpenROAD's target the engine's HPWL rises 5.6% and stays 6.9%
 below OpenROAD's default run; at the engine's target OpenROAD's HPWL moves
 0.6% and its displacement grows by half. The engine column is the command
-of [Reproducing](#reproducing) with `--target-density 0.7` added to
-`place_def`; the OpenROAD column is `place.tcl` with `global_placement
--density 1.0` in place of `global_placement`.
+shown under Settings with `--target-density 0.7` added. The OpenROAD
+column uses `global_placement -density 1.0` in `place.tcl`.
 
 ### Run time
 
-The host was shared and loaded (a load average of 11 to 15 during the runs),
-so these are single observations, not a performance claim about either tool.
-The engine's time is `Instant::elapsed` around one call of
-`place::global::place`, global placement and legalization together, of a
-release build of the branch for #251 (`rustc 1.101.0`); the three figures
-are the three script runs, the third while `cargo test` ran on the host,
-and the repeat runs inside them took 0.185 s, 0.151 s and 0.248 s.
-The recorded OpenROAD timings used `clock milliseconds` inside the container.
-The second interval included both the global DEF write and detailed placement,
-so the historical runs provide no separate detailed-placement time. The
-current `place.tcl` times each placement command separately and excludes both
-DEF writes. The recorded OpenROAD step as a whole, including container start,
-took 0.7 s of wall time. The per-command timers exclude reading inputs.
+GNU time measured the entire release-build `ariadne-place` process, including
+startup, LEF loading, DEF validation, placement, legalization, verification
+and writing both DEFs and the JSON report. The script runs the placer a
+second time in each work directory. Those repeats took 0.70, 0.27 and 0.32 s.
+Wall time is recorded in the benchmark summary, outside the deterministic
+placement report.
+
+OpenROAD's Tcl timers cover the `global_placement` and `detailed_placement`
+commands individually. They exclude process startup, input loading, both DEF
+writes and the separate legality check. The different timing boundaries and
+shared host load preclude a speed comparison.
 
 ## OpenROAD `check_placement`
 
@@ -110,9 +107,9 @@ components placed, 0 violation.
 
 | File | SHA-256 | Runs |
 |---|---|---|
-| Floorplan DEF | `284f830c6fada04eff81aecaf5c909978cc010e38cf9cfe4e437a0c63491ed06` | 4 builds |
-| Engine placed DEF | `c75d99f7089994750573a5a759291836f062791ddb5bab35525a46056e779044` | 3 script runs, each placing twice, and one run by hand |
-| OpenROAD placed DEF | `5914f48f753553f281cb37ca73b5fd5a4dfd1626d15637f78e46ff4c53e03c33` | 4 runs |
+| Floorplan DEF | `284f830c6fada04eff81aecaf5c909978cc010e38cf9cfe4e437a0c63491ed06` | 3 benchmark floorplan builds |
+| Engine placed DEF | `c75d99f7089994750573a5a759291836f062791ddb5bab35525a46056e779044` | 6 ariadne-place processes across 3 benchmark runs |
+| OpenROAD placed DEF | `5914f48f753553f281cb37ca73b5fd5a4dfd1626d15637f78e46ff4c53e03c33` | 3 benchmark runs |
 
 `run.py place` places with the engine twice, in two processes, and exits
 nonzero if the two DEF differ. The three script runs, into three work
@@ -142,12 +139,19 @@ synthesized by `klt synthesize` and flattened by Yosys, floorplanned by
 
 ## Settings
 
-**Engine.** `place_def`, the crate's example, with `--lef tech.lef --lef
-cells.lef --def floorplan.def` and the output paths; every option at its
-`GlobalPlaceOptions::default()`: target density 1.0, overflow threshold
-0.10, 1000 iterations at most, seed 1, no periphery bias, no cohesion term,
-no `GUIDE` region and no timing guidance, so every net weighs one. The
-legalizer is `legalize::legalize` through `place`.
+**Engine.** The benchmark runs the shipped placement command with its defaults.
+
+```
+ariadne-place --lef tech.lef --lef cells.lef --def floorplan.def \
+  --def-out placed.def --global-def-out global.def --output telemetry.json
+```
+
+Target density is 1.0, the overflow threshold is 0.10, the iteration limit is
+1000 and the seed is 1. Periphery bias and cohesion are disabled. The design
+has no `GUIDE` region or timing guidance. Each net weighs one. The command
+validates the DEF against the LEFs and verifies the legalized design before
+publishing. Its `ariadne-pnr/global-place/3` report records the legalization
+statistics and verifier counts.
 
 **OpenROAD.** `global_placement` with no option: the log reports a placement
 target density of 0.70, a 16 by 16 bin grid, 331 iterations to overflow
@@ -160,12 +164,18 @@ violations. The design is written before and after it.
 
 | | |
 |---|---|
-| Host | Intel Xeon Platinum 8488C, 16 logical CPUs (8 cores, 2 threads each), 61 GiB, Linux 6.17.0-1019-aws, shared |
-| `klt` | `0.10.15.dev224+g6cf4878fd06e`. The manifest pins `0.10.14`, and `floorplan()` does not check the version; the floorplan DEF above is what this version built |
+| Host | Intel Xeon Platinum 8488C, 16 logical CPUs (8 cores, 2 threads each), 61 GiB, Linux 7.0.0-1018-aws, shared |
+| `klt` | `0.10.14` (manifest pin) |
 | Yosys | `0.67+post` (`b8e7da6f`) |
-| OpenROAD | `26Q3-1510-g6cb3f2b704`, image `openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b`, run through the `openroad` wrapper `run.py` writes |
-| `rustc` | 1.101.0 (`4fe83d837`), release build of the branch for #251 on top of `23e127d` |
+| OpenROAD | `26Q3-1510-g6cb3f2b704`, image `openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b` |
+| `rustc` | 1.99.0 (`b940084d7`), release build of `ariadne-place` and `ariadne-metrics` for #251 |
 | PDK | `open_pdks` `f6eeac7dad085ffcc829ccfd721f7b4ce39edcf7`, `sky130A`, every file at its pinned digest |
+
+The measurement host had no Docker installation. A local launcher ran
+OpenROAD with the executable, shared libraries and Tcl runtime unpacked from
+the pinned image. It also used GNU time from the image and a workspace
+temporary directory. The floorplan steps, placement commands, Tcl scripts
+and metric calculations came from the repository driver.
 
 ## Reproducing
 
@@ -175,9 +185,9 @@ sky130A](checker-baselines.md#reproducing)), and a release build of the
 crate. Run from the repository root:
 
 ```
-cargo build --release -p ariadne-pnr --bin ariadne-metrics --example place_def
+cargo build --release -p ariadne-pnr --bin ariadne-metrics --bin ariadne-place
 python3 scripts/checker/run.py place serv --work /tmp/placement \
-  --placer target/release/examples/place_def \
+  --placer target/release/ariadne-place \
   --metrics target/release/ariadne-metrics
 ```
 
@@ -186,8 +196,8 @@ The steps print their wall time and memory. `<work>/serv/placement/` holds
 `metrics.json`, the engine's `telemetry.json`, `logs/` with the output of
 every step and `placement.json`, the summary this page's figures come from.
 Run it twice into two work directories and compare the digests for the
-determinism table. The command exits nonzero when the engine's two DEF
-differ or a `check_placement` finds a violation.
+determinism table. The command exits nonzero when the engine's two DEFs differ, a placed
+DEF's component count differs from the floorplan's, or a legality check fails.
 
 ## Files
 
@@ -200,8 +210,8 @@ differ or a `check_placement` finds a violation.
   the two DEF writes.
 - [`check-placement.tcl`](../scripts/checker/check-placement.tcl): OpenROAD
   `check_placement -verbose`.
-- [`examples/place_def.rs`](../ariadne-pnr/examples/place_def.rs): the
-  engine's `place`, `legalize::verify` and the three outputs.
+- [`ariadne-place`](../ariadne-pnr/src/bin/place.rs) calls `place` and
+  `legalize::verify` and publishes the legalized DEF, global DEF and report.
 - `ariadne-metrics --lef` takes the technology LEF followed by the cell
   LEFs, the order of the `lef` list of a check request; before it took one
   file and could not read the SKY130 pair.
