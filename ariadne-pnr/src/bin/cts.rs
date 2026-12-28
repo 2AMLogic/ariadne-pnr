@@ -23,7 +23,6 @@
 mod cli;
 
 use ariadne_pnr::cts::buffer::{insert, Request};
-use ariadne_pnr::def;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -63,11 +62,8 @@ fn run(args: &Args) -> Result<(), cli::Failure> {
     let request = Request::parse_json(&text)
         .map_err(|error| cli::unreadable(&args.request, &error.to_string()))?;
     let buffered = insert(&design, &library, &request).map_err(cli::stage)?;
-    let def = def::write(&buffered.design)
-        .map_err(|error| cli::Failure::Output(format!("cannot write the DEF: {error}")))?;
     cli::emit(
-        &args.files.def_out,
-        &def,
+        &[(&args.files.def_out, &buffered.design)],
         args.files.output.as_deref(),
         &buffered.report.to_json(),
     )
@@ -89,7 +85,7 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(Args {
-        files: common.finish()?,
+        files: common.finish(None)?,
         request: request.ok_or("--request is required")?,
     })
 }

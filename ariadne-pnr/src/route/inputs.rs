@@ -1101,13 +1101,13 @@ impl CutSpacing {
 /// Routing clearance in doubled DBU. The baseline covers the plain rules
 /// and the first table row. Each threshold raises it for wider metal.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RoutingSpacing {
+pub(crate) struct RoutingSpacing {
     baseline: i128,
     increases: Vec<(i128, i128)>,
 }
 
 impl RoutingSpacing {
-    fn from_layer(layer: &lef::RoutingLayer) -> Option<Self> {
+    pub(crate) fn from_layer(layer: &lef::RoutingLayer) -> Option<Self> {
         let mut rows = layer.spacing_table.iter().flat_map(|table| &table.rows);
         let largest = |row: &lef::SpacingRow| row.spacings.iter().copied().max();
         let first = rows.next().and_then(largest);
@@ -1133,7 +1133,11 @@ impl RoutingSpacing {
     }
 
     fn between(&self, a: &LayerRect, b: &LayerRect) -> i128 {
-        let width = a.rule_width.max(b.rule_width);
+        self.for_width(a.rule_width.max(b.rule_width))
+    }
+
+    /// The clearance, in doubled DBU, beside metal of doubled `width`.
+    pub(crate) fn for_width(&self, width: i128) -> i128 {
         let end = self
             .increases
             .partition_point(|&(threshold, _)| threshold <= width);
@@ -1365,10 +1369,24 @@ struct Findings {
     dropped: usize,
     illegal_vias: BTreeMap<String, &'static str>,
     unverified: usize,
+    /// The first finding about metal that is left out, kept past the bound
+    /// on `items`.
+    undrawn: Option<Finding>,
 }
 
 impl Findings {
     fn push(&mut self, finding: Finding) {
+        const UNDRAWN: [&str; 6] = [
+            "via_array_unsupported",
+            "via_unknown",
+            "wire_width_unknown",
+            "rule_unknown",
+            "wire_not_manhattan",
+            "macro_geometry_unplaced",
+        ];
+        if self.undrawn.is_none() && UNDRAWN.contains(&finding.code) {
+            self.undrawn = Some(finding.clone());
+        }
         match finding.status {
             Status::Illegal => {
                 self.illegal_vias
@@ -1418,6 +1436,51 @@ fn derive_with_obstacle_limit(
     technology: &Technology,
     obstacle_limit: usize,
 ) -> Result<Inputs, Error> {
+    prepare(design, technology, obstacle_limit)?.run()
+}
+
+/// One rectangle of placed metal, in doubled DBU.
+pub(crate) struct PlacedMetal {
+    /// Index into [`Technology::layers`].
+    pub layer: usize,
+    pub rect: [i128; 4],
+    /// The width spacing rules apply to it.
+    pub rule_width: i128,
+    pub source: Source,
+}
+
+/// The metal a placed design already holds, as [`derive`] draws its
+/// obstacles: macro pins and `OBS` of placed components, placed top-level
+/// pins, routing blockages, and regular and special wiring with its vias.
+/// The second value is the first finding that says some of that metal could
+/// not be drawn.
+pub(crate) fn placed_metal(
+    design: &Design,
+    technology: &Technology,
+) -> Result<(Vec<PlacedMetal>, Option<Finding>), Error> {
+    let mut derive = prepare(design, technology, MAX_OBSTACLE_SHAPES)?;
+    derive.via_defs()?;
+    derive.pins()?;
+    derive.blockages()?;
+    derive.wiring()?;
+    let metal = derive
+        .shapes
+        .iter()
+        .map(|shape| PlacedMetal {
+            layer: shape.geometry.layer,
+            rect: shape.geometry.rect,
+            rule_width: shape.geometry.rule_width,
+            source: shape.source,
+        })
+        .collect();
+    Ok((metal, derive.findings.undrawn))
+}
+
+fn prepare<'a>(
+    design: &'a Design,
+    technology: &'a Technology,
+    obstacle_limit: usize,
+) -> Result<Derive<'a>, Error> {
     let (lef, def) = (
         technology.scale.dbu_per_micron(),
         design.scale.map(|scale| scale.dbu_per_micron()),
@@ -1473,7 +1536,7 @@ fn derive_with_obstacle_limit(
             }
         }
     }
-    Derive {
+    Ok(Derive {
         design,
         tech: technology,
         info,
@@ -1503,8 +1566,7 @@ fn derive_with_obstacle_limit(
         pad_budget: MAX_PAD_COMPARISONS,
         omitted: Omissions::default(),
         unrouted: BTreeSet::new(),
-    }
-    .run()
+    })
 }
 
 /// What each layer of the library is to the slice, with a finding for each

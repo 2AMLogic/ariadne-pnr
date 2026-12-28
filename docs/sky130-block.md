@@ -43,7 +43,7 @@ python3 scripts/checker/run.py engine counter --work /tmp/ariadne-block \
 ```
 
 The command runs the checker's floorplan steps (`synthesize`, `flatten`,
-`floorplan`, `place_pins`), adds the `GCELLGRID` and runs the example
+`floorplan`, `place_pins`) and runs the example
 program `ariadne-pnr/examples/place_route.rs`, which reads the LEF pair
 with `lef::parse` and `lef::load_cells`, places and routes with both
 stages' default options, and exits 1 with the stage's typed error on
@@ -237,12 +237,12 @@ there is one.
 
 ## Choices recorded
 
-- **The `GCELLGRID` is the script's.** `route::supply` requires one on each
-  axis and the floorplan DEF has none. The script adds two statements
-  before `COMPONENTS`, 1.84 by 2.72 um, four sites by one row, the lines
-  from the die's origin and inside the die as supply requires. The
-  reference DEF of the checker stays `floorplan.def` as OpenROAD wrote it;
-  `routable.def` is the engine's input.
+- **The `GCELLGRID` is the engine's.** The floorplan DEF has none, so
+  `route::flow::route` derives one by the rule of
+  `route::supply::derived_gcell_grids` and writes it into `routed.def`; the
+  engine's input is `floorplan.def` as OpenROAD wrote it. The run in the
+  table above predates this: its script added a 1.84 by 2.72 um grid. The
+  block has not been run again with the derived grid.
 - **No power.** The floorplan has no supply wiring and no `SPECIALNETS`,
   and the engine routes signal nets alone, so a routed DEF would have
   carried no supply. `power_connected` would have been judged as found.

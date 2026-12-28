@@ -18,7 +18,11 @@ containment, site alignment, orientation and overlaps. An analytical global
 placer (`place::global`) spreads the standard cells around fixed pins and
 macros with Nesterov's method, hands the result to the legalizer and records
 its convergence as bounded JSON. It can weight nets by criticality from
-Chronos timing guidance.
+Chronos timing guidance. On the SERV floorplan of the checker baseline on
+`sky130A`, the placer's result passes OpenROAD `check_placement`, and
+[`docs/placement-serv-sky130.md`](docs/placement-serv-sky130.md) records its
+HPWL, displacement and run time against an OpenROAD placement of the same
+DEF, measured by `ariadne-metrics`.
 
 The floorplanner packs hard macros and fences soft modules. Post-placement
 electrical repair can upsize gates or insert repeaters, then legalizes and
@@ -41,8 +45,8 @@ the DEF and LEF and timing, power and electrical limit checks from `klt sta`
 on the submission with its SPEF, each metric `measured` with its basis or `unverified` with
 the reason ([`docs/checker.md`](docs/checker.md)).
 
-The `ariadne-place`, `ariadne-cts` and `ariadne-route` commands run
-placement, clock-tree buffering and routing from LEF and DEF files, each
+The `ariadne-place-pins`, `ariadne-place`, `ariadne-cts` and `ariadne-route`
+commands run top-level pin placement, clock-tree buffering and routing from LEF and DEF files, each
 writing the DEF of its stage and the stage's JSON report, so a design goes
 through the flow from a script
 ([`ariadne-pnr/README.md`](ariadne-pnr/README.md)).
