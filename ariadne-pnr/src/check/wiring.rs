@@ -191,6 +191,8 @@ struct Builder<'a> {
     sets: Sets,
     shapes: Vec<Drawn>,
     seen: HashMap<(usize, usize, Rect), usize>,
+    /// The node of every shape drawn, including one that was drawn before.
+    log: Vec<usize>,
 }
 
 impl<'a> Builder<'a> {
@@ -229,6 +231,7 @@ impl<'a> Builder<'a> {
             sets: Sets::default(),
             shapes: Vec::new(),
             seen: HashMap::new(),
+            log: Vec::new(),
         }
     }
 
@@ -261,11 +264,13 @@ impl<'a> Builder<'a> {
 
     /// The node of a shape of `net`, the same one for the same shape again.
     fn draw(&mut self, net: usize, layer: usize, rect: Rect) -> usize {
-        if let Some(node) = self.seen.get(&(net, layer, rect)) {
-            return *node;
+        if let Some(&node) = self.seen.get(&(net, layer, rect)) {
+            self.log.push(node);
+            return node;
         }
         let node = self.sets.add();
         self.seen.insert((net, layer, rect), node);
+        self.log.push(node);
         self.shapes.push(Drawn {
             net,
             layer,
@@ -1057,10 +1062,11 @@ fn draw_metal<'a>(
             ..Judged::default()
         };
         builder.connections(at, &mut net, &physical);
-        let unrouted = builder.shapes.len();
+        let unrouted = builder.log.len();
         builder.wiring(at, &mut net, &physical);
         if for_placement {
-            net.routed = builder.shapes[unrouted..].iter().map(|s| s.node).collect();
+            // A wire that lies exactly on a pin's shape is routed metal too.
+            net.routed = builder.log[unrouted..].to_vec();
             // A design need not state `USE` on the net of its supply pins.
             net.supply |= net.terminals.iter().any(|t| builder.is_supply_pin(t.pin));
             if let Some(finding) = net.unbuilt.pop() {
@@ -1224,30 +1230,31 @@ fn new_bridge(before: &MetalDrawing, after: &MetalDrawing) -> Option<PlacementEr
     }
     let mut new = conductors(after);
     let mut reached = HashMap::new();
-    // Named nets first, so that two floating pins alone are no bridge.
-    for floating in [false, true] {
-        for shape in &after.builder.shapes {
-            let Some(name) = electrical_name(&after.nets[shape.net]) else {
-                continue;
-            };
-            if name.1.is_some() != floating {
-                continue;
-            }
-            // A name `before` did not draw stands apart from every other.
-            let class = names.get(&name).map(|&node| old.find(node));
-            let root = new.find(shape.node);
-            let Some(&(first, known)) = reached.get(&root) else {
-                if !floating {
-                    reached.insert(root, (name, class));
-                }
-                continue;
-            };
-            if first != name && (class.is_none() || class != known) {
-                return Some(short_between(first, name));
-            }
+    for shape in &after.builder.shapes {
+        let Some(name) = electrical_name(&after.nets[shape.net]) else {
+            continue;
+        };
+        // A name `before` did not draw stands apart from every other.
+        let class = names.get(&name).map(|&node| old.find(node));
+        let root = new.find(shape.node);
+        let &mut (first, known) = reached.entry(root).or_insert((name, class));
+        if first != name && (class.is_none() || class != known) {
+            return Some(short_between(first, name));
         }
     }
     None
+}
+
+/// Joins each net's metal, and whatever a pin no net connects carries: a
+/// rail can be the only path between two parts of a net.
+fn join_through_unused(drawing: &mut MetalDrawing) {
+    let MetalDrawing { builder, nets } = drawing;
+    let sets = &mut builder.sets;
+    contacts(&builder.shapes, |a, b, rect| {
+        if a.net == b.net || nets[a.net].unused.is_some() || nets[b.net].unused.is_some() {
+            join_contact(sets, a, b, rect);
+        }
+    });
 }
 
 /// Guard electrical connectivity across a placement edit and clock split.
@@ -1287,15 +1294,14 @@ pub(crate) fn verify_placement_connectivity(
         })
     };
     let mut short = None;
-    contacts(&after.builder.shapes, |a, b, rect| {
-        if a.net == b.net {
-            join_contact(&mut after.builder.sets, a, b, rect);
-        } else if short.is_none() && !(existed(a) && existed(b)) {
+    contacts(&after.builder.shapes, |a, b, _| {
+        if a.net != b.net && short.is_none() && !(existed(a) && existed(b)) {
             let (first, second) = (&after.nets[a.net], &after.nets[b.net]);
-            // Two floating pins join no net. Abutting supply rails that no
-            // net connects are how a row is built.
+            // Abutting supply rails that no net connects are how a row is
+            // built. Two signal pins stay apart even with no net on either:
+            // they may both be drivers.
             let harmless = match (first.unused, second.unused) {
-                (Some(_), Some(_)) => true,
+                (Some(_), Some(_)) => first.supply || second.supply,
                 (Some(_), None) => first.supply && second.supply,
                 (None, Some(_)) => first.supply && second.supply,
                 (None, None) => false,
@@ -1313,11 +1319,8 @@ pub(crate) fn verify_placement_connectivity(
         return Err(short);
     }
 
-    contacts(&before.builder.shapes, |a, b, rect| {
-        if a.net == b.net {
-            join_contact(&mut before.builder.sets, a, b, rect);
-        }
-    });
+    join_through_unused(&mut before);
+    join_through_unused(&mut after);
     // Compare the partitions by typed endpoint and port: a partial net may
     // already have several groups, each of which must stay connected.
     let mut new_roots = HashMap::new();
@@ -1334,7 +1337,9 @@ pub(crate) fn verify_placement_connectivity(
             let new_root = new_roots
                 .get(&(net.name, terminal.pin, terminal.port))
                 .copied();
-            if new_root.is_none() || *groups.entry(old_root).or_insert(new_root) != new_root {
+            // Keyed by net: a floating rail may already join two of them.
+            let group = groups.entry((net.name, old_root)).or_insert(new_root);
+            if new_root.is_none() || *group != new_root {
                 return Err(PlacementError::Open {
                     net: net.name.to_owned(),
                 });

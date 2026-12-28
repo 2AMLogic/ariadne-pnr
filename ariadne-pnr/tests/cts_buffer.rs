@@ -1324,14 +1324,108 @@ fn a_new_buffer_must_join_a_connected_supply_grid() {
             .iter()
             .map(|&x| special_wire(100, (x, 1600), (x, 1925))),
     );
-    design.special_nets[0]
-        .routes
-        .push(special_wire(100, (0, 1925), (1800, 1925)));
     design.special_nets.push(own);
+    // Past the driver's pin, or lying exactly on it.
+    for wire in [
+        special_wire(100, (0, 1925), (1800, 1925)),
+        special_wire(150, (1000, 1925), (2000, 1925)),
+    ] {
+        let mut design = design.clone();
+        design.special_nets[0].routes.push(wire);
+        let design = def::validate(&def::write(&design).unwrap(), &technology).unwrap();
+        assert_eq!(
+            insert(&design, &technology, &request),
+            Err(BufferError::NetOpen { net: "vdd".into() })
+        );
+    }
+}
+
+/// The fixture library with one more cell.
+fn with_cell(cell: &str) -> ariadne_pnr::lef::Technology {
+    let mut technology = ariadne_pnr::lef::parse(TECHNOLOGY).unwrap();
+    let macros = MACROS.replacen("MACRO CtsFF\n", &format!("{cell}\nMACRO CtsFF\n"), 1);
+    ariadne_pnr::lef::load_cells(&macros, &mut technology).unwrap();
+    technology
+}
+
+#[test]
+fn a_supply_carried_by_an_unassigned_rail_cannot_be_cut() {
+    // `s0` is a flip-flop with a rail of its own, which no net names.
+    let (_, rest) = MACROS.split_once("MACRO CtsFF\n").unwrap();
+    let (flip_flop, _) = rest.split_once("END CtsFF\n").unwrap();
+    let flip_flop = flip_flop.replacen(
+        "  PIN VPWR\n",
+        "  PIN RAIL\n    DIRECTION INOUT ;\n    USE POWER ;\n    PORT\n      LAYER M2 ;\n        RECT 0 1.575 2.0 1.725 ;\n    END\n  END RAIL\n  PIN VPWR\n",
+        1,
+    );
+    let technology = with_cell(&format!("MACRO CtsFFR\n{flip_flop}END CtsFFR\n"));
+    let mut design = hand_case();
+    design.components[1].model = "CtsFFR".into();
+    for (supply, y) in [(0, 1925), (1, 75)] {
+        design.special_nets[supply]
+            .routes
+            .push(special_wire(150, (0, y), (40000, y)));
+    }
+    // Two ports that only the rail of `s0` joins.
+    let ports: Vec<_> = [("vdda_left", 5125), ("vdda_right", 6125)]
+        .into_iter()
+        .map(|(name, x)| {
+            let mut port = input(name, (x, 1650));
+            port.net = "vdda".into();
+            let PinShape::Rect { corners, .. } = &mut port.ports[0].shapes[0] else {
+                unreachable!("the test port is rectangular");
+            };
+            *corners = [(-50, -50), (50, 50)];
+            port
+        })
+        .collect();
+    design.pins.extend(ports);
+    let mut other_supply = net("vdda", vec![pin("vdda_left"), pin("vdda_right")]);
+    other_supply.purpose = Some(def::Use::Power);
+    design.special_nets.push(other_supply);
     let design = def::validate(&def::write(&design).unwrap(), &technology).unwrap();
+    let mut request = hand_request(UNIT);
+    request
+        .pin_capacitance_ff
+        .insert(("CtsFFR".into(), "CK".into()), 5.0);
     assert_eq!(
         insert(&design, &technology, &request),
-        Err(BufferError::NetOpen { net: "vdd".into() })
+        Err(BufferError::NetOpen { net: "vdda".into() })
+    );
+}
+
+#[test]
+fn legalization_cannot_join_two_outputs_that_no_net_connects() {
+    // A spare cell whose output is on its left edge, and `CtsFF/Q` reaching
+    // the right edge of its cell: legalization moves `s0` against the spare.
+    let mut technology = with_cell(
+        "MACRO CtsSpare\n  CLASS CORE ;\n  ORIGIN 0 0 ;\n  SIZE 1.0 BY 2.0 ;\n  SITE CtsSite ;\n  PIN Z\n    DIRECTION OUTPUT ;\n    PORT\n      LAYER M1 ;\n        RECT 0 0.925 0.1 1.075 ;\n    END\n  END Z\nEND CtsSpare\n",
+    );
+    let flip_flop = technology
+        .macros
+        .iter_mut()
+        .find(|macro_| macro_.name == "CtsFF")
+        .unwrap();
+    let q = flip_flop
+        .pins
+        .iter_mut()
+        .find(|pin| pin.name == "Q")
+        .unwrap();
+    let ariadne_pnr::lef::Shape::Rect(_, high) = &mut q.ports[0].geometry[0].shapes[0] else {
+        unreachable!("the fixture pin is rectangular");
+    };
+    high.0 = 2000;
+    let mut design = hand_case();
+    design
+        .components
+        .push(fixed("spare", "CtsSpare", (7500, 0)));
+    let design = def::validate(&def::write(&design).unwrap(), &technology).unwrap();
+    assert_eq!(
+        insert(&design, &technology, &hand_request(UNIT)),
+        Err(BufferError::NetShort {
+            net: "s0/Q".into(),
+            other_net: "spare/Z".into(),
+        })
     );
 }
 

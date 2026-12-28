@@ -134,8 +134,10 @@
 //!   between nets and broken connections on unrelated nets, including ones
 //!   without routes ([`BufferError::NetShort`], [`BufferError::NetOpen`]).
 //!   A pin no net connects counts as metal of its own (reported as
-//!   `instance/pin`). An unconnected supply pin still conducts, so two nets
-//!   that newly meet through one are a [`BufferError::NetShort`]. A buffer
+//!   `instance/pin`). Such signal pins stay apart from each other too, since
+//!   both may be drivers. An unconnected supply pin still conducts: two nets
+//!   that newly meet through one are a [`BufferError::NetShort`], and parting
+//!   what it alone joined is a [`BufferError::NetOpen`]. A buffer
 //!   supply pin must join the one group the supply's terminals formed, by
 //!   route or abutment, or else one of its routes; otherwise it is a
 //!   [`BufferError::NetOpen`].
