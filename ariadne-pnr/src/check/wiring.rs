@@ -907,6 +907,76 @@ pub(crate) fn placement_metal<'a>(
         .collect())
 }
 
+/// What [`terminal_contact`] finds for one net.
+pub(crate) struct TerminalContact {
+    /// Each terminal drawn on routed layers: its component (`None` for a
+    /// top-level pin), its pin, and whether the net's routed metal reaches it.
+    pub terminals: Vec<(Option<String>, String, bool)>,
+    /// Terminals drawn on masterslice layers alone, which wiring cannot reach.
+    pub wells: usize,
+    /// What could not be drawn: the finding's subject, code and message.
+    pub unbuilt: Vec<(String, &'static str, String)>,
+}
+
+/// Whether the wiring of each of `names` reaches the terminals of that net,
+/// by the drawing rules of the DEF geometry check. A terminal counts as
+/// reached only when metal joins it to a wire or via of its net: pins that
+/// merely abut one another are not a connection to the grid.
+pub(crate) fn terminal_contact(
+    design: &Design,
+    technology: &Technology,
+    names: &[&str],
+) -> Vec<TerminalContact> {
+    let mut builder = Builder::new(design, technology, None, usize::MAX, false);
+    let physical = design.physical_nets();
+    let mut drawn = Vec::new();
+    for name in names {
+        let mut net = Judged::default();
+        if let Some((at, physical)) = physical.iter().enumerate().find(|(_, n)| n.name == *name) {
+            net.name = physical.name;
+            builder.connections(at, &mut net, physical);
+            let mark = builder.log.len();
+            builder.wiring(at, &mut net, physical);
+            net.routed = builder.log[mark..].to_vec();
+        }
+        drawn.push(net);
+    }
+    let mut sets = builder.sets.clone();
+    contacts(&builder.shapes, |a, b, rect| {
+        if a.net == b.net {
+            join_contact(&mut sets, a, b, rect);
+        }
+    });
+    drawn
+        .into_iter()
+        .map(|net| {
+            let grid: BTreeSet<usize> = net.routed.iter().map(|&node| sets.find(node)).collect();
+            let mut found = TerminalContact {
+                terminals: Vec::new(),
+                wells: 0,
+                unbuilt: net
+                    .unbuilt
+                    .into_iter()
+                    .map(|finding| (finding.subject, finding.code, finding.message))
+                    .collect(),
+            };
+            for terminal in net.terminals {
+                if terminal.well_only {
+                    found.wells += 1;
+                    continue;
+                }
+                let reached = grid.contains(&sets.find(terminal.node));
+                let (component, pin) = match terminal.pin {
+                    PinName::Top(pin) => (None, pin),
+                    PinName::Component(component, pin) => (Some(component.to_owned()), pin),
+                };
+                found.terminals.push((component, pin.to_owned(), reached));
+            }
+            found
+        })
+        .collect()
+}
+
 /// A packed tree of rectangles, searched for those that meet a given one.
 struct Tree {
     /// The indices of the shapes, in leaf order.

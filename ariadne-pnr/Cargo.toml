@@ -31,6 +31,10 @@ name = "ariadne-cts"
 path = "src/bin/cts.rs"
 
 [[bin]]
+name = "ariadne-power"
+path = "src/bin/power.rs"
+
+[[bin]]
 name = "ariadne-route"
 path = "src/bin/route.rs"
 

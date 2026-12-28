@@ -519,6 +519,37 @@ it with:
 cargo test -p ariadne-pnr --test floorplan
 ```
 
+## Power grid
+
+`ariadne-power` adds supply wiring to a floorplanned or placed DEF before
+signal routing: a rail along every row edge, straight straps across the die,
+and LEF vias where they cross, written as `SPECIALNETS` of one `POWER` and one
+`GROUND` net that bind every component supply pin and existing supply port.
+
+```sh
+cargo run -p ariadne-pnr --bin ariadne-power -- \
+  --lef ariadne-pnr/tests/fixtures/sky130_like/technology.lef \
+  --lef ariadne-pnr/tests/fixtures/routed/macros.lef \
+  --def ariadne-pnr/tests/fixtures/power/design.def \
+  --request ariadne-pnr/tests/fixtures/power/request.json \
+  --def-out powered.def
+```
+
+The request, `ariadne-pnr/power-request/1`, gives the supply names and uses,
+the rail layer and width, each strap's net, layer, width, pitch and offset,
+and the vias. Lengths are integers in DEF database units. A strap's `offset`
+runs from the lower left corner of the bounding box of the rows to the centre
+line of the first strap, and `pitch` from one centre line to the next. The
+report, `ariadne-pnr/power-report/1`, counts the wiring per net and lists the
+pins whose contact was not verified, such as those of unplaced cells.
+
+A grid that would be cut by a blockage or a macro, that leaves a rail or strap
+unconnected, or that misses a placed supply pin is a named error and no DEF is
+written. The rules, including how existing supply records are handled and what
+is not checked (DRC spacing, voltage drop, electromigration, well ties, feeding
+a macro whose pins no rail abuts), are in the `ariadne_pnr::power` module
+documentation.
+
 ## Stage commands
 
 `ariadne-place`, `ariadne-cts` and `ariadne-route` run placement, clock-tree

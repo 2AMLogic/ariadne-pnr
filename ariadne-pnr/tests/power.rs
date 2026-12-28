@@ -1,0 +1,479 @@
+//! The power grid stage on a three-row fixture: two supplies, a flipped row
+//! and a rail whose one via is all that feeds it. The output is judged by the
+//! DEF checks of `ariadne-check` from the DEF and LEF alone; the OpenROAD
+//! import runs only where `openroad` is installed.
+use ariadne_pnr::check::{self, Part, Status};
+use ariadne_pnr::def::{self, Design, NetKind};
+use ariadne_pnr::lef::{self, Technology};
+use ariadne_pnr::power::{generate, Outcome, PowerError, Request};
+use ariadne_pnr::route::supply::{supply, PlacedObstructions};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const TECH: &str = include_str!("fixtures/sky130_like/technology.lef");
+const CELLS: &str = include_str!("fixtures/routed/macros.lef");
+const DESIGN: &str = include_str!("fixtures/power/design.def");
+const REQUEST: &str = include_str!("fixtures/power/request.json");
+
+/// The via that alone feeds the top `VPWR` rail, as the output spells it.
+const LONE_VIA: &str = "\n      NEW S2 170 + SHAPE STRIPE ( 2100 8400 ) S2_Cut2_S3";
+
+fn library() -> Technology {
+    let mut library = lef::parse(TECH).expect("the technology reads");
+    lef::load_cells(CELLS, &mut library).expect("the cells read");
+    library
+}
+
+fn design(text: &str) -> Design {
+    def::validate(text, &library()).expect("the design reads")
+}
+
+fn replaced(text: &str, from: &str, to: &str) -> String {
+    assert!(text.contains(from), "the fixture spells {from}");
+    text.replacen(from, to, 1)
+}
+
+fn run(design_text: &str, request: &str) -> Result<Outcome, PowerError> {
+    generate(
+        &design(design_text),
+        &library(),
+        &Request::parse_json(request)?,
+    )
+}
+
+fn error(design_text: &str, request: &str) -> String {
+    run(design_text, request)
+        .expect_err("the stage refuses")
+        .to_string()
+}
+
+fn output() -> String {
+    def::write(&run(DESIGN, REQUEST).expect("the grid builds").design).expect("the DEF writes")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ariadne-power-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    dir
+}
+
+fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, text).expect("the file writes");
+    path
+}
+
+/// The `pins` and `def_geometry` parts of `power_connected` for a submission.
+fn judged(name: &str, submission: &str) -> (Part, Part) {
+    let dir = scratch(name);
+    write(&dir, "technology.lef", TECH);
+    write(&dir, "cells.lef", CELLS);
+    write(&dir, "out.def", submission);
+    let request = r#"{ "schema": "ariadne-pnr/check-request/1", "top": "AriadnePower",
+        "inputs": { "netlist": "none.v", "def": "none.def",
+                    "lef": ["technology.lef", "cells.lef"], "liberty": ["none.lib"] },
+        "submission": { "def": "out.def", "netlist": "none.v" },
+        "tools": { "yosys": { "binary": "ariadne-no-yosys" },
+                   "klt": { "binary": "ariadne-no-klt" },
+                   "openroad": { "binary": "ariadne-no-openroad" } } }"#;
+    let report = check::run(&check::parse_request(request, &dir).expect("the request reads"));
+    let gate = report
+        .gates
+        .iter()
+        .find(|gate| gate.name == "power_connected")
+        .expect("the gate");
+    let part = |name: &str| {
+        gate.checks
+            .iter()
+            .find(|part| part.name == name)
+            .expect("the check")
+            .clone()
+    };
+    (part("pins"), part("def_geometry"))
+}
+
+#[test]
+fn the_generated_grid_passes_the_def_checks_and_needs_its_lone_via() {
+    let outcome = run(DESIGN, REQUEST).expect("the grid builds");
+    assert!(outcome.report.contact_verified());
+    let reached: Vec<_> = outcome
+        .report
+        .supplies
+        .iter()
+        .map(|s| (s.net.as_str(), s.rails, s.straps, s.vias, s.reached_pins))
+        .collect();
+    // Six cells, and the VPWR port.
+    assert_eq!(reached, [("VPWR", 2, 1, 2, 7), ("VGND", 2, 1, 2, 6)]);
+    let text = output();
+    let (pins, geometry) = judged("whole", &text);
+    assert_eq!(pins.status(), Status::Pass, "{:?}", pins.findings);
+    assert_eq!(geometry.status(), Status::Pass, "{:?}", geometry.findings);
+
+    let (pins, geometry) = judged("cut", &replaced(&text, LONE_VIA, ""));
+    assert_eq!(pins.status(), Status::Pass, "{:?}", pins.findings);
+    let found: Vec<_> = geometry
+        .findings
+        .iter()
+        .map(|f| (f.status, f.code, f.subject.as_str()))
+        .collect();
+    assert_eq!(found, [(Status::Fail, "net_open", "VPWR")]);
+}
+
+#[test]
+fn rails_alternate_with_the_rows_and_every_crossing_has_a_via() {
+    let text = output();
+    for wire in [
+        // Ground at the bottom of the N rows and, flipped, atop the FS row.
+        "FOLLOWPIN ( 0 0 ) ( 8400 0 )",
+        "FOLLOWPIN ( 0 5600 ) ( 8400 5600 )",
+        "FOLLOWPIN ( 0 2800 ) ( 8400 2800 )",
+        "FOLLOWPIN ( 0 8400 ) ( 8400 8400 )",
+        "STRIPE ( 2100 -1400 ) ( 2100 9800 )",
+        "STRIPE ( 5460 -1400 ) ( 5460 9800 )",
+        "( 2100 2800 ) S2_Cut2_S3",
+        "( 2100 8400 ) S2_Cut2_S3",
+        "( 5460 0 ) S2_Cut2_S3",
+        "( 5460 5600 ) S2_Cut2_S3",
+    ] {
+        assert!(text.contains(wire), "{wire} in\n{text}");
+    }
+}
+
+#[test]
+fn the_output_keeps_the_design_round_trips_and_repeats() {
+    let input = design(DESIGN);
+    let outcome = run(DESIGN, REQUEST).expect("the grid builds");
+    let text = output();
+    assert_eq!(text, output());
+    let read = design(&text);
+    assert_eq!(read, outcome.design);
+    assert_eq!(read.components, input.components);
+    assert_eq!(read.nets, input.nets);
+    assert_eq!(read.rows, input.rows);
+    assert_eq!(read.tracks, input.tracks);
+    assert_eq!(read.blockages, input.blockages);
+    assert_eq!(read.die_area, input.die_area);
+    assert_eq!(read.pins, input.pins);
+    // The router reads the result as supply wiring that takes tracks away.
+    let gcells = replaced(
+        &text,
+        "TRACKS X 210 DO 20 STEP 420 LAYER S1 ;",
+        "TRACKS X 210 DO 20 STEP 420 LAYER S1 ;\nTRACKS Y 140 DO 30 STEP 280 LAYER S2 ;\n\
+         GCELLGRID X 0 DO 13 STEP 700 ;\nGCELLGRID Y 0 DO 13 STEP 700 ;",
+    );
+    supply(
+        &design(&gcells),
+        &library(),
+        1,
+        PlacedObstructions::Excluded,
+    )
+    .expect("the router's supply reads the wiring");
+}
+
+#[test]
+fn unplaced_cells_get_a_grid_and_unverified_contact() {
+    let unplaced = replaced(DESIGN, "u5 CellA + PLACED ( 2520 5600 ) N", "u5 CellA");
+    let outcome = run(&unplaced, REQUEST).expect("the grid builds");
+    assert!(!outcome.report.contact_verified());
+    assert_eq!(
+        outcome.report.unverified,
+        [
+            ("u5/VPWR".to_owned(), "unplaced"),
+            ("u5/VGND".to_owned(), "unplaced")
+        ]
+    );
+    assert!(outcome
+        .report
+        .to_json()
+        .contains("\"contact\":\"unverified\""));
+}
+
+#[test]
+fn a_blocked_strap_or_via_is_an_error() {
+    let blocked = replaced(
+        DESIGN,
+        "BLOCKAGES 1 ;",
+        "BLOCKAGES 2 ;\n    - LAYER S3 RECT ( 2000 3500 ) ( 2200 3600 ) ;",
+    );
+    assert_eq!(
+        error(&blocked, REQUEST),
+        "obstructed: net VPWR, the S3 strap at x 2100 meets blockage 0 on S3"
+    );
+    let at_via = replaced(
+        DESIGN,
+        "BLOCKAGES 1 ;",
+        "BLOCKAGES 2 ;\n    - LAYER Cut2 RECT ( 2000 2700 ) ( 2200 2900 ) ;",
+    );
+    assert_eq!(
+        error(&at_via, REQUEST),
+        "obstructed: net VPWR, via S2_Cut2_S3 at 2100 2800 meets blockage 0 on Cut2"
+    );
+    // Power blockages do not apply to supply metal.
+    let exempt = replaced(&blocked, "LAYER S3 RECT", "LAYER S3 + EXCEPTPGNET RECT");
+    run(&exempt, REQUEST).expect("the blockage is for signals");
+    // A macro in the strap's path.
+    let macro_ = replaced(
+        &replaced(DESIGN, "COMPONENTS 6 ;", "COMPONENTS 7 ;"),
+        "END COMPONENTS",
+        "    - m BlockA + FIXED ( 4620 2800 ) N ;\nEND COMPONENTS",
+    );
+    assert_eq!(
+        error(&macro_, REQUEST),
+        "obstructed: net VGND, the S3 strap at x 5460 meets macro m"
+    );
+}
+
+#[test]
+fn an_unconnected_rail_is_an_error() {
+    let one_strap = replaced(
+        REQUEST,
+        r#"{ "net": "VPWR", "layer": "S3", "width": 300, "pitch": 8400, "offset": 2100 },"#,
+        "",
+    );
+    assert_eq!(
+        error(DESIGN, &one_strap),
+        "unconnected: net VPWR, the rail of row ROW_2 at y 8400 does not reach \
+         the rest of the grid"
+    );
+    // A blockage that cuts a rail leaves the far piece without a strap.
+    let cut = replaced(
+        DESIGN,
+        "BLOCKAGES 1 ;",
+        "BLOCKAGES 2 ;\n    - LAYER S2 RECT ( 7000 8300 ) ( 7100 8500 ) ;",
+    );
+    assert!(error(&cut, REQUEST).starts_with("unconnected: net VPWR, the rail of row ROW_2"));
+}
+
+#[test]
+fn a_pin_the_rails_miss_is_an_error_that_names_its_row() {
+    // Off the row grid, so no rail passes under its pins.
+    let moved = replaced(DESIGN, "( 2520 5600 ) N", "( 2520 5950 ) N");
+    assert_eq!(
+        error(&moved, REQUEST),
+        "unreached pin: net VPWR does not reach u5/VPWR in row ROW_2"
+    );
+    let port = replaced(DESIGN, "( 2100 9600 ) N", "( 3000 9600 ) N");
+    assert_eq!(
+        error(&port, REQUEST),
+        "unreached pin: net VPWR does not reach PIN VPWR"
+    );
+}
+
+#[test]
+fn metal_of_another_net_is_kept_off() {
+    let routed = replaced(
+        DESIGN,
+        "- n2 ( u0 Y ) ( u1 A ) ;",
+        "- n2 ( u0 Y ) ( u1 A ) + ROUTED S3 ( 1900 4000 ) ( 2300 4000 ) ;",
+    );
+    assert_eq!(
+        error(&routed, REQUEST),
+        "obstructed: net VPWR, the S3 strap at x 2100 meets the metal of net n2"
+    );
+    // The two supplies' straps on top of one another.
+    let shorted = replaced(REQUEST, "\"offset\": 5460", "\"offset\": 2300");
+    assert!(error(DESIGN, &shorted).contains("of net V"));
+}
+
+#[test]
+fn bad_requests_are_named() {
+    let cases = [
+        (
+            r#""layer": "S2", "width": 280"#,
+            r#""layer": "M9", "width": 280"#,
+            "unknown layer",
+        ),
+        (
+            r#""layer": "S2", "width": 280"#,
+            r#""layer": "Cut1", "width": 280"#,
+            "incompatible layer",
+        ),
+        (
+            r#""net": "VPWR", "layer": "S3""#,
+            r#""net": "VPWR", "layer": "S2""#,
+            "incompatible layer",
+        ),
+        (r#"["S2_Cut2_S3"]"#, r#"["nope"]"#, "unknown via"),
+        (
+            r#"["S2_Cut2_S3"]"#,
+            r#"["S1_Cut1_S2"]"#,
+            "incompatible via layers",
+        ),
+        (
+            r#"["S2_Cut2_S3"]"#,
+            r#"["S2_Cut2_S3", "S1_Cut1_S2"]"#,
+            "incompatible via layers",
+        ),
+        (r#""width": 280"#, r#""width": 281"#, "invalid dimension"),
+        (r#""width": 280"#, r#""width": 0"#, "invalid dimension"),
+        (
+            r#""width": 300, "pitch": 8400"#,
+            r#""width": 200, "pitch": 8400"#,
+            "invalid dimension",
+        ),
+        (r#""pitch": 8400"#, r#""pitch": 300"#, "invalid dimension"),
+        (r#""offset": 2100"#, r#""offset": -1"#, "invalid dimension"),
+        (
+            r#""offset": 2100"#,
+            r#""offset": 9000"#,
+            "invalid dimension",
+        ),
+        (r#""use": "GROUND""#, r#""use": "POWER""#, "invalid request"),
+        (
+            r#""net": "VPWR", "layer""#,
+            r#""net": "VDD", "layer""#,
+            "invalid request",
+        ),
+        (r#""rails""#, r#""extra": 1, "rails""#, "invalid request"),
+        ("power-request/1", "power-request/2", "invalid request"),
+    ];
+    for (from, to, expected) in cases {
+        let message = error(DESIGN, &replaced(REQUEST, from, to));
+        assert!(message.starts_with(expected), "{to}: {message}");
+    }
+}
+
+#[test]
+fn existing_supply_records_are_taken_in_or_refused() {
+    // Connections without wiring carry over, from NETS too, listed once.
+    let listed = replaced(
+        DESIGN,
+        "NETS 2 ;",
+        "SPECIALNETS 1 ;\n    - VGND ( * VGND ) + USE GROUND ;\nEND SPECIALNETS\n\
+         NETS 3 ;\n    - VPWR ( u0 VPWR ) ( PIN VPWR ) ;",
+    );
+    let outcome = run(&listed, REQUEST).expect("the records are taken in");
+    assert_eq!(outcome.design.nets, design(DESIGN).nets);
+    assert!(
+        outcome
+            .design
+            .net_order
+            .iter()
+            .all(|k| *k == NetKind::Special)
+            || outcome.design.net_order.is_empty()
+    );
+    let text = def::write(&outcome.design).expect("the DEF writes");
+    assert!(text.contains("- VGND ( * VGND ) + USE GROUND"), "{text}");
+    assert_eq!(text.matches("( u0 VPWR )").count(), 1);
+    assert_eq!(design(&text), outcome.design);
+    let (_, geometry) = judged("listed", &text);
+    assert_eq!(geometry.status(), Status::Pass, "{:?}", geometry.findings);
+
+    let special = |record: &str| {
+        replaced(
+            DESIGN,
+            "NETS 2 ;",
+            &format!("SPECIALNETS 1 ;\n    {record} ;\nEND SPECIALNETS\nNETS 2 ;"),
+        )
+    };
+    let conflicts = [
+        special("- VPWR + USE POWER + ROUTED S2 280 ( 0 0 ) ( 100 0 )"),
+        special("- VPWR + USE GROUND"),
+        special("- VPWR ( u0 VGND )"),
+        special("- VPWR ( u0 A )"),
+        special("- other ( u0 VPWR )"),
+        special("- other ( * VGND )"),
+        special("- other ( PIN VPWR )"),
+        replaced(DESIGN, "+ USE POWER\n", "+ USE GROUND\n"),
+        replaced(DESIGN, "+ NET VPWR", "+ NET VDD"),
+    ];
+    for input in conflicts {
+        let message = error(&input, REQUEST);
+        assert!(
+            message.starts_with("conflicting supply record"),
+            "{message}"
+        );
+    }
+    // A second run does not add to the grid.
+    assert!(error(&output(), REQUEST).starts_with("conflicting supply record"));
+}
+
+#[test]
+fn the_command_writes_the_library_result_or_nothing() {
+    let dir = scratch("command");
+    let lefs = [
+        write(&dir, "technology.lef", TECH),
+        write(&dir, "cells.lef", CELLS),
+    ];
+    let def_in = write(&dir, "design.def", DESIGN);
+    let good = write(&dir, "good.json", REQUEST);
+    let bad = write(&dir, "bad.json", &replaced(REQUEST, "S2_Cut2_S3", "nope"));
+    let command = |request: &Path, out: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ariadne-power"))
+            .args(["--lef".as_ref(), lefs[0].as_os_str()])
+            .args(["--lef".as_ref(), lefs[1].as_os_str()])
+            .args(["--def".as_ref(), def_in.as_os_str()])
+            .args(["--request".as_ref(), request.as_os_str()])
+            .args(["--def-out".as_ref(), dir.join(out).as_os_str()])
+            .output()
+            .expect("the command runs")
+    };
+    let done = command(&good, "out.def");
+    assert_eq!(done.status.code(), Some(0), "{done:?}");
+    let written = std::fs::read_to_string(dir.join("out.def")).expect("the DEF");
+    assert_eq!(written, format!("{}\n", output()));
+    let report = run(DESIGN, REQUEST).expect("the grid builds").report;
+    assert_eq!(
+        String::from_utf8_lossy(&done.stdout),
+        format!("{}\n", report.to_json())
+    );
+    let refused = command(&bad, "none.def");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("unknown via"));
+    assert!(!dir.join("none.def").exists());
+}
+
+#[test]
+fn openroad_reads_the_generated_def_without_warnings() {
+    let present = Command::new("openroad")
+        .arg("-version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !present {
+        eprintln!("SKIPPED: this test needs openroad on PATH and it is not installed");
+        return;
+    }
+    let dir = scratch("openroad");
+    write(&dir, "technology.lef", TECH);
+    write(&dir, "cells.lef", CELLS);
+    write(&dir, "out.def", &output());
+    write(
+        &dir,
+        "import.tcl",
+        "read_lef technology.lef\nread_lef cells.lef\nread_def out.def\n\
+         puts \"ARIADNE IMPORT OK [llength [[ord::get_db_block] getNets]]\"\nexit 0\n",
+    );
+    let run = Command::new("openroad")
+        .args(["-no_init", "-exit", "import.tcl"])
+        .current_dir(&dir)
+        .output()
+        .expect("openroad runs");
+    let log =
+        String::from_utf8_lossy(&run.stdout).into_owned() + &String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{log}");
+    assert!(log.contains("ARIADNE IMPORT OK 4"), "{log}");
+    assert!(
+        !log.contains("[WARNING") && !log.contains("[ERROR"),
+        "{log}"
+    );
+}
+
+#[test]
+fn layers_further_apart_are_joined_by_a_stack_of_vias() {
+    let stacked = replaced(
+        &replaced(
+            REQUEST,
+            r#"["S2_Cut2_S3"]"#,
+            r#"["Lok_Kontakt_S1", "S1_Cut1_S2", "S2_Cut2_S3"]"#,
+        ),
+        r#""straps": ["#,
+        r#""straps": [
+    { "net": "VPWR", "layer": "Lok", "width": 170, "pitch": 9000, "offset": 4000 },"#,
+    );
+    let outcome = run(DESIGN, &stacked).expect("the grid builds");
+    // Two rail crossings, and three vias where the two straps cross.
+    assert_eq!(outcome.report.supplies[0].vias, 5);
+    let text = def::write(&outcome.design).expect("the DEF writes");
+    let (_, geometry) = judged("stacked", &text);
+    assert_eq!(geometry.status(), Status::Pass, "{:?}", geometry.findings);
+}

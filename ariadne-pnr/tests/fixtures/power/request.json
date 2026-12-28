@@ -1,0 +1,13 @@
+{
+  "schema": "ariadne-pnr/power-request/1",
+  "supplies": [
+    { "net": "VPWR", "use": "POWER" },
+    { "net": "VGND", "use": "GROUND" }
+  ],
+  "rails": { "layer": "S2", "width": 280 },
+  "straps": [
+    { "net": "VPWR", "layer": "S3", "width": 300, "pitch": 8400, "offset": 2100 },
+    { "net": "VGND", "layer": "S3", "width": 300, "pitch": 8400, "offset": 5460 }
+  ],
+  "vias": ["S2_Cut2_S3"]
+}
