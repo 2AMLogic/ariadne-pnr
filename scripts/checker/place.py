@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import run as driver
@@ -133,11 +134,15 @@ def measure(metrics, lef, directory, out, work, name):
 
 
 def run(design, work, placer, metrics):
-    design_dir = work / design
-    build, _, _ = driver.floorplan(design, work, design_dir)
-    submission = design_dir / "submission"
-    out = design_dir / "placement"
-    shutil.rmtree(out, ignore_errors=True)
+    """One attempt in a fresh directory, so that neither a failed attempt nor
+    an overlapping one touches the baseline or an earlier placement. Publishes
+    `<work>/<design>/placement.json` once both placements pass."""
+    runs = work / design / "placement-runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=runs))
+    build, _, _ = driver.floorplan(design, work, attempt)
+    submission = attempt / "submission"
+    out = attempt / "placement"
     out.mkdir()
     for name in ("place.tcl", "check-placement.tcl"):
         shutil.copyfile(HERE / name, out / name)
@@ -202,8 +207,10 @@ def run(design, work, placer, metrics):
         summary[name]["check_placement"] = check_verdict(log)
         summary[name]["metrics"] = measure(metrics, lef, directory, out, work, f"metrics-{name}")
 
-    (out / "placement.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps(summary, indent=2))
+    summary["run_directory"] = str(attempt.relative_to(work / design))
+    result = json.dumps(summary, indent=2) + "\n"
+    (out / "placement.json").write_text(result)
+    print(result, end="")
     failed = [
         name
         for name in ("engine", "openroad")
@@ -214,3 +221,7 @@ def run(design, work, placer, metrics):
             f"check_placement found violations in the {', '.join(failed)} placement; "
             f"see {out}/logs"
         )
+    # Readers see one complete result, even when attempts overlap.
+    pending = attempt / "placement.json.tmp"
+    pending.write_text(result)
+    pending.replace(work / design / "placement.json")

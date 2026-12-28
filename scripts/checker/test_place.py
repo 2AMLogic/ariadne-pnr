@@ -69,15 +69,29 @@ class PlaceCommand(unittest.TestCase):
     def test_serv_placers_receive_the_shared_floorplan_and_lefs(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         design = work / "serv"
-        build = design / "build"
-        build.mkdir(parents=True)
-        submission = design / "submission"
-        floorplan = build / "floorplan.def"
-        lefs = [str(submission / name) for name in ("tech.lef", "cells.lef")]
+        result = design / "placement.json"
+        pdk = work / "pdk" / "sky130A"
+        pdk.mkdir(parents=True)
+        files = {}
+        for name in ("tech.lef", "cells.lef", "cells.lib"):
+            source = pdk / name
+            source.write_text(name)
+            files[name] = {"path": name, "sha256": place.driver.sha256(source)}
+        # A completed baseline, which a placement must leave alone.
+        baseline = [design / "submission" / "tech.lef", design / "build/.klt/route.odb"]
+        for path in baseline:
+            path.parent.mkdir(parents=True)
+            path.write_text("baseline")
 
         reference_def = FLOORPLAN
+        failing_step = None
 
         def measured(name, command, cwd, work, *, extra_env=None):
+            if name == failing_step:
+                raise SystemExit(f"{name} exited 1")
+            attempt = cwd.parent
+            floorplan = attempt / "build" / "floorplan.def"
+            lefs = [str(attempt / "submission" / lef) for lef in ("tech.lef", "cells.lef")]
             if name == "floorplan":
                 return {}, ""
             if name == "place_pins":
@@ -112,17 +126,21 @@ class PlaceCommand(unittest.TestCase):
         args = ["run.py", "place", "serv", "--work", str(work), "--placer", "ariadne-place", "--metrics", "metrics"]
         self.enterContext(patch.object(sys, "argv", args))
         self.enterContext(patch.dict(os.environ, OPENROAD_CHECKER_DEF="caller.def"))
+        os.environ["PDK_ROOT"] = str(pdk.parent)
         original_env = dict(os.environ)
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
-        prepare = self.enterContext(patch.object(place.driver, "prepare", return_value=(build, submission)))
+        self.enterContext(patch.dict(place.driver.MANIFEST, pdk={"name": pdk.name, "files": files}))
+        self.enterContext(patch.object(place.driver, "fetch", side_effect=lambda _, d: d.mkdir(parents=True)))
+        self.enterContext(patch.object(place.driver, "openroad_shim"))
         self.enterContext(patch.object(place.driver, "synthesize", return_value={}))
         self.enterContext(patch.object(place.driver, "measured", side_effect=measured))
         self.enterContext(patch.object(place, "version", return_value="test"))
         place.driver.main()
 
         self.assertEqual(dict(os.environ), original_env)
-        prepare.assert_called_once_with("serv", work, design)
-        summary = json.loads((design / "placement" / "placement.json").read_text())
+        summary = json.loads(result.read_text())
+        attempt = design / summary["run_directory"]
+        floorplan = attempt / "build" / "floorplan.def"
         self.assertEqual(summary["top"], "serv_top")
         self.assertEqual(summary["floorplan"]["sha256"], place.driver.sha256(floorplan))
         self.assertTrue(summary["engine"]["repeat_identical"])
@@ -131,9 +149,34 @@ class PlaceCommand(unittest.TestCase):
         for tool in ("engine", "openroad"):
             self.assertEqual(summary[tool]["check_placement"]["verdict"], "passed")
 
+        def snapshot():
+            kept = [*baseline, result, *(p for p in attempt.rglob("*") if p.is_file())]
+            return {p: p.read_bytes() for p in kept}
+
+        completed = snapshot()
+
+        def fails(message):
+            with self.assertRaisesRegex(SystemExit, message):
+                place.driver.main()
+            self.assertEqual(snapshot(), completed)
+
+        (pdk / "tech.lef").write_text("another technology")
+        fails("tech.lef")
+        (pdk / "tech.lef").write_text("tech.lef")
+        for failing_step in ("floorplan", "place-engine", "metrics-openroad"):
+            fails(f"{failing_step} exited 1")
+        failing_step = None
         reference_def = FLOORPLAN.replace("COMPONENTS 591", "COMPONENTS 0")
-        with self.assertRaisesRegex(SystemExit, "declares 0 components, floorplan has 591"):
-            place.driver.main()
+        fails("declares 0 components, floorplan has 591")
+        reference_def = FLOORPLAN
+        with patch.object(place, "check_verdict", return_value={"verdict": "failed"}):
+            fails("check_placement found violations")
+
+        place.driver.main()
+        retry = json.loads(result.read_text())
+        self.assertNotEqual(retry["run_directory"], summary["run_directory"])
+        self.assertEqual({p: p.read_bytes() for p in completed if p != result},
+                         {p: b for p, b in completed.items() if p != result})
 
 
 class CheckVerdict(unittest.TestCase):

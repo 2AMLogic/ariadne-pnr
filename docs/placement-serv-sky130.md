@@ -191,10 +191,14 @@ python3 scripts/checker/run.py place serv --work /tmp/placement \
   --metrics target/release/ariadne-metrics
 ```
 
-The steps print their wall time and memory. `<work>/serv/placement/` holds
-`engine/` and `openroad/`, each with `placed.def`, `global.def` and
-`metrics.json`, the engine's `telemetry.json`, `logs/` with the output of
-every step and `placement.json`, the summary this page's figures come from.
+The steps print their wall time and memory. Each run builds its floorplan and
+places it in a new `<work>/serv/placement-runs/attempt-*/`, so it leaves a
+checker baseline in the same work directory and earlier runs as they were.
+The attempt's `placement/` holds `engine/` and `openroad/`, each with
+`placed.def`, `global.def` and `metrics.json`, the engine's `telemetry.json`
+and `logs/` with the output of every placement step.
+`<work>/serv/placement.json` is the summary this page's figures come from. It
+is replaced only when a run passes, and its `run_directory` names the attempt.
 Run it twice into two work directories and compare the digests for the
 determinism table. The command exits nonzero when the engine's two DEFs differ, a placed
 DEF's component count differs from the floorplan's, or a legality check fails.
