@@ -951,6 +951,63 @@ fn a_special_net_stripe_blocks_the_signal_moves_through_its_metal() {
 }
 
 #[test]
+fn a_wide_power_stripe_blocks_a_signal_wire_at_its_table_spacing() {
+    let table = "SPACINGTABLE PARALLELRUNLENGTH 0 WIDTH 0 0.14 WIDTH 0.3 0.28 ;";
+    // Plain and table rules both apply. The signal move spans x = 350..490.
+    let tech = TECH.replace(
+        "WIDTH 0.14 ; SPACING 0.14 ;",
+        &format!("WIDTH 0.14 ; SPACING 0.14 ; {table}"),
+    );
+    let signal = wire(1, 420, 850, 420, 1020);
+    let stripe = |width: i64, gap: i64, y1: i64| {
+        let x = 490 + gap + width / 2;
+        let design = format!("{HEADER}{TRACKS}SPECIALNETS 1 ; - vdd + USE POWER + ROUTED M1 {width} ( {x} 850 ) ( {x} {y1} ) ; END SPECIALNETS END DESIGN");
+        blocked(&derive_from(&design, &tech).unwrap(), signal)
+    };
+    assert!(!stripe(140, 200, 2000), "two narrow wires clear");
+    assert!(stripe(500, 200, 2000), "the wider stripe requires 280 DBU");
+    assert!(
+        stripe(500, 279, 860),
+        "a short stripe still has its declared width"
+    );
+    assert!(!stripe(500, 280, 2000), "exact clearance is legal");
+    // Coincident points with 5 DBU extensions draw two short bars.
+    // One reaches x=690, 200 DBU from the signal, at the stated width 500.
+    let coincident = format!(
+        "{HEADER}{TRACKS}SPECIALNETS 1 ; - vdd + USE POWER + ROUTED M1 500 \
+         ( 940 850 5 ) ( 940 850 5 ) ; END SPECIALNETS END DESIGN"
+    );
+    assert!(blocked(&derive_from(&coincident, &tech).unwrap(), signal));
+}
+
+#[test]
+fn a_wide_via_pad_uses_its_spacing_row_against_a_wire_move() {
+    let tech = TECH.replace(
+        "WIDTH 0.14 ; SPACING 0.14 ;",
+        "WIDTH 0.14 ; SPACINGTABLE PARALLELRUNLENGTH 0 WIDTH 0 0.14 WIDTH 0.3 0.28 ;",
+    );
+    // The M1 tracks at x=140 and x=700 are 560 DBU apart. A 500 DBU square pad at x=700
+    // leaves 240 DBU to the 140 DBU wire on x=140. The original pad clears.
+    let design = format!("{HEADER}{TRACKS}END DESIGN");
+    let conflict = |tech: &str| {
+        let inputs = derive_from(&design, tech).unwrap();
+        let pair = [wire(1, 140, 850, 140, 1020), via(0, 700, 850)];
+        inputs.conflicts.contains(&pair)
+    };
+    assert!(!conflict(&tech));
+    let big_pad = tech.replace(
+        "LAYER M1 ; RECT ( -0.085 -0.085 ) ( 0.085 0.085 )",
+        "LAYER M1 ; RECT ( -0.25 -0.25 ) ( 0.25 0.25 )",
+    );
+    assert!(conflict(&big_pad));
+    let split_pad = big_pad.replace(
+        "RECT ( -0.25 -0.25 ) ( 0.25 0.25 )",
+        "RECT ( -0.25 -0.25 ) ( 0 0.25 ) ; RECT ( 0 -0.25 ) ( 0.25 0.25 )",
+    );
+    assert!(conflict(&split_pad), "the two rectangles form one wide pad");
+}
+
+#[test]
 fn other_nets_metal_stops_an_access_via_but_the_nets_own_metal_does_not() {
     // The net's own wire on M1 x = 140 from y = 340 upward comes within 15
     // of the via pad at (140, 170): the terminal stays reachable there.
@@ -1107,10 +1164,10 @@ END LIBRARY",
 }
 
 #[test]
-fn a_layer_without_plain_spacing_a_diagonal_layer_and_omitted_rules_are_reported() {
+fn a_layer_without_any_spacing_a_diagonal_layer_and_omitted_rules_are_reported() {
     let table = TECH
-        .replace("WIDTH 0.28 ; SPACING 0.28 ;", "WIDTH 0.28 ; SPACINGTABLE PARALLELRUNLENGTH 0 WIDTH 0 0.28 ;")
-        .replace("END LIBRARY", "LAYER M3 TYPE ROUTING ; DIRECTION DIAG45 ; PITCH 0.68 ; WIDTH 0.28 ; SPACING 0.28 ; END M3\nEND LIBRARY");
+        .replace("WIDTH 0.28 ; SPACING 0.28 ;", "WIDTH 0.28 ;")
+        .replace("END LIBRARY", "LAYER M3 TYPE ROUTING ; DIRECTION DIAG45 ; PITCH 0.68 ; WIDTH 0.28 ; SPACING 0.28 ; SPACINGTABLE INFLUENCE WIDTH 0.5 WITHIN 0.1 SPACING 0.1 ; END M3\nEND LIBRARY");
     let inputs = derive_from(&format!("{HEADER}{TRACKS}END DESIGN"), &table).unwrap();
     assert_eq!(
         findings(&inputs, Status::Unverified, "spacing_unverified"),
@@ -1159,13 +1216,45 @@ fn a_layer_without_plain_spacing_a_diagonal_layer_and_omitted_rules_are_reported
     assert_eq!(inputs.layers.len(), 3);
 }
 
+/// A routing layer whose spacing is a `SPACINGTABLE` of parallel run
+/// lengths is in the graph, as on every SKY130 routing layer (#252). The table holds two run
+/// lengths and two widths: the layer's width of 0.01 takes the first row
+/// and its longest run, 0.03, and a wire of 0.05 takes the second, 0.04.
 #[test]
-fn a_spacingtable_only_layer_is_named_when_the_grid_loses_its_stops() {
+fn a_spacingtable_of_parallel_run_lengths_is_the_layer_spacing() {
+    let design = format!("{HEADER}{ONE_CROSSING}{HV_PINS}");
+    for layer in ["H", "V"] {
+        let tech = SPARSE.replace(
+            &format!("SPACING 0.010 ; END {layer}"),
+            &format!("SPACINGTABLE PARALLELRUNLENGTH 0.1 0.4 WIDTH 0.01 0.02 0.03 WIDTH 0.05 0.03 0.04 ; END {layer}"),
+        );
+        let library = lef::parse(&tech).unwrap();
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        assert_eq!(inputs.layers.len(), 2, "{layer} is in the graph");
+        assert!(findings(&inputs, Status::Unverified, "spacing_unverified").is_empty());
+        let names: Vec<&str> = inputs.vias.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, vec!["HV"]);
+        let routing = library
+            .layers
+            .iter()
+            .find(|l| l.name == layer)
+            .expect("the layer");
+        let lef::LayerKind::Routing(routing) = &routing.kind else {
+            panic!("a routing layer");
+        };
+        let table = routing.spacing_table.as_ref().expect("the table");
+        assert_eq!(table.spacing(routing.width), Some(30));
+        assert_eq!(table.spacing(50), Some(40));
+    }
+}
+
+#[test]
+fn a_layer_without_spacing_is_named_when_the_grid_loses_its_stops() {
     let design = format!("{HEADER}{ONE_CROSSING}END DESIGN");
     for layer in ["H", "V"] {
         let tech = SPARSE.replace(
             &format!("SPACING 0.010 ; END {layer}"),
-            &format!("SPACINGTABLE PARALLELRUNLENGTH 0.1 WIDTH 0.01 0.02 ; END {layer}"),
+            &format!("END {layer}"),
         );
         let library = lef::parse(&tech).unwrap();
         let error = derive(&def::validate(&design, &library).unwrap(), &library).unwrap_err();
@@ -3340,6 +3429,34 @@ fn negative_layer_spacing_is_rejected_before_checking_foreign_metal() {
             })
         );
     }
+    // Model callers bypass the parser. Even an unused negative entry beside
+    // a valid plain rule must be rejected before querying the crossing stripe.
+    let mut library = lef::parse(SPARSE).unwrap();
+    let validated = def::validate(&design, &library).unwrap();
+    let h = library
+        .layers
+        .iter_mut()
+        .find(|layer| layer.name == "H")
+        .unwrap();
+    let lef::LayerKind::Routing(routing) = &mut h.kind else {
+        panic!("routing layer")
+    };
+    routing.spacing_table = Some(lef::SpacingTable {
+        run_lengths: vec![0, 100],
+        rows: vec![lef::SpacingRow {
+            min_width: 0,
+            max_width: None,
+            spacings: vec![10, -2],
+        }],
+    });
+    assert_eq!(
+        derive(&validated, &library),
+        Err(Error::Grid {
+            layer: "H".into(),
+            reason: "SPACINGTABLE spacings must be nonnegative",
+        })
+    );
+
     for spacing in ["0", "0.010"] {
         let tech = SPARSE.replace(
             "SPACING 0.010 ; END H",

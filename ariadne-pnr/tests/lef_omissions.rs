@@ -13,7 +13,7 @@ use ariadne_pnr::lef::OmissionContext::{
 };
 use ariadne_pnr::lef::{
     self, CoreSubclass, EndcapSubclass, LayerGeometry, LayerKind, MacroClass, Ohms, Omission,
-    OmissionContext, OmissionInput, Omissions, PinDirection, PinUse, Shape, WriteError,
+    OmissionContext, OmissionInput, Omissions, PinDirection, PinUse, Shape, SpacingRow, WriteError,
 };
 
 const RULES: &str = include_str!("fixtures/technology_rules.lef");
@@ -169,7 +169,6 @@ const PIN_STATEMENTS: &[&str] = &[
 ];
 
 const ROUTING_STATEMENTS: &[&str] = &[
-    "SPACINGTABLE PARALLELRUNLENGTH 0 1 WIDTH 0 0.2 0.2 WIDTH 2 0.2 0.4 ;",
     "SPACINGTABLE INFLUENCE WIDTH 2 WITHIN 0.4 SPACING 0.4 WIDTH 4 WITHIN 0.8 SPACING 0.8 ;",
     "SPACINGTABLE TWOWIDTHS WIDTH 0 0.2 0.3 WIDTH 1 PRL 0.5 0.3 0.4 ;",
     "SPACING 0.3 RANGE 1 10 ;",
@@ -406,7 +405,7 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
         ),
         (RoutingLayer, "MINWIDTH", 1, "MINWIDTH 0.0601"),
         (RoutingLayer, "MAXWIDTH", 1, "MAXWIDTH 4.2001"),
-        (RoutingLayer, "SPACINGTABLE", 3, "SPACINGTABLE"),
+        (RoutingLayer, "SPACINGTABLE", 2, "SPACINGTABLE INFLUENCE"),
         (RoutingLayer, "SPACING", 9, "SPACING 0.09 ENDOFLINE"),
         (RoutingLayer, "AREA", 1, "AREA 0.01234"),
         (RoutingLayer, "MINENCLOSEDAREA", 2, "MINENCLOSEDAREA 0.031"),
@@ -569,7 +568,7 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
     let expected: Vec<Omission> = expected.iter().map(|&kind| omission(RULES, kind)).collect();
     let tech = lef::parse(RULES).unwrap();
     assert_eq!(tech.omitted.kinds(), expected);
-    assert_eq!(tech.omitted.statements(), 94);
+    assert_eq!(tech.omitted.statements(), 93);
     assert_eq!(
         tech.omitted.statements(),
         expected.iter().map(|kind| kind.count).sum::<usize>()
@@ -657,7 +656,7 @@ fn omitted_keywords_match_in_any_ascii_case_and_are_reported_in_upper_case() {
     assert_eq!(lower, upper);
     let source = library(
         RoutingLayer,
-        "spacingTable parallelRunLength 0 width 0 0.2 ;",
+        "spacingTable influence width 2 within 0.4 spacing 0.4 ;",
     );
     assert_eq!(
         lef::parse(&source).unwrap().omitted.kinds(),
@@ -666,6 +665,12 @@ fn omitted_keywords_match_in_any_ascii_case_and_are_reported_in_upper_case() {
             (RoutingLayer, "SPACINGTABLE", 1, "SPACINGTABLE")
         )]
     );
+    // The table of parallel run lengths is modelled in any case.
+    let table = library(
+        RoutingLayer,
+        "spacingTable parallelRunLength 0 width 0 0.2 ;",
+    );
+    assert!(lef::parse(&table).unwrap().omitted.is_empty());
 }
 
 #[test]
@@ -1191,6 +1196,164 @@ fn a_quoted_property_ends_at_the_semicolon_after_its_closing_quote() {
     let error = lef::parse(&open).unwrap_err();
     let quote = open.find('"').unwrap();
     assert_eq!(error.span.start..error.span.end, quote..quote + 1);
+}
+
+/// A `SPACINGTABLE` of parallel run lengths is kept with its rows, in any
+/// ASCII case, with or without each row's greatest width, and written back
+/// so the library reads the same. Its spacing for a wire is the row's
+/// greatest value, taken from the row of the wire's width.
+#[test]
+fn a_spacingtable_of_parallel_run_lengths_is_kept_and_written_back() {
+    let source = "VERSION 5.8 ; UNITS DATABASE MICRONS 1000 ; END UNITS
+        LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.34 ; WIDTH 0.14 ;
+          spacingTable
+            PARALLELRUNLENGTH 0 0.4 2.2
+            WIDTH 0 0.14 0.14 0.2
+            WIDTH 0.5 1.4 0.2 0.3 0.4
+            WIDTH 1.5 0.3 0.4 0.5 ;
+          SPACING 0.1 ; END M1
+        END LIBRARY";
+    let tech = lef::parse(source).unwrap();
+    assert!(tech.omitted.is_empty());
+    let LayerKind::Routing(wire) = &tech.layers[0].kind else {
+        panic!("a routing layer");
+    };
+    let table = wire.spacing_table.as_ref().expect("the table");
+    assert_eq!(table.run_lengths, [0, 400, 2200]);
+    assert_eq!(
+        table.rows,
+        [
+            SpacingRow {
+                min_width: 0,
+                max_width: None,
+                spacings: vec![140, 140, 200]
+            },
+            SpacingRow {
+                min_width: 500,
+                max_width: Some(1400),
+                spacings: vec![200, 300, 400]
+            },
+            SpacingRow {
+                min_width: 1500,
+                max_width: None,
+                spacings: vec![300, 400, 500]
+            },
+        ]
+    );
+    assert_eq!(wire.spacing, [100]);
+    // The row of the width, and its longest run; the first row below every row.
+    assert_eq!(table.spacing(140), Some(200));
+    assert_eq!(table.spacing(500), Some(400));
+    assert_eq!(table.spacing(1600), Some(500));
+    assert_eq!(table.spacing(0), Some(200));
+    // sky130's own form: one run length, two widths, the commented plain rules.
+    let sky130 = lef::parse(
+        "VERSION 5.8 ; UNITS DATABASE MICRONS 1000 ; END UNITS
+        LAYER met2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.46 ; WIDTH 0.14 ;
+          SPACINGTABLE PARALLELRUNLENGTH 0 WIDTH 0 0.14 WIDTH 3 0.28 ; END met2
+        END LIBRARY",
+    )
+    .unwrap();
+    let LayerKind::Routing(met2) = &sky130.layers[0].kind else {
+        panic!("a routing layer");
+    };
+    assert_eq!(
+        met2.spacing_table.as_ref().unwrap().spacing(met2.width),
+        Some(140)
+    );
+    assert_eq!(
+        met2.spacing_table.as_ref().unwrap().spacing(3000),
+        Some(280)
+    );
+    let text = lef::write(&tech).unwrap();
+    assert!(text.contains("  SPACING 0.1 ;\n  SPACINGTABLE PARALLELRUNLENGTH 0 0.4 2.2\n    WIDTH 0 0.14 0.14 0.2\n    WIDTH 0.5 1.4 0.2 0.3 0.4\n    WIDTH 1.5 0.3 0.4 0.5 ;\n"), "{text}");
+    let back = lef::parse(&text).unwrap();
+    assert_eq!(back, tech);
+    assert_eq!(lef::write(&back).unwrap(), text);
+    // The other tables stay omitted, beside a modelled one.
+    let other = source.replace(
+        "SPACING 0.1 ; END M1",
+        "SPACING 0.1 ; SPACINGTABLE TWOWIDTHS WIDTH 0 0.2 0.3 ; SPACINGTABLE INFLUENCE WIDTH 2 WITHIN 0.4 SPACING 0.4 ; END M1",
+    );
+    let tech = lef::parse(&other).unwrap();
+    assert_eq!(
+        tech.omitted.kinds(),
+        [omission(
+            &other,
+            (RoutingLayer, "SPACINGTABLE", 2, "SPACINGTABLE TWOWIDTHS")
+        )]
+    );
+    assert!(matches!(&tech.layers[0].kind, LayerKind::Routing(w) if w.spacing_table.is_some()));
+    // A table with no run length, or a row with too few spacings, is a
+    // diagnostic at the keyword that stands where a number should.
+    assert_error_at(
+        &source.replace("PARALLELRUNLENGTH 0 0.4 2.2", "PARALLELRUNLENGTH"),
+        "WIDTH 0 0.14",
+    );
+    assert_error_at(
+        &source.replace("WIDTH 0 0.14 0.14 0.2", "WIDTH 0 0.14"),
+        "WIDTH 0.5 1.4",
+    );
+    // A second table on the layer is refused.
+    assert_error_at(
+        &source.replace(
+            "SPACING 0.1 ; END M1",
+            "SPACING 0.1 ; SPACINGTABLE PARALLELRUNLENGTH 0 WIDTH 0 0.2 ; END M1",
+        ),
+        "SPACINGTABLE PARALLELRUNLENGTH 0 WIDTH 0 0.2",
+    );
+}
+
+#[test]
+fn invalid_spacing_tables_are_rejected_in_lef_text_and_public_models() {
+    let text = library(
+        RoutingLayer,
+        "SPACINGTABLE PARALLELRUNLENGTH 0 WIDTH 0 0.2 ;",
+    );
+    for bad in [
+        "PARALLELRUNLENGTH -1 WIDTH 0 0.2",
+        "PARALLELRUNLENGTH 1 0 WIDTH 0 0.2 0.2",
+        "PARALLELRUNLENGTH 0 WIDTH -1 0.2",
+        "PARALLELRUNLENGTH 0 WIDTH 1 0.5 0.2",
+        "PARALLELRUNLENGTH 0 WIDTH 1 0.2 WIDTH 0 0.1",
+        "PARALLELRUNLENGTH 0 WIDTH 0 -2",
+    ] {
+        let error = lef::parse(&text.replace("PARALLELRUNLENGTH 0 WIDTH 0 0.2", bad)).unwrap_err();
+        assert!(error.message.contains("SPACINGTABLE"), "{error:?}");
+    }
+
+    let valid = lef::parse(&text).unwrap();
+    for (lengths, widths) in [
+        (vec![0], vec![]),
+        (vec![], vec![vec![]]),
+        (vec![0], vec![vec![]]),
+        (vec![0], vec![vec![10, 20]]),
+        (vec![0, 10], vec![vec![10, -2]]),
+    ] {
+        let mut tech = valid.clone();
+        let layer = tech
+            .layers
+            .iter_mut()
+            .find(|layer| layer.name == "Wire")
+            .unwrap();
+        let LayerKind::Routing(wire) = &mut layer.kind else {
+            panic!("routing layer")
+        };
+        wire.spacing_table = Some(lef::SpacingTable {
+            run_lengths: lengths,
+            rows: widths
+                .into_iter()
+                .map(|spacings| SpacingRow {
+                    min_width: 0,
+                    max_width: None,
+                    spacings,
+                })
+                .collect(),
+        });
+        assert!(
+            matches!(lef::write(&tech), Err(WriteError::InvalidSpacingTable { layer, .. }) if layer == "Wire")
+        );
+    }
 }
 
 #[test]

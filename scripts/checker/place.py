@@ -132,8 +132,10 @@ def measure(metrics, lef, directory, out, work, name):
 
 
 def run(design, work, placer, metrics):
-    build, submission, top, _, _ = driver.floorplan(design, work)
-    out = work / design / "placement"
+    design_dir = work / design
+    build, _, _ = driver.floorplan(design, work, design_dir)
+    submission = design_dir / "submission"
+    out = design_dir / "placement"
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir()
     for name in ("place.tcl", "check-placement.tcl"):
@@ -144,7 +146,7 @@ def run(design, work, placer, metrics):
 
     summary = {
         "design": design,
-        "top": top,
+        "top": driver.MANIFEST["designs"][design]["top"],
         "versions": {
             "klt": version(work, "klt", "--version"),
             "yosys": version(work, "yosys", "-V"),

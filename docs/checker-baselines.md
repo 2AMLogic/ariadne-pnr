@@ -43,6 +43,11 @@ expected gate, and three more changed gates are held `unverified` at
 | Top module, default parameters | `serv_top` (the register file RAM is outside it) | `picorv32` (register file in flip-flops) |
 | Synthesized cells / flip-flops | 591 / 163 | 7300 / 1565 |
 
+A third design, `counter`, is an original 50-cell block committed under
+[`scripts/checker/designs/counter/`](../scripts/checker/designs/counter/)
+for the engine run of [`sky130-block.md`](sky130-block.md); the same
+commands build and check its OpenROAD reference.
+
 [`scripts/checker/manifest.json`](../scripts/checker/manifest.json) pins every
 input by SHA-256: each RTL and licence file, the technology LEF, the cell LEF
 and the Liberty of `open_pdks f6eeac7dad085ffcc829ccfd721f7b4ce39edcf7`. No

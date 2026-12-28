@@ -1,10 +1,18 @@
-"""Checks the placement timers and the log parsers of `place.py`.
+"""Checks the placement command, its timers and the log parsers of `place.py`.
 The global placer's message codes are omitted from the log excerpts because
 they spell a licence name. Run with `python3 -m unittest discover -s scripts/checker`."""
 
+import contextlib
+import io
+import json
+import os
 import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import place
 
@@ -55,6 +63,59 @@ NETS 696 ;
 END NETS
 END DESIGN
 """
+
+
+class PlaceCommand(unittest.TestCase):
+    def test_serv_placers_receive_the_shared_floorplan_and_lefs(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        design = work / "serv"
+        build = design / "build"
+        build.mkdir(parents=True)
+        submission = design / "submission"
+        floorplan = build / "floorplan.def"
+        lefs = [str(submission / name) for name in ("tech.lef", "cells.lef")]
+
+        def measured(name, command, cwd, work):
+            if name == "floorplan":
+                return {}, ""
+            if name == "place_pins":
+                Path(os.environ["OPENROAD_CHECKER_OUT"]).write_text(FLOORPLAN)
+                return {}, ""
+            if name in ("place-engine", "place-engine-repeat"):
+                self.assertEqual(
+                    command[1:7], ["--lef", lefs[0], "--lef", lefs[1], "--def", str(floorplan)]
+                )
+                Path(command[command.index("--output") + 1]).write_bytes(floorplan.read_bytes())
+                return {}, '{"elapsed_s": 0.1}'
+            if name == "place-openroad":
+                self.assertEqual(os.environ["OPENROAD_CHECKER_LEF"], " ".join(lefs))
+                self.assertEqual(os.environ["OPENROAD_CHECKER_DEF"], str(floorplan))
+                Path(os.environ["OPENROAD_CHECKER_OUT"]).write_bytes(floorplan.read_bytes())
+                return {}, PLACED
+            if name in ("check-engine", "check-openroad"):
+                return {}, PASSED
+            self.assertIn(name, ("metrics-engine", "metrics-openroad"))
+            report = {"wirelength": {"total_hpwl": 10, "total_steiner": 11}, "displacement": {}}
+            Path(command[command.index("--output") + 1]).write_text(json.dumps(report))
+            return {}, ""
+
+        args = ["run.py", "place", "serv", "--work", str(work), "--placer", "place_def", "--metrics", "metrics"]
+        self.enterContext(patch.object(sys, "argv", args))
+        self.enterContext(patch.dict(os.environ))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        prepare = self.enterContext(patch.object(place.driver, "prepare", return_value=(build, submission)))
+        self.enterContext(patch.object(place.driver, "synthesize", return_value={}))
+        self.enterContext(patch.object(place.driver, "measured", side_effect=measured))
+        self.enterContext(patch.object(place, "version", return_value="test"))
+        place.driver.main()
+
+        prepare.assert_called_once_with("serv", work, design)
+        summary = json.loads((design / "placement" / "placement.json").read_text())
+        self.assertEqual(summary["top"], "serv_top")
+        self.assertEqual(summary["floorplan"]["sha256"], place.driver.sha256(floorplan))
+        self.assertTrue(summary["engine"]["repeat_identical"])
+        for tool in ("engine", "openroad"):
+            self.assertEqual(summary[tool]["check_placement"]["verdict"], "passed")
 
 
 class CheckVerdict(unittest.TestCase):
