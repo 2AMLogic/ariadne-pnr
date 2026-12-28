@@ -133,6 +133,9 @@
 //!   Comparing the original and final drawings also catches new shorts
 //!   between nets and broken connections on unrelated nets, including ones
 //!   without routes ([`BufferError::NetShort`], [`BufferError::NetOpen`]).
+//!   A pin no net connects counts as metal of its own (reported as
+//!   `instance/pin`), and where a supply was one connected group, a buffer
+//!   pin on it that does not join the group is a [`BufferError::NetOpen`].
 //!   Metal the checker cannot draw returns [`BufferError::RoutingUnverified`].
 //! - **Out of scope.** Liberty parsing, slew, useful skew, clock gates,
 //!   routing and the drive resistance of the source.

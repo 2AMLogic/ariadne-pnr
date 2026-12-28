@@ -2,7 +2,7 @@
 //! which of them drive it, and the wire a net needs. The documentation of
 //! [`super`] gives the units and the load model.
 use super::{RepairError, RepairOptions};
-use crate::check::placement_metal;
+use crate::check::{placement_metal, slabs};
 use crate::def::PinDirection as PortDirection;
 use crate::def::Use;
 use crate::def::{Connection, Design, Placement, Position};
@@ -458,13 +458,28 @@ impl<'a> Geometry<'a> {
         let obstructions = macro_.obstructions.iter().map(|layer| (None, false, layer));
         pins.chain(obstructions)
             .flat_map(|(pin, supply, layer)| {
-                layer.shapes.iter().filter_map(move |shape| {
-                    Some(Metal {
-                        pin,
-                        supply,
-                        layer: layer.layer.as_str(),
-                        rect: bounds(shape.vertices().map(place))?,
-                    })
+                layer.shapes.iter().flat_map(move |shape| {
+                    // A polygon is its pieces: the empty corners of its
+                    // bounding box are no metal.
+                    let pieces = match shape {
+                        Shape::Polygon(_) => shape
+                            .vertices()
+                            .map(place)
+                            .collect::<Option<Vec<_>>>()
+                            .and_then(|points| slabs(&points)),
+                        Shape::Rect(..) => None,
+                    };
+                    pieces
+                        .unwrap_or_else(|| {
+                            bounds(shape.vertices().map(place)).into_iter().collect()
+                        })
+                        .into_iter()
+                        .map(move |rect| Metal {
+                            pin,
+                            supply,
+                            layer: layer.layer.as_str(),
+                            rect,
+                        })
                 })
             })
             .collect()

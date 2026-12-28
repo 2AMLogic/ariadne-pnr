@@ -1171,3 +1171,127 @@ fn a_buffer_master_must_identify_a_usable_cell_and_one_model() {
     request.buffers[1] = valid;
     insert(&hand_case(), &library(), &request).unwrap();
 }
+
+/// The fixture library with the first `from` rectangle of each pair, that of
+/// the first cell declaring it, rewritten.
+fn redrawn(edits: &[(&str, &str)]) -> ariadne_pnr::lef::Technology {
+    let mut technology = ariadne_pnr::lef::parse(TECHNOLOGY).unwrap();
+    let mut macros = MACROS.to_owned();
+    for (from, to) in edits {
+        assert!(macros.contains(from), "{from}");
+        macros = macros.replacen(from, to, 1);
+    }
+    ariadne_pnr::lef::load_cells(&macros, &mut technology).unwrap();
+    technology
+}
+
+#[test]
+fn a_buffer_output_cannot_touch_a_pin_no_net_connects() {
+    // `CtsBuf/Z` reaches the right edge and the unused `CtsFF/Q` the left.
+    let technology = redrawn(&[
+        ("RECT 0.675 0.925 0.825 1.075", "RECT 0.675 0.925 1.0 1.075"),
+        ("RECT 1.675 0.925 1.825 1.075", "RECT 0 0.925 0.1 1.075"),
+    ]);
+    let design = def::validate(&def::write(&hand_case()).unwrap(), &technology).unwrap();
+    assert_eq!(
+        insert(&design, &technology, &hand_request(UNIT)),
+        Err(BufferError::NetShort {
+            net: "clk_buf1_out".into(),
+            other_net: "s1/Q".into(),
+        })
+    );
+}
+
+fn special_wire(width: i64, from: (i64, i64), to: (i64, i64)) -> Route {
+    Route {
+        status: RouteStatus::Routed,
+        segments: vec![RouteSegment {
+            layer: "M2".into(),
+            width: Some(width),
+            taper: None,
+            shape: None,
+            points: [from, to]
+                .map(|location| RoutePoint {
+                    location,
+                    extension: None,
+                    vias: vec![],
+                    patches: vec![],
+                })
+                .to_vec(),
+        }],
+    }
+}
+
+#[test]
+fn a_new_buffer_must_join_a_connected_supply_grid() {
+    let mut components = vec![fixed("u_clk", "CtsDrv", (1000, 0))];
+    let mut clk = vec![comp("u_clk", "CK")];
+    for (index, x) in [5000, 13000, 25000, 33000].into_iter().enumerate() {
+        components.push(fixed(&format!("s{index}"), "CtsFF", (x, 0)));
+        clk.push(comp(&format!("s{index}"), "CK"));
+    }
+    let taps: Vec<i64> = components
+        .iter()
+        .map(|component| match component.placement {
+            Placement::Fixed(at) => at.location.0 + 500,
+            _ => unreachable!("every cell is fixed"),
+        })
+        .collect();
+    let mut design = design("grid", 1, components, vec![], vec![net("clk", clk)]);
+    design.special_nets[1]
+        .routes
+        .push(special_wire(150, (0, 75), (40000, 75)));
+    let request = request(
+        "clk",
+        UNIT,
+        vec![
+            buffer(6.0, 1.0, 1.0, 10.0),
+            strong_buffer(20.0, 1.0, 1.0, 10.0),
+        ],
+        5.0,
+    );
+    let run = |trunk: i64| {
+        let mut design = design.clone();
+        let routes = &mut design.special_nets[0].routes;
+        routes.push(special_wire(100, (taps[0], trunk), (taps[4], trunk)));
+        if trunk != 1925 {
+            routes.extend(
+                taps.iter()
+                    .map(|&x| special_wire(100, (x, trunk), (x, 1925))),
+            );
+        }
+        let design = def::validate(&def::write(&design).unwrap(), &library()).unwrap();
+        insert(&design, &library(), &request)
+    };
+    // A trunk along the rails reaches the buffers wherever they land.
+    assert!(run(1925).unwrap().report.summary.buffers > 0);
+    assert_eq!(run(1600), Err(BufferError::NetOpen { net: "vdd".into() }));
+}
+
+#[test]
+fn a_polygon_pin_is_judged_by_its_pieces_not_its_bounding_box() {
+    let technology = redrawn(&[(
+        "RECT 0.175 0.925 0.325 1.075",
+        "POLYGON 0.175 0.925 0.325 0.925 0.325 0.950 0.200 0.950 0.200 1.075 0.175 1.075",
+    )]);
+    let run = |y: i64| {
+        let mut design = hand_case();
+        let mut port = on_m1(input("data", (8280, y)));
+        let PinShape::Rect { corners, .. } = &mut port.ports[0].shapes[0] else {
+            unreachable!("the test port is rectangular");
+        };
+        *corners = [(-10, -10), (10, 10)];
+        design.pins.push(port);
+        design.nets.push(net("data", vec![pin("data")]));
+        let design = def::validate(&def::write(&design).unwrap(), &technology).unwrap();
+        insert(&design, &technology, &hand_request(UNIT))
+    };
+    // In the empty corner of the L, then on its bottom arm.
+    assert_eq!(at(&run(1030).unwrap().design, "clk_buf1"), (8000, 0));
+    assert_eq!(
+        run(937),
+        Err(BufferError::RoutingShort {
+            component: "clk_buf1".into()
+        })
+    );
+}
