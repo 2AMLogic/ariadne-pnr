@@ -9,7 +9,7 @@ use ariadne_pnr::def::{self, Design};
 use ariadne_pnr::lef::{self, Technology};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -21,6 +21,12 @@ pub const EXIT_FAILURE: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 /// The exit status of a run that could not write its outputs.
 pub const EXIT_OUTPUT: u8 = 3;
+
+/// The endings of the names this module makes beside an output: its staging
+/// and backup files, and its lock. No output may be named with one, so none
+/// of these files can be a requested destination.
+const TEMPORARY: &str = ".ariadne-tmp";
+const LOCK: &str = ".ariadne-lock";
 
 /// Why a run did not finish.
 #[derive(Debug)]
@@ -245,14 +251,19 @@ struct Entry {
     published: bool,
 }
 
-/// A set of outputs that can still be taken back.
+/// A set of outputs that can still be taken back. Its paths stay locked
+/// against other runs until it is committed or rolled back, so a rollback
+/// never touches what another run wrote.
 #[must_use]
-pub struct Published(Vec<Entry>);
+pub struct Published {
+    entries: Vec<Entry>,
+    locks: Vec<Lock>,
+}
 
 impl Published {
     /// Keeps the new outputs and drops what they replaced.
     pub fn commit(self) {
-        for backup in self.0.into_iter().filter_map(|entry| entry.backup) {
+        for backup in self.entries.into_iter().filter_map(|entry| entry.backup) {
             let _ = std::fs::remove_file(backup);
         }
     }
@@ -261,7 +272,12 @@ impl Published {
     /// The failure says `reason`, and where an earlier file is if it could
     /// not be put back.
     pub fn roll_back(self, mut reason: String) -> Failure {
-        for entry in self.0.into_iter().rev() {
+        // The locks are held until every path is back.
+        let Self {
+            entries,
+            locks: _locks,
+        } = self;
+        for entry in entries.into_iter().rev() {
             if let Some(staged) = entry.staged {
                 let _ = std::fs::remove_file(staged);
             }
@@ -287,13 +303,15 @@ impl Published {
 }
 
 /// Writes every `(path, text)` as one set that the caller then commits or
-/// rolls back. Every path must be absent or a regular file. Each text goes
-/// first to a new temporary file beside its path, so a directory that cannot
-/// be written stops the run before any output changes. Then, path by path,
-/// an existing file is moved aside and the temporary file takes its name
-/// through `rename` (which a test replaces to make this step fail). A
-/// failure rolls the whole set back and names the path. A run that is killed
-/// during these steps is not rolled back.
+/// rolls back. Every path must be absent or a regular file, and is locked for
+/// as long as the set lives; a path another run holds stops this one before
+/// anything changes. Each text goes first to a new temporary file beside its
+/// path, so a directory that cannot be written stops the run before any
+/// output changes, and a file that replaces another takes its permissions.
+/// Then, path by path, an existing file is moved aside and the temporary file
+/// takes its name through `rename` (which a test replaces to make this step
+/// fail). A failure rolls the whole set back and names the path. A run that
+/// is killed during these steps is not rolled back.
 pub fn publish(
     outputs: &[(PathBuf, String)],
     mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
@@ -301,24 +319,29 @@ pub fn publish(
     for (path, _) in outputs {
         check(path)?;
     }
-    let mut set = Published(Vec::new());
+    let mut set = Published {
+        entries: Vec::new(),
+        locks: Vec::new(),
+    };
+    for (path, _) in outputs {
+        match Lock::take(path) {
+            Ok(Some(lock)) => set.locks.push(lock),
+            Ok(None) => {
+                return Err(Failure::Output(cannot_write(
+                    path,
+                    &"another run is writing it",
+                )))
+            }
+            Err(error) => return Err(Failure::Output(cannot_write(path, &error))),
+        }
+    }
     for (path, text) in outputs {
-        let (staged, mut file) = match create_beside(path) {
-            Ok(created) => created,
-            Err(error) => return Err(set.roll_back(cannot_write(path, &error))),
-        };
-        set.0.push(Entry {
-            path: path.clone(),
-            staged: Some(staged),
-            backup: None,
-            published: false,
-        });
-        if let Err(error) = file.write_all(text.as_bytes()) {
+        if let Err(error) = stage_output(&mut set, path, text) {
             return Err(set.roll_back(cannot_write(path, &error)));
         }
     }
-    for index in 0..set.0.len() {
-        let entry = &mut set.0[index];
+    for index in 0..set.entries.len() {
+        let entry = &mut set.entries[index];
         let result = move_aside(&entry.path).and_then(|backup| {
             entry.backup = backup;
             let staged = entry.staged.as_deref().expect("staged above");
@@ -334,42 +357,167 @@ pub fn publish(
     Ok(set)
 }
 
+/// Writes `text` to a new temporary file beside `path` and adds it to `set`.
+/// When `path` holds a file, the temporary one is private while it is written
+/// and then takes that file's permissions.
+fn stage_output(set: &mut Published, path: &Path, text: &str) -> std::io::Result<()> {
+    let earlier = metadata(path)?;
+    let (staged, mut file) = create_beside(path, earlier.is_some())?;
+    set.entries.push(Entry {
+        path: path.to_path_buf(),
+        staged: Some(staged),
+        backup: None,
+        published: false,
+    });
+    file.write_all(text.as_bytes())?;
+    match earlier {
+        Some(earlier) => keep_access(&file, &earlier),
+        None => Ok(()),
+    }
+}
+
+/// Gives `file` the access of the file it replaces: its permission bits and
+/// its group. Where the group cannot be given, the group and everyone else
+/// get only what both of them had.
+#[cfg(unix)]
+fn keep_access(file: &File, earlier: &Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+
+    let mut mode = earlier.mode() & 0o777;
+    if file.metadata()?.gid() != earlier.gid() && fchown(file, None, Some(earlier.gid())).is_err() {
+        let common = (mode >> 3) & mode & 0o7;
+        mode = (mode & 0o700) | (common << 3) | common;
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn keep_access(file: &File, earlier: &Metadata) -> std::io::Result<()> {
+    file.set_permissions(earlier.permissions())
+}
+
 fn cannot_write(path: &Path, reason: &dyn fmt::Display) -> String {
     format!("cannot write {}: {reason}", show(path))
 }
 
-/// Refuses a path that is not a file path, or that holds anything but a
-/// regular file: taking its name would replace a FIFO, a device or a
-/// symbolic link with a regular file.
+/// What is at `path` itself, or `None` when there is nothing.
+fn metadata(path: &Path) -> std::io::Result<Option<Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Refuses a path that is not a file path, that is named like a file of this
+/// module, or that holds anything but a regular file: taking its name would
+/// replace a FIFO, a device or a symbolic link with a regular file.
 fn check(path: &Path) -> Result<(), Failure> {
     let refuse = |reason: &dyn fmt::Display| Err(Failure::Output(cannot_write(path, reason)));
-    if path.file_name().is_none() {
+    let Some(name) = path.file_name() else {
         return refuse(&"not a file path");
+    };
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    if name.ends_with(TEMPORARY) || name.ends_with(LOCK) {
+        return refuse(&"the name is reserved for temporary files");
     }
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(()),
-        Ok(metadata) if metadata.is_dir() => refuse(&"it is a directory"),
-        Ok(_) => refuse(&"it is not a regular file"),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+    match metadata(path) {
+        Ok(Some(metadata)) if metadata.is_dir() => refuse(&"it is a directory"),
+        Ok(Some(metadata)) if !metadata.is_file() => refuse(&"it is not a regular file"),
+        Ok(_) => Ok(()),
         Err(error) => refuse(&error),
     }
 }
 
+/// The hidden name beside `path` that is its final name between a dot and
+/// `ending`.
+fn beside(path: &Path, ending: &str) -> PathBuf {
+    let mut name = OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(ending);
+    path.with_file_name(name)
+}
+
+/// The claim of one run on one output path: an advisory lock on a file
+/// beside it, which is removed when the claim is dropped. The system releases
+/// the lock of a run that is killed, so a file it leaves behind claims
+/// nothing.
+struct Lock {
+    path: PathBuf,
+    _file: File,
+}
+
+impl Lock {
+    /// Claims `output`, or gives `None` when another run holds it. It does
+    /// not wait: a run blocked on its report must not block the others.
+    fn take(output: &Path) -> std::io::Result<Option<Self>> {
+        let path = beside(output, LOCK);
+        loop {
+            if metadata(&path)?.is_some_and(|metadata| !metadata.is_file()) {
+                return Err(std::io::Error::other(format!(
+                    "{} is not a regular file",
+                    show(&path)
+                )));
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+            // The holder before may have removed the name after it was
+            // opened here; a lock on a removed file claims nothing.
+            if still_names(&path, &file)? {
+                return Ok(Some(Self { path, _file: file }));
+            }
+        }
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Removed while still locked. Without the identity check of
+        // `still_names` the file has to stay.
+        if cfg!(unix) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn still_names(path: &Path, file: &File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let open = file.metadata()?;
+    Ok(metadata(path)?.is_some_and(|named| (named.dev(), named.ino()) == (open.dev(), open.ino())))
+}
+
+#[cfg(not(unix))]
+fn still_names(_: &Path, _: &File) -> std::io::Result<bool> {
+    Ok(true)
+}
+
 /// Creates a new hidden file beside `path`, named for it and for this
-/// process. A name that is taken is left alone and the next one is tried.
-fn create_beside(path: &Path) -> std::io::Result<(PathBuf, File)> {
+/// process, readable by its owner alone when `private`. A name that is taken
+/// is left alone and the next one is tried.
+fn create_beside(path: &Path, private: bool) -> std::io::Result<(PathBuf, File)> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
     let mut attempt = 0u32;
     loop {
-        let mut name = OsString::from(".");
-        name.push(path.file_name().unwrap_or_default());
-        name.push(format!(".{}.{attempt}.tmp", std::process::id()));
-        let beside = path.with_file_name(name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&beside)
-        {
-            Ok(file) => return Ok((beside, file)),
+        let ending = format!(".{}.{attempt}{TEMPORARY}", std::process::id());
+        let temporary = beside(path, &ending);
+        match options.open(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
             Err(error) if error.kind() == ErrorKind::AlreadyExists && attempt < 1000 => {
                 attempt += 1
             }
@@ -381,12 +529,10 @@ fn create_beside(path: &Path) -> std::io::Result<(PathBuf, File)> {
 /// Moves what `path` holds to a new name beside it and gives that name, or
 /// `None` when there is nothing at `path`.
 fn move_aside(path: &Path) -> std::io::Result<Option<PathBuf>> {
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-        Ok(_) => {}
+    if metadata(path)?.is_none() {
+        return Ok(None);
     }
-    let (backup, _) = create_beside(path)?;
+    let (backup, _) = create_beside(path, true)?;
     if let Err(error) = std::fs::rename(path, &backup) {
         let _ = std::fs::remove_file(&backup);
         return Err(error);

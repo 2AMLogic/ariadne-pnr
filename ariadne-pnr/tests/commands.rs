@@ -958,3 +958,99 @@ fn a_special_file_is_not_replaced() {
         .is_fifo());
     assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
 }
+
+/// A run whose report is stuck on standard output has published its DEF and
+/// may still take it back, so no other run may write that path meanwhile.
+#[cfg(unix)]
+#[test]
+fn a_run_cannot_write_what_another_run_may_still_roll_back() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let dir = scratch("overlap");
+    let (def_out, _) = earlier_pair(&dir);
+    let report = dir.join("cts.json");
+
+    // A pipe that is already full holds the placement at its report.
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut filler = writer.try_clone().unwrap();
+    let fill = std::thread::spawn(move || {
+        let _ = filler.write_all(&vec![0; 4 << 20]);
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let mut place = Command::new(env!("CARGO_BIN_EXE_ariadne-place"))
+        .args(lef_def(&[CTS_TECH, CTS_CELLS], CTS_DESIGN))
+        .arg("--def-out")
+        .arg(&def_out)
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while std::fs::read_to_string(&def_out).map_or(true, |text| text == "old DEF") {
+        assert!(start.elapsed() < Duration::from_secs(120), "no DEF");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let placed = read(&def_out);
+
+    let cts = || {
+        CommandLine::cts(Path::new(CTS_DESIGN))
+            .flag("--request", Path::new("tests/fixtures/cts/request.json"))
+            .outputs(&def_out, Some(&report))
+            .run()
+    };
+    let refused = cts();
+    assert_eq!(refused.status, 3, "{}", refused.stderr);
+    assert!(refused.stderr.contains("another run is writing it"));
+    assert_eq!(read(&def_out), placed);
+    assert!(!report.exists());
+
+    drop(reader);
+    fill.join().unwrap();
+    assert_eq!(place.wait().unwrap().code(), Some(3));
+    assert_eq!(read(&def_out), "old DEF");
+
+    let run = cts();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert!(report.exists());
+    assert_eq!(entries(&dir), ["cts.json", "out.def", "report.json"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_file_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("modes");
+    let (def_out, report) = earlier_pair(&dir);
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let set = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let run = |def_out: &Path, report: &Path| {
+        let status = Command::new("sh")
+            .args(["-c", "umask 022; exec \"$@\"", "sh"])
+            .arg(env!("CARGO_BIN_EXE_ariadne-place"))
+            .args(lef_def(&[CTS_TECH, CTS_CELLS], CTS_DESIGN))
+            .arg("--def-out")
+            .arg(def_out)
+            .arg("--output")
+            .arg(report)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+
+    set(&def_out, 0o600);
+    set(&report, 0o664);
+    run(&def_out, &report);
+    assert_ne!(read(&def_out), "old DEF");
+    assert_eq!(mode(&def_out), 0o600);
+    assert_eq!(mode(&report), 0o664);
+
+    // A new file gets what the umask allows.
+    let (new_def, new_report) = (dir.join("new.def"), dir.join("new.json"));
+    run(&new_def, &new_report);
+    assert_eq!(mode(&new_def), 0o644);
+    assert_eq!(mode(&new_report), 0o644);
+}

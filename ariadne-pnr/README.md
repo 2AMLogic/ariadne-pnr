@@ -520,7 +520,12 @@ back and leaves no file of the run; a run that is killed while publishing is
 not rolled back, and text a failing standard output already accepted cannot
 be taken back. An output path must be absent or a regular file (a directory,
 FIFO, device or symbolic link is refused), and `--def-out` and `--output`
-must not be two spellings of one file. A stage that refuses the design prints
+must not be two spellings of one file. A file
+that replaces another keeps its permission bits and group (access control
+lists and ownership are not carried over). While a run publishes, it holds an
+advisory lock beside each output path, and a second run that would write one
+of those paths exits 3 without changing it; names ending in `.ariadne-tmp` or
+`.ariadne-lock` are reserved for these files and refused as outputs. A stage that refuses the design prints
 the library's typed error on standard error and exits 1; an input that does
 not read does the same, naming its path; a usage error exits 2; an output
 that could not be written exits 3. Two runs on one input give byte-identical
