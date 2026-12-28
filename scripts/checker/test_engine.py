@@ -40,7 +40,7 @@ class EngineRun(unittest.TestCase):
         return {"instance_count": 50}
 
     @staticmethod
-    def measured(name, command, build, work):
+    def measured(name, command, build, work, *, extra_env=None):
         if name == "place_pins":
             (build / "floorplan.def").write_text("DIEAREA ( 0 0 ) ( 4000 6000 ) ;\nCOMPONENTS 0 ;")
         elif name == "extract_spef":
@@ -61,13 +61,13 @@ class EngineRun(unittest.TestCase):
     def test_only_an_identified_stage_error_is_a_completed_stop(self):
         for stage in ("place", "route"):
             message = f"place_route: {stage}: work limit\n{stage} (Debug): WorkLimit"
-            self.executable(self.binary, f"echo '{message}' >&2\nexit 1")
+            # $6 is the value of the runner's `--def`.
+            self.executable(self.binary, f"echo \"$6\" >argument\necho '{message}' >&2\nexit 1")
             result = self.execute()
             self.assertEqual((result["outcome"], result["stage"]), ("stopped", stage))
-            self.assertEqual(result["gcell_um"], [1.84, 2.72])
-            grid = (self.design / result["run_directory"] / "build/routable.def").read_text()
-            self.assertIn("GCELLGRID X 0 DO 3 STEP 1840", grid)
-            self.assertIn("GCELLGRID Y 0 DO 3 STEP 2720", grid)
+            # The engine reads the floorplan as OpenROAD wrote it.
+            build = self.design / result["run_directory"] / "build"
+            self.assertEqual((build / "argument").read_text().strip(), str(build.resolve() / "floorplan.def"))
 
         last_result = self.result.read_bytes()
         for body, status in [

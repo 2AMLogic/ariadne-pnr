@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Build the pinned OpenROAD baselines, check them, seed faults into them,
-and run one design through this engine.
+"""Build and check the pinned baselines and compare the engine with OpenROAD.
 
     run.py baseline DESIGN --work DIR
     run.py check    DESIGN --work DIR --checker PATH
     run.py faults   DESIGN --work DIR --checker PATH
     run.py engine   DESIGN --work DIR --engine PATH [--checker PATH]
+    run.py place    DESIGN --work DIR --placer PATH --metrics PATH
 
 `manifest.json` pins the upstream RTL by commit and SHA-256, a design kept in
 this repository by SHA-256 alone, the PDK files by SHA-256 and the tools by
-version. `docs/checker-baselines.md` records the baseline results and
-`docs/sky130-block.md` the engine run. Standard library only; the tools are
-run as programs.
+version. The results are in `docs/checker-baselines.md` for the baselines,
+`docs/sky130-block.md` for the engine run and `docs/placement-serv-sky130.md`
+for the placement comparison. The runner uses the standard library and
+invokes the tools as programs.
 """
 
 import argparse
@@ -30,6 +31,7 @@ HERE = Path(__file__).resolve().parent
 MANIFEST = json.loads((HERE / "manifest.json").read_text())
 TOOLS = MANIFEST["tools"]
 THREADS = 2
+PLACE_AND_ROUTE = ["klt", "place-and-route", "--backend", "local", "--threads", str(THREADS), "--format", "json"]
 
 # GDSII layer and datatype of each LEF routing and cut layer of sky130.
 CONDUCTORS = [("li1", 67), ("met1", 68), ("met2", 69), ("met3", 70), ("met4", 71), ("met5", 72)]
@@ -94,7 +96,7 @@ def environment(work, peak=None):
     return env
 
 
-def measured(name, command, cwd, work, allowed=(0,)):
+def measured(name, command, cwd, work, allowed=(0,), *, extra_env=None):
     """Run one step, returning its wall time, the peak resident set of its
     largest host process and the peak memory of its OpenROAD containers."""
     logs = cwd / "logs"
@@ -106,7 +108,7 @@ def measured(name, command, cwd, work, allowed=(0,)):
         status = subprocess.run(
             ["/usr/bin/time", "-f", "%e %M", "-o", str(times), *command],
             cwd=cwd,
-            env=environment(work, peak),
+            env=environment(work, peak) | (extra_env or {}),
             stdout=out,
             stderr=err,
         ).returncode
@@ -260,12 +262,13 @@ def floorplan(design, work, directory):
     top = MANIFEST["designs"][design]["top"]
     # `klt place-and-route` to the floorplan stage, then `place-pins.tcl` on
     # its checkpoint: `floorplan.def`, with every port placed.
-    par = ["klt", "place-and-route", "--backend", "local", "--threads", str(THREADS), "--format", "json"]
-    steps["floorplan"], _ = measured("floorplan", [*par, "floorplan.json"], run, work)
-    os.environ["OPENROAD_CHECKER_DB"] = str(run / f".klt/place-and-route/{top}_floorplan.odb")
-    os.environ["OPENROAD_CHECKER_OUT"] = str(run / "floorplan.def")
+    steps["floorplan"], _ = measured("floorplan", [*PLACE_AND_ROUTE, "floorplan.json"], run, work)
     steps["place_pins"], _ = measured(
-        "place_pins", ["openroad", "-no_init", "-exit", "place-pins.tcl"], run, work
+        "place_pins", ["openroad", "-no_init", "-exit", "place-pins.tcl"], run, work,
+        extra_env={
+            "OPENROAD_CHECKER_DB": str(run / f".klt/place-and-route/{top}_floorplan.odb"),
+            "OPENROAD_CHECKER_OUT": str(run / "floorplan.def"),
+        },
     )
     return run, steps, synthesized
 
@@ -276,9 +279,8 @@ def baseline(design, work):
     run, steps, synthesized = floorplan(design, work, work / design)
     submission = work / design / "submission"
     shutil.rmtree(run / ".klt/place-and-route")
-    par = ["klt", "place-and-route", "--backend", "local", "--threads", str(THREADS), "--format", "json"]
     steps["place_and_route"], out = measured(
-        "place_and_route", [*par, "place-and-route.json"], run, work
+        "place_and_route", [*PLACE_AND_ROUTE, "place-and-route.json"], run, work
     )
     routed = json.loads(out)
     os.environ["OPENROAD_CHECKER_DB"] = str(run / f".klt/place-and-route/{top}_route.odb")
@@ -351,11 +353,13 @@ def check(design, work, checker):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=["baseline", "check", "faults", "engine"])
+    parser.add_argument("command", choices=["baseline", "check", "faults", "engine", "place"])
     parser.add_argument("design", choices=sorted(MANIFEST["designs"]))
     parser.add_argument("--work", type=Path, required=True, help="directory for every output")
     parser.add_argument("--checker", type=Path, help="the ariadne-check binary")
     parser.add_argument("--engine", type=Path, help="the place_route example binary")
+    parser.add_argument("--placer", type=Path, help="the ariadne-place binary, a release build")
+    parser.add_argument("--metrics", type=Path, help="the ariadne-metrics binary")
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -365,6 +369,12 @@ def main():
         if not args.engine:
             parser.error("engine needs --engine")
         return engine(args.design, work, args.engine, args.checker)
+    if args.command == "place":
+        if not (args.placer and args.metrics):
+            parser.error("place needs --placer and --metrics")
+        import place
+
+        return place.run(args.design, work, args.placer.resolve(), args.metrics.resolve())
     if not args.checker:
         parser.error(f"{args.command} needs --checker")
     checker = args.checker.resolve()
@@ -373,25 +383,6 @@ def main():
     import faults
 
     return faults.run(args.design, work, checker)
-
-
-def gcell_grid(text, x_step, y_step):
-    """`text` with a `GCELLGRID` on each axis added before the first
-    component, if it declares none. The grid starts at the die's origin and
-    its lines lie inside the die."""
-    if "GCELLGRID" in text:
-        return text
-    match = re.search(r"^DIEAREA \( (-?\d+) (-?\d+) \) \( (-?\d+) (-?\d+) \) ;", text, re.M)
-    if not match:
-        sys.exit("the floorplan DEF declares no DIEAREA")
-    (x0, y0, x1, y1) = map(int, match.groups())
-    lines = []
-    for axis, start, end, step in (("X", x0, x1, x_step), ("Y", y0, y1, y_step)):
-        count = (end - start) // step + 1
-        lines.append(f"GCELLGRID {axis} {start} DO {count} STEP {step} ;")
-    grid = "\n".join(lines) + "\n"
-    at = text.index("COMPONENTS ")
-    return text[:at] + grid + text[at:]
 
 
 def engine(design, work, engine_binary, checker):
@@ -414,9 +405,6 @@ def engine_attempt(design, work, attempt, engine_binary, checker):
     top = spec["top"]
     run, steps, synthesized = floorplan(design, work, attempt)
     submission = attempt / "submission"
-    gcell = [round(um * 1000) for um in spec["gcell_um"]]
-    floor = (run / "floorplan.def").read_text()
-    (run / "routable.def").write_text(gcell_grid(floor, *gcell))
     engine_binary = engine_binary.resolve()
 
     command = [
@@ -426,7 +414,7 @@ def engine_attempt(design, work, attempt, engine_binary, checker):
         "--cells",
         str(submission / "cells.lef"),
         "--def",
-        str(run / "routable.def"),
+        str(run / "floorplan.def"),
         "--placed",
         str(run / "placed.def"),
         "--routed",
@@ -445,7 +433,6 @@ def engine_attempt(design, work, attempt, engine_binary, checker):
         "design": design,
         "top": top,
         "synthesized_cells": synthesized["instance_count"],
-        "gcell_um": spec["gcell_um"],
         "steps": steps,
         "engine_exit": status,
     }

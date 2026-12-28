@@ -621,16 +621,16 @@ fn the_command_writes_the_library_result_or_nothing() {
     let good = write(&dir, "good.json", REQUEST);
     let bad = write(&dir, "bad.json", &replaced(REQUEST, "S2_Cut2_S3", "nope"));
     let command = |request: &Path, out: &str| {
-        Command::new(env!("CARGO_BIN_EXE_ariadne-power"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ariadne-power"));
+        command
             .args(["--lef".as_ref(), lefs[0].as_os_str()])
             .args(["--lef".as_ref(), lefs[1].as_os_str()])
             .args(["--def".as_ref(), def_in.as_os_str()])
             .args(["--request".as_ref(), request.as_os_str()])
-            .args(["--def-out".as_ref(), dir.join(out).as_os_str()])
-            .output()
-            .expect("the command runs")
+            .args(["--def-out".as_ref(), dir.join(out).as_os_str()]);
+        command
     };
-    let done = command(&good, "out.def");
+    let done = command(&good, "out.def").output().unwrap();
     assert_eq!(done.status.code(), Some(0), "{done:?}");
     let written = std::fs::read_to_string(dir.join("out.def")).expect("the DEF");
     assert_eq!(written, format!("{}\n", output()));
@@ -639,7 +639,32 @@ fn the_command_writes_the_library_result_or_nothing() {
         String::from_utf8_lossy(&done.stdout),
         format!("{}\n", report.to_json())
     );
-    let refused = command(&bad, "none.def");
+    let report_path = dir.join("report.json");
+    let to_file = command(&good, "file.def")
+        .arg("--output")
+        .arg(&report_path)
+        .output()
+        .unwrap();
+    assert!(to_file.status.success(), "{to_file:?}");
+    assert!(to_file.stdout.is_empty());
+    assert_eq!(std::fs::read(&report_path).unwrap(), done.stdout);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("file.def")).unwrap(),
+        written
+    );
+
+    let alias = command(&good, "out.def")
+        .arg("--output")
+        .arg(dir.join("out.def"))
+        .output()
+        .unwrap();
+    assert_eq!(alias.status.code(), Some(2), "{alias:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.def")).unwrap(),
+        written
+    );
+
+    let refused = command(&bad, "none.def").output().unwrap();
     assert_eq!(refused.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("unknown via"));
     assert!(!dir.join("none.def").exists());

@@ -95,18 +95,26 @@ MACRO cell
 END cell
 ";
 
-/// A technology with two orthogonal routing layers, a diagonal one and a cut.
-fn technology(scale: i64, macros: &str) -> Technology {
-    let source = format!(
+/// The technology of a library: two orthogonal routing layers, a diagonal
+/// one and a cut, with its units and no macro.
+fn technology_text(scale: i64) -> String {
+    format!(
         "VERSION 5.8 ; UNITS DATABASE MICRONS {scale} ; END UNITS\n\
          LAYER m1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.340 ; WIDTH 0.140 ; END m1\n\
          LAYER m2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.460 ; WIDTH 0.140 ; END m2\n\
          LAYER m3 TYPE ROUTING ; DIRECTION DIAG45 ; PITCH 0.340 ; WIDTH 0.140 ; END m3\n\
          LAYER m4 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.460 ; WIDTH 0.140 ; END m4\n\
-         LAYER cut1 TYPE CUT ; WIDTH 0.026 ; SPACING 0.040 ; END cut1\n\
-         {macros}\nEND LIBRARY\n"
-    );
-    lef::parse(&source).unwrap()
+         LAYER cut1 TYPE CUT ; WIDTH 0.026 ; SPACING 0.040 ; END cut1\n"
+    )
+}
+
+/// A technology with the macros appended.
+fn technology(scale: i64, macros: &str) -> Technology {
+    lef::parse(&format!(
+        "{}{macros}\nEND LIBRARY\n",
+        technology_text(scale)
+    ))
+    .unwrap()
 }
 
 fn parse_design(scale: i64, body: &str) -> def::Design {
@@ -2143,6 +2151,90 @@ fn the_cli_prints_what_the_library_prints() {
     let run = cli().args(["--help"]).output().unwrap();
     assert_eq!(run.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&run.stderr).contains("--top-hotspots"));
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// A PDK ships its technology and its cells as two LEF files, and the check
+/// request lists them in that order. The command reads the same list: the
+/// report is the one the library gives once the cells are loaded, and a cell
+/// LEF at another scale is refused by name.
+#[test]
+fn the_cli_reads_a_technology_lef_followed_by_a_cell_lef() {
+    let directory = scratch("split-lef");
+    let technology = directory.join("tech.lef");
+    let cells = directory.join("cells.lef");
+    let def = directory.join("design.def");
+    std::fs::write(
+        &technology,
+        format!("{}END LIBRARY\n", technology_text(1000)),
+    )
+    .unwrap();
+    std::fs::write(
+        &cells,
+        format!("VERSION 5.8 ; UNITS DATABASE MICRONS 1000 ; END UNITS\n{LIBRARY}\nEND LIBRARY\n"),
+    )
+    .unwrap();
+    let design_text = format!(
+        "VERSION 5.8 ; DESIGN split ; UNITS DISTANCE MICRONS 1000 ;\n{}\n{}\n{}\nEND DESIGN\n",
+        die(20000, 10000),
+        components_section(
+            2,
+            "- c asym + PLACED ( 10000 2000 ) N ;\n- e cell + PLACED ( 12000 2000 ) FS ;\n"
+        ),
+        nets_section(1, "- n ( c P ) ( e A ) ;")
+    );
+    std::fs::write(&def, &design_text).unwrap();
+
+    let mut library = lef::parse(&std::fs::read_to_string(&technology).unwrap()).unwrap();
+    lef::load_cells(&std::fs::read_to_string(&cells).unwrap(), &mut library).unwrap();
+    assert_eq!(library.macros.len(), 8);
+    let design = def::parse(&design_text).unwrap();
+    let report = evaluate(&library, &design, &grid(4, 2), None).unwrap();
+    assert_eq!(report.population.movable, 2);
+
+    let run = cli()
+        .args([
+            "--lef",
+            technology.to_str().unwrap(),
+            "--lef",
+            cells.to_str().unwrap(),
+        ])
+        .args(["--def", def.to_str().unwrap(), "--grid", "4x2"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert_eq!(stdout.trim_end(), report.to_json());
+
+    let other = directory.join("other.lef");
+    std::fs::write(
+        &other,
+        "VERSION 5.8 ; UNITS DATABASE MICRONS 2000 ; END UNITS\nMACRO small\n  CLASS CORE ;\n  SIZE 0.010 BY 0.005 ;\nEND small\nEND LIBRARY\n",
+    )
+    .unwrap();
+    let run = cli()
+        .args([
+            "--lef",
+            technology.to_str().unwrap(),
+            "--lef",
+            other.to_str().unwrap(),
+            "--def",
+            def.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("invalid_input"), "{stderr}");
+    assert!(stderr.contains(&other.display().to_string()), "{stderr}");
+    assert!(
+        stderr.contains("conflicts with technology scale"),
+        "{stderr}"
+    );
     let _ = std::fs::remove_dir_all(&directory);
 }
 

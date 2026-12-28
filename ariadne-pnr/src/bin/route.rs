@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! ariadne-route --lef FILE [--lef FILE ...] --def FILE --def-out FILE [--via-cost N]
-//!                [--max-iterations N] [--output FILE]
+//!                [--gcell-size X Y] [--max-iterations N] [--output FILE]
 //! ```
 //!
 //! The first `--lef` is the technology LEF and every other one a cell LEF.
@@ -17,7 +17,6 @@
 #[path = "cli/mod.rs"]
 mod cli;
 
-use ariadne_pnr::def;
 use ariadne_pnr::route::flow::{route, Options};
 use std::process::ExitCode;
 
@@ -27,10 +26,15 @@ const USAGE: &str = "ariadne-route: route every signal net of a placed DEF desig
 Usage: ariadne-route --lef FILE [--lef FILE ...] --def FILE --def-out FILE [options]
 
   --lef FILE             LEF 5.8 files: the technology first, then the cells
-  --def FILE             DEF 5.8 design to route, placed, with its GCELLGRID
+  --def FILE             DEF 5.8 design to route, placed
   --def-out FILE         write the routed DEF here
   --via-cost N           cost of a via edge of the coarse grid, in wire edges
                          (default 1)
+  --gcell-size X Y       GCell width and height in DEF database units, for a
+                         DEF without a GCELLGRID, which gets one from its
+                         DIEAREA (default: 3 steps of the finest TRACKS on
+                         each axis, the height at most the row pitch). A DEF
+                         with a GCELLGRID keeps it
   --max-iterations N     iteration limit of the coarse and the detailed route
                          (default 50)
   --output FILE          write the report here instead of standard output
@@ -53,11 +57,8 @@ fn run(args: &Args) -> Result<(), cli::Failure> {
     let library = args.files.library()?;
     let design = args.files.design(&library)?;
     let routed = route(&design, &library, &args.options).map_err(cli::stage)?;
-    let def = def::write(&routed.design)
-        .map_err(|error| cli::Failure::Output(format!("cannot write the DEF: {error}")))?;
     cli::emit(
-        &args.files.def_out,
-        &def,
+        &[(&args.files.def_out, &routed.design)],
         args.files.output.as_deref(),
         &routed.report.to_json(),
     )
@@ -74,6 +75,11 @@ fn parse_args() -> Result<Args, String> {
         }
         match flag.as_str() {
             "--via-cost" => options.via_cost = cli::number(&flag, &mut arguments)?,
+            "--gcell-size" => {
+                let width = cli::number(&flag, &mut arguments)?;
+                let height = cli::number(&flag, &mut arguments)?;
+                options.gcell_size = Some((width, height));
+            }
             "--max-iterations" => {
                 let limit = cli::number::<u32>(&flag, &mut arguments)?;
                 options.global.max_iterations = limit;
@@ -84,7 +90,7 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(Args {
-        files: common.finish()?,
+        files: common.finish(None)?,
         options,
     })
 }

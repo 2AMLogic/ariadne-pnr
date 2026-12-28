@@ -55,6 +55,29 @@ fn a_failed_publication_restores_the_earlier_pair() {
 }
 
 #[test]
+fn a_failed_third_publication_restores_replacements_and_removes_new_files() {
+    let dir = scratch("restore-three");
+    std::fs::write(dir.join("out.def"), "old DEF").unwrap();
+    std::fs::write(dir.join("report.json"), "old report").unwrap();
+    let [placed, report] = pair(&dir);
+    let outputs = [
+        placed,
+        (dir.join("global.def"), "new global DEF".into()),
+        report,
+    ];
+    assert!(cli::publish(&outputs, fail_the_report).is_err());
+    assert_eq!(entries(&dir), ["out.def", "report.json"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.def")).unwrap(),
+        "old DEF"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("report.json")).unwrap(),
+        "old report"
+    );
+}
+
+#[test]
 fn a_failed_publication_of_a_first_run_leaves_nothing() {
     let dir = scratch("first");
     assert!(cli::publish(&pair(&dir), fail_the_report).is_err());

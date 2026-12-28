@@ -16,7 +16,6 @@
 #[path = "cli/mod.rs"]
 mod cli;
 
-use ariadne_pnr::def;
 use ariadne_pnr::power::{generate, Request};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -51,11 +50,8 @@ fn run(args: &Args) -> Result<(), cli::Failure> {
     let request = Request::parse_json(&cli::read(&args.request)?)
         .map_err(|error| cli::unreadable(&args.request, &error.to_string()))?;
     let outcome = generate(&design, &library, &request).map_err(cli::stage)?;
-    let def = def::write(&outcome.design)
-        .map_err(|error| cli::Failure::Output(format!("cannot write the DEF: {error}")))?;
     cli::emit(
-        &args.files.def_out,
-        &def,
+        &[(&args.files.def_out, &outcome.design)],
         args.files.output.as_deref(),
         &outcome.report.to_json(),
     )
@@ -76,7 +72,7 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    let files = common.finish()?;
+    let files = common.finish(None)?;
     Ok(Args {
         files,
         request: request.ok_or_else(|| "--request is required".to_owned())?,

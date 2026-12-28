@@ -44,8 +44,18 @@ The import check reads the fixture as committed and rewrites nothing. The GF180-
 
 `ariadne_pnr::route::flow::route` takes a placed DEF design with its LEF
 library and returns the design with the `+ ROUTED` wiring of every signal
-net added and a report of the schema `ariadne-pnr/route/1`. Each terminal of
-a net is one GCell of the DEF's `GCELLGRID`, `route::global` routes the
+net added and a report of the schema `ariadne-pnr/route/1`. A DEF without a
+`GCELLGRID` gets one derived from its `DIEAREA`, `TRACKS` and `ROW`s by
+`route::supply::derived_gcell_grids`, written into the routed DEF:
+`Options::gcell_size` (`ariadne-route --gcell-size X Y`, DEF database units)
+sets the cell size, and without it each cell spans three steps of the finest
+tracks on each axis, its height at most the row pitch. The lines start at the
+die's lower left corner and the last cell widens to end on the far edge. A
+grid the DEF declares is used unchanged, a grid on one axis is refused, and
+the report's `grid.source` says `read` or `derived`, with the steps of a
+derived grid. Cells much larger than the default can leave a net whose
+terminals share one cell without a path. Each terminal of
+a net is one GCell of that grid, `route::global` routes the
 cells on the capacity grid `route::supply` derives from the tracks, the
 blockages, the obstructions of the placed components and the wiring of
 `SPECIALNETS`, `route::flow::guides` turns each net's tree
@@ -218,6 +228,15 @@ boundary pins and costs wirelength (0.3 gives 7,960,832 DBU), so treat it
 as a knob to tune per floorplan rather than as a default. The metrics of
 each run come from `ariadne_pnr::metrics`, whose `tightness`, `empty_sites`
 and `groups` objects report those quantities on any placed design.
+
+On a real design, `ariadne-place` places the SERV floorplan DEF of
+the checker baseline on `sky130A` / `sky130_fd_sc_hd` through `place` and
+`legalize::verify`; OpenROAD `check_placement` finds no violation in the
+written DEF, and `ariadne-metrics`, whose `--lef` takes the technology LEF
+followed by the cell LEFs, measures its HPWL at 16,950,280 DBU against
+19,223,877.5 DBU of an OpenROAD placement of the same DEF
+([`docs/placement-serv-sky130.md`](../docs/placement-serv-sky130.md) records
+the settings, versions, hardware and reproducing command).
 
 ### Timing guidance
 
@@ -550,6 +569,58 @@ is not checked (DRC spacing, voltage drop, electromigration, well ties, feeding
 a macro whose pins no rail abuts), are in the `ariadne_pnr::power` module
 documentation.
 
+## Pin placement
+
+`place::pins::place_pins`, and the `ariadne-place-pins` command over it,
+give every unplaced top-level signal pin a track on the die edge, ahead of
+global placement, which needs every pin a net names to have a position. The
+caller names the horizontal routing layers, for the left and right edges, and
+the vertical ones, for the bottom and top edges:
+
+```
+cargo run -p ariadne-pnr --bin ariadne-place-pins -- \
+    --lef tests/fixtures/pins/technology.lef --lef tests/fixtures/pins/macros.lef \
+    --def tests/fixtures/pins/design.def \
+    --def-out pinned.def --hor-layer Across --ver-layer Up
+```
+
+Supply pins, `SPECIAL` pins and placed pins are left as they are. A pin is
+the layer's `WIDTH` across its track and `--depth` into the die (the width
+unless given), clears by `SPACING` or `SPACINGTABLE` the other pins, placed
+macro metal, blockages and existing wiring, and stays out of hard placement
+blockages. That is a clearance check, not a routability check: metal near
+the edge can leave a legal pin the router cannot reach. `MINWIDTH` and minimum `AREA` are not modelled, so a square pin
+can be below a process's minimum area; give `--depth` where that matters.
+The die must be a rectangle, the LEF and DEF must state the same database
+units, and each named layer needs `TRACKS` in the DEF.
+
+Pins whose nets have located endpoints (placed cells or pins) are assigned at
+minimum total half-perimeter wirelength, which is the optimum over the slots
+when no net holds more than one pin to assign. Pins of nets that share
+several are then moved or swapped while that shortens the total, a local
+optimum. Endpoints on unplaced cells are left out, and pins with nothing
+located are spread evenly over the free slots. The
+`ariadne_pnr::place::pins` module documentation states the rules in full.
+The report is `ariadne-pnr/pin-place/1`; too few slots is a typed error with
+both counts, and nothing is written. The command follows the conventions of
+the [stage commands](#stage-commands). Test with:
+
+```
+cargo test -p ariadne-pnr --test pin_place
+```
+
+On the 21 ports of the counter block ([`docs/sky130-block.md`](../docs/sky130-block.md)),
+measured on one component placement (this engine's, made with OpenROAD's
+pins in place), the total HPWL of the 21 port nets is 498.85 um with the pins
+of OpenROAD 26Q3-1510-g6cb3f2b704 `place_pins -hor_layers met3 -ver_layers
+met2` and 460.91 um with this stage's on the same layers; over all nets it is
+750.38 um and 712.45 um. This is one small design, recorded on 2026-12-28 on
+an 8-vCPU AWS dispatch worker, and is not a claim beyond it. To reproduce, run
+`scripts/checker/run.py engine counter` as that document describes, run
+`ariadne-place` on its `floorplan.def`, remove the port shapes and placements
+from the result, run `ariadne-place-pins`, and evaluate both DEFs with
+`metrics::evaluate` over the technology and cell LEFs.
+
 ## Stage commands
 
 `ariadne-place`, `ariadne-cts` and `ariadne-route` run placement, clock-tree
@@ -565,8 +636,8 @@ report on standard output, is written. A failure puts the earlier files
 back and leaves no file of the run; a run that is killed while publishing is
 not rolled back, and text a failing standard output already accepted cannot
 be taken back. An output path must be absent or a regular file (a directory,
-FIFO, device or symbolic link is refused), and `--def-out` and `--output`
-must not be two spellings of one file. A file
+FIFO, device or symbolic link is refused). All requested output paths must
+be distinct, including hard links to the same file on Unix. A file
 that replaces another keeps its permission bits and group (access control
 lists and ownership are not carried over). While a run publishes, it holds an
 advisory lock beside each output path, and a second run that would write one
@@ -589,13 +660,16 @@ names (`--seed`, `--target-density`, `--overflow-threshold`,
 `--max-iterations`, `--max-records`, `--periphery-bias`,
 `--cohesion-weight`, `--guide-weight`, `--critical-net-weight`) and
 `--guidance FILE` reads an `ariadne-pnr/chronos-guidance/1` document. The
-report is the `ariadne-pnr/global-place/2` telemetry.
+`ariadne-pnr/global-place/3` report includes convergence telemetry,
+legalization displacement and operation counts, and the result of verifying
+the legalized design. Use `--global-def-out` for the pre-legalization
+positions rounded to DEF units, suitable for `ariadne-metrics --reference`.
 
 ```
 cargo run -p ariadne-pnr --bin ariadne-place -- \
     --lef tests/fixtures/cts/technology.lef --lef tests/fixtures/cts/macros.lef \
     --def tests/fixtures/cts/design.def \
-    --def-out placed.def --output place.json --seed 7
+    --def-out placed.def --global-def-out global.def --output place.json --seed 7
 ```
 
 **Clock-tree buffering.** The request is an `ariadne-pnr/cts-request/1`
