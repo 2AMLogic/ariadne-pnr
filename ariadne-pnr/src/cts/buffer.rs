@@ -113,10 +113,17 @@
 //!   name, its driver and the sinks and buffer inputs the source drives; each
 //!   new net keeps the `USE` and the `NONDEFAULTRULE` of the original, and
 //!   carries no wiring.
-//! - **Limits after rebalancing.** The rebalanced wire can be longer than
-//!   the designed, so a buffer designed at its limit may end above it: its
-//!   stage is `fail` and a diagnostic names it. The design is returned all
-//!   the same, as the tree is legal and connected.
+//! - **Limits after placement.** Placement can make the rebalanced wire
+//!   longer than the designed, so a buffer chosen at its limit may end above
+//!   it. The tree is then planned again, at most eight times in all, with the
+//!   largest excess reserved under every limit. An overload that remains, or
+//!   a headroom no tree can keep, is [`BufferError::StageOverload`], without
+//!   a design.
+//! - **Routed wiring.** As in [`crate::repair`], a `PLACED` instance with a
+//!   signal pin on a wired net stays where it is, as does one whose move
+//!   would take a supply pin off its wiring or bring metal onto another
+//!   net's; a buffer that would touch another net's wiring is
+//!   [`BufferError::RoutingShort`].
 //! - **Out of scope.** Liberty parsing, slew, useful skew, clock gates,
 //!   routing and the drive resistance of the source.
 //!
@@ -132,7 +139,7 @@
 //! in the order of the tree and `omitted` counts the rest, while every
 //! figure of `summary` covers the whole tree. A stage is one driver's net:
 //! `{ net, driver, component, cell, depth, load_ff, limit_ff, status, sinks,
-//! buffers, wire_dbu }`, its status `pass`, `fail` or `unverified` (the
+//! buffers, wire_dbu }`, its status `pass` or `unverified` (the
 //! source has no limit). A buffer is `{ component, cell, net, input_net,
 //! location, orientation, target, displacement_dbu, load_ff, limit_ff,
 //! status, delay_fs }` with `cell_index` naming the request's buffer. A
@@ -141,7 +148,7 @@
 //! of the rebalanced tree in their order, the source left out, each `{
 //! parent, from, to, pin, net, wire_dbu, detour_dbu }`, `parent` indexing
 //! the nodes with the source at `0`. `legalization` holds the legalizer's
-//! figures and `diagnostics` the diagnostics. Equal inputs give
+//! figures. Equal inputs give
 //! byte-identical JSON.
 
 use super::{balance, lengthened, topology, Cluster, CtsError, Region, Sink, Wire};
@@ -151,6 +158,8 @@ use crate::lef::{Macro, PinDirection, PinUse, Technology};
 use crate::legalize::{self, LegalizeError, Stats, Verification};
 use crate::metrics::geometry::{Library, Scale};
 use crate::metrics::{macro_library, pin_bounds, MetricsError};
+use crate::repair::electrical::Geometry;
+use crate::repair::{RepairError, RepairOptions};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -162,6 +171,9 @@ pub const MAX_ITEMS: usize = 256;
 /// to the largest arrival, that the balance keeps within floating-point
 /// rounding.
 pub const SKEW_BOUND: f64 = 1e-9;
+/// How many times a tree is planned before an overload after placement is
+/// the result.
+const PLAN_ATTEMPTS: usize = 8;
 
 /// A cell that may be inserted as a clock buffer.
 #[derive(Debug, Clone, PartialEq)]
@@ -303,8 +315,6 @@ pub struct Phase {
 pub enum Status {
     /// The load is stated, the limit too, and the load holds.
     Pass,
-    /// The load is stated, the limit too, and the load breaks it.
-    Fail,
     /// No limit is stated: the source's stage.
     Unverified,
 }
@@ -314,35 +324,9 @@ impl Status {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pass => "pass",
-            Self::Fail => "fail",
             Self::Unverified => "unverified",
         }
     }
-}
-
-/// The kind of a diagnostic, as the JSON spells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Code {
-    /// A buffer's load in the rebalanced tree breaks its limit.
-    LoadExceeded,
-}
-
-impl Code {
-    /// The spelling in the report.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::LoadExceeded => "load_exceeded",
-        }
-    }
-}
-
-/// What is wrong with the rebalanced tree, and where.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Diagnostic {
-    pub code: Code,
-    /// The buffer it concerns.
-    pub subject: String,
-    pub message: String,
 }
 
 /// One driver's net: the stage it drives.
@@ -463,7 +447,6 @@ pub struct Report {
     pub wire: Items<EdgeReport>,
     /// The figures of the legalization.
     pub legalization: Stats,
-    pub diagnostics: Items<Diagnostic>,
 }
 
 /// A design with its buffered clock tree, its three trees and the report.
@@ -522,6 +505,17 @@ pub enum BufferError {
     /// No buffer drives the capacitance below this merge, its sides
     /// buffered.
     LoadExceeded { merge: usize },
+    /// After placement and rebalancing, a buffer drives more than its
+    /// limit. No design comes back.
+    StageOverload {
+        component: String,
+        net: String,
+        load_ff: f64,
+        limit_ff: f64,
+    },
+    /// An inserted buffer could only be placed on routed wiring of another
+    /// net.
+    RoutingShort { component: String },
     /// The zero-skew tree could not be built.
     Tree(CtsError),
     /// A macro the pins come from could not be converted.
@@ -597,6 +591,20 @@ impl fmt::Display for BufferError {
             Self::LoadExceeded { merge } => write!(
                 f,
                 "no buffer drives the capacitance below merge {merge} with its sides buffered"
+            ),
+            Self::StageOverload {
+                component,
+                net,
+                load_ff,
+                limit_ff,
+            } => write!(
+                f,
+                "the placed stage {net} of buffer {component} loads {load_ff:.3} fF, over its \
+                 limit of {limit_ff:.3} fF"
+            ),
+            Self::RoutingShort { component } => write!(
+                f,
+                "buffer {component} would touch routed wiring of another net"
             ),
             Self::Tree(error) => error.fmt(f),
             Self::Library(error) => error.fmt(f),
@@ -1188,6 +1196,7 @@ fn assign(
     merges: &[(usize, usize)],
     wire: Wire,
     cells: &Cells<'_>,
+    headroom: f64,
 ) -> Result<Vec<Option<usize>>, BufferError> {
     let count = sinks.len();
     let origin = sinks[0].position;
@@ -1211,8 +1220,8 @@ fn assign(
                     + clusters[b].capacitance
                     + wire.capacitance * eb,
             )?;
-            match cells.holding(load) {
-                Some(cell) if load > cells.threshold() => {
+            match cells.holding(load + headroom) {
+                Some(cell) if load + headroom > cells.threshold() => {
                     assignment[count + merge] = Some(cell);
                     break (ea, eb);
                 }
@@ -1231,7 +1240,7 @@ fn assign(
                         return Err(BufferError::LoadExceeded { merge });
                     };
                     let load = clusters[side].capacitance;
-                    let cell = cells.holding(load).ok_or_else(|| {
+                    let cell = cells.holding(load + headroom).ok_or_else(|| {
                         if side < count {
                             BufferError::SinkTooHeavy {
                                 pin: spellings[side].clone(),
@@ -1417,7 +1426,8 @@ fn embed(
             clusters_of.push(Some(id));
             below = nodes.len() - 1;
         }
-        let to_children = local(from);
+        // `Region::nearest` takes rotated coordinates.
+        let to_children = Region::point(local(from))?.centre();
         let (a, b) = merges[id - count];
         for child in [b, a] {
             pending.push((child, below, clusters[child].region.nearest(to_children)));
@@ -1657,12 +1667,18 @@ fn edit(
     }
     // The original net keeps its driver and its remaining loads in their
     // order, then takes the inputs of the buffers the source drives.
-    let mut kept: HashSet<String> = original_sinks.iter().map(Pins::spelling).collect();
-    kept.insert(net.driver.spelling.clone());
+    // Connections are told apart by identity: a port may be spelled like a
+    // component pin.
+    let identity = |connection: &Connection| match connection {
+        Connection::Component { component, pin } => (Some(component.clone()), pin.clone()),
+        Connection::Pin(name) => (None, name.clone()),
+    };
+    let mut kept: HashSet<_> = original_sinks.iter().map(identity).collect();
+    kept.insert(identity(&net.driver.connection));
     let mut connections: Vec<Connection> = original
         .connections
         .iter()
-        .filter(|connection| kept.contains(&Pins::spelling(connection)))
+        .filter(|connection| kept.contains(&identity(connection)))
         .cloned()
         .collect();
     connections.extend(original_inputs);
@@ -1766,7 +1782,6 @@ impl Report {
         };
         let mut stages = Items::default();
         let mut buffers = Items::default();
-        let mut diagnostics = Items::default();
         let mut largest: Option<(f64, String, f64)> = None;
         for index in 0..count {
             let load = rebalanced.load[index];
@@ -1788,23 +1803,8 @@ impl Report {
                     let k = buffer_of[index].expect("a buffer node has its buffer");
                     let buffer = &inserted[k];
                     let cell = cells.get(cell);
-                    let status = if load <= cell.limit {
-                        Status::Pass
-                    } else {
-                        Status::Fail
-                    };
                     if largest.as_ref().is_none_or(|(value, _, _)| load > *value) {
                         largest = Some((load, buffer.name.clone(), cell.limit));
-                    }
-                    if status == Status::Fail {
-                        diagnostics.push(Diagnostic {
-                            code: Code::LoadExceeded,
-                            subject: buffer.name.clone(),
-                            message: format!(
-                                "the rebalanced load {load:.3} fF breaks the limit {limit:.3} fF",
-                                limit = cell.limit
-                            ),
-                        });
                     }
                     buffers.push(BufferReport {
                         component: buffer.name.clone(),
@@ -1821,7 +1821,7 @@ impl Report {
                         ),
                         load_ff: load,
                         limit_ff: cell.limit,
-                        status,
+                        status: Status::Pass,
                         delay_fs: cell.delay + cell.resistance * load,
                     });
                     stages.push(Stage {
@@ -1832,7 +1832,7 @@ impl Report {
                         depth: depth[index] + 1,
                         load_ff: load,
                         limit_ff: Some(cell.limit),
-                        status,
+                        status: Status::Pass,
                         sinks: stage_sinks[k],
                         buffers: stage_buffers[k],
                         wire_dbu: stage_wire[k],
@@ -1901,7 +1901,6 @@ impl Report {
             sinks: sink_reports,
             wire,
             legalization,
-            diagnostics,
         }
     }
 }
@@ -1943,100 +1942,146 @@ pub fn insert(
     let spellings: Vec<String> = net.sinks.iter().map(|sink| sink.spelling.clone()).collect();
     let sinks = kernel_sinks(&net.sinks);
     let merges = topology(&sinks)?;
-    let assignment = assign(&sinks, &spellings, &merges, request.wire, &cells)?;
-    let designed = embed(
-        &sinks,
-        &merges,
-        net.driver.position,
-        request.wire,
-        &cells,
-        &assignment,
-        None,
-    )?;
-    let (edited, mut inserted) = edit(design, &net, &designed, &cells)?;
-    let targets: HashMap<String, (f64, f64)> = inserted
-        .iter()
-        .map(|buffer| (buffer.name.clone(), buffer.target))
-        .collect();
-    let legalized = legalize::legalize(&edited, technology, &targets)?;
-    let verification = legalize::verify(&legalized.design, technology)?;
-    if !verification.is_legal() {
-        return Err(BufferError::Verify(verification));
-    }
-    for buffer in &mut inserted {
-        let component = legalized
-            .design
-            .components
+    // Placement can lengthen wire past what a buffer was chosen for. The
+    // tree is then planned again with the excess reserved under every limit.
+    let mut headroom = 0.0;
+    let mut overload = None;
+    let mut attempts = 0;
+    let (inserted, legalized, designed, legalized_tree, rebalanced) = loop {
+        let assignment = match assign(&sinks, &spellings, &merges, request.wire, &cells, headroom) {
+            Ok(assignment) => assignment,
+            // No tree keeps that headroom: the overload that asked for it
+            // stands.
+            Err(error) => return Err(overload.unwrap_or(error)),
+        };
+        let designed = embed(
+            &sinks,
+            &merges,
+            net.driver.position,
+            request.wire,
+            &cells,
+            &assignment,
+            None,
+        )?;
+        let (edited, mut inserted) = edit(design, &net, &designed, &cells)?;
+        let targets: HashMap<String, (f64, f64)> = inserted
             .iter()
-            .find(|component| component.name == buffer.name)
-            .expect("the legalizer keeps every component");
-        let at = match component.placement {
-            Placement::Placed(at) | Placement::Fixed(at) | Placement::Cover(at) => at,
-            Placement::Unplaced => {
-                return Err(BufferError::UnplacedComponent {
+            .map(|buffer| (buffer.name.clone(), buffer.target))
+            .collect();
+        let options = RepairOptions::default();
+        let routing = Geometry::build(design, technology, &options).map_err(routing_error)?;
+        let legalized = routing.legalize_holding(design, edited, &HashMap::new(), |edited| {
+            legalize::legalize(edited, technology, &targets)
+        })?;
+        let verification = legalize::verify(&legalized.design, technology)?;
+        if !verification.is_legal() {
+            return Err(BufferError::Verify(verification));
+        }
+        // The geometry of the edited design also knows the buffer cells.
+        let placed_routing =
+            Geometry::build(&legalized.design, technology, &options).map_err(routing_error)?;
+        for buffer in &mut inserted {
+            let component = legalized
+                .design
+                .components
+                .iter()
+                .find(|component| component.name == buffer.name)
+                .expect("the legalizer keeps every component");
+            let at = match component.placement {
+                Placement::Placed(at) | Placement::Fixed(at) | Placement::Cover(at) => at,
+                Placement::Unplaced => {
+                    return Err(BufferError::UnplacedComponent {
+                        component: buffer.name.clone(),
+                    })
+                }
+            };
+            if placed_routing.shorts(&buffer.name, &component.model, at) {
+                return Err(BufferError::RoutingShort {
                     component: buffer.name.clone(),
-                })
+                });
             }
+            (buffer.location, buffer.orientation) = (at.location, at.orientation);
+        }
+        // Every pin where the final placement puts it.
+        let library =
+            macro_library(&legalized.design, technology, scale).map_err(BufferError::Library)?;
+        let pins = Pins::new(&legalized.design, technology, request, library);
+        let placed = |connection: &Connection, spelling: &str| {
+            pins.terminal(connection)
+                .map(|(position, _)| position)
+                .ok_or_else(|| BufferError::UnknownConnection {
+                    pin: spelling.to_owned(),
+                })
         };
-        (buffer.location, buffer.orientation) = (at.location, at.orientation);
-    }
-    // Every pin where the final placement puts it.
-    let library =
-        macro_library(&legalized.design, technology, scale).map_err(BufferError::Library)?;
-    let pins = Pins::new(&legalized.design, technology, request, library);
-    let placed = |connection: &Connection, spelling: &str| {
-        pins.terminal(connection)
-            .map(|(position, _)| position)
-            .ok_or_else(|| BufferError::UnknownConnection {
-                pin: spelling.to_owned(),
+        let source = placed(&net.driver.connection, &net.driver.spelling)?;
+        let final_sinks: Vec<Sink> = net
+            .sinks
+            .iter()
+            .map(|sink| {
+                Ok(Sink {
+                    position: placed(&sink.connection, &sink.spelling)?,
+                    capacitance: sink.capacitance,
+                })
             })
-    };
-    let source = placed(&net.driver.connection, &net.driver.spelling)?;
-    let final_sinks: Vec<Sink> = net
-        .sinks
-        .iter()
-        .map(|sink| {
-            Ok(Sink {
-                position: placed(&sink.connection, &sink.spelling)?,
-                capacitance: sink.capacitance,
-            })
-        })
-        .collect::<Result<_, BufferError>>()?;
-    let mut pinned = Pinned {
-        input: vec![(0.0, 0.0); sinks.len() + merges.len()],
-        output: vec![(0.0, 0.0); sinks.len() + merges.len()],
-    };
-    for buffer in &inserted {
-        let cell = cells.get(buffer.cell);
-        let unknown = || BufferError::UnknownConnection {
-            pin: format!("{}/{}", buffer.name, cell.input),
+            .collect::<Result<_, BufferError>>()?;
+        let mut pinned = Pinned {
+            input: vec![(0.0, 0.0); sinks.len() + merges.len()],
+            output: vec![(0.0, 0.0); sinks.len() + merges.len()],
         };
-        let input = pins
-            .named_pin(&buffer.name, cell.input)
-            .ok_or_else(unknown)?;
-        let output = pins
-            .named_pin(&buffer.name, cell.output)
-            .ok_or_else(unknown)?;
-        pinned.input[buffer.cluster] = input;
-        pinned.output[buffer.cluster] = output;
-    }
-    let legalized_tree = displace(
-        &designed,
-        source,
-        &final_sinks,
-        &pinned,
-        request.wire,
-        &cells,
-    )?;
-    let rebalanced = embed(
-        &final_sinks,
-        &merges,
-        source,
-        request.wire,
-        &cells,
-        &assignment,
-        Some(&pinned),
-    )?;
+        for buffer in &inserted {
+            let cell = cells.get(buffer.cell);
+            let unknown = || BufferError::UnknownConnection {
+                pin: format!("{}/{}", buffer.name, cell.input),
+            };
+            let input = pins
+                .named_pin(&buffer.name, cell.input)
+                .ok_or_else(unknown)?;
+            let output = pins
+                .named_pin(&buffer.name, cell.output)
+                .ok_or_else(unknown)?;
+            pinned.input[buffer.cluster] = input;
+            pinned.output[buffer.cluster] = output;
+        }
+        let legalized_tree = displace(
+            &designed,
+            source,
+            &final_sinks,
+            &pinned,
+            request.wire,
+            &cells,
+        )?;
+        let rebalanced = embed(
+            &final_sinks,
+            &merges,
+            source,
+            request.wire,
+            &cells,
+            &assignment,
+            Some(&pinned),
+        )?;
+        let worst = inserted
+            .iter()
+            .map(|buffer| {
+                let load = rebalanced.load[buffer.node];
+                (load - cells.get(buffer.cell).limit, load, buffer)
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((excess, load, buffer)) = worst.filter(|&(excess, ..)| excess > 0.0) else {
+            break (inserted, legalized, designed, legalized_tree, rebalanced);
+        };
+        let error = BufferError::StageOverload {
+            component: buffer.name.clone(),
+            net: buffer.net.clone(),
+            load_ff: load,
+            limit_ff: cells.get(buffer.cell).limit,
+        };
+        attempts += 1;
+        if attempts == PLAN_ATTEMPTS {
+            return Err(error);
+        }
+        headroom += excess;
+        overload = Some(error);
+    };
     let report = Report::new(
         design,
         &net,
@@ -2050,6 +2095,14 @@ pub fn insert(
         trees: [designed, legalized_tree, rebalanced],
         report,
     })
+}
+
+fn routing_error(error: RepairError) -> BufferError {
+    match error {
+        RepairError::Legalize(error) => BufferError::Legalize(error),
+        RepairError::Library(error) => BufferError::Library(error),
+        other => unreachable!("reading routed geometry cannot fail with {other}"),
+    }
 }
 
 /// The range checks on a request that the pass does not repeat on the way.

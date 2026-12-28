@@ -291,6 +291,10 @@ sinks, inserts buffers bottom-up where a load exceeds a limit, places each
 buffer on a legal site near its merging point with `legalize::legalize`,
 splits the net so that the source and every buffer drive their own stage,
 and verifies the result with `legalize::verify`; an error returns no design.
+Instances on routed signal wiring stay where they are, as in
+`ariadne_pnr::repair`. Every buffer of a returned design holds its limit
+after placement: an excess is planned around by reserving it under the
+limits, and if it remains the result is an error naming the stage.
 It takes the wire's resistance and capacitance per DBU, the capacitance of
 every sink pin by `(cell, pin)`, and the buffer cells that may be inserted,
 each with its pins, input capacitance, drive resistance, intrinsic delay and

@@ -337,46 +337,15 @@ pub(super) fn run(
     let mut plan = Plan::new(design, guidance, options);
     plan.resolve(&geometry);
     plan.decide(&geometry);
-    let (mut edited, targets) = plan.apply();
+    let (edited, targets) = plan.apply();
     let edited_geometry = Geometry::build(&edited, technology, options)?;
     plan.check_connectivity(&edited, &edited_geometry)?;
     let membership = edited
         .region_membership()
         .map_err(|error| RepairError::Legalize(error.into()))?;
-    // A wired instance is an obstacle to the legalizer, then what it was.
-    let wired = geometry.wired_components();
-    let mut held = HashSet::new();
-    for component in &mut edited.components {
-        if let Placement::Placed(at) = component.placement {
-            if wired.contains(component.name.as_str()) {
-                component.placement = Placement::Fixed(at);
-                held.insert(component.name.clone());
-            }
-        }
-    }
-    // An instance that legalization would take off its routed supplies is
-    // held where it was and the design legalized again. Each retry fixes at
-    // least one more instance at its original placement.
-    let legalized = loop {
-        let mut legalized = legalize::legalize_with(&edited, technology, &targets, &membership)?;
-        let stranded = plan.stranded(&geometry, &legalized.design);
-        if stranded.is_empty() {
-            for component in &mut legalized.design.components {
-                if let Placement::Fixed(at) = component.placement {
-                    if held.contains(&component.name) {
-                        component.placement = Placement::Placed(at);
-                    }
-                }
-            }
-            break legalized;
-        }
-        for component in &mut edited.components {
-            if let Some(&at) = stranded.get(component.name.as_str()) {
-                component.placement = Placement::Fixed(at);
-                held.insert(component.name.clone());
-            }
-        }
-    };
+    let legalized = geometry.legalize_holding(design, edited, &plan.resized, |edited| {
+        legalize::legalize_with(edited, technology, &targets, &membership)
+    })?;
     let verification = legalize::verify(&legalized.design, technology)?;
     if !verification.is_legal() {
         return Err(RepairError::Verify(verification));
@@ -1327,32 +1296,6 @@ impl<'a> Plan<'a> {
         (design, targets)
     }
 
-    /// The instances whose move in `legalized` would take a supply pin off
-    /// its routed wiring or bring metal onto another net's, and where each
-    /// was. One already held is where it was.
-    fn stranded(&self, geometry: &Geometry<'_>, legalized: &Design) -> HashMap<&'a str, Position> {
-        let design: &'a Design = self.design;
-        design
-            .components
-            .iter()
-            .enumerate()
-            .zip(&legalized.components)
-            .filter_map(|((index, before), after)| {
-                let (was, now) = (
-                    position_of(before.placement)?,
-                    position_of(after.placement)?,
-                );
-                if was == now {
-                    return None;
-                }
-                let cell = self.resized.get(&index).unwrap_or(&before.model);
-                geometry
-                    .routing_objection(&before.name, Some((&before.model, was)), (cell, now))
-                    .map(|_| (before.name.as_str(), was))
-            })
-            .collect()
-    }
-
     /// The first inserted repeater whose placement in `legalized` touches
     /// routed wiring of a net it is not on.
     fn shorted_repeater(&self, geometry: &Geometry<'_>, legalized: &Design) -> Option<String> {
@@ -1363,8 +1306,8 @@ impl<'a> Plan<'a> {
                 .find(|component| component.name == repeater.name)?;
             let at = position_of(component.placement)?;
             geometry
-                .routing_objection(&component.name, None, (&component.model, at))
-                .map(|_| component.name.clone())
+                .shorts(&component.name, &component.model, at)
+                .then(|| component.name.clone())
         })
     }
 

@@ -390,11 +390,6 @@ fn the_fixture_reads_back_legal_connected_and_imports() {
     assert_eq!(report.summary.sinks, 16);
     assert_eq!(report.summary.buffers, 5);
     assert_eq!(report.summary.stages, 6);
-    assert!(
-        report.diagnostics.kept.is_empty(),
-        "{:?}",
-        report.diagnostics.kept
-    );
     assert_eq!(report.sinks.omitted, 0);
     assert_eq!(report.wire.total(), buffered.trees[2].nodes.len() - 1);
     assert!(report.wire.total() < MAX_ITEMS);

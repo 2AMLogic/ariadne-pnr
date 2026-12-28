@@ -230,11 +230,6 @@ fn verify(buffered: &ariadne_pnr::cts::buffer::Buffered, request: &Request, caps
             .count()
     );
     assert_eq!(report.summary.stages, report.summary.buffers + 1);
-    assert!(
-        report.diagnostics.kept.is_empty(),
-        "{:?}",
-        report.diagnostics.kept
-    );
 }
 
 #[test]
@@ -615,7 +610,7 @@ fn a_truncated_report_still_summarizes_the_whole_tree() {
     }
     let nets = vec![net("clk", clk)];
     let design = sized("many", rows, 200, components, vec![], nets);
-    let request = request("clk", THIN, vec![buffer(6.0, 1.0, 1.0, 10.0)], 2.0);
+    let request = request("clk", THIN, vec![buffer(10.0, 1.0, 1.0, 10.0)], 2.0);
     let buffered = insert(&design, &library(), &request).unwrap();
     let report = &buffered.report;
     assert!(
@@ -710,4 +705,121 @@ fn a_top_level_port_can_drive_the_net_and_be_a_sink() {
         connections(&buffered.design, "clk_buf2_out"),
         ["clk_buf2/Z", "clk_out"]
     );
+}
+
+/// Every edge of the designed and the rebalanced tree is at least as long as
+/// the Manhattan distance between its ends.
+#[test]
+fn no_edge_is_shorter_than_the_distance_between_its_ends_in_two_dimensions() {
+    let components = vec![
+        cell("u_clk", "CtsDrv", (1000, 0)),
+        cell("s0", "CtsFF", (16000, 2000)),
+        cell("s1", "CtsFF", (8000, 4000)),
+        cell("s2", "CtsFF", (4000, 2000)),
+        cell("s3", "CtsFF", (32000, 6000)),
+    ];
+    let clk = ["u_clk", "s0", "s1", "s2", "s3"]
+        .map(|name| comp(name, "CK"))
+        .to_vec();
+    let design = design("skewed", 5, components, vec![], vec![net("clk", clk)]);
+    let request = request("clk", THIN, vec![buffer(8.0, 1.0, 1.0, 10.0)], 5.0);
+    let buffered = insert(&design, &library(), &request).unwrap();
+    for tree in [&buffered.trees[0], &buffered.trees[2]] {
+        for node in &tree.nodes {
+            let Some(parent) = node.parent else { continue };
+            let from = tree.nodes[parent].output;
+            let least = (node.input.0 - from.0).abs() + (node.input.1 - from.1).abs();
+            assert!(
+                node.edge_length >= least - 1e-6,
+                "{node:?} from {from:?}: {} < {least}",
+                node.edge_length
+            );
+        }
+    }
+    verify(&buffered, &request, &[5.0; 4]);
+}
+
+#[test]
+fn legalization_keeps_a_routed_data_pin_on_its_wire() {
+    let mut design = hand_case();
+    design.pins.push(output("q", (6750, 1800)));
+    let mut data = net("q", vec![comp("s0", "Q"), pin("q")]);
+    data.routes.push(Route {
+        status: RouteStatus::Routed,
+        segments: vec![RouteSegment {
+            layer: "M1".into(),
+            width: None,
+            taper: None,
+            shape: None,
+            points: [(6750, 1000), (6750, 1800)]
+                .map(|location| RoutePoint {
+                    location,
+                    extension: None,
+                    vias: vec![],
+                    patches: vec![],
+                })
+                .to_vec(),
+        }],
+    });
+    design.nets.push(data);
+    let buffered = insert(&design, &library(), &hand_request(UNIT)).unwrap();
+    assert_eq!(at(&buffered.design, "s0"), (5000, 0));
+    assert!(matches!(
+        buffered
+            .design
+            .components
+            .iter()
+            .find(|component| component.name == "s0")
+            .unwrap()
+            .placement,
+        Placement::Placed(_)
+    ));
+}
+
+#[test]
+fn a_placed_stage_over_its_limit_returns_no_design() {
+    let components = vec![
+        cell("u_clk", "CtsDrv", (1000, 0)),
+        cell("s0", "CtsFF", (5000, 0)),
+        cell("s1", "CtsFF", (9000, 0)),
+    ];
+    let clk = ["u_clk", "s0", "s1"].map(|name| comp(name, "CK")).to_vec();
+    let design = design("tight", 1, components, vec![], vec![net("clk", clk)]);
+    let request = request("clk", THIN, vec![buffer(5.0, 1.0, 1.0, 10.0)], 5.0);
+    let found = insert(&design, &library(), &request);
+    assert!(
+        matches!(
+            found,
+            Err(BufferError::StageOverload { load_ff, limit_ff, .. }) if load_ff > limit_ff
+        ),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_port_spelled_like_a_component_pin_moves_to_one_net() {
+    let components = vec![
+        cell("s0", "CtsFF", (5000, 0)),
+        cell("s1", "CtsFF", (9000, 0)),
+    ];
+    let mut port = output("s1/CK", (13250, 1000));
+    port.net = "clk".into();
+    let pins = vec![input("clk", (1750, 1000)), port];
+    let nets = vec![net(
+        "clk",
+        vec![pin("clk"), comp("s0", "CK"), comp("s1", "CK"), pin("s1/CK")],
+    )];
+    let design = design("twins", 1, components, pins, nets);
+    let mut request = request("clk", UNIT, vec![buffer(8.0, 1.0, 1.0, 10.0)], 5.0);
+    request.port_capacitance_ff.insert("s1/CK".to_owned(), 7.0);
+    let buffered = insert(&design, &library(), &request).unwrap();
+    for terminal in &design.nets[0].connections {
+        let stages = buffered
+            .design
+            .nets
+            .iter()
+            .filter(|net| net.connections.contains(terminal))
+            .count();
+        assert_eq!(stages, 1, "{terminal:?}");
+    }
 }

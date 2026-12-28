@@ -282,23 +282,6 @@ impl Report {
         w.key("legalization");
         self.legalization.write_figures(&mut w);
 
-        w.key("diagnostics");
-        w.begin_object();
-        counts(&mut w, &self.diagnostics);
-        w.key("items");
-        w.begin_array();
-        for diagnostic in &self.diagnostics.kept {
-            w.begin_object();
-            w.key("code");
-            w.string(diagnostic.code.as_str());
-            w.key("subject");
-            w.string(&diagnostic.subject);
-            w.key("message");
-            w.string(&diagnostic.message);
-            w.end_object();
-        }
-        w.end_array();
-        w.end_object();
         w.end_object();
         out
     }

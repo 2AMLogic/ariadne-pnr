@@ -7,7 +7,7 @@ use crate::def::Use;
 use crate::def::{Connection, Design, Placement, Position};
 use crate::geometry::DbuScale;
 use crate::lef::{LayerKind, Macro, PinDirection, PinUse, Shape, Technology};
-use crate::legalize::LegalizeError;
+use crate::legalize::{LegalizeError, Legalized};
 use crate::metrics::geometry::Library;
 use crate::metrics::steiner::{self, SteinerError};
 use crate::metrics::{macro_library, pin_bounds};
@@ -212,7 +212,7 @@ pub(super) struct Wire {
 
 /// The design's pins in DEF database units, with the directions of LEF and
 /// the declared capacitances.
-pub(super) struct Geometry<'a> {
+pub(crate) struct Geometry<'a> {
     design: &'a Design,
     library: Library<'a>,
     macros: HashMap<&'a str, Option<&'a Macro>>,
@@ -227,7 +227,7 @@ pub(super) struct Geometry<'a> {
 
 impl<'a> Geometry<'a> {
     /// Converts the macros `design` instantiates.
-    pub(super) fn build(
+    pub(crate) fn build(
         design: &'a Design,
         technology: &'a Technology,
         options: &'a RepairOptions,
@@ -527,6 +527,90 @@ impl<'a> Geometry<'a> {
             .filter(|&(_, cell, pin)| !self.supplies(cell).iter().any(|(name, _)| *name == pin))
             .map(|(instance, _, _)| instance)
             .collect()
+    }
+
+    /// Legalizes `edited`, an edit of this geometry's `design` that only
+    /// appends components or changes the cells in `resized`, without taking
+    /// an instance off its routed wiring. A `PLACED` instance with a wired
+    /// signal pin is an obstacle to the legalizer, then what it was. One
+    /// whose move would take a supply pin off its routed wiring or bring
+    /// metal onto another net's is held where it was and the design
+    /// legalized again; each retry fixes at least one more instance at its
+    /// original placement.
+    pub(crate) fn legalize_holding(
+        &self,
+        design: &Design,
+        mut edited: Design,
+        resized: &HashMap<usize, String>,
+        run: impl Fn(&Design) -> Result<Legalized, LegalizeError>,
+    ) -> Result<Legalized, LegalizeError> {
+        let wired = self.wired_components();
+        let mut held = HashSet::new();
+        for component in &mut edited.components {
+            if let Placement::Placed(at) = component.placement {
+                if wired.contains(component.name.as_str()) {
+                    component.placement = Placement::Fixed(at);
+                    held.insert(component.name.clone());
+                }
+            }
+        }
+        loop {
+            let mut legalized = run(&edited)?;
+            let stranded = self.stranded(design, resized, &legalized.design);
+            if stranded.is_empty() {
+                for component in &mut legalized.design.components {
+                    if let Placement::Fixed(at) = component.placement {
+                        if held.contains(&component.name) {
+                            component.placement = Placement::Placed(at);
+                        }
+                    }
+                }
+                return Ok(legalized);
+            }
+            for component in &mut edited.components {
+                if let Some(&at) = stranded.get(component.name.as_str()) {
+                    component.placement = Placement::Fixed(at);
+                    held.insert(component.name.clone());
+                }
+            }
+        }
+    }
+
+    /// The instances of `design` whose move in `legalized` would take a
+    /// supply pin off its routed wiring or bring metal onto another net's,
+    /// and where each was. One already held is where it was.
+    fn stranded<'d>(
+        &self,
+        design: &'d Design,
+        resized: &HashMap<usize, String>,
+        legalized: &Design,
+    ) -> HashMap<&'d str, Position> {
+        let position = |placement| match placement {
+            Placement::Placed(at) | Placement::Fixed(at) | Placement::Cover(at) => Some(at),
+            Placement::Unplaced => None,
+        };
+        design
+            .components
+            .iter()
+            .enumerate()
+            .zip(&legalized.components)
+            .filter_map(|((index, before), after)| {
+                let (was, now) = (position(before.placement)?, position(after.placement)?);
+                if was == now {
+                    return None;
+                }
+                let cell = resized.get(&index).unwrap_or(&before.model);
+                self.routing_objection(&before.name, Some((&before.model, was)), (cell, now))
+                    .map(|_| (before.name.as_str(), was))
+            })
+            .collect()
+    }
+
+    /// Whether a new instance of `cell` at `position` would touch routed
+    /// wiring of a net it is not on.
+    pub(crate) fn shorts(&self, instance: &str, cell: &str, position: Position) -> bool {
+        self.routing_objection(instance, None, (cell, position))
+            .is_some()
     }
 
     /// The first supply pin a new instance of `cell` would leave
