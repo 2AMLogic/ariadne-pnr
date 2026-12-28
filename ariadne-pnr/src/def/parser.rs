@@ -1041,7 +1041,7 @@ impl<'a> Parser<'a> {
             point_starts.push(self.tokens.peek().span);
             points.push(self.polygon_point(points.last().copied())?);
         }
-        validate_pin_polygon(&points).map_err(|error| {
+        validate_polygon(&points).map_err(|error| {
             let span = match error {
                 WriteError::InvalidPolygonEdge { point } => point_starts[point % points.len()],
                 _ => keyword.span,

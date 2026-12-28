@@ -391,13 +391,15 @@ impl PinShape {
 
     fn validate(&self) -> Result<(), WriteError> {
         if let Self::Polygon { points, .. } = self {
-            validate_pin_polygon(points)?;
+            validate_polygon(points)?;
         }
         Ok(())
     }
 }
 
-fn validate_pin_polygon(points: &[(Dbu, Dbu)]) -> Result<(), WriteError> {
+/// A `POLYGON` of a pin, a blockage or a via, as both readers require it:
+/// at least three points, with horizontal, vertical or 45-degree edges.
+pub(crate) fn validate_polygon(points: &[(Dbu, Dbu)]) -> Result<(), WriteError> {
     if points.len() < 3 {
         return Err(WriteError::TooFewPolygonPoints);
     }

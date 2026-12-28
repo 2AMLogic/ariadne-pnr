@@ -1,6 +1,6 @@
 //! Coarse signal wire supply for the global routing kernel: the capacity of
 //! every wire edge, from the routing tracks, the GCell grid, the layer
-//! blockages and the fixed macros of a design.
+//! blockages, the fixed macros and the special-net wiring of a design.
 //!
 //! [`supply`] reads a DEF design with its LEF library and returns a
 //! [`Supply`]: the [`Grid`] of [`super::global`] with the capacity of every
@@ -24,7 +24,8 @@
 //! All geometry is exact, in DEF database units. A LEF value `v` becomes
 //! `v * def / lef` for the DEF and LEF units per micron; a value with no
 //! exact DEF value is [`SupplyError::InexactScale`]. The two scales need
-//! not agree.
+//! not agree. Obstacles are held in twice the database unit, so that half
+//! the width of a wire is exact.
 //!
 //! # GCell grid and cells
 //!
@@ -76,12 +77,15 @@
 //!   several obstacles is removed once.
 //!
 //! The capacity is the crossing tracks less the removed ones, so it is
-//! never negative and never above the track count of the cell.
+//! never negative and never above the track count of the cell. A via edge
+//! keeps the kernel's unlimited capacity: cut metal removes no track.
 //!
 //! # Obstacles
 //!
 //! An obstacle is a closed region on a routing layer: a DEF `RECT` or
 //! `POLYGON` shape, or a LEF `RECT` or `POLYGON` shape after placement.
+//! Blockages, macro obstructions and special-net wiring all remove tracks
+//! by the rule above, each blocked track once however many shapes cover it.
 //!
 //! - A `BLOCKAGES` `- LAYER` record contributes each of its shapes. A
 //!   `+ SLOTS` or `+ FILLS` record describes slots or fill, which no
@@ -103,9 +107,30 @@
 //!   rectangle and a polygon turns vertex by vertex. Supply reports
 //!   `+ ROUTEHALO` on either placement status as
 //!   [`SupplyError::UnsupportedRouteHalo`]. A `PLACED` component can move,
-//!   so its `OBS` contributes nothing.
-//! - A wire blockage or an `OBS` on a declared nonrouting layer, such as
-//!   a cut layer, contributes nothing. An undeclared obstacle layer
+//!   so by default ([`PlacedObstructions::Excluded`]) its `OBS` contributes
+//!   nothing and is not checked. A caller who routes the design as placed
+//!   passes [`PlacedObstructions::Included`], and a `PLACED` component then
+//!   contributes its `OBS` and is checked like a `FIXED` one.
+//! - The `+ ROUTED`, `+ FIXED` and `+ COVER` wiring of `SPECIALNETS`, power
+//!   straps and their vias included, is metal a signal wire keeps clear of,
+//!   whatever the net's `USE`. Supply draws it as [`super::inputs`] blocks
+//!   it for the detailed route, which is the metal [`crate::gds`] streams
+//!   where the path is determined: a special wire takes the width it states
+//!   and ends at its points unless they state an extension; a bend without
+//!   an extension covers its point with a square of the width, also when an
+//!   arm is shorter than that; two coincident points block the longer reach
+//!   of their ends on both axes, or their width square when both reach half
+//!   the width. A via contributes the metal of its definition on every
+//!   routing layer, a DEF `VIAS` entry before a LEF `VIA` of the same name,
+//!   turned by its orientation; its cut shapes contribute nothing. The wire
+//!   goes on from the via's other conductor when the via joins exactly two
+//!   and the wire is on one of them, and stays on its layer otherwise.
+//!   A `+ SHAPE` name is a label and changes nothing. The wiring of regular
+//!   `NETS` and `RECT` patches are not read.
+//! - Pins contribute nothing, so a pin alone removes no track and the
+//!   terminals of a signal net stay reachable where tracks remain.
+//! - A blockage or an `OBS` on a declared nonrouting layer, such as a cut
+//!   layer, contributes nothing. An undeclared layer of any obstacle
 //!   causes [`SupplyError::UnknownObstacleLayer`].
 //! - Polygon edges are horizontal, vertical or at 45 degrees, as both
 //!   readers require, and a polygon is taken as simple.
@@ -116,7 +141,7 @@
 //!
 //! - The design's and the library's units are conversion factors of their
 //!   formats. LEF layer names are unique, as are component instance names,
-//!   and the macro of each fixed or covered component is declared once.
+//!   and the macro of each counted component is declared once.
 //! - The design needs `UNITS` and a `GCELLGRID` on each axis. Each grid
 //!   declaration needs at least two lines, a positive step and coordinates
 //!   representable in signed 64-bit database units.
@@ -126,14 +151,18 @@
 //!   direction, a positive count and step, and coordinates inside the grid.
 //!   The total number of track coordinates is bounded by [`MAX_TRACKS`].
 //! - Supply reports diagonal routing layers, undeclared obstacle layers,
-//!   unsupported blockage options, routing halos on fixed or covered
-//!   components, and fixed components whose macros are unknown or lack
-//!   `SIZE` or declare a negative one. LEF coordinates must scale exactly to
-//!   DEF units.
+//!   unsupported blockage options, routing halos on counted components,
+//!   and counted components whose macros are unknown or lack `SIZE` or
+//!   declare a negative one. LEF coordinates must scale exactly to DEF
+//!   units.
+//! - A special wire states a positive width and runs horizontally or
+//!   vertically; a via it names is defined, on declared layers, with a
+//!   positive `ROWCOL` count when it is generated, and its LEF values
+//!   scale exactly to DEF units.
 //! - Wire blockages and LEF obstruction layers need at least one shape.
-//!   LEF obstruction shapes must have nonzero area. Obstruction polygons
-//!   need at least three vertices and their edges must be horizontal,
-//!   vertical or at 45 degrees.
+//!   LEF obstruction shapes must have nonzero area. Obstruction and via
+//!   polygons need at least three vertices and their edges must be
+//!   horizontal, vertical or at 45 degrees.
 //! - [`SupplyError::Route`] reports the kernel's size and parameter limits.
 //!
 //! # Determinism and complexity
@@ -142,23 +171,27 @@
 //! and every edge is set in index order, so the same design and library
 //! give the same [`Supply`]. Inserting `G` declared grid coordinates with
 //! `U` distinct values costs `O(G log U)` and stores `O(U)` boundaries.
-//! Sorting the `T` track coordinates costs `O(T log T)`. With `O_l`
-//! obstacles of a layer, `E_lr` the edges of a row or column, `T_lr` its
-//! tracks, `O_lr` the obstacles whose extent meets it and `V_o` the vertices
-//! of obstacle `o`, testing one track against `o` visits its vertices and
-//! sorts its crossings, `O(V_o log V_o)`. Setting the capacities therefore
-//! takes `O(sum over layers and rows of O_l + E_lr * T_lr * sum over the
-//! O_lr obstacles of V_o log V_o)`. Checking a die outline of `D` points
-//! takes `O(D)`. No step depends on a coordinate's magnitude beyond 128-bit
-//! integer arithmetic.
+//! Sorting the `T` track coordinates costs `O(T log T)`. Reading the `P`
+//! points of special wiring against `V` via definitions costs
+//! `O(P V)`. With `O_l` obstacles of a layer, `E_lr` the edges of a row or
+//! column, `T_lr` its tracks, `O_lr` the obstacles whose extent meets it
+//! and `V_o` the vertices of obstacle `o`, testing one track against `o`
+//! visits its vertices and sorts its crossings, `O(V_o log V_o)`. Setting
+//! the capacities therefore takes `O(sum over layers and rows of O_l +
+//! E_lr * T_lr * sum over the O_lr obstacles of V_o log V_o)`. Checking a
+//! die outline of `D` points takes `O(D)`. No step depends on a
+//! coordinate's magnitude beyond 128-bit integer arithmetic.
 
 use super::global::{Direction, Edge, EdgeKind, Grid, Node, RouteError, MAX_CELLS};
+use super::inputs::{coincident_metal, existing_wire};
 use crate::def::{
-    self, Axis, Blockage, Design, DieArea, GcellGrid, LayerBlockage, PinRule, Placement,
-    ViaGeometry,
+    self, validate_polygon, Axis, Blockage, Design, DieArea, GcellGrid, LayerBlockage, PinRule,
+    Placement, RoutePoint, RouteSegment, ViaDefinition, ViaGeometry, ViaReference,
 };
 use crate::geometry::{Dbu, DbuScale};
-use crate::lef::{self, Direction as LayerDirection, Layer, LayerKind, Shape, Technology};
+use crate::lef::{
+    self, Direction as LayerDirection, Layer, LayerKind, Shape, Technology, ViaShape,
+};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
@@ -168,6 +201,17 @@ pub const MAX_TRACKS: usize = 1 << 20;
 
 // A cell's free tracks are at most MAX_TRACKS, so they fit a capacity.
 const _: () = assert!(MAX_TRACKS <= u32::MAX as usize);
+
+/// Whether the `OBS` of a `PLACED` component removes tracks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlacedObstructions {
+    /// A placed component can still move, so its `OBS` removes nothing.
+    #[default]
+    Excluded,
+    /// A placed component's `OBS` removes tracks where the component sits
+    /// now, placed like a `FIXED` or `COVER` one's.
+    Included,
+}
 
 /// An unsupported option of a `BLOCKAGES` `- LAYER` record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,7 +346,8 @@ pub enum SupplyError {
         /// The option.
         option: BlockageOption,
     },
-    /// A fixed or covered component has a routing halo.
+    /// A counted component, fixed, covered or placed by option, has a
+    /// routing halo.
     UnsupportedRouteHalo {
         /// The component name.
         component: String,
@@ -328,7 +373,7 @@ pub enum SupplyError {
         /// The layer as written.
         layer: String,
     },
-    /// A fixed component names a macro the library does not declare.
+    /// A counted component names a macro the library does not declare.
     UnknownMacro {
         /// The component.
         component: String,
@@ -340,7 +385,7 @@ pub enum SupplyError {
         /// The macro.
         model: String,
     },
-    /// The macro of a fixed component has a `SIZE` that fails the LEF
+    /// The macro of a counted component has a `SIZE` that fails the LEF
     /// dimension check.
     InvalidMacroSize {
         /// The component name.
@@ -352,6 +397,52 @@ pub enum SupplyError {
     InexactScale {
         /// The macro.
         model: String,
+    },
+    /// A wire of a special net states no width.
+    WireWithoutWidth {
+        /// The net.
+        net: String,
+        /// The wire's layer as written.
+        layer: String,
+    },
+    /// A wire of a special net states a nonpositive width.
+    WireWidth {
+        /// The net.
+        net: String,
+        /// The wire's layer as written.
+        layer: String,
+        /// The width.
+        width: Dbu,
+    },
+    /// A wire of a special net runs neither horizontally nor vertically.
+    DiagonalWire {
+        /// The net.
+        net: String,
+    },
+    /// A special net places a via that neither the DEF nor the LEF
+    /// declares.
+    UnknownVia {
+        /// The net.
+        net: String,
+        /// The via as written.
+        via: String,
+    },
+    /// A generated via has a nonpositive `ROWCOL` count.
+    InvalidViaArray {
+        /// The via.
+        via: String,
+    },
+    /// A via polygon fails the DEF geometry checks.
+    InvalidViaGeometry {
+        /// The via.
+        via: String,
+        /// The DEF geometry error.
+        error: def::WriteError,
+    },
+    /// A LEF value of a via has no exact value in DEF database units.
+    InexactViaScale {
+        /// The via.
+        via: String,
     },
     /// A polygon has fewer than three vertices.
     TooFewPolygonPoints {
@@ -463,6 +554,30 @@ impl fmt::Display for SupplyError {
                 f,
                 "a LEF value of macro {model} has no exact value in DEF database units"
             ),
+            Self::WireWithoutWidth { net, layer } => {
+                write!(f, "a wire of special net {net} on {layer} states no width")
+            }
+            Self::WireWidth { net, layer, width } => write!(
+                f,
+                "a wire of special net {net} on {layer} has nonpositive width {width}"
+            ),
+            Self::DiagonalWire { net } => write!(
+                f,
+                "a wire of special net {net} runs neither horizontally nor vertically"
+            ),
+            Self::UnknownVia { net, via } => {
+                write!(f, "special net {net} places unknown via {via}")
+            }
+            Self::InvalidViaArray { via } => {
+                write!(f, "generated via {via} has a nonpositive ROWCOL count")
+            }
+            Self::InvalidViaGeometry { via, error } => {
+                write!(f, "via {via} has invalid geometry ({error})")
+            }
+            Self::InexactViaScale { via } => write!(
+                f,
+                "a LEF value of via {via} has no exact value in DEF database units"
+            ),
             Self::TooFewPolygonPoints { subject } => {
                 write!(f, "a polygon of {subject} has fewer than three vertices")
             }
@@ -545,11 +660,13 @@ fn cell_of(lines: &[Dbu], value: Dbu) -> Option<usize> {
 }
 
 /// Derive the coarse signal wire supply of `design` under `technology`.
-/// `via_cost` is the kernel's via cost, in wire edges.
+/// `via_cost` is the kernel's via cost, in wire edges, and `placed` says
+/// whether the `OBS` of `PLACED` components count.
 pub fn supply(
     design: &Design,
     technology: &Technology,
     via_cost: u32,
+    placed: PlacedObstructions,
 ) -> Result<Supply, SupplyError> {
     let def_scale = design.scale.ok_or(SupplyError::MissingUnits)?;
     check_scales(def_scale, technology.scale)?;
@@ -560,7 +677,8 @@ pub fn supply(
     }
     let mut stack = stack_of(technology)?;
     read_tracks(design, &mut stack, &x_lines, &y_lines)?;
-    read_obstacles(design, technology, def_scale, &mut stack)?;
+    read_obstacles(design, technology, def_scale, placed, &mut stack)?;
+    read_wiring(design, technology, def_scale, &mut stack)?;
     let directions: Vec<Direction> = stack.iter().map(|layer| layer.direction).collect();
     let mut grid = Grid::new(
         x_lines.len() - 1,
@@ -600,7 +718,8 @@ struct StackLayer {
     direction: Direction,
     /// Track coordinates across the layer's direction, ascending and distinct.
     tracks: Vec<i128>,
-    /// Obstacles, as closed polygons in DEF database units.
+    /// Obstacles, as closed polygons in twice the DEF database unit, so
+    /// that half a wire width is exact.
     obstacles: Vec<Polygon>,
 }
 
@@ -797,11 +916,13 @@ fn obstacle_layer(
 }
 
 /// Read the layer blockages and the obstructions of fixed components into
-/// the obstacles of their layers.
+/// the obstacles of their layers. With `placed`, a `PLACED` component's
+/// obstructions count where it sits.
 fn read_obstacles(
     design: &Design,
     technology: &Technology,
     def_scale: DbuScale,
+    placed: PlacedObstructions,
     stack: &mut [StackLayer],
 ) -> Result<(), SupplyError> {
     for (index, blockage) in design.blockages.iter().enumerate() {
@@ -831,9 +952,9 @@ fn read_obstacles(
         })?;
         for shape in &blockage.shapes {
             let polygon = match shape {
-                ViaGeometry::Rect(corners) => Polygon::of_rect(corners.map(widen)),
+                ViaGeometry::Rect(corners) => Polygon::of_rect(corners.map(twice_dbu)),
                 ViaGeometry::Polygon(points) => {
-                    Polygon::new(points.iter().map(|&p| widen(p)).collect())
+                    Polygon::new(points.iter().map(|&p| twice_dbu(p)).collect())
                 }
             };
             stack[layer].obstacles.push(polygon);
@@ -851,8 +972,13 @@ fn read_obstacles(
     }
     let macros = technology.macro_index();
     for component in &design.components {
-        let (Placement::Fixed(position) | Placement::Cover(position)) = component.placement else {
-            continue; // A placed component can move.
+        let position = match component.placement {
+            Placement::Fixed(position) | Placement::Cover(position) => Some(position),
+            Placement::Placed(position) if placed == PlacedObstructions::Included => Some(position),
+            Placement::Placed(_) | Placement::Unplaced => None, // Can still move.
+        };
+        let Some(position) = position else {
+            continue;
         };
         if component.options.route_halo.is_some() {
             return Err(SupplyError::UnsupportedRouteHalo {
@@ -906,10 +1032,10 @@ fn read_obstacles(
             let (x, y) = widen(corner);
             let point = (convert(x + origin.0)?, convert(y + origin.1)?);
             let (x, y) = position.orientation.place(size, point);
-            Ok((
+            Ok(twice((
                 x + i128::from(position.location.0),
                 y + i128::from(position.location.1),
-            ))
+            )))
         };
         for geometry in &macro_.obstructions {
             let Some(layer) = obstacle_layer(technology, stack, &geometry.layer, &subject)? else {
@@ -937,6 +1063,281 @@ fn read_obstacles(
     Ok(())
 }
 
+/// Read the wiring of `SPECIALNETS` into the obstacles of its layers. See
+/// the [module documentation](super::supply#obstacles) for the metal it draws.
+fn read_wiring(
+    design: &Design,
+    technology: &Technology,
+    def_scale: DbuScale,
+    stack: &mut [StackLayer],
+) -> Result<(), SupplyError> {
+    let definitions = Definitions {
+        design,
+        technology,
+        def_scale,
+    };
+    for net in &design.special_nets {
+        let subject = format!("special net {}", net.name);
+        for segment in net.routes.iter().flat_map(|route| &route.segments) {
+            let mut layer = segment.layer.as_str();
+            let mut previous: Option<&RoutePoint> = None;
+            // The direction of the preceding stroke in the same run.
+            let mut incoming = None;
+            for point in &segment.points {
+                if let Some(from) = previous {
+                    let width = wire_width(&net.name, layer, segment)?;
+                    let size = (width, None);
+                    let rects: Vec<[i128; 4]> = if from.location == point.location {
+                        coincident_metal(from, point, size, true).0
+                    } else if let Some(stroke) = existing_wire(from, point, size, true, incoming) {
+                        incoming = Some(stroke.delta);
+                        stroke
+                            .bend
+                            .iter()
+                            .map(|(join, _)| join)
+                            .chain(std::iter::once(&stroke.body))
+                            .copied()
+                            .collect()
+                    } else {
+                        return Err(SupplyError::DiagonalWire {
+                            net: net.name.clone(),
+                        });
+                    };
+                    if let Some(at) = definitions.obstacle_layer(stack, layer, &subject)? {
+                        stack[at]
+                            .obstacles
+                            .extend(rects.into_iter().map(Polygon::of_doubled_rect));
+                    }
+                }
+                for via in &point.vias {
+                    incoming = None;
+                    layer = definitions.place_via(stack, via, point.location, layer, &net.name)?;
+                }
+                previous = Some(point);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The width a special wire states, which must be positive.
+fn wire_width(net: &str, layer: &str, segment: &RouteSegment) -> Result<Dbu, SupplyError> {
+    match segment.width {
+        Some(width) if width > 0 => Ok(width),
+        Some(width) => Err(SupplyError::WireWidth {
+            net: net.to_owned(),
+            layer: layer.to_owned(),
+            width,
+        }),
+        None => Err(SupplyError::WireWithoutWidth {
+            net: net.to_owned(),
+            layer: layer.to_owned(),
+        }),
+    }
+}
+
+/// The metal of a via definition about its origin.
+struct ViaMetal<'a> {
+    /// Shapes on routing layers of the stack, in twice the DEF database unit.
+    shapes: Vec<(usize, Polygon)>,
+    /// The routing or masterslice layers it has metal on, each once.
+    conductors: Vec<&'a str>,
+}
+
+/// What a via reference of a design's wiring resolves against.
+struct Definitions<'a> {
+    design: &'a Design,
+    technology: &'a Technology,
+    def_scale: DbuScale,
+}
+
+impl<'a> Definitions<'a> {
+    /// The metal of via `name`, placed for `net`. A DEF `VIAS` entry comes
+    /// before a LEF `VIA` of the same name; the cut shapes of either
+    /// contribute nothing.
+    fn via_metal(
+        &self,
+        stack: &[StackLayer],
+        net: &str,
+        name: &str,
+    ) -> Result<ViaMetal<'a>, SupplyError> {
+        let subject = format!("via {name}");
+        let mut metal = ViaMetal {
+            shapes: Vec::new(),
+            conductors: Vec::new(),
+        };
+        // A shape on a routing layer is an obstacle; one on any conductor
+        // names a layer the via joins.
+        let mut land = |layer: &'a str, polygon: Polygon| -> Result<(), SupplyError> {
+            if let Some(at) = self.obstacle_layer(stack, layer, &subject)? {
+                metal.shapes.push((at, polygon));
+            }
+            if is_conductor(self.technology, layer) && !metal.conductors.contains(&layer) {
+                metal.conductors.push(layer);
+            }
+            Ok(())
+        };
+        let polygon_of = |points: &[(Dbu, Dbu)]| {
+            validate_polygon(points).map_err(|error| match error {
+                def::WriteError::TooFewPolygonPoints => SupplyError::TooFewPolygonPoints {
+                    subject: subject.clone(),
+                },
+                def::WriteError::InvalidPolygonEdge { .. } => SupplyError::InvalidPolygon {
+                    subject: subject.clone(),
+                },
+                error => SupplyError::InvalidViaGeometry {
+                    via: name.to_owned(),
+                    error,
+                },
+            })
+        };
+        if let Some(via) = self.design.vias.iter().find(|via| via.name == name) {
+            match &via.definition {
+                ViaDefinition::Fixed(list) => {
+                    for shape in list {
+                        match &shape.geometry {
+                            ViaGeometry::Rect(corners) => {
+                                let polygon = Polygon::of_rect(corners.map(twice_dbu));
+                                if polygon.has_area() {
+                                    land(&shape.layer, polygon)?;
+                                }
+                            }
+                            ViaGeometry::Polygon(points) => {
+                                polygon_of(points)?;
+                                land(
+                                    &shape.layer,
+                                    Polygon::new(points.iter().map(|&p| twice_dbu(p)).collect()),
+                                )?;
+                            }
+                        }
+                    }
+                }
+                ViaDefinition::Generated(rule) => {
+                    let [bottom, cut, top] = &rule.layers;
+                    // Every layer must be declared; only the conductors carry metal.
+                    for layer in [bottom, cut, top] {
+                        self.obstacle_layer(stack, layer, &subject)?;
+                    }
+                    let (rows, columns) = rule.row_col.unwrap_or((1, 1));
+                    if rows < 1 || columns < 1 {
+                        return Err(SupplyError::InvalidViaArray {
+                            via: name.to_owned(),
+                        });
+                    }
+                    // The array of cuts in doubled units, centred on the origin.
+                    let (cx, cy) = twice_dbu(rule.cut_size);
+                    let (sx, sy) = twice_dbu(rule.cut_spacing);
+                    let (ox, oy) = twice_dbu(rule.origin.unwrap_or((0, 0)));
+                    let offset = rule.offset.unwrap_or([(0, 0); 2]);
+                    let width = i128::from(columns) * cx + i128::from(columns - 1) * sx;
+                    let height = i128::from(rows) * cy + i128::from(rows - 1) * sy;
+                    // `cx` and `sx` are even, so half the array is exact.
+                    let (left, low) = (ox - width / 2, oy - height / 2);
+                    for (side, layer) in [bottom, top].into_iter().enumerate() {
+                        let (ex, ey) = twice_dbu(rule.enclosure[side]);
+                        let (dx, dy) = twice_dbu(offset[side]);
+                        land(
+                            layer,
+                            Polygon::of_rect([
+                                (left - ex + dx, low - ey + dy),
+                                (left + width + ex + dx, low + height + ey + dy),
+                            ]),
+                        )?;
+                    }
+                }
+            }
+        } else if let Some(via) = self.technology.vias.iter().find(|via| via.name == name) {
+            let scale = self.technology.scale;
+            let convert = |value: Dbu| -> Result<i128, SupplyError> {
+                scale
+                    .convert_to(self.def_scale, i128::from(value))
+                    .ok_or_else(|| SupplyError::InexactViaScale {
+                        via: name.to_owned(),
+                    })
+            };
+            for entry in &via.layers {
+                for shape in &entry.shapes {
+                    match shape {
+                        ViaShape::Rect { corners, .. } => {
+                            let [(ax, ay), (bx, by)] = *corners;
+                            let polygon = Polygon::of_rect([
+                                (2 * convert(ax)?, 2 * convert(ay)?),
+                                (2 * convert(bx)?, 2 * convert(by)?),
+                            ]);
+                            if polygon.has_area() {
+                                land(&entry.name, polygon)?;
+                            }
+                        }
+                        ViaShape::Polygon { points, .. } => {
+                            polygon_of(points)?;
+                            let converted: Vec<_> = points
+                                .iter()
+                                .map(|&(x, y)| Ok((2 * convert(x)?, 2 * convert(y)?)))
+                                .collect::<Result<_, SupplyError>>()?;
+                            land(&entry.name, Polygon::new(converted))?;
+                        }
+                    }
+                }
+            }
+        } else {
+            return Err(SupplyError::UnknownVia {
+                net: net.to_owned(),
+                via: name.to_owned(),
+            });
+        }
+        Ok(metal)
+    }
+
+    /// The stack layer of the declared routing layer `layer` of `subject`,
+    /// `None` for a declared nonrouting one.
+    fn obstacle_layer(
+        &self,
+        stack: &[StackLayer],
+        layer: &str,
+        subject: &str,
+    ) -> Result<Option<usize>, SupplyError> {
+        obstacle_layer(self.technology, stack, layer, subject)
+    }
+
+    /// Place the metal of `via` at `location` for `net`, and name the layer
+    /// the wire goes on from: the via's other conductor when it joins
+    /// exactly two and the wire arrives on one of them, else the layer it
+    /// arrived on.
+    fn place_via(
+        &self,
+        stack: &mut [StackLayer],
+        via: &ViaReference,
+        location: (Dbu, Dbu),
+        from: &'a str,
+        net: &str,
+    ) -> Result<&'a str, SupplyError> {
+        let metal = self.via_metal(stack, net, &via.name)?;
+        let (x, y) = twice_dbu(location);
+        let turn = |(px, py): (i128, i128)| {
+            let (px, py) = via.orientation.map_or((px, py), |o| o.rotate(px, py));
+            (px + x, py + y)
+        };
+        for (layer, polygon) in metal.shapes {
+            stack[layer].obstacles.push(Polygon::new(
+                polygon.points.iter().map(|&p| turn(p)).collect(),
+            ));
+        }
+        Ok(match metal.conductors.as_slice() {
+            [a, b] if *a == from => b,
+            [a, b] if *b == from => a,
+            _ => from,
+        })
+    }
+}
+
+/// Whether `layer` is a routing or masterslice layer of the library: a
+/// layer a via can join.
+fn is_conductor(technology: &Technology, layer: &str) -> bool {
+    technology.layers.iter().any(|known| {
+        known.name == layer && matches!(known.kind, LayerKind::Routing(_) | LayerKind::Masterslice)
+    })
+}
+
 /// The first unsupported option of a layer blockage, if any.
 fn unmodelled(blockage: &LayerBlockage) -> Option<BlockageOption> {
     if blockage.pushdown {
@@ -957,8 +1358,20 @@ fn widen((x, y): (Dbu, Dbu)) -> (i128, i128) {
     (i128::from(x), i128::from(y))
 }
 
+/// A DEF point in twice the database unit.
+fn twice_dbu((x, y): (Dbu, Dbu)) -> (i128, i128) {
+    (2 * i128::from(x), 2 * i128::from(y))
+}
+
+/// A widened point in twice the database unit.
+fn twice((x, y): (i128, i128)) -> (i128, i128) {
+    (2 * x, 2 * y)
+}
+
 /// Set the capacity of every wire edge of `grid` from the tracks and
-/// obstacles of the stack, over the GCell grid lines.
+/// obstacles of the stack, over the GCell grid lines. The obstacles are in
+/// twice the database unit, so the track and its span are doubled to meet
+/// them.
 fn set_capacities(
     grid: &mut Grid,
     stack: &[StackLayer],
@@ -981,19 +1394,20 @@ fn set_capacities(
             let tracks = &stack_layer.tracks[first..last];
             // The obstacles whose extent meets any track the cell can hold:
             // tracks are whole units, so the largest is one below `high`.
+            let (low, high) = twice((low, high));
             let obstacles: Vec<&Polygon> = stack_layer
                 .obstacles
                 .iter()
-                .filter(|obstacle| obstacle.meets_range(low, high - 1, vertical))
+                .filter(|obstacle| obstacle.meets_range(low, high - 2, vertical))
                 .collect();
             for step in 0..along.len() - 2 {
-                let (a, b) = widen((along[step], along[step + 2]));
+                let (a, b) = twice(widen((along[step], along[step + 2])));
                 let free = tracks
                     .iter()
                     .filter(|&&t| {
                         !obstacles
                             .iter()
-                            .any(|o| meets(&o.points, t, a, b, vertical))
+                            .any(|o| meets(&o.points, 2 * t, a, b, vertical))
                     })
                     .count();
                 let from = if vertical {
@@ -1072,8 +1486,19 @@ impl Polygon {
         }
     }
 
+    /// The rectangle `[x0, y0, x1, y1]` in twice the database unit, as the
+    /// wire geometry gives it.
+    fn of_doubled_rect([x0, y0, x1, y1]: [i128; 4]) -> Self {
+        Self::of_rect([(x0, y0), (x1, y1)])
+    }
+
+    /// Whether the polygon's extent has positive area.
+    fn has_area(&self) -> bool {
+        self.x_low < self.x_high && self.y_low < self.y_high
+    }
+
     /// Whether the polygon's extent meets the closed range `[low, high]`
-    /// across the direction of `vertical` tracks.
+    /// across the direction of `vertical` tracks, in the polygon's units.
     fn meets_range(&self, low: i128, high: i128, vertical: bool) -> bool {
         let (lo, hi) = if vertical {
             (self.x_low, self.x_high)
@@ -1088,6 +1513,8 @@ impl Polygon {
 /// positive length of `[a, b)`: the question for a horizontal track at `t`
 /// over the cells `a <= x < b`. For `vertical`, the line is `x = t` and the
 /// span `a <= y < b`, which is the same question after swapping the axes.
+/// The polygon, `t` and the span share one unit, here twice the database
+/// unit.
 fn meets(points: &[(i128, i128)], t: i128, a: i128, b: i128, vertical: bool) -> bool {
     let mut crossings: Vec<i128> = Vec::new();
     let mut along: Vec<(i128, i128)> = Vec::new();
@@ -1102,7 +1529,7 @@ fn meets(points: &[(i128, i128)], t: i128, a: i128, b: i128, vertical: bool) -> 
                 along.push((ax.min(bx), ax.max(bx)));
             }
         } else if ay.min(by) <= t && t < ay.max(by) {
-            // A diagonal moves one DBU along the track per DBU across it.
+            // A diagonal moves one unit along the track per unit across it.
             let x = if ax == bx {
                 ax
             } else if (ax < bx) == (ay < by) {
