@@ -4,10 +4,12 @@
     run.py baseline DESIGN --work DIR
     run.py check    DESIGN --work DIR --checker PATH
     run.py faults   DESIGN --work DIR --checker PATH
+    run.py place    DESIGN --work DIR --placer PATH --metrics PATH
 
 `manifest.json` pins the upstream RTL by commit and SHA-256, the PDK files by
 SHA-256 and the tools by version. `docs/checker-baselines.md` records the
-results. Standard library only; the tools are run as programs.
+results of the first three, `docs/placement-serv-sky130.md` the last.
+Standard library only; the tools are run as programs.
 """
 
 import argparse
@@ -192,7 +194,11 @@ def only(pattern, directory):
     return found[-1]
 
 
-def baseline(design, work):
+def floorplan(design, work):
+    """Runs the baseline's steps up to the reference floorplan DEF and returns
+    the build directory, the submission directory, the top module, the
+    measurements of the steps and the synthesize report. The DEF is
+    `<build>/floorplan.def`; `<submission>/` holds the pinned PDK files."""
     spec = MANIFEST["designs"][design]
     top = spec["top"]
     run = work / design / "build"
@@ -208,10 +214,9 @@ def baseline(design, work):
     (submission / "physical.lib").write_text(
         physical_liberty((submission / "cells.lef").read_text(), (submission / "cells.lib").read_text())
     )
-    for name in ("synth.json", "floorplan.json", "place-and-route.json"):
+    for name in ("synth.json", "floorplan.json"):
         shutil.copyfile(HERE / "designs" / design / name, run / name)
-    for name in ("place-pins.tcl", "extract-spef.tcl"):
-        shutil.copyfile(HERE / name, run / name)
+    shutil.copyfile(HERE / "place-pins.tcl", run / "place-pins.tcl")
 
     steps = {}
     shutil.rmtree(run / ".klt", ignore_errors=True)
@@ -236,6 +241,14 @@ def baseline(design, work):
         "place_pins", ["openroad", "-no_init", "-exit", "place-pins.tcl"], run, work
     )
     shutil.rmtree(run / ".klt/place-and-route")
+    return run, submission, top, steps, synthesized
+
+
+def baseline(design, work):
+    run, submission, top, steps, synthesized = floorplan(design, work)
+    shutil.copyfile(HERE / "designs" / design / "place-and-route.json", run / "place-and-route.json")
+    shutil.copyfile(HERE / "extract-spef.tcl", run / "extract-spef.tcl")
+    par = ["klt", "place-and-route", "--backend", "local", "--threads", str(THREADS), "--format", "json"]
     steps["place_and_route"], out = measured(
         "place_and_route", [*par, "place-and-route.json"], run, work
     )
@@ -310,15 +323,23 @@ def check(design, work, checker):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=["baseline", "check", "faults"])
+    parser.add_argument("command", choices=["baseline", "check", "faults", "place"])
     parser.add_argument("design", choices=sorted(MANIFEST["designs"]))
     parser.add_argument("--work", type=Path, required=True, help="directory for every output")
     parser.add_argument("--checker", type=Path, help="the ariadne-check binary")
+    parser.add_argument("--placer", type=Path, help="the place_def example, a release build")
+    parser.add_argument("--metrics", type=Path, help="the ariadne-metrics binary")
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     if args.command == "baseline":
         return baseline(args.design, work)
+    if args.command == "place":
+        if not (args.placer and args.metrics):
+            parser.error("place needs --placer and --metrics")
+        import place
+
+        return place.run(args.design, work, args.placer.resolve(), args.metrics.resolve())
     if not args.checker:
         parser.error(f"{args.command} needs --checker")
     checker = args.checker.resolve()

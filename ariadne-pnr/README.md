@@ -189,6 +189,15 @@ as a knob to tune per floorplan rather than as a default. The metrics of
 each run come from `ariadne_pnr::metrics`, whose `tightness`, `empty_sites`
 and `groups` objects report those quantities on any placed design.
 
+On a real design, the `place_def` example places the SERV floorplan DEF of
+the checker baseline on `sky130A` / `sky130_fd_sc_hd` through `place` and
+`legalize::verify`; OpenROAD `check_placement` finds no violation in the
+written DEF, and `ariadne-metrics`, whose `--lef` takes the technology LEF
+followed by the cell LEFs, measures its HPWL at 16,950,280 DBU against
+19,223,877.5 DBU of an OpenROAD placement of the same DEF
+([`docs/placement-serv-sky130.md`](../docs/placement-serv-sky130.md) records
+the settings, versions, hardware and reproducing command).
+
 ### Timing guidance
 
 `GlobalPlaceOptions::guidance` takes the net criticality a timing analysis
