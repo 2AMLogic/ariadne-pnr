@@ -211,7 +211,7 @@ Two changes, since neither is enough alone:
 
 The build stays bounded by a count, and the pair limit of 2²² is unchanged.
 This block uses 85 percent of it, so a somewhat larger block would be expected
-to stop at `TooManyConflicts`; none has been tried. Tests:
+to stop at `TooManyConflicts` (the guided flow now builds less, [below](#the-graph-limited-to-the-guides-271)). Tests:
 `conflict_probes_are_charged_for_later_moves_alone` and
 `a_dense_conflict_build_exceeds_the_shape_budget_and_completes` in
 `src/route/inputs.rs`.
@@ -227,6 +227,76 @@ The inputs derive, and no track, via or jog candidate reaches these pins
 tracks it.
 
 Later stops, in via rules or congestion, are unknown: the search has not run.
+
+## The graph limited to the guides (#271)
+
+Since #271 the guided flow builds moves only inside the nets' guides and
+within 16 track steps of each signal pin, on the pin's layer
+(`route::inputs`, *Regions*). The kernel limits are unchanged; they now count
+what is built. Measured on 2026-12-28 at `1f8b83a` with rustc 1.100.0 on a
+16-vCPU shared dispatch worker, on the engine's `placed.def`:
+
+| Counter, 48 nets | Whole die (before) | Guided (after) | Limit |
+|---|---|---|---|
+| nodes | 68,424 | 49,764 | 1,048,576 |
+| moves | 225,097 | 90,328 | 1,048,576 |
+| shapes | 537,716 | 221,477 | 4,194,304 |
+| conflict pairs, different-net | 2,953,959 | 835,469 | |
+| conflict pairs, same-net | 602,970 | 319,275 | |
+| conflict pairs, total | 3,556,929 | 1,154,744 | 4,194,304 |
+
+The 48 nets are those whose every terminal has access. The other 14 are
+left out of both graphs' terminals and of the guides: `_00_` to `_07_`,
+`_10_`, `_19_`, `_20_`, `d[2]`, `q[1]` and `q[6]` (#267). `route::flow::route`
+still refuses the design for them.
+
+Two things stand between these blocks and a routed DEF, and neither is the
+graph's size on the counter:
+
+- The floorplan DEF has `TRACKS` on both axes of each layer, which
+  `route::supply` refuses (`TrackAxis`, #277). The measurements here and
+  below remove the statements across each layer's preferred direction, which
+  `route::inputs` ignores anyway: the whole-die counts are the same with and
+  without them.
+- The guided detailed search over the counter's 48 nets then stops at
+  `TooManyGuideChecks`, on the whole-die graph and on the built one alike.
+
+**SERV does not fit yet.** On the placement of
+[SERV on SKY130](placement-serv-sky130.md) (591 cells, a 146.79 um die),
+access derivation and the global route finish, and the guided input
+derivation stops with the typed `Inputs(Kernel(TooManyMoves))`: its guides
+cover more than 2^20 moves. The whole-die derivation stops with
+`Kernel(TooManyMoves)`. Both runs of each block printed the same bytes.
+
+To reproduce, from a checkout of that revision with the prerequisites under
+[Reproducing](#reproducing):
+
+```sh
+cargo build --release -p ariadne-pnr --bin ariadne-place --bin ariadne-metrics \
+    --example place_route --example route_graph --target-dir target
+work=$(mktemp -d /tmp/ariadne-271.XXXXXX)
+python3 scripts/checker/run.py engine counter --work "$work/counter-run" \
+    --engine target/release/examples/place_route
+python3 scripts/checker/run.py place serv --work "$work/serv-run" \
+    --placer target/release/ariadne-place --metrics target/release/ariadne-metrics
+
+counter=$(echo "$work"/counter-run/counter/engine-runs/attempt-*)
+serv=$(echo "$work"/serv-run/serv/placement-runs/attempt-*)
+for pair in "$counter $counter/build/placed.def" "$serv $serv/placement/engine/placed.def"; do
+    set -- $pair
+    awk '$1 == "TRACKS" {
+             vertical = $(NF - 1) ~ /^(li1|met2|met4)$/
+             if ($2 != (vertical ? "X" : "Y")) next
+         }
+         { print }' "$2" > "$work/preferred.def"
+    target/release/examples/route_graph \
+        "$1/submission/tech.lef" "$1/submission/cells.lef" "$work/preferred.def"
+done
+```
+
+On the committed routing fixture the DEF and report of `ariadne-route` are
+byte for byte those of the whole-die build at `2f5a899`: no change in
+wirelength or via count.
 
 ## The OpenROAD reference
 
