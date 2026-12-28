@@ -1249,15 +1249,6 @@ impl Grid {
     }
 }
 
-impl PinName<'_> {
-    fn label(self) -> String {
-        match self {
-            Self::Top(pin) => format!("PIN {pin}"),
-            Self::Component(component, pin) => format!("{component}/{pin}"),
-        }
-    }
-}
-
 /// Exact metal per port as ranges in the obstacle list. A top pin with
 /// any unplaced port is inaccessible, even if its other ports are drawn.
 struct PlacedPin<'a> {

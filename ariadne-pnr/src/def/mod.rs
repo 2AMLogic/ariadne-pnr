@@ -511,6 +511,15 @@ pub(crate) enum PinName<'a> {
     Component(&'a str, &'a str),
 }
 
+impl PinName<'_> {
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Top(name) => format!("PIN {name}"),
+            Self::Component(component, pin) => format!("{component}/{pin}"),
+        }
+    }
+}
+
 impl<'a> From<&'a Connection> for PinName<'a> {
     fn from(connection: &'a Connection) -> Self {
         match connection {

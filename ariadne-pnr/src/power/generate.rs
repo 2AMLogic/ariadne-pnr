@@ -3,16 +3,17 @@
 use super::{
     Outcome, PowerError, Report, Request, Strap, SupplyReport, MAX_WIRES, UNVERIFIED_LIMIT,
 };
-use crate::check::wiring::{placement_metal, slabs, terminal_contact};
+use crate::check::wiring::{
+    grid_contact, lef_via_shapes, metal_contact, placement_metal, slabs, via_stack_components,
+    GridError, PinContact,
+};
 use crate::def::{
     self, Blockage, BlockagePurpose, Component, Connection, Design, Net, NetKind, Orientation,
-    PinRule, Placement, Position, Route, RoutePoint, RouteSegment, RouteStatus, Use, ViaGeometry,
-    ViaReference, EVERY_COMPONENT,
+    PinName, PinRule, Placement, Position, Route, RoutePoint, RouteSegment, RouteStatus, Use,
+    ViaGeometry, ViaReference, EVERY_COMPONENT,
 };
 use crate::geometry::on_component;
-use crate::lef::{
-    Direction, LayerKind, Macro, MacroClass, PinUse, Shape, Technology, ViaShape as LefViaShape,
-};
+use crate::lef::{Direction, LayerKind, Macro, MacroClass, PinUse, Shape, Technology};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// `[x1, y1, x2, y2]` in twice the DEF database units.
@@ -75,7 +76,6 @@ struct RowBox {
 }
 
 /// A rail or a strap.
-#[derive(Clone)]
 struct Wire {
     /// The index of the supply.
     supply: usize,
@@ -316,11 +316,38 @@ fn bottom_supply(
     }
 }
 
+/// A chain of vias stacked at a crossing, and its physical components in
+/// coordinates relative to the crossing.
+struct ViaChain {
+    kinds: Vec<usize>,
+    components: Vec<Vec<(usize, Rect)>>,
+}
+
+impl ViaChain {
+    fn joins(&self, horizontal: &Wire, vertical: &Wire) -> bool {
+        let x = 2 * i128::from(vertical.at);
+        let y = 2 * i128::from(horizontal.at);
+        let relative = |wire: &Wire| {
+            let [a, b, c, d] = wire.rect();
+            [a - x, b - y, c - x, d - y]
+        };
+        let h = relative(horizontal);
+        let v = relative(vertical);
+        self.components.iter().any(|pads| {
+            let reaches = |layer: usize, wire: Rect| {
+                pads.iter()
+                    .any(|(l, pad)| *l == layer && metal_contact(pad, &wire))
+            };
+            reaches(horizontal.layer, h) && reaches(vertical.layer, v)
+        })
+    }
+}
+
 /// The via chains the request's vias form, and their checks.
 struct Vias {
     kinds: Vec<ViaKind>,
     /// The kinds that join a layer pair, lower layer first.
-    chains: BTreeMap<(usize, usize), Vec<usize>>,
+    chains: BTreeMap<(usize, usize), ViaChain>,
 }
 
 fn vias(design: &Design, technology: &Technology, request: &Request) -> Result<Vec<ViaKind>> {
@@ -336,24 +363,13 @@ fn vias(design: &Design, technology: &Technology, request: &Request) -> Result<V
                 "the DEF defines its own via {name}, which would replace the LEF via"
             )));
         }
-        let mut shapes = Vec::new();
-        let mut conductors = Vec::new();
-        for entry in &via.layers {
-            let layer = layer_index(technology, &entry.name)?;
-            if !matches!(technology.layers[layer].kind, LayerKind::Cut(_)) {
-                conductors.push(layer);
-            }
-            for shape in &entry.shapes {
-                let points: Vec<(i64, i64)> = match shape {
-                    LefViaShape::Rect { corners, .. } => corners.to_vec(),
-                    LefViaShape::Polygon { points, .. } => points.clone(),
-                };
-                let points = points
-                    .into_iter()
-                    .map(|(x, y)| (2 * i128::from(x), 2 * i128::from(y)));
-                shapes.extend(bounding(points).map(|rect| (layer, rect)));
-            }
-        }
+        let shapes = lef_via_shapes(via, technology, design.scale)
+            .map_err(|(_, message)| PowerError::IncompatibleVia(message))?;
+        let mut conductors: Vec<usize> = shapes
+            .iter()
+            .map(|&(layer, _)| layer)
+            .filter(|&layer| !matches!(technology.layers[layer].kind, LayerKind::Cut(_)))
+            .collect();
         conductors.sort_unstable();
         conductors.dedup();
         let &[low, high] = conductors.as_slice() else {
@@ -412,7 +428,17 @@ impl Vias {
             for &index in &found {
                 used[index] = true;
             }
-            chains.insert(key, found);
+            let components = via_stack_components(
+                found.iter().map(|&i| kinds[i].shapes.as_slice()),
+                technology,
+            );
+            chains.insert(
+                key,
+                ViaChain {
+                    kinds: found,
+                    components,
+                },
+            );
         }
         if let Some(index) = used.iter().position(|used| !used) {
             return Err(PowerError::IncompatibleVia(format!(
@@ -539,18 +565,38 @@ fn rail_wires(
     rows: &[RowBox],
     bottom: usize,
     layer: usize,
-    width: i64,
+    request: &Request,
     obstacles: &[Obstacle],
 ) -> Result<Vec<Wire>> {
+    let rail = |at, supply, span, names: &str| Wire {
+        supply,
+        layer,
+        horizontal: true,
+        at,
+        span,
+        width: request.rails.width,
+        strap: false,
+        label: format!("the rail of row {names} at y {at}"),
+    };
     // (y, supply) to the row ranges on it, with the rows' names.
     let mut edges: BTreeMap<(i64, usize), Vec<RowRange>> = BTreeMap::new();
     for row in rows {
         let low = if row.flipped { 1 - bottom } else { bottom };
         for (y, supply) in [(row.y.0, low), (row.y.1, 1 - low)] {
-            edges
-                .entry((y, supply))
-                .or_default()
-                .push((row.x.0, row.x.1, &row.name));
+            let wire = rail(y, supply, row.x, &row.name);
+            let spans = cut(&wire, obstacles);
+            if spans.is_empty() {
+                return Err(PowerError::Obstructed {
+                    net: request.supplies[supply].net.clone(),
+                    wire: wire.label,
+                    obstacle: "obstructions covering its entire span".to_owned(),
+                });
+            }
+            edges.entry((y, supply)).or_default().extend(
+                spans
+                    .into_iter()
+                    .map(|(low, high)| (low, high, row.name.as_str())),
+            );
         }
     }
     let mut wires = Vec::new();
@@ -567,22 +613,7 @@ fn rail_wires(
             }
         }
         for (low, high, names) in merged {
-            let whole = Wire {
-                supply,
-                layer,
-                horizontal: true,
-                at: y,
-                span: (low, high),
-                width,
-                strap: false,
-                label: format!("the rail of row {} at y {y}", names.join(", ")),
-            };
-            for span in cut(&whole, obstacles) {
-                wires.push(Wire {
-                    span,
-                    ..whole.clone()
-                });
-            }
+            wires.push(rail(y, supply, (low, high), &names.join(", ")));
         }
     }
     Ok(wires)
@@ -672,51 +703,49 @@ fn strap_wires(
     Ok(())
 }
 
-/// Union-find over the wires.
-struct Sets(Vec<usize>);
-
-impl Sets {
-    fn find(&mut self, mut at: usize) -> usize {
-        while self.0[at] != at {
-            self.0[at] = self.0[self.0[at]];
-            at = self.0[at];
-        }
-        at
-    }
-
-    fn join(&mut self, a: usize, b: usize) {
-        let (a, b) = (self.find(a), self.find(b));
-        self.0[a.max(b)] = a.min(b);
-    }
-}
-
-/// The vias at the crossings, and the check that each net is one piece.
+/// Place each required via stack after checking that its metal connects
+/// the two particular wires at this crossing.
 fn connect(wires: &[Wire], vias: &Vias, request: &Request) -> Result<Vec<Placed>> {
-    let mut sets = Sets((0..wires.len()).collect());
     let mut placed = Vec::new();
     let mut seen = HashSet::new();
-    let horizontal: Vec<usize> = (0..wires.len()).filter(|&i| wires[i].horizontal).collect();
-    let vertical: Vec<usize> = (0..wires.len()).filter(|&i| !wires[i].horizontal).collect();
+    let (horizontal, vertical): (Vec<_>, Vec<_>) = wires.iter().partition(|wire| wire.horizontal);
     if horizontal.len().saturating_mul(vertical.len()) > 100 * MAX_WIRES {
         return Err(PowerError::InvalidDimension(
             "the request makes too many crossings".to_owned(),
         ));
     }
-    for &h in &horizontal {
-        for &v in &vertical {
-            let (a, b) = (&wires[h], &wires[v]);
+    for a in horizontal {
+        for b in &vertical {
             let crosses = a.supply == b.supply
                 && (a.span.0..=a.span.1).contains(&b.at)
                 && (b.span.0..=b.span.1).contains(&a.at);
             if !crosses {
                 continue;
             }
-            sets.join(h, v);
             if a.layer == b.layer {
                 continue;
             }
             let key = (a.layer.min(b.layer), a.layer.max(b.layer));
-            for &kind in &vias.chains[&key] {
+            let stack = &vias.chains[&key];
+            if !stack.joins(a, b) {
+                let names: Vec<_> = stack
+                    .kinds
+                    .iter()
+                    .map(|&i| vias.kinds[i].name.as_str())
+                    .collect();
+                return Err(PowerError::Unconnected {
+                    net: request.supplies[a.supply].net.clone(),
+                    wire: format!(
+                        "via {} at {} {} between {} and {}",
+                        names.join("/"),
+                        b.at,
+                        a.at,
+                        a.label,
+                        b.label
+                    ),
+                });
+            }
+            for &kind in &stack.kinds {
                 if seen.insert((a.supply, kind, b.at, a.at)) {
                     placed.push(Placed {
                         supply: a.supply,
@@ -725,43 +754,6 @@ fn connect(wires: &[Wire], vias: &Vias, request: &Request) -> Result<Vec<Placed>
                     });
                 }
             }
-        }
-    }
-    // Wires of one direction that share metal on one layer.
-    for (group, across) in [(&horizontal, 1), (&vertical, 0)] {
-        let mut sorted = group.clone();
-        sorted.sort_by_key(|&i| (wires[i].supply, wires[i].layer, wires[i].rect()[across], i));
-        for (k, &i) in sorted.iter().enumerate() {
-            let a = &wires[i];
-            for &j in &sorted[k + 1..] {
-                let b = &wires[j];
-                if (a.supply, a.layer) != (b.supply, b.layer)
-                    || b.rect()[across] >= a.rect()[across + 2]
-                {
-                    break;
-                }
-                if overlaps(&a.rect(), &b.rect()) {
-                    sets.join(i, j);
-                }
-            }
-        }
-    }
-    for (supply, known) in request.supplies.iter().enumerate() {
-        let members: Vec<usize> = (0..wires.len())
-            .filter(|&i| wires[i].supply == supply)
-            .collect();
-        let mut sizes: BTreeMap<usize, usize> = BTreeMap::new();
-        for &i in &members {
-            *sizes.entry(sets.find(i)).or_default() += 1;
-        }
-        let Some((&main, _)) = sizes.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))) else {
-            continue;
-        };
-        if let Some(&apart) = members.iter().find(|&&i| sets.find(i) != main) {
-            return Err(PowerError::Unconnected {
-                net: known.net.clone(),
-                wire: wires[apart].label.clone(),
-            });
         }
     }
     Ok(placed)
@@ -847,13 +839,10 @@ fn foreign(design: &Design, technology: &Technology, request: &Request) -> Resul
         unsupported(format!("cannot read the metal of {net}: {reason}"))
     })?;
     for shape in metal {
-        if request.supplies.iter().any(|s| s.net == shape.net) {
-            continue;
-        }
         found.push(Foreign {
             layer: layer_index(technology, shape.layer)?,
             rect: shape.rect,
-            allowed: None,
+            allowed: request.supplies.iter().position(|s| s.net == shape.net),
             conducts: true,
             name: format!("the metal of net {}", shape.net),
         });
@@ -866,7 +855,7 @@ fn foreign(design: &Design, technology: &Technology, request: &Request) -> Resul
 fn check_clear(
     wires: &[Wire],
     placed: &[Placed],
-    vias: &Vias,
+    kinds: &[ViaKind],
     obstacles: &[Obstacle],
     foreign: &[Foreign],
     request: &Request,
@@ -877,7 +866,7 @@ fn check_clear(
         .map(|w| (w.layer, w.rect(), w.supply, w.label.clone()))
         .collect();
     for via in placed {
-        let kind = &vias.kinds[via.kind];
+        let kind = &kinds[via.kind];
         let (x, y) = (2 * i128::from(via.at.0), 2 * i128::from(via.at.1));
         let label = format!("via {} at {} {}", kind.name, via.at.0, via.at.1);
         drawn.extend(kind.shapes.iter().map(|&(layer, [a, b, c, d])| {
@@ -1040,10 +1029,13 @@ fn records(design: &mut Design, technology: &Technology, request: &Request) -> R
                 {
                     return Err(conflict(format!("net {} has another USE", net.name)));
                 }
-                merged[section].push(index);
                 if let Some(rule) = &net.non_default_rule {
-                    supplies[at].non_default_rule = Some(rule.clone());
+                    return Err(conflict(format!(
+                        "net {} has NONDEFAULTRULE {rule}, which SPECIALNETS cannot carry",
+                        net.name
+                    )));
                 }
+                merged[section].push(index);
             }
             for connection in &net.connections {
                 // The supplies the connection's pins belong to.
@@ -1225,62 +1217,77 @@ fn verify(
     technology: &Technology,
     request: &Request,
     rows: &[RowBox],
+    wires: &[Wire],
     report: &mut Report,
 ) -> Result<()> {
-    let names: Vec<&str> = request.supplies.iter().map(|s| s.net.as_str()).collect();
     let components: HashMap<&str, &Component> = design
         .components
         .iter()
         .map(|c| (c.name.as_str(), c))
         .collect();
-    let mut unverified = Vec::new();
-    for (at, contact) in terminal_contact(design, technology, &names)
-        .into_iter()
-        .enumerate()
-    {
-        for (component, pin, reached) in contact.terminals {
-            if reached {
-                report.supplies[at].reached_pins += 1;
-                continue;
+    let physical = design.physical_nets();
+    for (at, supply) in request.supplies.iter().enumerate() {
+        let net = physical
+            .iter()
+            .find(|n| n.name == supply.net)
+            .expect("the generated supply has a SPECIALNETS record");
+        let pins = grid_contact(design, technology, net).map_err(|err| match err {
+            GridError::Undrawable(message) => unsupported(format!("net {}: {message}", net.name)),
+            GridError::Disconnected { layer, rect } => {
+                let wire = wires
+                    .iter()
+                    .find(|w| w.supply == at && w.layer == layer && w.rect() == rect)
+                    .map(|w| w.label.clone())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "via metal on {} at {} {}",
+                            technology.layers[layer].name,
+                            rect[0] / 2,
+                            rect[1] / 2
+                        )
+                    });
+                PowerError::Unconnected {
+                    net: supply.net.clone(),
+                    wire,
+                }
             }
-            let row = component
-                .as_deref()
-                .and_then(|name| components.get(name))
-                .and_then(|c| position(c))
-                .and_then(|p| {
-                    let (x, y) = p.location;
-                    rows.iter().find(|row| {
-                        (row.y.0..row.y.1).contains(&y) && (row.x.0..row.x.1).contains(&x)
-                    })
-                })
-                .map(|row| row.name.clone());
-            return Err(PowerError::UnreachedPin {
-                net: names[at].to_owned(),
-                pin: match component {
-                    Some(component) => format!("{component}/{pin}"),
-                    None => format!("PIN {pin}"),
-                },
-                row,
-            });
-        }
-        for (subject, code, message) in contact.unbuilt {
-            let reason = match code {
-                "pin_unplaced" => "unplaced",
-                "pin_without_geometry" => "no_geometry",
-                _ => return Err(unsupported(format!("{subject}: {message}"))),
+        })?;
+        for (pin, contact) in pins {
+            let reason = match contact {
+                PinContact::Reached => {
+                    report.supplies[at].reached_pins += 1;
+                    continue;
+                }
+                PinContact::Unreached => {
+                    let position = match pin {
+                        PinName::Top(_) => None,
+                        PinName::Component(component, _) => {
+                            components.get(component).and_then(|c| position(c))
+                        }
+                    };
+                    let row = position.and_then(|p| {
+                        rows.iter().find(|row| {
+                            let (x, y) = p.location;
+                            (row.y.0..row.y.1).contains(&y) && (row.x.0..row.x.1).contains(&x)
+                        })
+                    });
+                    return Err(PowerError::UnreachedPin {
+                        net: supply.net.clone(),
+                        pin: pin.label(),
+                        row: row.map(|r| r.name.clone()),
+                    });
+                }
+                PinContact::WellOnly => "well_only",
+                PinContact::NoGeometry => "no_geometry",
+                PinContact::Unplaced => "unplaced",
             };
-            unverified.push((subject, reason));
-        }
-        if contact.wells > 0 {
-            unverified.push((
-                format!("{} well pin(s) of {}", contact.wells, names[at]),
-                "well_only",
-            ));
+            if report.unverified.len() < UNVERIFIED_LIMIT {
+                report.unverified.push((pin.label(), reason));
+            } else {
+                report.unverified_omitted += 1;
+            }
         }
     }
-    report.unverified_omitted = unverified.len().saturating_sub(UNVERIFIED_LIMIT);
-    unverified.truncate(UNVERIFIED_LIMIT);
-    report.unverified = unverified;
     Ok(())
 }
 
@@ -1314,23 +1321,13 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
     let kinds = vias(design, technology, request)?;
     let obstacles = obstacles(design, technology)?;
     let bottom = bottom_supply(design, technology, request, &rows, &request.rails.layer)?;
-    let mut wires = rail_wires(&rows, bottom, rail_layer, request.rails.width, &obstacles)?;
+    let mut wires = rail_wires(&rows, bottom, rail_layer, request, &obstacles)?;
     let rails = wires.len();
     for strap in &request.straps {
         strap_wires(technology, request, strap, extent, die, &mut wires)?;
     }
     // A cut strap is reported as such, ahead of what it leaves unconnected.
-    check_clear(
-        &wires[rails..],
-        &[],
-        &Vias {
-            kinds: Vec::new(),
-            chains: BTreeMap::new(),
-        },
-        &obstacles,
-        &[],
-        request,
-    )?;
+    check_clear(&wires[rails..], &[], &[], &obstacles, &[], request)?;
     // The layer pairs on which a horizontal and a vertical wire may cross.
     let layers = |horizontal| -> BTreeSet<(usize, usize)> {
         wires
@@ -1352,7 +1349,7 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
     let vias = Vias::new(kinds, &pairs, technology)?;
     let placed = connect(&wires, &vias, request)?;
     let foreign = foreign(design, technology, request)?;
-    check_clear(&wires, &placed, &vias, &obstacles, &foreign, request)?;
+    check_clear(&wires, &placed, &vias.kinds, &obstacles, &foreign, request)?;
 
     let mut report = Report {
         design: design.name.clone(),
@@ -1380,7 +1377,7 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
         }
     }
     install(&mut output, records);
-    verify(&output, technology, request, &rows, &mut report)?;
+    verify(&output, technology, request, &rows, &wires, &mut report)?;
     Ok(Outcome {
         design: output,
         report,

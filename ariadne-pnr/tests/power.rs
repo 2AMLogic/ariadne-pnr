@@ -5,7 +5,7 @@
 use ariadne_pnr::check::{self, Part, Status};
 use ariadne_pnr::def::{self, Design, NetKind};
 use ariadne_pnr::lef::{self, Technology};
-use ariadne_pnr::power::{generate, Outcome, PowerError, Request};
+use ariadne_pnr::power::{generate, Outcome, PowerError, Request, UNVERIFIED_LIMIT};
 use ariadne_pnr::route::supply::{supply, PlacedObstructions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -273,6 +273,228 @@ fn metal_of_another_net_is_kept_off() {
     // The two supplies' straps on top of one another.
     let shorted = replaced(REQUEST, "\"offset\": 5460", "\"offset\": 2300");
     assert!(error(DESIGN, &shorted).contains("of net V"));
+}
+
+#[test]
+fn a_supply_port_can_touch_only_its_own_grid() {
+    let short = replaced(DESIGN, "( 150 150 )", "( 3400 150 )");
+    assert_eq!(
+        error(&short, REQUEST),
+        "obstructed: net VGND, the S3 strap at x 5460 meets the metal of net VPWR"
+    );
+}
+
+fn floorplan(text: &str) -> Design {
+    let mut input = design(text);
+    for component in &mut input.components {
+        component.placement = def::Placement::Unplaced;
+    }
+    input
+}
+
+/// Shift the fixture via's rectangles on the indicated layers in DEF DBU.
+fn shifted_via(dx: i64, layers: &[&str]) -> Technology {
+    let mut tech = library();
+    let via = tech
+        .vias
+        .iter_mut()
+        .find(|v| v.name == "S2_Cut2_S3")
+        .unwrap();
+    for layer in &mut via.layers {
+        if layers.contains(&layer.name.as_str()) {
+            for shape in &mut layer.shapes {
+                let lef::ViaShape::Rect { corners, .. } = shape else {
+                    panic!("the fixture via is rectangular")
+                };
+                for (x, _) in corners {
+                    *x += dx;
+                }
+            }
+        }
+    }
+    tech
+}
+
+#[test]
+fn a_via_must_physically_join_both_wires_at_each_crossing() {
+    let request = Request::parse_json(REQUEST).unwrap();
+    for tech in [
+        shifted_via(500, &["S2", "Cut2", "S3"]),
+        shifted_via(500, &["Cut2"]),
+    ] {
+        for input in [design(DESIGN), floorplan(DESIGN)] {
+            let err = generate(&input, &tech, &request).unwrap_err();
+            assert!(
+                matches!(err, PowerError::Unconnected { ref net, ref wire }
+                if net == "VGND" && wire.contains("via S2_Cut2_S3")),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_alternate_feed_cannot_hide_a_missed_crossing() {
+    // The eccentric pads still join a vertical strap to a full-width rail.
+    let tech = shifted_via(200, &["S2", "Cut2", "S3"]);
+    let mut request = Request::parse_json(REQUEST).unwrap();
+    let mut second = request.straps[0].clone();
+    second.offset = 840;
+    request.straps.push(second);
+    generate(&floorplan(DESIGN), &tech, &request).unwrap();
+
+    // Shorten the top row to end at the x=2100 crossing. There the lower
+    // pad misses the rail. The second strap at x=840 still feeds the rail.
+    let shortened = replaced(
+        DESIGN,
+        "ROW ROW_2 LokRow 0 5600 N DO 20",
+        "ROW ROW_2 LokRow 0 5600 N DO 5",
+    );
+    let err = generate(&floorplan(&shortened), &tech, &request).unwrap_err();
+    assert!(
+        matches!(err, PowerError::Unconnected { ref net, ref wire }
+        if net == "VPWR" && wire.contains("via S2_Cut2_S3 at 2100 8400")),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_entire_grid_must_be_one_component_even_before_placement() {
+    // Each crossing still has a working pad/cut/pad path, but each via also
+    // carries an isolated island of S3. Pin reachability cannot detect it.
+    let tech = replaced(
+        TECH,
+        "END S2_Cut2_S3",
+        "RECT ( 0.6 0.3 ) ( 0.7 0.4 ) ;\nEND S2_Cut2_S3",
+    );
+    let mut library = lef::parse(&tech).unwrap();
+    lef::load_cells(CELLS, &mut library).unwrap();
+    let err = generate(
+        &floorplan(DESIGN),
+        &library,
+        &Request::parse_json(REQUEST).unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, PowerError::Unconnected { ref net, ref wire }
+        if net == "VPWR" && wire.contains("via metal on S3")),
+        "{err}"
+    );
+}
+
+#[test]
+fn every_row_edge_needs_a_surviving_rail() {
+    // The neighbour's extension of a rail cannot stand in for a wholly
+    // obstructed edge, even when the two ranges meet on a common row line.
+    let neighbour = replaced(
+        DESIGN,
+        "ROW ROW_2 LokRow 0 5600 N DO 20",
+        "ROW ROW_2a LokRow 0 5600 N DO 10 BY 1 STEP 420 0 ;\nROW ROW_2 LokRow 4200 5600 N DO 10",
+    );
+    for (input, start) in [(DESIGN, 0), (neighbour.as_str(), 4200)] {
+        let blocked = replaced(
+            input,
+            "BLOCKAGES 1 ;",
+            &format!("BLOCKAGES 2 ;\n    - LAYER S2 RECT ( {start} 8200 ) ( 8400 8600 ) ;"),
+        );
+        let message = generate(
+            &floorplan(&blocked),
+            &library(),
+            &Request::parse_json(REQUEST).unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.contains("VPWR") && message.contains("row ROW_2 at y 8400"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn migration_refuses_a_regular_supply_with_a_nondefault_rule() {
+    let text = replaced(
+        DESIGN,
+        "NETS 2 ;",
+        "NONDEFAULTRULES 1 ;\n- wide + LAYER S2 WIDTH 280 ;\nEND NONDEFAULTRULES\n\
+         NETS 3 ;\n- VPWR ( PIN VPWR ) + NONDEFAULTRULE wide ;",
+    );
+    let input = design(&text);
+    assert_eq!(design(&def::write(&input).unwrap()), input);
+    let err = run(&text, REQUEST).unwrap_err();
+    assert!(
+        matches!(err, PowerError::Conflict(ref why) if why.contains("VPWR") && why.contains("NONDEFAULTRULE wide")),
+        "{err}"
+    );
+}
+
+#[test]
+fn every_routed_port_must_be_reached_but_each_pin_counts_once() {
+    let shape = "+ LAYER S3 ( -150 -150 ) ( 150 150 )";
+    let first = format!("+ PORT {shape} + PLACED ( 2100 9000 ) N");
+    let second = format!("+ PORT {shape}");
+    let input = replaced(DESIGN, shape, &format!("{first} {second}"));
+    let outcome = run(&input, REQUEST).unwrap();
+    assert_eq!(outcome.report.supplies[0].reached_pins, 7);
+    let missed = replaced(&input, "( 2100 9600 )", "( 3100 9600 )");
+    assert_eq!(
+        error(&missed, REQUEST),
+        "unreached pin: net VPWR does not reach PIN VPWR"
+    );
+
+    // An unplaced port can occur before a placed port in the same pin.
+    let mixed = replaced(&input, " + PLACED ( 2100 9000 ) N", "");
+    let outcome = run(&mixed, REQUEST).unwrap();
+    assert_eq!(outcome.report.supplies[0].reached_pins, 6);
+    assert_eq!(
+        outcome.report.unverified,
+        [("PIN VPWR".to_owned(), "unplaced")]
+    );
+    assert_eq!(
+        error(&replaced(&mixed, "( 2100 9600 )", "( 3100 9600 )"), REQUEST),
+        "unreached pin: net VPWR does not reach PIN VPWR"
+    );
+}
+
+#[test]
+fn well_only_ports_are_reported_by_distinct_pin_before_truncation() {
+    let tech = replaced(
+        TECH,
+        "LAYER Lok\n",
+        "LAYER Well TYPE MASTERSLICE ; END Well\nLAYER Lok\n",
+    );
+    let mut library = lef::parse(&tech).unwrap();
+    let mut wells = String::new();
+    // Four well pins per cell, two ports apiece, on six instances.
+    for name in ["BP0", "BP1", "BP2", "BP3"] {
+        wells.push_str(&format!(
+            "PIN {name} DIRECTION INOUT ; USE POWER ;\n\
+            PORT LAYER Well ; RECT 0 0 0.1 0.1 ; END\n\
+            PORT LAYER Well ; RECT 0.2 0.2 0.3 0.3 ; END\nEND {name}\n"
+        ));
+    }
+    lef::load_cells(
+        &replaced(CELLS, "  PIN A", &format!("{wells}  PIN A")),
+        &mut library,
+    )
+    .unwrap();
+    let outcome = generate(
+        &design(DESIGN),
+        &library,
+        &Request::parse_json(REQUEST).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(outcome.report.supplies[0].reached_pins, 7);
+    assert_eq!(outcome.report.unverified.len(), UNVERIFIED_LIMIT);
+    assert_eq!(outcome.report.unverified_omitted, 24 - UNVERIFIED_LIMIT);
+    let mut seen = std::collections::BTreeSet::new();
+    for (pin, reason) in &outcome.report.unverified {
+        assert!(seen.insert(pin));
+        let (instance, name) = pin.split_once('/').unwrap();
+        assert!(["u0", "u1", "u2", "u3", "u4", "u5"].contains(&instance));
+        assert!(["BP0", "BP1", "BP2", "BP3"].contains(&name));
+        assert_eq!(*reason, "well_only");
+    }
 }
 
 #[test]

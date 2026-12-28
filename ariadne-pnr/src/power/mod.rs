@@ -45,7 +45,8 @@
 //!   each wire's centre line lies within the other's extent. `vias` names LEF
 //!   `VIA`s, at most one for each pair of conductor layers; layers further
 //!   apart are joined by the chain of them, stacked at the crossing. A via no
-//!   chain uses is an error.
+//!   chain uses is an error. At each crossing, the stack's pads and cuts must
+//!   provide a continuous metal connection between those two wires.
 //!
 //! # Obstructions
 //!
@@ -53,21 +54,20 @@
 //! placed macro that is neither `CORE` nor `ENDCAP` are obstructions. `SLOTS`,
 //! `FILLS` and `EXCEPTPGNET` blockages do not apply to supply metal. A macro
 //! footprint obstructs every layer. A rail is **cut** around an obstruction,
-//! and each piece must still reach its net. A strap or a via that meets one
-//! is an error, as is generated metal that touches the other supply, an
-//! existing route or top-level pin of another net, or a cell pin that is not
-//! of its supply, or that overlaps a cell's `OBS`.
+//! and every row edge must retain a rail. Each surviving piece must reach
+//! its net. A strap or via that meets an obstruction is an error. Generated
+//! metal must also keep clear of the other supply, routes and pins of other
+//! nets, and the interior of cell `OBS` shapes.
 //!
 //! # Connectivity
 //!
-//! All wires of a supply net must form one connected piece. The supply pins of
-//! every component, by the `USE` of the LEF pin, are bound to the net of that
-//! use, as are the existing top-level supply pins. Every placed pin with
-//! metal, and every top-level supply pin with a shape, must then be reached
-//! by the net's wiring; this is judged with the metal model of the
-//! `def_geometry` check ([`crate::check`]). The pins of unplaced components,
-//! pins drawn on well layers alone and pins without geometry are bound and
-//! listed as unverified in the report.
+//! All wires, pads and cuts of a supply net must form one connected piece
+//! before any pin metal is considered. Each component supply pin is bound to
+//! the net matching its LEF `USE`, as are existing top-level supply pins.
+//! Each placed port with routing metal must reach that grid under the
+//! `def_geometry` rules ([`crate::check`]). The report counts each pin once.
+//! An unplaced pin or port, a port drawn on well layers alone, or a pin
+//! without geometry puts the pin in the unverified count.
 //!
 //! # Existing supply records
 //!
@@ -75,7 +75,8 @@
 //!   and no wiring is kept: its connections carry over, and a `NETS` record
 //!   moves to `SPECIALNETS`. Its `USE` is set.
 //! - It is an error ([`PowerError::Conflict`]) when such a record has wiring
-//!   (the stage does not add to a grid), another `USE`, or a pin of another
+//!   (the stage does not add to a grid), a regular-net `NONDEFAULTRULE`
+//!   that `SPECIALNETS` cannot represent, another `USE`, or a pin of another
 //!   use; when another net names a supply pin; and when a top-level pin of a
 //!   requested net has another `USE`, or a `POWER` or `GROUND` pin is on a
 //!   net other than the requested one.
@@ -162,7 +163,7 @@ pub enum PowerError {
     Unsupported(String),
     /// An existing record that contradicts the requested supplies.
     Conflict(String),
-    /// An obstruction cuts a requested strap or a via.
+    /// An obstruction cuts a strap or via, or leaves a row edge without a rail.
     Obstructed {
         net: String,
         wire: String,
