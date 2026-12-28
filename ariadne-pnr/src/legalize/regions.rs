@@ -126,7 +126,7 @@ fn join(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
 
 /// The sites of `interval`, as ranges of offsets from its start, that the
 /// union of `rects` contains whole, and those it shares any area with.
-fn coverage(rects: &[Rect], interval: &SiteInterval) -> (Ranges, Ranges) {
+pub(super) fn coverage(rects: &[Rect], interval: &SiteInterval) -> (Ranges, Ranges) {
     let SiteInterval {
         x,
         y,

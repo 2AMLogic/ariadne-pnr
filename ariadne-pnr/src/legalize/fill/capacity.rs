@@ -4,7 +4,12 @@ use super::{runs, Model, Placement, Rect, SiteInterval, Tiling};
 use crate::legalize::partial::forbidden_starts;
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::ops::Range;
+#[derive(Clone, Copy)]
+struct Limits<'a> {
+    caps: &'a [usize],
+    // Each cell must fit in a single name-compatible span, sorted by start.
+    spans: &'a [(i64, i64)],
+}
 
 type Score = (i64, Reverse<i64>);
 type Visited = HashMap<(i64, Vec<i128>), Score>;
@@ -101,48 +106,72 @@ impl<'a, 'design> RemainingCapacity<'a, 'design> {
             .all(|&i| footprint.shared_area(&self.model.partials[i].rect) <= self.area[i])
     }
 
-    /// The first start for this width, without walking the sites. Each cap
-    /// excludes one range of starts, even when its edges cut through sites.
+    /// Intersect the legal starts for this width with the complement of
+    /// the cap exclusions. Both lists are sorted, even for overlapping regions.
     fn first_start(
         &self,
         run: &SiteInterval,
-        span: Range<i64>,
+        from: i64,
         width: i64,
-        caps: &[usize],
+        limits: Limits<'_>,
     ) -> Option<i64> {
-        let limit = span.end - width;
-        if span.start > limit {
-            return None;
+        let mut starts = limits.spans.iter().filter_map(|&(left, right)| {
+            let start = left.max(from);
+            (start <= right - width).then_some((start, right - width))
+        });
+        let (mut start, mut last) = starts.next()?;
+        if self.fits(run, start, width, limits.caps) {
+            return Some(start);
         }
-        if self.fits(run, span.start, width, caps) {
-            return Some(span.start);
-        }
-        let mut start = i128::from(span.start);
-        for (first, last) in self.forbidden(run, width, caps) {
-            if first > start {
+        for (first, end) in self.forbidden(run, width, limits.caps) {
+            if first > i128::from(start) {
                 break;
             }
-            start = start.max(last + 1);
+            let next = i64::try_from(end + 1).ok()?;
+            start = start.max(next);
+            while start > last {
+                let (left, right) = starts.next()?;
+                start = start.max(left);
+                last = right;
+            }
         }
-        (start <= i128::from(limit)).then_some(start as i64)
+        Some(start)
     }
 
-    fn prefix_width(&self, run: &SiteInterval, start: i64, minimum: i64, caps: &[usize]) -> i64 {
-        widest(minimum, run.sites - start, |width| {
-            self.fits(run, start, width, caps)
+    fn prefix_width(
+        &self,
+        run: &SiteInterval,
+        start: i64,
+        minimum: i64,
+        limits: Limits<'_>,
+    ) -> i64 {
+        let end = limits
+            .spans
+            .iter()
+            .take_while(|&&(left, _)| left <= start)
+            .map(|&(_, right)| right)
+            .max()
+            .expect("a feasible start");
+        widest(minimum, end - start, |width| {
+            self.fits(run, start, width, limits.caps)
         })
     }
 
     /// A feasible starting plan. Charge only the sites the tiling covers.
-    fn prefix_tiles(&mut self, run: &SiteInterval, tiling: &mut Tiling, caps: &[usize]) -> Plan {
+    fn prefix_tiles(
+        &mut self,
+        run: &SiteInterval,
+        tiling: &mut Tiling,
+        limits: Limits<'_>,
+    ) -> Plan {
         let narrowest = tiling.widths.last().expect("at least one width").0;
         let mut site = 0;
         let mut plan = Plan::default();
-        while let Some(start) = self.first_start(run, site..run.sites, narrowest, caps) {
-            let limit = self.prefix_width(run, start, narrowest, caps);
+        while let Some(start) = self.first_start(run, site, narrowest, limits) {
+            let limit = self.prefix_width(run, start, narrowest, limits);
             let counts = tiling.cover(limit);
             let width = coverage(tiling, &counts);
-            self.charge(run.footprint(start, width), caps);
+            self.charge(run.footprint(start, width), limits.caps);
             plan.extend(tiling, start, &counts);
             site = start + width;
         }
@@ -186,14 +215,26 @@ impl<'a, 'design> RemainingCapacity<'a, 'design> {
         run.sites - start - empty[losses.len()]
     }
 
+    /// Skip runs where even the narrowest cell cannot fit, before
+    /// requiring a name for the run.
+    pub(super) fn can_fit(&self, run: &SiteInterval, width: i64, caps: &[usize]) -> bool {
+        let limits = Limits {
+            caps,
+            spans: &[(0, run.sites)],
+        };
+        self.first_start(run, 0, width, limits).is_some()
+    }
+
     pub(super) fn tile(
         &mut self,
         run: &SiteInterval,
         tiling: &mut Tiling,
         caps: &[usize],
+        spans: &[(i64, i64)],
     ) -> Vec<(i64, usize)> {
+        let limits = Limits { caps, spans };
         let mut best = Plan::default();
-        if self.fits(run, 0, run.sites, caps) {
+        if spans.contains(&(0, run.sites)) && self.fits(run, 0, run.sites, caps) {
             let counts = tiling.cover(run.sites);
             best.extend(tiling, 0, &counts);
             self.charge(run.footprint(0, best.covered), caps);
@@ -201,14 +242,14 @@ impl<'a, 'design> RemainingCapacity<'a, 'design> {
         }
         if tiling.widths.len() == 1 {
             // With one width, placing each cell as early as possible is optimal.
-            return self.prefix_tiles(run, tiling, caps).cells;
+            return self.prefix_tiles(run, tiling, limits).cells;
         }
         let saved: Vec<_> = caps.iter().map(|&i| self.area[i]).collect();
-        best = self.prefix_tiles(run, tiling, caps);
+        best = self.prefix_tiles(run, tiling, limits);
         for (&i, area) in caps.iter().zip(saved) {
             self.area[i] = area;
         }
-        self.improve(run, tiling, caps, &mut best);
+        self.improve(run, tiling, limits, &mut best);
         for &(start, index) in &best.cells {
             self.charge(run.footprint(start, tiling.widths[index].0), caps);
         }
@@ -224,12 +265,12 @@ impl<'a, 'design> RemainingCapacity<'a, 'design> {
         &mut self,
         run: &SiteInterval,
         tiling: &mut Tiling,
-        caps: &[usize],
+        limits: Limits<'_>,
         best: &mut Plan,
     ) {
         let mut path = Plan::default();
         let mut visited = Visited::new();
-        if !self.can_improve(run, tiling, caps, &path, best, &mut visited) {
+        if !self.can_improve(run, tiling, limits, &path, best, &mut visited) {
             return;
         }
         // One frame per prefix of the path, with the widths still to try.
@@ -238,15 +279,15 @@ impl<'a, 'design> RemainingCapacity<'a, 'design> {
         while let Some(widths) = branches.last_mut() {
             let tail = path.end(tiling);
             let choice = widths.find_map(|index| {
-                self.first_start(run, tail..run.sites, tiling.widths[index].0, caps)
+                self.first_start(run, tail, tiling.widths[index].0, limits)
                     .map(|start| (start, index))
             });
             if let Some((start, index)) = choice {
                 let width = tiling.widths[index].0;
-                self.charge(run.footprint(start, width), caps);
+                self.charge(run.footprint(start, width), limits.caps);
                 path.cells.push((start, index));
                 path.covered += width;
-                let branch = if self.can_improve(run, tiling, caps, &path, best, &mut visited) {
+                let branch = if self.can_improve(run, tiling, limits, &path, best, &mut visited) {
                     choices.clone()
                 } else {
                     0..0
@@ -257,7 +298,7 @@ impl<'a, 'design> RemainingCapacity<'a, 'design> {
                 if let Some((start, index)) = path.cells.pop() {
                     let width = tiling.widths[index].0;
                     let footprint = run.footprint(start, width);
-                    for &i in caps {
+                    for &i in limits.caps {
                         self.area[i] += footprint.shared_area(&self.model.partials[i].rect);
                     }
                     path.covered -= width;
@@ -272,13 +313,13 @@ impl<'a, 'design> RemainingCapacity<'a, 'design> {
         &self,
         run: &SiteInterval,
         tiling: &mut Tiling,
-        caps: &[usize],
+        limits: Limits<'_>,
         path: &Plan,
         best: &mut Plan,
         visited: &mut Visited,
     ) -> bool {
         let tail = path.end(tiling);
-        let counts = tiling.cover(self.width_upper_bound(run, tail, caps));
+        let counts = tiling.cover(self.width_upper_bound(run, tail, limits.caps));
         let width = coverage(tiling, &counts);
         let cells = counts.iter().sum::<i64>();
         if (
@@ -289,7 +330,8 @@ impl<'a, 'design> RemainingCapacity<'a, 'design> {
             return false;
         }
         let footprint = run.footprint(tail, run.sites - tail);
-        let available = caps
+        let available = limits
+            .caps
             .iter()
             .map(|&i| self.area[i].min(footprint.shared_area(&self.model.partials[i].rect)))
             .collect();
@@ -300,7 +342,7 @@ impl<'a, 'design> RemainingCapacity<'a, 'design> {
             return false;
         }
         *prior = path.score();
-        if let Some(start) = self.first_start(run, tail..run.sites, width, caps) {
+        if let Some(start) = self.first_start(run, tail, width, limits) {
             best.clone_from(path);
             best.extend(tiling, start, &counts);
             return false;
@@ -315,7 +357,7 @@ impl<'a, 'design> RemainingCapacity<'a, 'design> {
         mut self,
         declared: &HashMap<&str, usize>,
         free: &[SiteInterval],
-    ) -> i64 {
+    ) -> i128 {
         if self
             .model
             .partials
@@ -328,13 +370,17 @@ impl<'a, 'design> RemainingCapacity<'a, 'design> {
         let mut count = 0;
         for (run, _) in runs(self.model.design, declared, free) {
             self.hits(run.footprint(0, run.sites), &mut hits);
-            count += run.sites;
+            count += i128::from(run.sites);
+            let limits = Limits {
+                caps: &hits,
+                spans: &[(0, run.sites)],
+            };
             let mut site = 0;
-            while let Some(start) = self.first_start(&run, site..run.sites, 1, &hits) {
-                let length = self.prefix_width(&run, start, 1, &hits);
+            while let Some(start) = self.first_start(&run, site, 1, limits) {
+                let length = self.prefix_width(&run, start, 1, limits);
                 self.charge(run.footprint(start, length), &hits);
                 site = start + length;
-                count -= length;
+                count -= i128::from(length);
             }
         }
         count

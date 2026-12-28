@@ -702,9 +702,10 @@ passes `legalize::verify`:
 - Fillers inside a `FENCE` get its `+ REGION`. Sites partly covered by a
   fence, shared by fences, or inside a later fence with the same name stay
   empty. A group can claim a filler name for an inclusive region when that
-  region contains the entire filler. The stage skips names that would give
-  a filler an incompatible membership and reports `NameClaimed` if neither
-  name prefix offers a compatible suffix.
+  region contains the entire filler. The tiler considers narrower cells and
+  later starts when group membership rules out a footprint. If neither
+  prefix offers a compatible name anywhere in an otherwise fillable run,
+  the command reports `NameClaimed`.
 - **`PARTIAL` blockages keep sites empty.** The stage processes runs in
   increasing `(y, x)` order. It considers later starts and coverings with
   gaps and charges only the chosen filler footprints. A repeat fill adds

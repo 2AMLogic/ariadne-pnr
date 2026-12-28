@@ -181,15 +181,15 @@ pub struct FillReport {
     /// Fillers added.
     pub fillers: u64,
     /// Sites they cover.
-    pub sites_filled: i64,
+    pub sites_filled: i128,
     /// Fillers added per macro, in the order the macros are listed, each
     /// macro once.
     pub cells: Vec<(String, u64)>,
     /// Empty sites held back when the remaining `PARTIAL` capacity is
     /// assigned to the otherwise eligible empty sites in `(y, x)` order.
-    pub capped_sites: i64,
+    pub capped_sites: i128,
     /// Sites that are empty in the result, the capped ones among them.
-    pub empty_sites: i64,
+    pub empty_sites: i128,
     /// Runs of empty sites in the result.
     pub gap_count: u64,
     /// The first [`MAX_GAPS`] of them, in increasing `(y, x)`.
@@ -698,8 +698,9 @@ fn bind_supplies(
 ///   remaining capacity. Only the chosen footprints spend that capacity.
 ///
 /// Each run gets the combination of widths that covers the most sites,
-/// using the fewest cells for that coverage. Where the run fits under all
-/// caps, wider cells go first from the left. A filler takes the row's
+/// using the fewest cells for that coverage. When one name-compatible
+/// region or an unrestricted name covers the run and all caps allow it,
+/// wider cells go first from the left. A filler takes the row's
 /// orientation or its mirror image about the y axis, as in
 /// [legalization](super#orientation). A macro that allows neither is not
 /// used in that row. Of several macros of one width, the first listed is
@@ -780,11 +781,15 @@ pub fn fill(
                         .collect(),
                 )
             });
-        if tiling.widths.is_empty() {
+        let Some(&(narrowest, _)) = tiling.widths.last() else {
+            continue;
+        };
+        capacity.hits(run.footprint(0, run.sites), &mut hits);
+        if !capacity.can_fit(&run, narrowest, &hits) {
             continue;
         }
-        capacity.hits(run.footprint(0, run.sites), &mut hits);
-        for (site, width_index) in capacity.tile(&run, tiling, &hits) {
+        let spans = names.spans(&run, fence)?;
+        for (site, width_index) in capacity.tile(&run, tiling, &hits, &spans) {
             let (width, filler_index) = tiling.widths[width_index];
             let filler = &fillers[filler_index];
             let footprint = run.footprint(site, width);
@@ -805,7 +810,7 @@ pub fn fill(
                     ..ComponentOptions::default()
                 },
             });
-            sites_filled += width;
+            sites_filled += i128::from(width);
         }
     }
 
@@ -824,7 +829,7 @@ pub fn fill(
             .map(|(filler, names)| (filler.model.to_owned(), names.len() as u64))
             .collect(),
         capped_sites: capacity.capped_sites(&declared, &left),
-        empty_sites: left.iter().map(|interval| interval.sites).sum(),
+        empty_sites: left.iter().map(|interval| i128::from(interval.sites)).sum(),
         gap_count: left.len() as u64,
         gaps: left
             .iter()

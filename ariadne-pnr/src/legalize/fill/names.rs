@@ -1,7 +1,7 @@
 //! Allocate filler names that resolve to a compatible region.
 
-use super::super::regions::{contains, rects};
-use super::{FillError, Rect};
+use super::super::regions::{contains, coverage, rects};
+use super::{FillError, Rect, SiteInterval};
 use crate::def::{is_pattern, matches, Connection, Design, RegionType};
 use std::collections::{HashMap, HashSet};
 
@@ -64,6 +64,42 @@ impl<'a> Names<'a> {
         }
     }
 
+    /// A name either has no binding region, or binds to exactly one.
+    /// Keep overlapping spans separate: a filler must fit in one region,
+    /// even when their union covers the whole row.
+    pub(super) fn spans(
+        &self,
+        run: &SiteInterval,
+        fence: Option<usize>,
+    ) -> Result<Vec<(i64, i64)>, FillError> {
+        let mut compatible: Vec<_> = self
+            .regions
+            .iter()
+            .enumerate()
+            .map(|(i, (kind, _))| fence.map_or(*kind == RegionType::Guide, |owner| i == owner))
+            .collect();
+        let Err(refused) = self.find(&compatible) else {
+            return Ok(vec![(0, run.sites)]);
+        };
+        let mut spans = Vec::new();
+        if fence.is_none() {
+            for (i, (kind, rects)) in self.regions.iter().enumerate() {
+                if *kind == RegionType::Inclusive {
+                    compatible[i] = true;
+                    if self.find(&compatible).is_ok() {
+                        spans.extend(coverage(rects, run).0);
+                    }
+                    compatible[i] = false;
+                }
+            }
+        }
+        if spans.is_empty() {
+            return Err(refused);
+        }
+        spans.sort_unstable();
+        Ok(spans)
+    }
+
     pub(super) fn take(
         &mut self,
         fence: Option<usize>,
@@ -82,7 +118,19 @@ impl<'a> Names<'a> {
                 },
             })
             .collect();
-        let mut next = self.next.get(&compatible).copied().unwrap_or([Some(0); 2]);
+        let (name, index, number) = self.find(&compatible)?;
+        self.used[index].insert(number);
+        // Earlier prefixes have been exhausted for this membership.
+        let mut next = [Some(0); PREFIXES.len()];
+        next[..index].fill(None);
+        next[index] = number.checked_add(1);
+        self.next.insert(compatible, next);
+        Ok(name)
+    }
+
+    // Probing a candidate must not consume a suffix or advance the cursor.
+    fn find(&self, compatible: &[bool]) -> Result<(String, usize, u64), FillError> {
+        let mut next = self.next.get(compatible).copied().unwrap_or([Some(0); 2]);
         let mut refused = None;
         for (index, (prefix, cursor)) in PREFIXES.into_iter().zip(&mut next).enumerate() {
             while let Some(number) = *cursor {
@@ -103,14 +151,12 @@ impl<'a> Names<'a> {
                             .filter(|(pattern, _)| matches(pattern, &name))
                             .map(|&(_, region)| region),
                     );
-                if allows(claims, &compatible) {
-                    self.used[index].insert(number);
-                    self.next.insert(compatible, next);
-                    return Ok(name);
+                if allows(claims, compatible) {
+                    return Ok((name, index, number));
                 }
                 refused = Some(name);
                 *cursor = cursor
-                    .and_then(|lower| first_suffix(prefix, lower, &self.patterns, &compatible));
+                    .and_then(|lower| first_suffix(prefix, lower, &self.patterns, compatible));
             }
         }
         Err(FillError::NameClaimed {

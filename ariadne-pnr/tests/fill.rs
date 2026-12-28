@@ -123,10 +123,10 @@ fn filled(input: &Design, fillers: &[&str]) -> Filled {
     );
     let count = result.design.components.len() - input.components.len();
     assert_eq!(result.report.fillers, count as u64);
-    let empty: i64 = empty_site_intervals(&result.design, &library)
+    let empty: i128 = empty_site_intervals(&result.design, &library)
         .unwrap()
         .iter()
-        .map(|interval| interval.sites)
+        .map(|interval| i128::from(interval.sites))
         .sum();
     assert_eq!(result.report.empty_sites, empty);
     // The written DEF reads back as the same design.
@@ -445,6 +445,122 @@ END GROUPS
 }
 
 #[test]
+fn group_membership_can_require_two_narrow_fillers_instead_of_one_wide_one() {
+    let input = design(
+        1,
+        &[],
+        "REGIONS 2 ;
+  - west ( 0 0 ) ( 200 1000 ) ;
+  - east ( 200 0 ) ( 400 1000 ) ;
+END REGIONS
+BLOCKAGES 1 ;
+  - PLACEMENT RECT ( 400 0 ) ( 2000 1000 ) ;
+END BLOCKAGES
+GROUPS 2 ;
+  - left FILLER_* + REGION west ;
+  - right ariadne_filler_* + REGION east ;
+END GROUPS
+",
+    );
+    let result = filled(&input, &["Fill4", "Fill2"]);
+    assert_eq!(result.report.sites_filled, 4);
+    assert_eq!(result.design, filled(&input, &["Fill2"]).design);
+}
+
+#[test]
+fn a_claimed_name_can_require_a_later_start() {
+    let input = design(
+        1,
+        &[],
+        "REGIONS 1 ;
+  - pen ( 100 0 ) ( 300 1000 ) ;
+END REGIONS
+BLOCKAGES 1 ;
+  - PLACEMENT RECT ( 300 0 ) ( 2000 1000 ) ;
+END BLOCKAGES
+GROUPS 1 ;
+  - all * + REGION pen ;
+END GROUPS
+",
+    );
+    let result = filled(&input, &["Fill2"]);
+    assert_eq!(result.report.gaps, [gap("r0", 0, 0, 1)]);
+    assert_eq!(
+        added(&input, &result),
+        [entry("Fill2", 100, 0, Orientation::N)]
+    );
+}
+
+#[test]
+fn overlapping_regions_and_a_cap_can_require_a_different_order_of_widths() {
+    // The cap rules out site 0. Starting at 1, a width-three cell would
+    // cross the west boundary. Widths two then three fill the entire rest.
+    let input = design(
+        1,
+        &[],
+        "REGIONS 2 ;
+  - west ( 0 0 ) ( 300 1000 ) ;
+  - east ( 200 0 ) ( 600 1000 ) ;
+END REGIONS
+BLOCKAGES 2 ;
+  - PLACEMENT + PARTIAL 0 RECT ( 0 0 ) ( 100 1000 ) ;
+  - PLACEMENT RECT ( 600 0 ) ( 2000 1000 ) ;
+END BLOCKAGES
+GROUPS 2 ;
+  - left FILLER_* + REGION west ;
+  - right ariadne_filler_* + REGION east ;
+END GROUPS
+",
+    );
+    let result = filled(&input, &["Fill3", "Fill2"]);
+    assert_eq!(result.report.capped_sites, 1);
+    assert_eq!(
+        added(&input, &result),
+        [
+            entry("Fill2", 100, 0, Orientation::N),
+            entry("Fill3", 300, 0, Orientation::N),
+        ]
+    );
+}
+
+#[test]
+fn report_counts_sites_across_rows_beyond_signed_64_bits() {
+    let mut tech = lef::parse(&TECHNOLOGY.replace("0.1 BY", "0.001 BY")).unwrap();
+    lef::load_cells(
+        &cells_lef().replace("SIZE 0.1 BY", "SIZE 0.001 BY"),
+        &mut tech,
+    )
+    .unwrap();
+    let input = def::validate(
+        "VERSION 5.8 ;
+DESIGN large ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 5000000000000000000 2000 ) ;
+ROW a core 0 0 N DO 5000000000000000000 BY 1 STEP 1 0 ;
+ROW b core 0 1000 FS DO 5000000000000000000 BY 1 STEP 1 0 ;
+COMPONENTS 0 ;
+END COMPONENTS
+BLOCKAGES 1 ;
+  - PLACEMENT + PARTIAL 0 RECT ( 0 0 ) ( 5000000000000000000 2000 ) ;
+END BLOCKAGES
+END DESIGN
+",
+        &tech,
+    )
+    .unwrap();
+    let report = fill(&input, &tech, &names(&["Fill1"])).unwrap().report;
+    assert_eq!(report.fillers, 0);
+    assert_eq!(report.gaps.len(), 2);
+    let total = 10_000_000_000_000_000_000_i128;
+    assert_eq!(report.empty_sites, total);
+    assert_eq!(report.capped_sites, total);
+    let json = report.to_json();
+    for field in ["empty_sites", "capped_sites"] {
+        assert!(json.contains(&format!("\"{field}\":{total}")));
+    }
+}
+
+#[test]
 fn a_partial_blockage_holds_sites_back() {
     // The gate leaves room for three more sites under the cap.
     let body = "BLOCKAGES 1 ;
@@ -598,7 +714,7 @@ END BLOCKAGES
                             spans += 1;
                         }
                     }
-                    (cells < 99).then_some((mask.count_ones() as i64, -(cells as i64)))
+                    (cells < 99).then_some((i128::from(mask.count_ones()), -(cells as i64)))
                 })
                 .max()
                 .unwrap();
