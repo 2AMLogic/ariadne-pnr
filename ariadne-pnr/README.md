@@ -498,15 +498,18 @@ script. Each takes a technology LEF beside one or more separate cell LEFs
 with `lef::load_cells`), reads the DEF with `def::validate`, writes the DEF
 of its stage to `--def-out`, and writes the stage's JSON report to
 `--output` or, without one, to standard output. A run writes all of its
-files or none: the texts go first to temporary files beside their paths and
-take their names once every one is written, so an unwritable directory, a
-directory given as a file or a disk that fills up leaves no truncated DEF
-and no half-complete pair. A stage that refuses the design prints the
-library's typed error on standard error and exits 1; an input that does not
-read does the same, naming its path; a usage error exits 2; an output that
-could not be written exits 3. Without an `--output` the DEF is written
-before the report goes to standard output, which cannot be taken back. Two
-runs on one input give byte-identical files. `tests/commands.rs` runs each
+files or none: the texts go first to new temporary files beside their paths,
+and a file already at a path is kept aside until the whole set, including a
+report on standard output, is written. A failure puts the earlier files
+back and leaves no file of the run; a run that is killed while publishing is
+not rolled back, and text a failing standard output already accepted cannot
+be taken back. An output path must be absent or a regular file (a directory,
+FIFO, device or symbolic link is refused), and `--def-out` and `--output`
+must not be two spellings of one file. A stage that refuses the design prints
+the library's typed error on standard error and exits 1; an input that does
+not read does the same, naming its path; a usage error exits 2; an output
+that could not be written exits 3. Two runs on one input give byte-identical
+files. `tests/commands.rs` runs each
 command on a committed fixture and holds its DEF and report to the library
 call on the same inputs byte for byte, checks the flow from file to file
 through `place` then `cts`, and exercises every exit status. Run it with:

@@ -806,3 +806,117 @@ fn the_request_document_is_read_strictly() {
         }
     );
 }
+
+/// The DEF and the report of an earlier run, in `dir`.
+fn earlier_pair(dir: &Path) -> (PathBuf, PathBuf) {
+    let pair = (dir.join("out.def"), dir.join("report.json"));
+    std::fs::write(&pair.0, "old DEF").unwrap();
+    std::fs::write(&pair.1, "old report").unwrap();
+    pair
+}
+
+#[test]
+fn a_failed_report_file_keeps_the_earlier_pair() {
+    let dir = scratch("report-slash");
+    let (def_out, report) = earlier_pair(&dir);
+    let run = CommandLine::place()
+        .outputs(&def_out, Some(&dir.join("report.json/")))
+        .run();
+    assert_eq!(run.status, 3, "{}", run.stderr);
+    assert_eq!(read(&def_out), "old DEF");
+    assert_eq!(read(&report), "old report");
+    assert_eq!(entries(&dir), ["out.def", "report.json"]);
+
+    // Nothing is at the report path, and it fails only after the DEF has
+    // taken its name.
+    let first = scratch("report-slash-first");
+    let run = CommandLine::place()
+        .outputs(&first.join("out.def"), Some(&first.join("report.json/")))
+        .run();
+    assert_eq!(run.status, 3, "{}", run.stderr);
+    assert_eq!(entries(&first), Vec::<String>::new());
+}
+
+#[test]
+fn two_spellings_of_one_destination_are_a_usage_error() {
+    let dir = scratch("same");
+    let name = dir.file_name().unwrap();
+    let def_out = dir.join("out.def");
+    for other in [
+        dir.join("./out.def"),
+        dir.join("..").join(name).join("out.def"),
+    ] {
+        let run = CommandLine::place().outputs(&def_out, Some(&other)).run();
+        assert_eq!(run.status, 2, "{}", run.stderr);
+        assert!(run.stderr.contains("must name different files"));
+        assert_eq!(entries(&dir), Vec::<String>::new());
+    }
+    // A relative and an absolute spelling, from the package directory the
+    // tests run in.
+    let relative = format!("same-{}.def", std::process::id());
+    let absolute = std::env::current_dir().unwrap().join(&relative);
+    let run = CommandLine::place()
+        .outputs(Path::new(&relative), Some(&absolute))
+        .run();
+    assert_eq!(run.status, 2, "{}", run.stderr);
+    assert!(!absolute.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_report_standard_output_refuses_keeps_the_earlier_def() {
+    let run = |def_out: &Path| {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_ariadne-place"))
+            .args(lef_def(&[CTS_TECH, CTS_CELLS], CTS_DESIGN))
+            .arg("--def-out")
+            .arg(def_out)
+            .stdout(full)
+            .output()
+            .unwrap()
+    };
+    let dir = scratch("full");
+    let (def_out, _) = earlier_pair(&dir);
+    let output = run(&def_out);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot write the report"));
+    assert_eq!(read(&def_out), "old DEF");
+    assert_eq!(entries(&dir), ["out.def", "report.json"]);
+
+    let first = scratch("full-first");
+    assert_eq!(run(&first.join("out.def")).status.code(), Some(3));
+    assert_eq!(entries(&first), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_special_file_is_not_replaced() {
+    use std::os::unix::fs::{symlink, FileTypeExt};
+
+    let dir = scratch("special");
+    let def_out = dir.join("out.def");
+    let fifo = dir.join("fifo");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let link = dir.join("link");
+    symlink("nowhere", &link).unwrap();
+    for special in [&fifo, &link] {
+        for (def, report) in [(&def_out, special), (special, &def_out)] {
+            let run = CommandLine::place().outputs(def, Some(report)).run();
+            assert_eq!(run.status, 3, "{}", run.stderr);
+            assert!(run.stderr.contains("it is not a regular file"));
+            assert_eq!(entries(&dir), ["fifo", "link"]);
+        }
+    }
+    assert!(std::fs::symlink_metadata(&fifo)
+        .unwrap()
+        .file_type()
+        .is_fifo());
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+}

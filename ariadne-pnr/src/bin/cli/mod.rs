@@ -9,7 +9,8 @@ use ariadne_pnr::def::{self, Design};
 use ariadne_pnr::lef::{self, Technology};
 use std::ffi::OsString;
 use std::fmt;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -110,7 +111,8 @@ impl Common {
             def_out: self.def_out.ok_or_else(|| missing("--def-out"))?,
             output: self.output,
         };
-        if files.output.as_ref() == Some(&files.def_out) {
+        let def_out = destination(&files.def_out);
+        if files.output.as_deref().map(destination) == Some(def_out) {
             return Err("--def-out and --output must name different files".to_owned());
         }
         Ok(files)
@@ -192,73 +194,202 @@ pub fn number<T: FromStr>(
         .ok_or_else(|| format!("{flag} needs a number, not {}", value.to_string_lossy()))
 }
 
-/// Writes the DEF and the report of one run, each with a final newline. The
-/// DEF goes to `def_out`; the report goes to `output`, or to standard output
-/// without one. With an `--output` the two files are one set, as
-/// [`write_all`] writes them; without one the DEF is written first, and a
-/// report standard output cannot take leaves it in place and exits 3.
-pub fn emit(def_out: &Path, def: &str, output: Option<&Path>, report: &str) -> Result<(), Failure> {
-    match output {
-        Some(path) => write_all(&[
-            (def_out.to_path_buf(), format!("{def}\n")),
-            (path.to_path_buf(), format!("{report}\n")),
-        ]),
-        None => {
-            write_all(&[(def_out.to_path_buf(), format!("{def}\n"))])?;
-            let mut stdout = std::io::stdout().lock();
-            writeln!(stdout, "{report}")
-                .map_err(|error| Failure::Output(format!("cannot write the report: {error}")))
-        }
+/// Where `path` would be written: its resolved parent directory and its
+/// final name, so that two spellings of one destination compare equal
+/// whether or not the file exists. A path that does not resolve (its
+/// directory is missing) stays as written; writing it fails later.
+fn destination(path: &Path) -> PathBuf {
+    let Some(name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    match parent.canonicalize() {
+        Ok(parent) => parent.join(name),
+        Err(_) => path.to_path_buf(),
     }
 }
 
-/// Writes every `(path, text)` as one set. Each text goes first to a
-/// temporary file beside its path, so a directory that cannot be written,
-/// or a path that is a directory, stops the run before any output exists;
-/// then every temporary file takes its path's name. A failure removes the
-/// temporary files and names the path. A rename that fails after an earlier
-/// one succeeded leaves the files renamed before it.
-pub fn write_all(outputs: &[(PathBuf, String)]) -> Result<(), Failure> {
-    let staged = outputs
-        .iter()
-        .enumerate()
-        .map(|(index, (path, _))| Ok((temporary(path, index)?, path)))
-        .collect::<Result<Vec<_>, Failure>>()?;
-    for (index, ((temporary, path), (_, text))) in staged.iter().zip(outputs).enumerate() {
-        if let Err(error) = std::fs::write(temporary, text) {
-            for (left, _) in &staged[..=index] {
-                let _ = std::fs::remove_file(left);
-            }
-            return Err(cannot_write(path, &error.to_string()));
+/// Writes the DEF and the report of one run, each with a final newline. The
+/// DEF goes to `def_out`; the report goes to `output`, or to standard output
+/// without one. Either way the outputs are one set: when the report cannot
+/// be written, to its file or to standard output, `def_out` is put back as
+/// it was before the run.
+pub fn emit(def_out: &Path, def: &str, output: Option<&Path>, report: &str) -> Result<(), Failure> {
+    let mut outputs = vec![(def_out.to_path_buf(), format!("{def}\n"))];
+    if let Some(path) = output {
+        outputs.push((path.to_path_buf(), format!("{report}\n")));
+    }
+    let published = publish(&outputs, |from, to| std::fs::rename(from, to))?;
+    if output.is_none() {
+        let mut stdout = std::io::stdout().lock();
+        if let Err(error) = writeln!(stdout, "{report}").and_then(|()| stdout.flush()) {
+            let reason = format!("cannot write the report: {error}");
+            return Err(published.roll_back(reason));
         }
     }
-    for (index, (temporary, path)) in staged.iter().enumerate() {
-        if let Err(error) = std::fs::rename(temporary, path) {
-            for (left, _) in &staged[index..] {
-                let _ = std::fs::remove_file(left);
-            }
-            return Err(cannot_write(path, &error.to_string()));
-        }
-    }
+    published.commit();
     Ok(())
 }
 
-fn cannot_write(path: &Path, reason: &str) -> Failure {
-    Failure::Output(format!("cannot write {}: {reason}", show(path)))
+/// One output of a set, and the files this run owns for it.
+struct Entry {
+    path: PathBuf,
+    /// The new text, until it takes the path's name.
+    staged: Option<PathBuf>,
+    /// What the path held before the run.
+    backup: Option<PathBuf>,
+    /// Whether the new text is at the path.
+    published: bool,
 }
 
-/// A path beside `path`, hidden and named for this process and for `index`,
-/// for the text that will replace it; a directory, or not a file path, is
-/// refused.
-fn temporary(path: &Path, index: usize) -> Result<PathBuf, Failure> {
-    if path.is_dir() {
-        return Err(cannot_write(path, "it is a directory"));
+/// A set of outputs that can still be taken back.
+#[must_use]
+pub struct Published(Vec<Entry>);
+
+impl Published {
+    /// Keeps the new outputs and drops what they replaced.
+    pub fn commit(self) {
+        for backup in self.0.into_iter().filter_map(|entry| entry.backup) {
+            let _ = std::fs::remove_file(backup);
+        }
     }
-    let Some(name) = path.file_name() else {
-        return Err(cannot_write(path, "not a file path"));
-    };
-    let mut temporary = OsString::from(".");
-    temporary.push(name);
-    temporary.push(format!(".{}.{index}.tmp", std::process::id()));
-    Ok(path.with_file_name(temporary))
+
+    /// Puts every path back as it was and removes the files of this run.
+    /// The failure says `reason`, and where an earlier file is if it could
+    /// not be put back.
+    pub fn roll_back(self, mut reason: String) -> Failure {
+        for entry in self.0.into_iter().rev() {
+            if let Some(staged) = entry.staged {
+                let _ = std::fs::remove_file(staged);
+            }
+            if let Some(backup) = entry.backup {
+                if let Err(error) = std::fs::rename(&backup, &entry.path) {
+                    reason.push_str(&format!(
+                        "; {} could not be restored ({error}): its earlier content is in {}",
+                        show(&entry.path),
+                        show(&backup)
+                    ));
+                }
+            } else if entry.published {
+                if let Err(error) = std::fs::remove_file(&entry.path) {
+                    reason.push_str(&format!(
+                        "; {} could not be removed: {error}",
+                        show(&entry.path)
+                    ));
+                }
+            }
+        }
+        Failure::Output(reason)
+    }
+}
+
+/// Writes every `(path, text)` as one set that the caller then commits or
+/// rolls back. Every path must be absent or a regular file. Each text goes
+/// first to a new temporary file beside its path, so a directory that cannot
+/// be written stops the run before any output changes. Then, path by path,
+/// an existing file is moved aside and the temporary file takes its name
+/// through `rename` (which a test replaces to make this step fail). A
+/// failure rolls the whole set back and names the path. A run that is killed
+/// during these steps is not rolled back.
+pub fn publish(
+    outputs: &[(PathBuf, String)],
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Published, Failure> {
+    for (path, _) in outputs {
+        check(path)?;
+    }
+    let mut set = Published(Vec::new());
+    for (path, text) in outputs {
+        let (staged, mut file) = match create_beside(path) {
+            Ok(created) => created,
+            Err(error) => return Err(set.roll_back(cannot_write(path, &error))),
+        };
+        set.0.push(Entry {
+            path: path.clone(),
+            staged: Some(staged),
+            backup: None,
+            published: false,
+        });
+        if let Err(error) = file.write_all(text.as_bytes()) {
+            return Err(set.roll_back(cannot_write(path, &error)));
+        }
+    }
+    for index in 0..set.0.len() {
+        let entry = &mut set.0[index];
+        let result = move_aside(&entry.path).and_then(|backup| {
+            entry.backup = backup;
+            let staged = entry.staged.as_deref().expect("staged above");
+            rename(staged, &entry.path)
+        });
+        if let Err(error) = result {
+            let reason = cannot_write(&entry.path, &error);
+            return Err(set.roll_back(reason));
+        }
+        entry.staged = None;
+        entry.published = true;
+    }
+    Ok(set)
+}
+
+fn cannot_write(path: &Path, reason: &dyn fmt::Display) -> String {
+    format!("cannot write {}: {reason}", show(path))
+}
+
+/// Refuses a path that is not a file path, or that holds anything but a
+/// regular file: taking its name would replace a FIFO, a device or a
+/// symbolic link with a regular file.
+fn check(path: &Path) -> Result<(), Failure> {
+    let refuse = |reason: &dyn fmt::Display| Err(Failure::Output(cannot_write(path, reason)));
+    if path.file_name().is_none() {
+        return refuse(&"not a file path");
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(metadata) if metadata.is_dir() => refuse(&"it is a directory"),
+        Ok(_) => refuse(&"it is not a regular file"),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => refuse(&error),
+    }
+}
+
+/// Creates a new hidden file beside `path`, named for it and for this
+/// process. A name that is taken is left alone and the next one is tried.
+fn create_beside(path: &Path) -> std::io::Result<(PathBuf, File)> {
+    let mut attempt = 0u32;
+    loop {
+        let mut name = OsString::from(".");
+        name.push(path.file_name().unwrap_or_default());
+        name.push(format!(".{}.{attempt}.tmp", std::process::id()));
+        let beside = path.with_file_name(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&beside)
+        {
+            Ok(file) => return Ok((beside, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && attempt < 1000 => {
+                attempt += 1
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Moves what `path` holds to a new name beside it and gives that name, or
+/// `None` when there is nothing at `path`.
+fn move_aside(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    let (backup, _) = create_beside(path)?;
+    if let Err(error) = std::fs::rename(path, &backup) {
+        let _ = std::fs::remove_file(&backup);
+        return Err(error);
+    }
+    Ok(Some(backup))
 }
