@@ -595,8 +595,8 @@ fn identical_requests_give_identical_def_and_json() {
 
 #[test]
 fn a_truncated_report_still_summarizes_the_whole_tree() {
-    // 600 sinks in 20 rows of 30 on a die of 200 sites per row: more
-    // edges, buffers and sinks than a report lists.
+    // 600 sinks in 20 rows of 30: more edges, buffers and sinks than a
+    // report lists. Stagger the cells so their supply rails start apart.
     let rows: usize = 20;
     let per_row: usize = 30;
     let mut components = vec![cell("u_clk", "CtsDrv", (1000, ROW * (rows / 2) as i64))];
@@ -608,15 +608,26 @@ fn a_truncated_report_still_summarizes_the_whole_tree() {
             components.push(cell(
                 &format!("s{index}"),
                 "CtsFF",
-                (2000 * column as i64 + 500, 2000 * row as i64),
+                (
+                    5000 * column as i64 + 500 + 2500 * (row % 2) as i64,
+                    ROW * row as i64,
+                ),
             ));
             clk.push(comp(&format!("s{index}"), "CK"));
             caps.push(2.0);
         }
     }
     let nets = vec![net("clk", clk)];
-    let design = sized("many", rows, 200, components, vec![], nets);
-    let request = request("clk", THIN, vec![buffer(10.0, 1.0, 1.0, 10.0)], 2.0);
+    let design = sized("many", rows, 320, components, vec![], nets);
+    let request = request(
+        "clk",
+        THIN,
+        vec![
+            buffer(4.0, 1.0, 1.0, 10.0),
+            strong_buffer(20.0, 1.0, 1.0, 10.0),
+        ],
+        2.0,
+    );
     let buffered = insert(&design, &library(), &request).unwrap();
     let report = &buffered.report;
     assert!(
@@ -1020,6 +1031,94 @@ fn placement_checks_effective_wire_width_and_port_metal() {
     ));
     design.nets.pop();
     assert_eq!(run(&design), short);
+}
+
+#[test]
+fn a_buffer_cannot_bridge_distinct_supply_domains() {
+    let technology = library();
+    let request = hand_request(UNIT);
+    let mut design = hand_case();
+    design.special_nets[0].purpose = Some(def::Use::Power);
+    let control = insert(&design, &technology, &request).unwrap();
+    assert_eq!(at(&control.design, "clk_buf2"), (4500, 0));
+    assert_eq!(at(&control.design, "s0"), (5500, 0));
+
+    let mut other_supply = net("vdda", vec![comp("s0", "VPWR")]);
+    other_supply.purpose = Some(def::Use::Power);
+    design.special_nets.push(other_supply);
+    let design = def::validate(&def::write(&design).unwrap(), &technology).unwrap();
+    assert!(
+        matches!(insert(&design, &technology, &request), Err(BufferError::NetShort { net, other_net }) if net == "vdd" && other_net == "vdda")
+    );
+}
+
+fn on_m1(mut pin: def::Pin) -> def::Pin {
+    let PinShape::Rect { layer, .. } = &mut pin.ports[0].shapes[0] else {
+        unreachable!("the test port is rectangular");
+    };
+    *layer = "M1".into();
+    pin
+}
+
+#[test]
+fn legalization_cannot_disconnect_a_data_pin_from_its_port() {
+    let technology = library();
+    let request = hand_request(UNIT);
+    let mut design = hand_case();
+    design.pins.push(on_m1(output("data", (6750, 1000))));
+    let mut remote = on_m1(output("remote", (29000, 1000)));
+    remote.net = "data".into();
+    design.pins.push(remote);
+    // Q already touches data directly in this partly connected net. There
+    // is no route record and remote has yet to be wired.
+    design.nets.push(net("data", vec![comp("s0", "Q")]));
+    let design = def::validate(&def::write(&design).unwrap(), &technology).unwrap();
+    assert!(
+        matches!(insert(&design, &technology, &request), Err(BufferError::NetOpen { net }) if net == "data")
+    );
+}
+
+#[test]
+fn a_clock_split_cannot_put_touching_fixed_terminals_on_different_nets() {
+    let technology = library();
+    let request = hand_request(UNIT);
+    let mut design = hand_case();
+    design.components[1] = fixed("s0", "CtsFF", (5000, 0));
+    design.pins.push(input("clk", (5250, 1000)));
+    design.nets[0].connections[0] = pin("clk");
+    // On M2 the terminals are isolated, and s0 is moved to a new clock net.
+    let control = insert(&design, &technology, &request).unwrap();
+    assert!(!connections(&control.design, "clk").contains(&"s0/CK".into()));
+
+    design.pins[0] = on_m1(design.pins[0].clone());
+    let design = def::validate(&def::write(&design).unwrap(), &technology).unwrap();
+    assert!(
+        matches!(insert(&design, &technology, &request), Err(BufferError::NetShort { net, other_net }) if net == "clk" && other_net == "clk_buf2_out")
+    );
+}
+
+#[test]
+fn highly_unequal_sink_loads_balance_when_the_source_is_at_the_heavy_sink() {
+    let light = 1e-8;
+    let heavy = 7.0;
+    for (light_x, heavy_x) in [(250, 30250), (30250, 250)] {
+        let mut a = output("light", (light_x, 1000));
+        let mut b = output("heavy", (heavy_x, 1000));
+        a.net = "clk".into();
+        b.net = "clk".into();
+        let design = design(
+            "unequal",
+            1,
+            vec![],
+            vec![input("clk", (heavy_x, 1000)), a, b],
+            vec![],
+        );
+        let mut request = request("clk", UNIT, vec![buffer(10.0, 1.0, 1.0, 10.0)], 0.0);
+        request.port_capacitance_ff = [("light".into(), light), ("heavy".into(), heavy)].into();
+        let buffered = insert(&design, &library(), &request).unwrap();
+        assert_eq!(buffered.report.summary.buffers, 0);
+        verify(&buffered, &request, &[light, heavy]);
+    }
 }
 
 #[test]

@@ -36,10 +36,10 @@ COMPONENTS 21 ;
     - ff13 CtsFF + PLACED ( 25000 4000 ) N ;
     - ff14 CtsFF + PLACED ( 29000 4000 ) N ;
     - ff15 CtsFF + PLACED ( 33000 4000 ) N ;
-    - u_fill0 CtsFill + FIXED ( 7000 2000 ) N ;
-    - u_fill1 CtsFill + FIXED ( 7500 2000 ) N ;
-    - u_fill2 CtsFill + FIXED ( 15000 2000 ) N ;
-    - u_fill3 CtsFill + FIXED ( 15500 2000 ) N ;
+    - u_fill0 CtsFill + FIXED ( 7000 2000 ) FS ;
+    - u_fill1 CtsFill + FIXED ( 7500 2000 ) FS ;
+    - u_fill2 CtsFill + FIXED ( 15000 2000 ) FS ;
+    - u_fill3 CtsFill + FIXED ( 15500 2000 ) FS ;
 END COMPONENTS
 PINS 11 ;
     - clk + NET clk_in + DIRECTION INPUT + USE CLOCK

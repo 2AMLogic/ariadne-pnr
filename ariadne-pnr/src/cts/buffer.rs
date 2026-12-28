@@ -74,7 +74,9 @@
 //!   point is fixed and the faster side is lengthened. The report lists the
 //!   rebalanced wire. With positive wire resistance, the designed and
 //!   rebalanced skew is zero within [`SKEW_BOUND`] relative to the largest
-//!   arrival, or the balance returns [`CtsError::Unbalanceable`].
+//!   arrival. The pass returns [`CtsError::Unbalanceable`] if the wire cannot
+//!   balance a merge, or [`BufferError::SkewExceeded`] if the measured skew
+//!   exceeds the bound.
 //! - **Detour.** An edge's electrical length is never shorter than the
 //!   Manhattan distance between its ends; the excess is detour wire, which
 //!   gets no shape, as in the kernel. Routing is out of scope.
@@ -127,8 +129,11 @@
 //!   signal pin on a wired net stays where it is. The legalizer also holds
 //!   instances whose moves would lose supply contact or make a short to
 //!   an existing route or top-level port. A new buffer that would touch
-//!   another net's metal returns [`BufferError::RoutingShort`]. Metal the
-//!   checker cannot draw returns [`BufferError::RoutingUnverified`].
+//!   another net's route or port returns [`BufferError::RoutingShort`].
+//!   Comparing the original and final drawings also catches new shorts
+//!   between nets and broken connections on unrelated nets, including ones
+//!   without routes ([`BufferError::NetShort`], [`BufferError::NetOpen`]).
+//!   Metal the checker cannot draw returns [`BufferError::RoutingUnverified`].
 //! - **Out of scope.** Liberty parsing, slew, useful skew, clock gates,
 //!   routing and the drive resistance of the source.
 //!
@@ -157,6 +162,7 @@
 //! byte-identical JSON.
 
 use super::{balance, lengthened, topology, Cluster, CtsError, Region, Sink, Wire};
+use crate::check::{verify_placement_connectivity, PlacementError};
 use crate::def::{
     Component, Connection, Design, Net, NetKind, Orientation, PhysicalNet, PinName, Placement,
     Position, Use,
@@ -525,8 +531,14 @@ pub enum BufferError {
     },
     /// An inserted buffer would touch existing metal of another net.
     RoutingShort { component: String },
+    /// The edit brought metal on two different nets into contact.
+    NetShort { net: String, other_net: String },
+    /// The edit separated an existing connected group on an unrelated net.
+    NetOpen { net: String },
     /// Existing metal could not be drawn to check the placement safely.
     RoutingUnverified { net: String, reason: String },
+    /// The measured skew of a balanced phase exceeded [`SKEW_BOUND`].
+    SkewExceeded { skew_fs: f64, latency_fs: f64 },
     /// The zero-skew tree could not be built.
     Tree(CtsError),
     /// A macro the pins come from could not be converted.
@@ -623,8 +635,26 @@ impl fmt::Display for BufferError {
                 f,
                 "buffer {component} would touch existing metal of another net"
             ),
+            Self::NetShort { net, other_net } => {
+                write!(f, "the clock edit would short nets {net} and {other_net}")
+            }
+            Self::NetOpen { net } => {
+                write!(
+                    f,
+                    "the clock edit would break a metal connection on net {net}"
+                )
+            }
             Self::RoutingUnverified { net, reason } => {
                 write!(f, "cannot check placement against net {net}: {reason}")
+            }
+            Self::SkewExceeded {
+                skew_fs,
+                latency_fs,
+            } => {
+                write!(
+                    f,
+                    "skew {skew_fs} fs exceeds the bound at latency {latency_fs} fs"
+                )
             }
             Self::Tree(error) => error.fmt(f),
             Self::Library(error) => error.fmt(f),
@@ -1496,7 +1526,14 @@ fn embed(
             pending.push((child, below, clusters[child].region.nearest(to_children)));
         }
     }
-    evaluate(nodes, clusters_of, sinks, wire, cells)
+    let tree = evaluate(nodes, clusters_of, sinks, wire, cells)?;
+    if wire.resistance > 0.0 && tree.latency > 0.0 && tree.skew / tree.latency > SKEW_BOUND {
+        return Err(BufferError::SkewExceeded {
+            skew_fs: tree.skew,
+            latency_fs: tree.latency,
+        });
+    }
+    Ok(tree)
 }
 
 /// The delays, loads and figures of a tree given as its nodes, by the
@@ -2174,6 +2211,15 @@ pub fn insert(
         headroom += excess;
         overload = Some(error);
     };
+    verify_placement_connectivity(design, &legalized.design, technology, &request.net).map_err(
+        |why| match why {
+            PlacementError::Unverified { net, reason } => {
+                BufferError::RoutingUnverified { net, reason }
+            }
+            PlacementError::Short { net, other_net } => BufferError::NetShort { net, other_net },
+            PlacementError::Open { net } => BufferError::NetOpen { net },
+        },
+    )?;
     let report = Report::new(
         design,
         &net,

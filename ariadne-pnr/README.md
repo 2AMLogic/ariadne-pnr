@@ -318,6 +318,7 @@ positions, the faster side of each merge taking detour wire. With
 positive wire resistance, the designed and rebalanced skew is zero within
 `cts::buffer::SKEW_BOUND`, relative to the largest arrival. If wire delay
 cannot equalize two branches, the pass returns `CtsError::Unbalanceable`.
+A measured skew above the bound returns `BufferError::SkewExceeded`.
 
 `tests/fixtures/cts` is a placed design written for this pass: a clock
 driver, sixteen flip-flop-like sinks in two rows, eight unrelated data nets

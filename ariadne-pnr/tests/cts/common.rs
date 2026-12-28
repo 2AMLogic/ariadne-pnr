@@ -184,8 +184,8 @@ pub fn supplies() -> Vec<Net> {
     ]
 }
 
-/// A design on a die `rows` rows of [`SITES`] sites, every row `N`, with
-/// the wildcard supply nets.
+/// A design on a die `rows` rows of [`SITES`] sites, with alternating row
+/// orientations so each boundary carries the same supply on both sides.
 pub fn design(
     name: &str,
     rows: usize,
@@ -201,10 +201,22 @@ pub fn sized(
     name: &str,
     rows: usize,
     sites: i64,
-    components: Vec<Component>,
+    mut components: Vec<Component>,
     pins: Vec<Pin>,
     nets: Vec<Net>,
 ) -> Design {
+    let row_orientation = |row| {
+        if row % 2 == 0 {
+            Orientation::N
+        } else {
+            Orientation::FS
+        }
+    };
+    for component in &mut components {
+        if let Placement::Placed(at) | Placement::Fixed(at) = &mut component.placement {
+            at.orientation = row_orientation(at.location.1.div_euclid(ROW));
+        }
+    }
     Design {
         divider_char: '/',
         busbit_chars: ('[', ']'),
@@ -218,7 +230,7 @@ pub fn sized(
                 name: format!("row{row}"),
                 site: "CtsSite".into(),
                 origin: (0, row as i64 * ROW),
-                orientation: Orientation::N,
+                orientation: row_orientation(row as i64),
                 repeat: Some(RowRepeat {
                     count: (sites, 1),
                     step: Some((SITE, 0)),

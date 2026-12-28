@@ -388,18 +388,22 @@ fn balance(a: Cluster, b: Cluster, wire: Wire, merge: usize) -> Result<(f64, f64
             Ok(half)
         };
     }
-    let first = finite(
-        ((b.delay - a.delay) / r + distance * (b.capacitance + c * distance / 2.0)) / total,
-    )?;
-    // A side is lengthened only if it is in fact the faster one; otherwise
-    // `first` left the range by rounding.
+    let delay_gap = (b.delay - a.delay) / r;
+    let half_wire_load = c * distance / 2.0;
+    let first = finite(distance.mul_add(b.capacitance + half_wire_load, delay_gap) / total)?;
+    let second = finite(distance.mul_add(a.capacitance + half_wire_load, -delay_gap) / total)?;
+    // Compute the shorter branch directly. Subtracting a length near
+    // distance can erase most of the significant digits of that branch.
     if first < 0.0 && a.delay > b.delay {
         Ok((0.0, detour(a.delay - b.delay, b.capacitance)?))
-    } else if first > distance && b.delay > a.delay {
+    } else if second < 0.0 && b.delay > a.delay {
         Ok((detour(b.delay - a.delay, a.capacitance)?, 0.0))
-    } else {
+    } else if first <= second {
         let first = first.clamp(0.0, distance);
         Ok((first, distance - first))
+    } else {
+        let second = second.clamp(0.0, distance);
+        Ok((distance - second, second))
     }
 }
 
