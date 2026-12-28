@@ -22,7 +22,19 @@ path = "src/bin/check.rs"
 name = "ariadne-floorplan"
 path = "src/bin/floorplan.rs"
 
-# The example carries its own unit test.
+[[bin]]
+name = "ariadne-place"
+path = "src/bin/place.rs"
+
+[[bin]]
+name = "ariadne-cts"
+path = "src/bin/cts.rs"
+
+[[bin]]
+name = "ariadne-route"
+path = "src/bin/route.rs"
+
+# The placement benchmark example carries its own tests.
 [[example]]
 name = "place_def"
 test = true

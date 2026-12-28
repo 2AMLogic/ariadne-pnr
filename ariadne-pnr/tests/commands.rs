@@ -1,0 +1,1056 @@
+//! The stage commands on the committed fixtures. `ariadne-place`,
+//! `ariadne-cts` and `ariadne-route` each read a technology LEF beside a
+//! separate cell LEF and a DEF, and write the DEF and the report that the
+//! library call writes on the same inputs, byte for byte; a second run
+//! repeats them; the flow goes from file to file, `place` then `cts`. A
+//! stage that refuses the design prints its typed error, writes nothing and
+//! leaves what was there; an output that cannot be written leaves no file
+//! of the run; an input that does not read and a usage error are told apart
+//! by their exit status.
+
+use ariadne_pnr::cts::buffer::{insert, BufferError, Request};
+use ariadne_pnr::cts::request::{RequestError, REQUEST_SCHEMA};
+use ariadne_pnr::cts::Wire;
+use ariadne_pnr::def::{self, RouteStatus};
+use ariadne_pnr::lef;
+use ariadne_pnr::legalize;
+use ariadne_pnr::place::global::{place, GlobalPlaceOptions};
+use ariadne_pnr::route::detailed::Options as DetailedOptions;
+use ariadne_pnr::route::flow::{self, Options as RouteOptions};
+use ariadne_pnr::route::global::Schedule;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const CTS_TECH: &str = "tests/fixtures/cts/technology.lef";
+const CTS_CELLS: &str = "tests/fixtures/cts/macros.lef";
+const CTS_DESIGN: &str = "tests/fixtures/cts/design.def";
+const CTS_REQUEST: &str = "tests/fixtures/cts/request.json";
+const ROUTED_TECH: &str = "tests/fixtures/sky130_like/technology.lef";
+const ROUTED_CELLS: &str = "tests/fixtures/routed/macros.lef";
+const ROUTED_DESIGN: &str = "tests/fixtures/routed/design.def";
+const ROUTED_TIGHT: &str = "tests/fixtures/routed/tight.def";
+const REQUEST: &str = include_str!("fixtures/cts/request.json");
+
+/// The members of the request document, as the fixture spells them, for the
+/// cases that replace one whole member. The test holds the fixture to them.
+const WIRE: &str = r#""wire": { "resistance_ohm_per_dbu": 1.0, "capacitance_ff_per_dbu": 0.0001 }"#;
+const BUFFERS: &str = r#""buffers": [
+    {
+      "cell": "CtsBuf",
+      "input": "A",
+      "output": "Z",
+      "input_capacitance_ff": 1.0,
+      "drive_resistance_ohm": 1.0,
+      "intrinsic_delay_fs": 10.0,
+      "max_load_ff": 6.0
+    },
+    {
+      "cell": "CtsBufStrong",
+      "input": "A",
+      "output": "Z",
+      "input_capacitance_ff": 2.0,
+      "drive_resistance_ohm": 0.5,
+      "intrinsic_delay_fs": 8.0,
+      "max_load_ff": 20.0
+    }
+  ]"#;
+const PINS: &str = r#""pin_capacitance_ff": [
+    { "cell": "CtsFF", "pin": "CK", "capacitance_ff": 2.0 }
+  ]"#;
+const PORTS: &str = r#""port_capacitance_ff": [
+    { "pin": "clk", "capacitance_ff": 2.0 }
+  ]"#;
+
+#[path = "cts/common.rs"]
+mod common;
+
+use common::{buffer, strong_buffer};
+
+struct Run {
+    status: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// The command line of one stage on a fixture, flag by flag.
+struct CommandLine {
+    binary: &'static str,
+    args: Vec<PathBuf>,
+}
+
+impl CommandLine {
+    /// `ariadne-place` on the CTS fixture's two LEFs and its DEF.
+    fn place() -> Self {
+        Self {
+            binary: env!("CARGO_BIN_EXE_ariadne-place"),
+            args: lef_def(&[CTS_TECH, CTS_CELLS], CTS_DESIGN),
+        }
+    }
+
+    /// `ariadne-cts` on the CTS fixture's LEFs, DEF and request.
+    fn cts(def: &Path) -> Self {
+        Self {
+            binary: env!("CARGO_BIN_EXE_ariadne-cts"),
+            args: lef_def(&[CTS_TECH, CTS_CELLS], def),
+        }
+    }
+
+    /// `ariadne-route` on the routing fixture's SKY130-like technology,
+    /// its cell LEF and `def`.
+    fn route(def: &Path) -> Self {
+        Self {
+            binary: env!("CARGO_BIN_EXE_ariadne-route"),
+            args: lef_def(&[ROUTED_TECH, ROUTED_CELLS], def),
+        }
+    }
+
+    /// Adds one argument.
+    fn arg(mut self, value: impl Into<PathBuf>) -> Self {
+        self.args.push(value.into());
+        self
+    }
+
+    /// Adds a flag with its value.
+    fn flag(self, flag: &str, value: impl Into<PathBuf>) -> Self {
+        self.arg(flag).arg(value)
+    }
+
+    /// Adds `--def-out` and, unless `None`, `--output`.
+    fn outputs(self, def_out: &Path, output: Option<&Path>) -> Self {
+        let command = self.flag("--def-out", def_out);
+        match output {
+            Some(output) => command.flag("--output", output),
+            None => command,
+        }
+    }
+
+    fn run(&self) -> Run {
+        let args: Vec<&Path> = self.args.iter().map(PathBuf::as_path).collect();
+        let output: Output = Command::new(self.binary)
+            .args(&args)
+            .output()
+            .unwrap_or_else(|error| panic!("{}: {error}", self.binary));
+        Run {
+            status: output
+                .status
+                .code()
+                .unwrap_or_else(|| panic!("{} was killed by a signal", self.binary)),
+            stdout: String::from_utf8(output.stdout).expect("stdout is UTF-8"),
+            stderr: String::from_utf8(output.stderr).expect("stderr is UTF-8"),
+        }
+    }
+}
+
+fn lef_def(lefs: &[&str], def: impl AsRef<Path>) -> Vec<PathBuf> {
+    let mut args: Vec<PathBuf> = Vec::new();
+    for lef in lefs {
+        args.extend([PathBuf::from("--lef"), PathBuf::from(lef)]);
+    }
+    args.extend([PathBuf::from("--def"), def.as_ref().to_path_buf()]);
+    args
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ariadne-commands-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    dir
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// The names in `dir`, sorted.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A technology LEF beside a cell LEF, as the commands read them.
+fn library(technology: &str, cells: &str) -> lef::Technology {
+    let mut library = lef::parse(&read(Path::new(technology))).expect("the technology LEF reads");
+    lef::load_cells(&read(Path::new(cells)), &mut library).expect("the cell LEF reads");
+    library
+}
+
+fn cts_library() -> lef::Technology {
+    library(CTS_TECH, CTS_CELLS)
+}
+
+/// A DEF read with `def::validate`, as the commands read one.
+fn read_design(path: impl AsRef<Path>, library: &lef::Technology) -> def::Design {
+    def::validate(&read(path.as_ref()), library)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.as_ref().display()))
+}
+
+fn written(design: &def::Design) -> String {
+    format!("{}\n", def::write(design).expect("the DEF writes"))
+}
+
+fn cts_request() -> Request {
+    Request::parse_json(REQUEST).expect("the request reads")
+}
+
+#[test]
+fn place_writes_what_the_library_writes_from_a_technology_and_a_cell_lef() {
+    let dir = scratch("place");
+    let def_out = dir.join("placed.def");
+    let output = dir.join("place.json");
+    let command = || {
+        CommandLine::place()
+            .flag("--seed", "7")
+            .flag("--target-density", "0.9")
+    };
+    let run = command().outputs(&def_out, Some(&output)).run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert!(run.stdout.is_empty());
+
+    let library = cts_library();
+    let options = GlobalPlaceOptions {
+        seed: 7,
+        target_density: 0.9,
+        ..GlobalPlaceOptions::default()
+    };
+    let placed =
+        place(&read_design(CTS_DESIGN, &library), &library, &options).expect("the fixture places");
+    assert_eq!(read(&def_out), written(&placed.legalized.design));
+    let report = format!("{}\n", placed.global.telemetry.to_json());
+    assert_eq!(read(&output), report);
+    assert!(
+        report.contains(r#""seed":7,"target_density":0.9,"#),
+        "{report}"
+    );
+
+    // The DEF reads back legal, and the same command gives the same bytes.
+    let read_back = read_design(&def_out, &library);
+    assert!(legalize::verify(&read_back, &library).unwrap().is_legal());
+    let again = scratch("place-again");
+    let run = command()
+        .outputs(&again.join("placed.def"), Some(&again.join("place.json")))
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert_eq!(read(&again.join("placed.def")), read(&def_out));
+    assert_eq!(read(&again.join("place.json")), report);
+
+    // Without an output the report goes to standard output.
+    let run = command().outputs(&again.join("stdout.def"), None).run();
+    assert_eq!((run.status, run.stderr.as_str()), (0, ""));
+    assert_eq!(run.stdout, report);
+    assert_eq!(read(&again.join("stdout.def")), read(&def_out));
+}
+
+#[test]
+fn cts_writes_what_the_library_writes_from_a_request_file() {
+    // The document states every field of the request.
+    let expected = Request {
+        net: "clk".to_owned(),
+        wire: Wire {
+            resistance: 1.0,
+            capacitance: 1e-4,
+        },
+        buffers: vec![
+            buffer(6.0, 1.0, 1.0, 10.0),
+            strong_buffer(20.0, 2.0, 0.5, 8.0),
+        ],
+        pin_capacitance_ff: [(("CtsFF".to_owned(), "CK".to_owned()), 2.0)]
+            .into_iter()
+            .collect(),
+        port_capacitance_ff: [("clk".to_owned(), 2.0)].into_iter().collect(),
+    };
+    assert_eq!(cts_request(), expected);
+
+    let dir = scratch("cts");
+    let def_out = dir.join("buffered.def");
+    let output = dir.join("cts.json");
+    let command = || CommandLine::cts(Path::new(CTS_DESIGN)).flag("--request", CTS_REQUEST);
+    let run = command().outputs(&def_out, Some(&output)).run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert!(run.stdout.is_empty());
+
+    let library = cts_library();
+    let design = read_design(CTS_DESIGN, &library);
+    let buffered = insert(&design, &library, &expected).expect("the fixture buffers");
+    assert_eq!(read(&def_out), written(&buffered.design));
+    assert_eq!(read(&output), format!("{}\n", buffered.report.to_json()));
+    // The clock port drives the net; its capacitance is never read, and a
+    // request without it gives the same tree.
+    let without_port = Request {
+        port_capacitance_ff: HashMap::new(),
+        ..expected.clone()
+    };
+    assert_eq!(
+        written(&insert(&design, &library, &without_port).unwrap().design),
+        read(&def_out)
+    );
+    let read_back = read_design(&def_out, &library);
+    assert!(legalize::verify(&read_back, &library).unwrap().is_legal());
+    assert_eq!(
+        read_back
+            .components
+            .iter()
+            .filter(|component| component.name.starts_with("clk_buf"))
+            .count(),
+        5
+    );
+
+    // A second run repeats both files.
+    let again = scratch("cts-again");
+    let run = command()
+        .outputs(&again.join("buffered.def"), Some(&again.join("cts.json")))
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert_eq!(read(&again.join("buffered.def")), read(&def_out));
+    assert_eq!(read(&again.join("cts.json")), read(&output));
+}
+
+#[test]
+fn route_writes_what_the_library_writes() {
+    let dir = scratch("route");
+    let def_out = dir.join("routed.def");
+    let output = dir.join("route.json");
+    let run = CommandLine::route(Path::new(ROUTED_DESIGN))
+        .outputs(&def_out, Some(&output))
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert!(run.stdout.is_empty());
+
+    let library = library(ROUTED_TECH, ROUTED_CELLS);
+    let design = read_design(ROUTED_DESIGN, &library);
+    let routed =
+        flow::route(&design, &library, &RouteOptions::default()).expect("the fixture routes");
+    let text = read(&def_out);
+    assert_eq!(text, written(&routed.design));
+    assert_eq!(read(&output), format!("{}\n", routed.report.to_json()));
+    assert!(text.contains("+ ROUTED"), "the wiring is written");
+    let read_back = read_design(&def_out, &library);
+    let wired: Vec<_> = read_back
+        .nets
+        .iter()
+        .filter(|net| net.name != "n5")
+        .collect();
+    assert_eq!(wired.len(), 4);
+    assert!(wired.iter().all(|net| {
+        !net.routes.is_empty()
+            && net
+                .routes
+                .iter()
+                .all(|route| route.status == RouteStatus::Routed)
+    }));
+
+    // A second run repeats both files.
+    let repeat = scratch("route-again");
+    let run = CommandLine::route(Path::new(ROUTED_DESIGN))
+        .outputs(&repeat.join("routed.def"), Some(&repeat.join("route.json")))
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert_eq!(read(&repeat.join("routed.def")), text);
+    assert_eq!(read(&repeat.join("route.json")), read(&output));
+
+    // Compare the non-default options to the library as well. Different
+    // coarse guides can still give the same detailed wiring.
+    let with_options = dir.join("options.def");
+    let run = CommandLine::route(Path::new(ROUTED_DESIGN))
+        .flag("--via-cost", "3")
+        .flag("--max-iterations", "1")
+        .outputs(&with_options, None)
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    let options = RouteOptions {
+        via_cost: 3,
+        global: Schedule {
+            max_iterations: 1,
+            ..Schedule::default()
+        },
+        detailed: DetailedOptions {
+            max_iterations: 1,
+            ..DetailedOptions::default()
+        },
+    };
+    let again = flow::route(&design, &library, &options).expect("one iteration routes");
+    assert_eq!(read(&with_options), written(&again.design));
+    assert_eq!(run.stdout, format!("{}\n", again.report.to_json()));
+}
+
+#[test]
+fn route_applies_the_via_cost_and_iteration_limit() {
+    let dir = scratch("route-options");
+    let def_out = dir.join("routed.def");
+    for (fixture, flag, value, diagnostic) in [
+        (
+            ROUTED_DESIGN,
+            "--via-cost",
+            "0",
+            "ariadne-route: the GCell grid yields no capacity grid: `via_cost` is out of range",
+        ),
+        (
+            ROUTED_TIGHT,
+            "--max-iterations",
+            "2",
+            "ariadne-route: the coarse route did not converge in 2 iterations:",
+        ),
+    ] {
+        let run = CommandLine::route(Path::new(fixture))
+            .flag(flag, value)
+            .outputs(&def_out, None)
+            .run();
+        assert_eq!(run.status, 1, "{flag}: {}", run.stderr);
+        assert!(run.stderr.starts_with(diagnostic), "{flag}: {}", run.stderr);
+        assert!(run.stdout.is_empty());
+        assert!(entries(&dir).is_empty());
+    }
+}
+
+#[test]
+fn the_flow_goes_from_file_to_file_through_place_and_cts() {
+    let dir = scratch("flow");
+    let placed = dir.join("placed.def");
+    let buffered = dir.join("buffered.def");
+    let run = CommandLine::place()
+        .flag("--seed", "7")
+        .outputs(&placed, None)
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    let run = CommandLine::cts(&placed)
+        .flag("--request", CTS_REQUEST)
+        .outputs(&buffered, None)
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+
+    // The library on the same chain gives the same DEF.
+    let library = cts_library();
+    let options = GlobalPlaceOptions {
+        seed: 7,
+        ..GlobalPlaceOptions::default()
+    };
+    let design = read_design(CTS_DESIGN, &library);
+    let placed = place(&design, &library, &options).unwrap();
+    let buffered_library = insert(&placed.legalized.design, &library, &cts_request()).unwrap();
+    assert_eq!(read(&buffered), written(&buffered_library.design));
+    let read_back = read_design(&buffered, &library);
+    assert!(legalize::verify(&read_back, &library).unwrap().is_legal());
+}
+
+#[test]
+fn a_refused_stage_prints_its_typed_error_and_writes_nothing() {
+    let dir = scratch("refused");
+    let def_out = dir.join("out.def");
+    let output = dir.join("report.json");
+    // What a failed run must leave alone.
+    std::fs::write(&def_out, "the DEF of an earlier run").unwrap();
+    std::fs::write(&output, "the report of an earlier run").unwrap();
+
+    let run = CommandLine::place()
+        .flag("--target-density", "0")
+        .outputs(&def_out, Some(&output))
+        .run();
+    assert_eq!(run.status, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stderr.trim(),
+        "ariadne-place: option target_density is out of range"
+    );
+    assert!(run.stdout.is_empty());
+
+    let request = dir.join("request.json");
+    std::fs::write(
+        &request,
+        REQUEST.replace(r#""net": "clk""#, r#""net": "nope""#),
+    )
+    .unwrap();
+    let run = CommandLine::cts(Path::new(CTS_DESIGN))
+        .flag("--request", &request)
+        .outputs(&def_out, Some(&output))
+        .run();
+    assert_eq!(run.status, 1, "{}", run.stderr);
+    assert_eq!(
+        run.stderr.trim(),
+        "ariadne-cts: no net of the design is named nope"
+    );
+
+    let run = CommandLine::route(Path::new(ROUTED_TIGHT))
+        .outputs(&def_out, Some(&output))
+        .run();
+    assert_eq!(run.status, 1, "{}", run.stderr);
+    assert!(run
+        .stderr
+        .contains("ariadne-route: the coarse route did not converge in 50 iterations"));
+
+    assert_eq!(read(&def_out), "the DEF of an earlier run");
+    assert_eq!(read(&output), "the report of an earlier run");
+    assert_eq!(entries(&dir), ["out.def", "report.json", "request.json"]);
+}
+
+#[test]
+fn an_output_that_cannot_be_written_leaves_no_file_of_the_run() {
+    let dir = scratch("outputs");
+    // A report path in a directory that does not exist: no DEF either.
+    let def_out = dir.join("out.def");
+    let run = CommandLine::place()
+        .outputs(&def_out, Some(&dir.join("missing/report.json")))
+        .run();
+    assert_eq!(run.status, 3, "{}", run.stderr);
+    assert!(run.stderr.contains("cannot write"), "{}", run.stderr);
+    assert!(run.stdout.is_empty());
+    assert_eq!(entries(&dir), Vec::<String>::new());
+
+    // A report path that is a directory.
+    let report_dir = dir.join("report.json");
+    std::fs::create_dir_all(&report_dir).unwrap();
+    let run = CommandLine::place()
+        .outputs(&def_out, Some(&report_dir))
+        .run();
+    assert_eq!(run.status, 3, "{}", run.stderr);
+    assert!(!def_out.exists());
+    assert_eq!(entries(&report_dir), Vec::<String>::new());
+
+    // A DEF path that is a directory, with a report beside it.
+    let def_dir = dir.join("out.dir");
+    std::fs::create_dir_all(&def_dir).unwrap();
+    let run = CommandLine::place()
+        .outputs(&def_dir, Some(&dir.join("report2.json")))
+        .run();
+    assert_eq!(run.status, 3, "{}", run.stderr);
+    assert!(!dir.join("report2.json").exists());
+    assert_eq!(entries(&def_dir), Vec::<String>::new());
+    assert_eq!(entries(&dir), ["out.dir", "report.json"]);
+
+    // A directory that exists but cannot be written to: no temporary file
+    // is left either. A privileged user can write anyway, and the case
+    // then shows nothing.
+    let locked = dir.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let mut permissions = std::fs::metadata(&locked).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&locked, permissions).unwrap();
+    let probe = std::fs::write(locked.join("probe"), "x").is_ok();
+    let run = CommandLine::place()
+        .outputs(&locked.join("out.def"), Some(&locked.join("report.json")))
+        .run();
+    if probe {
+        eprintln!("SKIPPED: this user writes to a read-only directory");
+        assert_eq!(run.status, 0, "{}", run.stderr);
+    } else {
+        assert_eq!(run.status, 3, "{}", run.stderr);
+        assert_eq!(entries(&locked), Vec::<String>::new());
+    }
+    std::fs::remove_dir_all(&locked).unwrap();
+}
+
+#[test]
+fn an_input_that_does_not_read_exits_1() {
+    let dir = scratch("inputs");
+    let def_out = dir.join("out.def");
+    // A missing LEF file.
+    let run = CommandLine::place()
+        .flag("--lef", "no-such.lef")
+        .outputs(&def_out, Some(&dir.join("report.json")))
+        .run();
+    assert_eq!(run.status, 1, "{}", run.stderr);
+    assert!(run
+        .stderr
+        .contains("ariadne-place: no-such.lef: cannot read the file"));
+    assert_eq!(entries(&dir), Vec::<String>::new());
+
+    // A DEF the library cannot check: the cell LEF is missing.
+    let command = CommandLine {
+        binary: env!("CARGO_BIN_EXE_ariadne-place"),
+        args: lef_def(&[CTS_TECH], CTS_DESIGN),
+    };
+    let run = command.outputs(&def_out, None).run();
+    assert_eq!(run.status, 1, "{}", run.stderr);
+    assert!(run.stderr.contains("uses unknown macro CtsDrv"));
+    assert!(!def_out.exists());
+
+    // A request of another schema, and one of a wrong shape.
+    for (text, message) in [
+        (
+            REQUEST.replace("ariadne-pnr/cts-request/1", "ariadne-pnr/cts-request/2"),
+            "the request schema is ariadne-pnr/cts-request/2, not ariadne-pnr/cts-request/1",
+        ),
+        (
+            REQUEST.replace(r#""net": "clk""#, r#""net": "clk", "seed": 1"#),
+            "the request does not read: the request: unknown key seed",
+        ),
+    ] {
+        let request = dir.join("request.json");
+        std::fs::write(&request, text).unwrap();
+        let run = CommandLine::cts(Path::new(CTS_DESIGN))
+            .flag("--request", &request)
+            .outputs(&def_out, Some(&dir.join("report.json")))
+            .run();
+        assert_eq!(run.status, 1, "{}", run.stderr);
+        assert!(run.stderr.contains(message), "{}", run.stderr);
+        assert!(!def_out.exists());
+        assert!(!dir.join("report.json").exists());
+    }
+    assert_eq!(
+        Request::parse_json(
+            &REQUEST.replace("ariadne-pnr/cts-request/1", "ariadne-pnr/cts-request/2")
+        ),
+        Err(RequestError::Schema("ariadne-pnr/cts-request/2".to_owned()))
+    );
+}
+
+#[test]
+fn a_usage_error_exits_2() {
+    let dir = scratch("usage");
+    let def_out = dir.join("out.def");
+    let routed = Path::new(ROUTED_DESIGN);
+    let placed = Path::new(CTS_DESIGN);
+    let route = |args: Vec<PathBuf>| CommandLine {
+        binary: env!("CARGO_BIN_EXE_ariadne-route"),
+        args,
+    };
+    let run = CommandLine::route(routed).arg("--help").run();
+    assert_eq!(run.status, 2);
+    assert!(run
+        .stderr
+        .starts_with("ariadne-route: route every signal net of a placed DEF design"));
+    assert!(run.stdout.is_empty());
+
+    let lef_only = route(vec![
+        PathBuf::from("--lef"),
+        PathBuf::from(ROUTED_TECH),
+        PathBuf::from("--def-out"),
+        def_out.clone(),
+    ]);
+    let def_only = route(vec![
+        PathBuf::from("--def"),
+        routed.to_path_buf(),
+        PathBuf::from("--def-out"),
+        def_out.clone(),
+    ]);
+    for (command, message) in [
+        (
+            CommandLine::route(routed).flag("--via-cost", "x"),
+            "ariadne-route: --via-cost needs a number, not x",
+        ),
+        (
+            CommandLine::route(routed).flag("--bogus", "1"),
+            "ariadne-route: unknown argument --bogus",
+        ),
+        (
+            CommandLine::route(routed),
+            "ariadne-route: --def-out is required",
+        ),
+        (lef_only, "ariadne-route: --def is required"),
+        (def_only, "ariadne-route: --lef is required"),
+        (
+            CommandLine::route(routed).arg("--lef"),
+            "ariadne-route: --lef needs a value",
+        ),
+        (
+            CommandLine::cts(placed).outputs(&def_out, None),
+            "ariadne-cts: --request is required",
+        ),
+        (
+            CommandLine::place().outputs(&def_out, Some(&def_out)),
+            "ariadne-place: --def-out and --output must name different files",
+        ),
+        (
+            CommandLine::place()
+                .flag("--seed", "x")
+                .outputs(&def_out, None),
+            "ariadne-place: --seed needs a number, not x",
+        ),
+    ] {
+        let run = command.run();
+        assert_eq!(run.status, 2, "{message}: {}", run.stderr);
+        assert!(run.stderr.contains(message), "{}", run.stderr);
+        assert!(run.stderr.contains("Usage: ariadne-"), "{}", run.stderr);
+    }
+    assert_eq!(entries(&dir), Vec::<String>::new());
+}
+
+#[test]
+fn the_request_document_is_read_strictly() {
+    let format = |message: &str| RequestError::Format(message.to_owned());
+    let schema = REQUEST.replace(REQUEST_SCHEMA, "ariadne-pnr/cts-request/2");
+    let double = REQUEST.replace(
+        r#""intrinsic_delay_fs": 10.0"#,
+        r#""intrinsic_delay_fs": 10.0, "drive_resistance_ohm": 1.0"#,
+    );
+    for (text, error) in [
+        ("", format("unexpected end of the document")),
+        ("{}", format("the request: schema must be a string")),
+        (schema.as_str(), RequestError::Schema("ariadne-pnr/cts-request/2".to_owned())),
+        (
+            REQUEST.replace(r#""schema": "ariadne-pnr/cts-request/1""#, r#""schema": 1"#).as_str(),
+            format("the request: schema must be a string"),
+        ),
+        (
+            REQUEST.replace(r#""net": "clk""#, r#""net": "clk", "extra": 1"#).as_str(),
+            format("the request: unknown key extra"),
+        ),
+        (
+            REQUEST.replace(r#""net": "clk""#, r#""net": "clk", "net": "clk""#).as_str(),
+            format("the request: key net appears twice"),
+        ),
+        (
+            REQUEST.replace(r#""net": "clk""#, r#""net": 1"#).as_str(),
+            format("the request: net must be a string"),
+        ),
+        (
+            REQUEST.replace(r#""net": "clk","#, "").as_str(),
+            format("the request: net must be a string"),
+        ),
+        (
+            REQUEST.replace(WIRE, r#""wire": 1"#).as_str(),
+            format("wire must be an object"),
+        ),
+        (
+            REQUEST.replace(&format!("{WIRE},\n"), "").as_str(),
+            format("the request: wire is required"),
+        ),
+        (
+            REQUEST.replace(WIRE, r#""wire": { "resistance_ohm_per_dbu": 1.0, "capacitance_ff_per_dbu": 1e999 }"#).as_str(),
+            format("wire: capacitance_ff_per_dbu must be a finite number"),
+        ),
+        (
+            REQUEST.replace(WIRE, r#""wire": { "resistance_ohm_per_dbu": 1.0, "capacitance_ff_per_dbu": "x" }"#).as_str(),
+            format("wire: capacitance_ff_per_dbu must be a finite number"),
+        ),
+        (
+            REQUEST.replace(WIRE, r#""wire": { "resistance_ohm_per_dbu": 1.0, "resistance_ohm_per_dbu": 1.0, "capacitance_ff_per_dbu": 0.0001 }"#).as_str(),
+            format("wire: key resistance_ohm_per_dbu appears twice"),
+        ),
+        (
+            REQUEST.replace(WIRE, r#""wire": { "resistance_ohm_per_dbu": 1.0, "capacitance_ff_per_dbu": 0.0001, "x": 1 }"#).as_str(),
+            format("wire: unknown key x"),
+        ),
+        (double.as_str(), format("a buffer cell: key drive_resistance_ohm appears twice")),
+        (
+            REQUEST.replace(r#""max_load_ff": 6.0"#, r#""limit_ff": 6.0"#).as_str(),
+            format("a buffer cell: unknown key limit_ff"),
+        ),
+        (
+            REQUEST.replace(r#""max_load_ff": 6.0"#, r#""max_load_ff": "6""#).as_str(),
+            format("a buffer cell: max_load_ff must be a finite number"),
+        ),
+        (
+            REQUEST.replace(r#""intrinsic_delay_fs": 10.0,
+      "max_load_ff": 6.0"#, r#""intrinsic_delay_fs": 10.0"#).as_str(),
+            format("a buffer cell: max_load_ff must be a finite number"),
+        ),
+        (
+            REQUEST.replace(r#""cell": "CtsBuf","#, "").as_str(),
+            format("a buffer cell: cell must be a string"),
+        ),
+        (
+            REQUEST.replace(r#""cell": "CtsBuf""#, r#""cell": "CtsBuf", "size": 1.0"#).as_str(),
+            format("a buffer cell: unknown key size"),
+        ),
+        (
+            REQUEST.replace(BUFFERS, r#""buffers": 1"#).as_str(),
+            format("the request: buffers must be an array"),
+        ),
+        (
+            REQUEST.replace(BUFFERS, r#""buffers": [ 1 ]"#).as_str(),
+            format("a buffer cell must be an object"),
+        ),
+        (
+            REQUEST.replace(PINS, r#""pin_capacitance_ff": 1"#).as_str(),
+            format("the request: pin_capacitance_ff must be an array"),
+        ),
+        (
+            REQUEST.replace(PORTS, r#""port_capacitance_ff": "clk""#).as_str(),
+            format("the request: port_capacitance_ff must be an array"),
+        ),
+        (
+            REQUEST.replace(r#"{ "cell": "CtsFF", "pin": "CK", "capacitance_ff": 2.0 }"#, r#""CtsFF/CK""#).as_str(),
+            format("a pin capacitance must be an object"),
+        ),
+        (
+            REQUEST.replace(r#"{ "cell": "CtsFF", "pin": "CK", "capacitance_ff": 2.0 }"#, r#"{ "cell": "CtsFF", "pin": "CK" }"#).as_str(),
+            format("a pin capacitance: capacitance_ff must be a finite number"),
+        ),
+        (
+            REQUEST.replace(r#"{ "cell": "CtsFF", "pin": "CK", "capacitance_ff": 2.0 }"#, r#"{ "pin": "CK", "capacitance_ff": 2.0 }"#).as_str(),
+            format("a pin capacitance: cell must be a string"),
+        ),
+        (
+            REQUEST.replace(r#"{ "cell": "CtsFF", "pin": "CK", "capacitance_ff": 2.0 }"#, r#"{ "cell": "CtsFF", "pin": "CK", "capacitance_ff": 2.0, "cell": "x" }"#).as_str(),
+            format("a pin capacitance: key cell appears twice"),
+        ),
+        (
+            REQUEST.replace(r#"{ "cell": "CtsFF", "pin": "CK", "capacitance_ff": 2.0 }"#, r#"{ "cell": "CtsFF", "pin": "CK", "capacitance_ff": 2.0 }, { "cell": "CtsFF", "pin": "CK", "capacitance_ff": 3.0 }"#).as_str(),
+            format("a pin capacitance: pin CtsFF/CK is named twice"),
+        ),
+        (
+            REQUEST.replace(PORTS, r#""port_capacitance_ff": [ { "pin": "clk", "capacitance_ff": 2.0 }, { "pin": "clk", "capacitance_ff": 1.0 } ]"#).as_str(),
+            format("a port capacitance: pin clk is named twice"),
+        ),
+        (
+            REQUEST.replace(r#"{ "pin": "clk", "capacitance_ff": 2.0 }"#, r#"{ "pin": "clk" }"#).as_str(),
+            format("a port capacitance: capacitance_ff must be a finite number"),
+        ),
+        (
+            REQUEST.replace(r#"{ "pin": "clk", "capacitance_ff": 2.0 }"#, r#"{ "pin": "clk", "capacitance_ff": 2.0, "cell": "x" }"#).as_str(),
+            format("a port capacitance: unknown key cell"),
+        ),
+        (
+            format!("{REQUEST} trailing").as_str(),
+            format(&format!("unexpected text at byte {}", REQUEST.len() + 1)),
+        ),
+    ] {
+        assert_eq!(Request::parse_json(text).as_ref().err(), Some(&error), "{text}");
+    }
+    // A buffer list that is absent or empty reads; the stage judges it.
+    let empty = Request::parse_json(&REQUEST.replace(&format!("{BUFFERS},\n"), "")).unwrap();
+    assert!(empty.buffers.is_empty());
+    let library = cts_library();
+    assert_eq!(
+        insert(&read_design(CTS_DESIGN, &library), &library, &empty).unwrap_err(),
+        BufferError::InvalidOption("buffers")
+    );
+    // The refusal is spelled with the document's own words.
+    assert_eq!(
+        Request::parse_json(&double).unwrap_err().to_string(),
+        "the request does not read: a buffer cell: key drive_resistance_ohm appears twice"
+    );
+
+    // The two lists may be absent or null, and the ranges of the values are
+    // the stage's to judge.
+    let minimal = REQUEST
+        .replace(PINS, r#""pin_capacitance_ff": null"#)
+        .replace(&format!(",\n  {PORTS}"), "")
+        .replace(r#""max_load_ff": 6.0"#, r#""max_load_ff": -6.0"#);
+    let request = Request::parse_json(&minimal).unwrap();
+    assert!(request.pin_capacitance_ff.is_empty());
+    assert!(request.port_capacitance_ff.is_empty());
+    assert_eq!(request.buffers.len(), 2);
+    assert_eq!(request.buffers[0].max_load_ff, -6.0);
+    let library = cts_library();
+    let design = read_design(CTS_DESIGN, &library);
+    assert_eq!(
+        insert(&design, &library, &request).unwrap_err(),
+        BufferError::InvalidBuffer {
+            cell: "CtsBuf".to_owned(),
+            field: "max_load_ff"
+        }
+    );
+}
+
+/// The DEF and the report of an earlier run, in `dir`.
+fn earlier_pair(dir: &Path) -> (PathBuf, PathBuf) {
+    let pair = (dir.join("out.def"), dir.join("report.json"));
+    std::fs::write(&pair.0, "old DEF").unwrap();
+    std::fs::write(&pair.1, "old report").unwrap();
+    pair
+}
+
+#[test]
+fn a_failed_report_file_keeps_the_earlier_pair() {
+    let dir = scratch("report-slash");
+    let (def_out, report) = earlier_pair(&dir);
+    let run = CommandLine::place()
+        .outputs(&def_out, Some(&dir.join("report.json/")))
+        .run();
+    assert_eq!(run.status, 3, "{}", run.stderr);
+    assert_eq!(read(&def_out), "old DEF");
+    assert_eq!(read(&report), "old report");
+    assert_eq!(entries(&dir), ["out.def", "report.json"]);
+
+    // Nothing is at the report path, and it fails only after the DEF has
+    // taken its name.
+    let first = scratch("report-slash-first");
+    let run = CommandLine::place()
+        .outputs(&first.join("out.def"), Some(&first.join("report.json/")))
+        .run();
+    assert_eq!(run.status, 3, "{}", run.stderr);
+    assert_eq!(entries(&first), Vec::<String>::new());
+}
+
+#[test]
+fn two_spellings_of_one_destination_are_a_usage_error() {
+    let dir = scratch("same");
+    let name = dir.file_name().unwrap();
+    let def_out = dir.join("out.def");
+    for other in [
+        dir.join("./out.def"),
+        dir.join("..").join(name).join("out.def"),
+    ] {
+        let run = CommandLine::place().outputs(&def_out, Some(&other)).run();
+        assert_eq!(run.status, 2, "{}", run.stderr);
+        assert!(run.stderr.contains("must name different files"));
+        assert_eq!(entries(&dir), Vec::<String>::new());
+    }
+    // Run the relative-path case from the scratch directory too.
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let run = Command::new(env!("CARGO_BIN_EXE_ariadne-place"))
+        .current_dir(&dir)
+        .arg("--lef")
+        .arg(package.join(CTS_TECH))
+        .arg("--lef")
+        .arg(package.join(CTS_CELLS))
+        .arg("--def")
+        .arg(package.join(CTS_DESIGN))
+        .args(["--def-out", "out.def", "--output"])
+        .arg(dir.canonicalize().unwrap().join("out.def"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("must name different files"), "{stderr}");
+    assert!(entries(&dir).is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_report_standard_output_refuses_keeps_the_earlier_def() {
+    let run = |def_out: &Path| {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_ariadne-place"))
+            .args(lef_def(&[CTS_TECH, CTS_CELLS], CTS_DESIGN))
+            .arg("--def-out")
+            .arg(def_out)
+            .stdout(full)
+            .output()
+            .unwrap()
+    };
+    let dir = scratch("full");
+    let (def_out, _) = earlier_pair(&dir);
+    let output = run(&def_out);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot write the report"));
+    assert_eq!(read(&def_out), "old DEF");
+    assert_eq!(entries(&dir), ["out.def", "report.json"]);
+
+    let first = scratch("full-first");
+    assert_eq!(run(&first.join("out.def")).status.code(), Some(3));
+    assert_eq!(entries(&first), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_special_file_is_not_replaced() {
+    use std::os::unix::fs::{symlink, FileTypeExt};
+
+    let dir = scratch("special");
+    let def_out = dir.join("out.def");
+    let fifo = dir.join("fifo");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let link = dir.join("link");
+    symlink("nowhere", &link).unwrap();
+    for special in [&fifo, &link] {
+        for (def, report) in [(&def_out, special), (special, &def_out)] {
+            let run = CommandLine::place().outputs(def, Some(report)).run();
+            assert_eq!(run.status, 3, "{}", run.stderr);
+            assert!(run.stderr.contains("it is not a regular file"));
+            assert_eq!(entries(&dir), ["fifo", "link"]);
+        }
+    }
+    assert!(std::fs::symlink_metadata(&fifo)
+        .unwrap()
+        .file_type()
+        .is_fifo());
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+}
+
+/// A run whose report is stuck on standard output has published its DEF and
+/// may still take it back, so no other run may write that path meanwhile.
+#[cfg(unix)]
+#[test]
+fn a_run_cannot_write_what_another_run_may_still_roll_back() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let dir = scratch("overlap");
+    let (def_out, _) = earlier_pair(&dir);
+    let report = dir.join("cts.json");
+
+    // A pipe that is already full holds the placement at its report.
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut filler = writer.try_clone().unwrap();
+    let fill = std::thread::spawn(move || {
+        let _ = filler.write_all(&vec![0; 4 << 20]);
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let mut place = Command::new(env!("CARGO_BIN_EXE_ariadne-place"))
+        .args(lef_def(&[CTS_TECH, CTS_CELLS], CTS_DESIGN))
+        .arg("--def-out")
+        .arg(&def_out)
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while std::fs::read_to_string(&def_out).map_or(true, |text| text == "old DEF") {
+        assert!(start.elapsed() < Duration::from_secs(120), "no DEF");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let placed = read(&def_out);
+
+    let cts = || {
+        CommandLine::cts(Path::new(CTS_DESIGN))
+            .flag("--request", Path::new("tests/fixtures/cts/request.json"))
+            .outputs(&def_out, Some(&report))
+            .run()
+    };
+    let refused = cts();
+    assert_eq!(refused.status, 3, "{}", refused.stderr);
+    assert!(refused.stderr.contains("another run is writing it"));
+    assert_eq!(read(&def_out), placed);
+    assert!(!report.exists());
+
+    drop(reader);
+    fill.join().unwrap();
+    assert_eq!(place.wait().unwrap().code(), Some(3));
+    assert_eq!(read(&def_out), "old DEF");
+
+    let run = cts();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert!(report.exists());
+    assert_eq!(entries(&dir), ["cts.json", "out.def", "report.json"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_file_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("modes");
+    let (def_out, report) = earlier_pair(&dir);
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let set = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let run = |def_out: &Path, report: &Path| {
+        let status = Command::new("sh")
+            .args(["-c", "umask 022; exec \"$@\"", "sh"])
+            .arg(env!("CARGO_BIN_EXE_ariadne-place"))
+            .args(lef_def(&[CTS_TECH, CTS_CELLS], CTS_DESIGN))
+            .arg("--def-out")
+            .arg(def_out)
+            .arg("--output")
+            .arg(report)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+
+    set(&def_out, 0o600);
+    set(&report, 0o664);
+    run(&def_out, &report);
+    assert_ne!(read(&def_out), "old DEF");
+    assert_eq!(mode(&def_out), 0o600);
+    assert_eq!(mode(&report), 0o664);
+
+    // A new file gets what the umask allows.
+    let (new_def, new_report) = (dir.join("new.def"), dir.join("new.json"));
+    run(&new_def, &new_report);
+    assert_eq!(mode(&new_def), 0o644);
+    assert_eq!(mode(&new_report), 0o644);
+}

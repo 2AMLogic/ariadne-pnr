@@ -47,7 +47,8 @@ library and returns the design with the `+ ROUTED` wiring of every signal
 net added and a report of the schema `ariadne-pnr/route/1`. Each terminal of
 a net is one GCell of the DEF's `GCELLGRID`, `route::global` routes the
 cells on the capacity grid `route::supply` derives from the tracks, the
-blockages and the fixed macros, `route::flow::guides` turns each net's tree
+blockages, the obstructions of the placed components and the wiring of
+`SPECIALNETS`, `route::flow::guides` turns each net's tree
 of grid edges into closed rectangles in database units, and `route::inputs`
 routes each net inside its guide on its track graph, each layer held to its
 own guide cells grown by one GCell. The module
@@ -72,7 +73,7 @@ cargo test -p ariadne-pnr --test route_flow -- --nocapture
 ```
 
 - **The flow.** Repeated runs produce byte-identical DEF and JSON. The
-  three-terminal net `n1` changes layer through `S1_Cut1_S2` and has 27
+  three-terminal net `n1` changes layer through `S1_Cut1_S2` and has 29
   distinct (layer, column, row) guide cells before expansion. A top-level pin assigned only in `PINS` is a terminal,
   including on a net that has no connectivity record. The route for
   `n4` uses 770 DBU on S1 and 4,200 DBU on S2. In `tight.def`, two nets
@@ -82,13 +83,27 @@ cargo test -p ariadne-pnr --test route_flow -- --nocapture
   across its GCells, the coarse tree of `n1` reaches the columns right of
   it, and no rectangle of the emitted route geometry meets it; a wire of
   `n5` seeded through it fails the same check.
+- **The straps and the cells.** `route::supply` counts, each by hand in
+  `the_supply_counts_placed_cell_obstructions_and_the_rails`: the `OBS` of
+  the placed cells, which takes both `S1` tracks of a cell's column from
+  the edges below row 2 and nothing without `PlacedObstructions::Included`;
+  the `S2` rails of `vdd` and `vss`, one track of rows 0, 3 and 7; and the
+  `S3` drops. Via edges stay unlimited. In
+  `a_strap_that_takes_the_last_track_of_an_edge_forces_a_detour`, a strap
+  over the only `S2` track between two pins takes that track from both
+  direct edges, and the coarse route goes over `S1` and the next row's
+  track instead: 4 vias and 4 wire edges for 0 and 2 without it, the
+  guide opening 4 `S1` and 5 `S2` cells for 5 `S2` cells, while the pins
+  stay reachable beside the strap. `tests/route_supply.rs` hand-counts
+  parallel and transverse straps, bends, coincident points, fixed, LEF and
+  generated via metal on both routing layers and each refusal.
 - **`ariadne-check`** on the written DEF, with the tools named as absent so
   that only the DEF checks judge: the **`nets_routed`** gate passes both of
   its checks, `wired` and `def_geometry`, and `power_connected` passes too;
   the other gates are `unverified` for want of a netlist and tools, which is
   not a verdict on them. With every via of `n3` left out, so that its
   metals meet at nothing, `def_geometry` fails `net_open`; with a wire of
-  `n3` laid over `n1`'s S1 wire it fails `net_short`.
+  `n5` laid over `n3`'s S1 wire it fails `net_short`.
 - **OpenROAD** reads `technology.lef`, `macros.lef` and the written DEF with
   `tests/routed-import.tcl` and prints `ARIADNE IMPORT OK
   regular_nets=5 special_nets=2 connections=28`, with no warning or error
@@ -119,7 +134,7 @@ cargo test -p ariadne-pnr --test route_flow -- --nocapture
   passes all 13 rules with zero violations and no skipped rules. The report
   records the satisfied coverage assertion, the passed negative control
   and the deck hash in `provenance.deck`. In `fault.gds`, two coincident S1
-  points of `n5` draw a 140-DBU square 10 DBU from `n1`. The deck reports
+  points of `n5` draw a 140-DBU square 10 DBU from `n3`. The deck reports
   one `s1.space.1` violation against the 70-DBU spacing rule. Moving a cut
   of `n3` by (+400, +300) DBU while keeping its pads in place triggers
   both `s1.cut1.enclosure.1` and `s2.cut1.enclosure.1`. The same rules
@@ -497,3 +512,89 @@ it with:
 ```
 cargo test -p ariadne-pnr --test floorplan
 ```
+
+## Stage commands
+
+`ariadne-place`, `ariadne-cts` and `ariadne-route` run placement, clock-tree
+buffering and routing from files, so a design goes through the flow from a
+script. Each takes a technology LEF beside one or more separate cell LEFs
+(`--lef` repeats; the first file is the technology and the others are read
+with `lef::load_cells`), reads the DEF with `def::validate`, writes the DEF
+of its stage to `--def-out`, and writes the stage's JSON report to
+`--output` or, without one, to standard output. A run writes all of its
+files or none: the texts go first to new temporary files beside their paths,
+and a file already at a path is kept aside until the whole set, including a
+report on standard output, is written. A failure puts the earlier files
+back and leaves no file of the run; a run that is killed while publishing is
+not rolled back, and text a failing standard output already accepted cannot
+be taken back. An output path must be absent or a regular file (a directory,
+FIFO, device or symbolic link is refused), and `--def-out` and `--output`
+must not be two spellings of one file. A file
+that replaces another keeps its permission bits and group (access control
+lists and ownership are not carried over). While a run publishes, it holds an
+advisory lock beside each output path, and a second run that would write one
+of those paths exits 3 without changing it; names ending in `.ariadne-tmp` or
+`.ariadne-lock` are reserved for these files and refused as outputs. A stage that refuses the design prints
+the library's typed error on standard error and exits 1; an input that does
+not read does the same, naming its path; a usage error exits 2; an output
+that could not be written exits 3. Two runs on one input give byte-identical
+files. `tests/commands.rs` runs each
+command on a committed fixture and holds its DEF and report to the library
+call on the same inputs byte for byte, checks the flow from file to file
+through `place` then `cts`, and exercises every exit status. Run it with:
+
+```
+cargo test -p ariadne-pnr --test commands
+```
+
+**Placement.** The options are `GlobalPlaceOptions` under flags of their
+names (`--seed`, `--target-density`, `--overflow-threshold`,
+`--max-iterations`, `--max-records`, `--periphery-bias`,
+`--cohesion-weight`, `--guide-weight`, `--critical-net-weight`) and
+`--guidance FILE` reads an `ariadne-pnr/chronos-guidance/1` document. The
+report is the `ariadne-pnr/global-place/2` telemetry.
+
+```
+cargo run -p ariadne-pnr --bin ariadne-place -- \
+    --lef tests/fixtures/cts/technology.lef --lef tests/fixtures/cts/macros.lef \
+    --def tests/fixtures/cts/design.def \
+    --def-out placed.def --output place.json --seed 7
+```
+
+**Clock-tree buffering.** The request is an `ariadne-pnr/cts-request/1`
+document, the file form of `cts::buffer::Request` that `Request::parse_json`
+reads. It states every field: the clock `net`; the `wire` parasitics per DBU,
+`resistance_ohm_per_dbu` and `capacitance_ff_per_dbu`; the `buffers` that may
+be inserted, each with its LEF `cell`, `input` and `output` pins,
+`input_capacitance_ff`, `drive_resistance_ohm`, `intrinsic_delay_fs` and
+`max_load_ff`; the sink capacitances `pin_capacitance_ff`, an array of
+`{ cell, pin, capacitance_ff }`; and the top-level sink capacitances
+`port_capacitance_ff`, an array of `{ pin, capacitance_ff }`. The two arrays
+may be absent or `null` when the net needs neither. An unknown key, a key or
+a pin named twice, a wrong type, a non-finite number or a missing field is a
+`RequestError`; whether the values are in range, and whether the design and
+the LEF state what the request names, is for `cts::buffer::insert` to judge.
+`tests/fixtures/cts/request.json` states the request of the fixture section
+above, with the `clk` port's capacitance as well, which that tree does not
+read and which changes nothing; the report is `ariadne-pnr/cts/1`.
+
+```
+cargo run -p ariadne-pnr --bin ariadne-cts -- \
+    --lef tests/fixtures/cts/technology.lef --lef tests/fixtures/cts/macros.lef \
+    --def placed.def --request tests/fixtures/cts/request.json \
+    --def-out buffered.def --output cts.json
+```
+
+**Routing.** `--via-cost` and `--max-iterations` set the `Options` of
+`route::flow`, and the report is `ariadne-pnr/route/1`. On
+`tests/fixtures/routed/tight.def` the command exits 1 with the
+`NotConverged` error of the routing section and writes nothing.
+
+```
+cargo run -p ariadne-pnr --bin ariadne-route -- \
+    --lef tests/fixtures/sky130_like/technology.lef --lef tests/fixtures/routed/macros.lef \
+    --def tests/fixtures/routed/design.def \
+    --def-out routed.def --output route.json
+```
+
+Electrical repair has no command yet: `RepairOptions` has no file form.

@@ -25,6 +25,15 @@
 //! electrical data of [`crate::repair`] is. Every value is a finite number
 //! of at least zero.
 //!
+//! # Request document
+//!
+//! [`Request::parse_json`] reads a request from an
+//! `ariadne-pnr/cts-request/1` document, its file form for the `ariadne-cts`
+//! command; the [`request`](super::request) module documents the schema. A
+//! document that does not read is a
+//! [`RequestError`](super::request::RequestError), and one that reads is
+//! judged exactly as a request built in code is.
+//!
 //! # Method
 //!
 //! The topology and the embedding are the kernel's: the recursive median

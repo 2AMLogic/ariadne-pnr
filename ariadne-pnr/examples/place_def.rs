@@ -1,7 +1,7 @@
 //! Places a DEF design with `ariadne_pnr::place::global::place`, the library
 //! entry point, for the SERV on SKY130 record in
-//! `docs/placement-serv-sky130.md`. It stands in while no placement command
-//! exists (#250).
+//! `docs/placement-serv-sky130.md`. The example provides the benchmark's
+//! global-position DEF, placement timing and verification summary.
 //!
 //! ```text
 //! cargo run --release -p ariadne-pnr --example place_def -- \
