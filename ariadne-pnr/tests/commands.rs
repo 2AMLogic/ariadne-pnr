@@ -352,7 +352,8 @@ fn route_writes_what_the_library_writes() {
     assert_eq!(read(&repeat.join("routed.def")), text);
     assert_eq!(read(&repeat.join("route.json")), read(&output));
 
-    // The flags reach the stage.
+    // Compare the non-default options to the library as well. Different
+    // coarse guides can still give the same detailed wiring.
     let with_options = dir.join("options.def");
     let run = CommandLine::route(Path::new(ROUTED_DESIGN))
         .flag("--via-cost", "3")
@@ -374,7 +375,35 @@ fn route_writes_what_the_library_writes() {
     let again = flow::route(&design, &library, &options).expect("one iteration routes");
     assert_eq!(read(&with_options), written(&again.design));
     assert_eq!(run.stdout, format!("{}\n", again.report.to_json()));
-    assert_ne!(read(&with_options), text);
+}
+
+#[test]
+fn route_applies_the_via_cost_and_iteration_limit() {
+    let dir = scratch("route-options");
+    let def_out = dir.join("routed.def");
+    for (fixture, flag, value, diagnostic) in [
+        (
+            ROUTED_DESIGN,
+            "--via-cost",
+            "0",
+            "ariadne-route: the GCell grid yields no capacity grid: `via_cost` is out of range",
+        ),
+        (
+            ROUTED_TIGHT,
+            "--max-iterations",
+            "2",
+            "ariadne-route: the coarse route did not converge in 2 iterations:",
+        ),
+    ] {
+        let run = CommandLine::route(Path::new(fixture))
+            .flag(flag, value)
+            .outputs(&def_out, None)
+            .run();
+        assert_eq!(run.status, 1, "{flag}: {}", run.stderr);
+        assert!(run.stderr.starts_with(diagnostic), "{flag}: {}", run.stderr);
+        assert!(run.stdout.is_empty());
+        assert!(entries(&dir).is_empty());
+    }
 }
 
 #[test]
@@ -851,15 +880,24 @@ fn two_spellings_of_one_destination_are_a_usage_error() {
         assert!(run.stderr.contains("must name different files"));
         assert_eq!(entries(&dir), Vec::<String>::new());
     }
-    // A relative and an absolute spelling, from the package directory the
-    // tests run in.
-    let relative = format!("same-{}.def", std::process::id());
-    let absolute = std::env::current_dir().unwrap().join(&relative);
-    let run = CommandLine::place()
-        .outputs(Path::new(&relative), Some(&absolute))
-        .run();
-    assert_eq!(run.status, 2, "{}", run.stderr);
-    assert!(!absolute.exists());
+    // Run the relative-path case from the scratch directory too.
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let run = Command::new(env!("CARGO_BIN_EXE_ariadne-place"))
+        .current_dir(&dir)
+        .arg("--lef")
+        .arg(package.join(CTS_TECH))
+        .arg("--lef")
+        .arg(package.join(CTS_CELLS))
+        .arg("--def")
+        .arg(package.join(CTS_DESIGN))
+        .args(["--def-out", "out.def", "--output"])
+        .arg(dir.canonicalize().unwrap().join("out.def"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("must name different files"), "{stderr}");
+    assert!(entries(&dir).is_empty());
 }
 
 #[cfg(target_os = "linux")]
