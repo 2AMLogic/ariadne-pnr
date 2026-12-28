@@ -1027,6 +1027,8 @@ impl Bins {
                 .ok_or(Error::WorkLimit("spatial index entries"))?;
             for x in xs {
                 for y in ys.clone() {
+                    // `i` only rises, so each list is sorted; `near_from`
+                    // relies on that.
                     cells.entry((layer, x, y)).or_default().push(i);
                 }
             }

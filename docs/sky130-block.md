@@ -88,7 +88,7 @@ reference of the same block.
 | | |
 |---|---|
 | Host | 8 vCPU, shared dispatch worker |
-| `ariadne-pnr` | release build, rustc 1.101.0 (4fe8d837 2026-12-22) |
+| `ariadne-pnr` | release build, rustc 1.101.0 (4fe83d837 2026-12-22) |
 | `klt` | `0.10.15.dev183+ge5995b9c21b3` for the engine run, then `0.10.15.dev437+g99c35f732e61` after the host reprovisioned it; the manifest pins `0.10.14` |
 | Yosys | `0.67+post` (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159) |
 | OpenROAD | `26Q3-1510-g6cb3f2b704`, through the image `openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b` |
@@ -99,8 +99,17 @@ reference of the same block.
 One run of each step, from `/usr/bin/time` and the container's cgroup peak
 as [`run.py`](../scripts/checker/run.py) measures them for the baselines.
 The last row is instead one run of the release `place_route` on the first
-run's `routable.def` under `/usr/bin/time`, built with rustc 1.100.1 on a
-32-thread AMD Ryzen AI Max+ 395.
+run's `routable.def` under `/usr/bin/time`, built at `8d759e8` with rustc
+1.101.0 (4fe83d837 2026-12-22), on another host than the other rows: a
+16-vCPU Intel Xeon Platinum 8488C dispatch worker shared with other work, at
+a load average of about 17. Its arguments are those `run.py engine` passes:
+
+```
+/usr/bin/time -f '%es %MKiB' target/release/examples/place_route \
+    --technology counter/submission/tech.lef --cells counter/submission/cells.lef \
+    --def counter/build/routable.def --placed placed.def --routed routed.def \
+    --place-report place.json --route-report route.json
+```
 
 | Step | Time | Host peak / OpenROAD peak |
 |---|---|---|
@@ -109,7 +118,7 @@ run's `routable.def` under `/usr/bin/time`, built with rustc 1.100.1 on a
 | floorplan | 3.01 s | 142 MiB / 66 MiB |
 | `place-pins.tcl` | 0.74 s | 31 MiB / 45 MiB |
 | `place_route` (place, then stop at route), first run | about 2 s | not measured |
-| `place_route` (place, derive inputs, then stop), for #255 | 1.72 s | 551 MiB / - |
+| `place_route` (place, derive inputs, then stop), for #255 | 3.10 s | 538 MiB / - |
 
 ## What stopped the router, in order
 
