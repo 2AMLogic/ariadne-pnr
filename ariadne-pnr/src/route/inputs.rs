@@ -213,8 +213,11 @@
 //! admits up to 2¹⁶ rectangles across all stored via definitions,
 //! 2²⁰ placed obstacle rectangles, 2²² graph wire/via rectangles,
 //! 2²² candidate access rectangles, 2²⁴ spatial index entries per index,
-//! and 2²⁵ shape comparisons each for conflicts, endpoint contacts and
-//! reporting potential same-net spacing gaps.
+//! 2²⁶ index probes to find conflicts, and 2²⁵ shape comparisons each for
+//! same-net cut exclusions, endpoint contacts and reporting potential
+//! same-net spacing gaps. A conflict probe is one index entry of a later move
+//! met by a shape's clearance box; a move's own entries and those of earlier
+//! moves are skipped, so each side of a pair of shapes is looked up once.
 //! Polygon decomposition has a cumulative budget of 4,000,000 slab-edge
 //! visits. Cut grouping, pad connectivity and enclosure checks share a
 //! 4,000,000-comparison budget. Exceeding a budget returns [`Error::WorkLimit`].
@@ -250,8 +253,12 @@ const MAX_OBSTACLE_SHAPES: usize = detailed::MAX_MOVES;
 const MAX_MOVE_SHAPES: usize = 4 * detailed::MAX_MOVES;
 /// Maximum total postings in a spatial index.
 const MAX_BIN_ENTRIES: usize = 4 * MAX_MOVE_SHAPES;
-/// Maximum broad-phase shape comparisons in one conflict build.
+/// Maximum broad-phase shape comparisons in one build of same-net cut
+/// exclusions, endpoint contacts or same-net spacing gaps.
 const MAX_SHAPE_PROBES: usize = 8 * detailed::MAX_CONFLICTS;
+/// Maximum index entries of later moves visited in one conflict build. A
+/// 50-cell block on sky130 visits 47 million to find 3.6 million pairs (#255).
+const MAX_CONFLICT_PROBES: usize = 16 * detailed::MAX_CONFLICTS;
 
 /// `[x0, y0, x1, y1]` in twice the DEF database units, edges included.
 type Rect = [i128; 4];
@@ -1040,6 +1047,18 @@ impl Bins {
     /// appear in several bins. Callers either stop at the first obstruction
     /// or deduplicate the resulting move pairs.
     fn near(&self, shape: &LayerRect, spacing: i128) -> impl Iterator<Item = usize> + '_ {
+        self.near_from(shape, spacing, 0)
+    }
+
+    /// [`Self::near`] for the items at index `first` and after. Each cell
+    /// lists its items in ascending order, so the earlier ones are passed
+    /// over without being visited.
+    fn near_from(
+        &self,
+        shape: &LayerRect,
+        spacing: i128,
+        first: usize,
+    ) -> impl Iterator<Item = usize> + '_ {
         let (layer, r) = shape.extent();
         let xs = self.cell(layer, r[0] - spacing, self.origin.0)
             ..=self.cell(layer, r[2] + spacing, self.origin.0);
@@ -1048,7 +1067,7 @@ impl Bins {
         xs.flat_map(move |x| {
             ys.clone()
                 .filter_map(move |y| self.cells.get(&(layer, x, y)))
-                .flatten()
+                .flat_map(move |cell| &cell[cell.partition_point(|&i| i < first)..])
                 .copied()
         })
     }
@@ -2134,7 +2153,7 @@ impl<'a> Derive<'a> {
             &move_shapes,
             &least,
             detailed::MAX_CONFLICTS,
-            MAX_SHAPE_PROBES,
+            MAX_CONFLICT_PROBES,
         )?;
         Ok(Inputs {
             obstacles: self
@@ -4437,18 +4456,18 @@ fn conflicts(
         .collect();
     let bins = Bins::new(items.iter().map(|(_, s)| s.extent()), least)?;
     let mut pairs = MoveConflicts::default();
+    // The items are in move order: those of later moves start here.
+    let mut later = 0;
     for (m, shapes) in move_shapes.iter().enumerate() {
+        later += shapes.len();
         let (mut different_net, mut same_net) = (BTreeSet::new(), BTreeSet::new());
         for shape in shapes {
             let rule = &info[shape.layer];
-            for i in bins.near(shape, rule.search_radius()) {
+            for i in bins.near_from(shape, rule.search_radius(), later) {
                 probes = probes
                     .checked_sub(1)
                     .ok_or(Error::WorkLimit("conflict comparisons"))?;
                 let (other, candidate) = items[i];
-                if other <= m {
-                    continue;
-                }
                 if !different_net.contains(&other)
                     && rule.rule_broken(shape, candidate, false)
                     && !graph
@@ -4596,6 +4615,68 @@ mod tests {
             Err(Error::Kernel(DetailedError::TooManyConflicts))
         );
         assert_eq!(pairs(0, 2), Err(Error::WorkLimit("conflict comparisons")));
+    }
+
+    /// Three wires in one cell: each is looked up against the wires after
+    /// it alone, three probes in all. Charging a move's own entries and
+    /// those of earlier moves would take nine (#255).
+    #[test]
+    fn conflict_probes_are_charged_for_later_moves_alone() {
+        let layers = [Layer {
+            direction: Direction::Horizontal,
+            tracks: vec![0, 5, 10],
+            stops: vec![0, 10],
+            wire_cost: 1,
+        }];
+        let graph = Graph::new(&layers, &[], &[], &[]).unwrap();
+        let (_, info) = one_layer(1);
+        let shapes = [0, 10, 20].map(|y| vec![LayerRect::new(0, [0, y - 4, 20, y + 4])]);
+        let pairs = |budget| conflicts(&info, &graph, &shapes, &[1_000], 3, budget);
+        assert_eq!(pairs(3).unwrap().different_net.len(), 2);
+        assert_eq!(pairs(2), Err(Error::WorkLimit("conflict comparisons")));
+    }
+
+    /// A build denser than [`MAX_SHAPE_PROBES`] admits, as a real stack's
+    /// via and wire moves are, stays within the conflict budget (#255).
+    #[test]
+    fn a_dense_conflict_build_exceeds_the_shape_budget_and_completes() {
+        const MOVES: usize = 8_400;
+        const { assert!(MOVES * (MOVES - 1) / 2 > MAX_SHAPE_PROBES) };
+        let (graph, info) = one_layer(MOVES);
+        // Clear of each other, and all in one cell of the index.
+        let shapes: Vec<MoveShapes> = (0..MOVES as i128)
+            .map(|i| vec![LayerRect::new(0, [20 * i, 0, 20 * i + 8, 8])])
+            .collect();
+        let found = conflicts(
+            &info,
+            &graph,
+            &shapes,
+            &[1_000_000],
+            detailed::MAX_CONFLICTS,
+            MAX_CONFLICT_PROBES,
+        )
+        .unwrap();
+        assert!(found.different_net.is_empty() && found.same_net.is_empty());
+    }
+
+    /// A graph of `moves` wires on one track, and its layer's rules.
+    fn one_layer(moves: usize) -> (Graph, [Info; 1]) {
+        let layers = [Layer {
+            direction: Direction::Horizontal,
+            tracks: vec![0],
+            stops: (0..=moves as i64).map(|x| 10 * x).collect(),
+            wire_cost: 1,
+        }];
+        let info = [Info::Routing {
+            index: 0,
+            direction: Direction::Horizontal,
+            width: 4,
+            spacing: RoutingSpacing {
+                baseline: 4,
+                increases: Vec::new(),
+            },
+        }];
+        (Graph::new(&layers, &[], &[], &[]).unwrap(), info)
     }
 
     #[test]
