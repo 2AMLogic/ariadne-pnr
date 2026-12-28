@@ -60,6 +60,12 @@ fn overlap(a: &Rect, b: &Rect) -> (i128, i128) {
     )
 }
 
+/// Same-layer contact that joins metal in a net: area or a shared edge.
+pub(crate) fn metal_contact(a: &Rect, b: &Rect) -> bool {
+    let (dx, dy) = overlap(a, b);
+    dx >= 0 && dy >= 0 && (dx > 0 || dy > 0)
+}
+
 /// The rectangles of a rectilinear polygon, one per horizontal slab and
 /// interval, or `None` when an edge is neither horizontal nor vertical.
 pub(crate) fn slabs(points: &[(i128, i128)]) -> Option<Vec<Rect>> {
@@ -128,15 +134,6 @@ struct Terminal<'a> {
     well_only: bool,
 }
 
-impl Terminal<'_> {
-    fn label(&self) -> String {
-        match self.pin {
-            PinName::Top(name) => format!("PIN {name}"),
-            PinName::Component(component, pin) => format!("{component}/{pin}"),
-        }
-    }
-}
-
 #[derive(Default)]
 struct Judged<'a> {
     name: &'a str,
@@ -172,6 +169,98 @@ fn lef_dbu(lef: DbuScale, def: Option<DbuScale>, value: i64) -> Result<i64, Unbu
                 format!("{value} LEF database units do not convert to DEF database units"),
             )
         })
+}
+
+/// The rectilinear pad and cut metal of a fixed LEF via about its origin.
+pub(crate) fn lef_via_shapes(
+    via: &crate::lef::Via,
+    technology: &Technology,
+    def_scale: Option<DbuScale>,
+) -> Result<ViaShapes, Unbuilt> {
+    let mut shapes = Vec::new();
+    let convert = |(x, y)| {
+        let double = |v| lef_dbu(technology.scale, def_scale, v).map(|v| 2 * i128::from(v));
+        Ok::<_, Unbuilt>((double(x)?, double(y)?))
+    };
+    for entry in &via.layers {
+        let layer = technology
+            .layers
+            .iter()
+            .position(|l| l.name == entry.name)
+            .ok_or_else(|| {
+                (
+                    "layer_unknown",
+                    format!("the LEF declares no layer {}", entry.name),
+                )
+            })?;
+        for shape in &entry.shapes {
+            match shape {
+                crate::lef::ViaShape::Rect { corners, .. } => {
+                    shapes.push((layer, rect(convert(corners[0])?, convert(corners[1])?)));
+                }
+                crate::lef::ViaShape::Polygon { points, .. } => {
+                    let points = points
+                        .iter()
+                        .copied()
+                        .map(convert)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let parts = slabs(&points).ok_or_else(|| {
+                        (
+                            "shape_unsupported",
+                            format!("a polygon of via {} is not rectilinear", via.name),
+                        )
+                    })?;
+                    shapes.extend(parts.into_iter().map(|part| (layer, part)));
+                }
+            }
+        }
+    }
+    shapes.retain(|(_, rect)| has_area(rect));
+    Ok(shapes)
+}
+
+/// A cut conducts to the pads of its via with which it shares positive area.
+fn join_via_cuts(sets: &mut Sets, shapes: &[Drawn], technology: &Technology) {
+    let (cuts, pads): (Vec<_>, Vec<_>) = shapes
+        .iter()
+        .partition(|s| matches!(technology.layers[s.layer].kind, LayerKind::Cut(_)));
+    for cut in cuts {
+        for pad in &pads {
+            let (x, y) = overlap(&cut.rect, &pad.rect);
+            if x > 0 && y > 0 {
+                sets.join(cut.node, pad.node);
+            }
+        }
+    }
+}
+
+/// Electrically connected pieces of a via stack drawn at the origin.
+/// A crossing may use only pads on the same connected piece to join its wires.
+pub(crate) fn via_stack_components<'a>(
+    vias: impl Iterator<Item = &'a [(usize, Rect)]>,
+    technology: &Technology,
+) -> Vec<ViaShapes> {
+    let mut sets = Sets::default();
+    let mut shapes = Vec::new();
+    for via in vias {
+        let first = shapes.len();
+        shapes.extend(via.iter().map(|&(layer, rect)| Drawn {
+            layer,
+            rect,
+            node: sets.add(),
+            net: 0,
+        }));
+        join_via_cuts(&mut sets, &shapes[first..], technology);
+    }
+    join_single_net(&shapes, &mut sets);
+    let mut groups: BTreeMap<usize, ViaShapes> = BTreeMap::new();
+    for shape in shapes {
+        groups
+            .entry(sets.find(shape.node))
+            .or_default()
+            .push((shape.layer, shape.rect));
+    }
+    groups.into_values().collect()
 }
 
 struct Builder<'a> {
@@ -438,6 +527,7 @@ impl<'a> Builder<'a> {
         })?;
         let label = format!("PIN {name}");
         let mut drawn_ports = 0;
+        let mut unplaced = false;
         for (port_index, port) in pin.ports.iter().enumerate() {
             if self.allow_abstract_pins && port.shapes.is_empty() {
                 continue;
@@ -446,7 +536,8 @@ impl<'a> Builder<'a> {
             | Placement::Fixed(position)
             | Placement::Cover(position)) = port.placement
             else {
-                return Err(("pin_unplaced", format!("a port of {label} is not placed")));
+                unplaced = true;
+                continue;
             };
             let place = |(x, y): (i64, i64)| {
                 let (x, y) = position
@@ -483,19 +574,31 @@ impl<'a> Builder<'a> {
                 self.terminal(at, net, PinName::Top(name), port_index, &drawn);
             }
         }
+        if unplaced {
+            return Err(("pin_unplaced", format!("a port of {label} is not placed")));
+        }
         if drawn_ports == 0 {
             return Err(("pin_without_geometry", format!("{label} has no shape")));
         }
         Ok(())
     }
 
-    fn connections(&mut self, at: usize, net: &mut Judged<'a>, physical: &PhysicalNet<'a>) {
+    /// `handled` may record an undrawn pin itself. Other errors become findings.
+    fn connections(
+        &mut self,
+        at: usize,
+        net: &mut Judged<'a>,
+        physical: &PhysicalNet<'a>,
+        mut handled: impl FnMut(PinName<'a>, &'static str) -> bool,
+    ) {
         let mut done: BTreeSet<(&str, &str)> = BTreeSet::new();
         for connection in physical.connections() {
             match connection {
                 PinName::Top(name) => {
                     if let Err(why) = self.top_pin(at, net, name) {
-                        self.unbuilt(net, &format!("PIN {name}"), why);
+                        if !handled(PinName::Top(name), why.0) {
+                            self.unbuilt(net, &format!("PIN {name}"), why);
+                        }
                     }
                 }
                 PinName::Component(component, pin) => {
@@ -536,7 +639,9 @@ impl<'a> Builder<'a> {
                     for component in components {
                         if done.insert((component, pin)) {
                             if let Err(why) = self.component_pin(at, net, component, pin) {
-                                self.unbuilt(net, &format!("{component}/{pin}"), why);
+                                if !handled(PinName::Component(component, pin), why.0) {
+                                    self.unbuilt(net, &format!("{component}/{pin}"), why);
+                                }
                             }
                         }
                     }
@@ -616,26 +721,7 @@ impl<'a> Builder<'a> {
                 }
             }
         } else if let Some(via) = self.technology.vias.iter().find(|via| via.name == name) {
-            let convert = |(x, y)| Ok(double((self.lef_dbu(x)?, self.lef_dbu(y)?)));
-            for entry in &via.layers {
-                let layer = self.layer(&entry.name)?;
-                for shape in &entry.shapes {
-                    match shape {
-                        crate::lef::ViaShape::Rect { corners, .. } => {
-                            shapes.push((layer, rect(convert(corners[0])?, convert(corners[1])?)));
-                        }
-                        crate::lef::ViaShape::Polygon { points, .. } => {
-                            let points = points.iter().copied().map(convert).collect::<Result<
-                                Vec<_>,
-                                Unbuilt,
-                            >>(
-                            )?;
-                            let parts = slabs(&points).ok_or_else(polygon_error)?;
-                            shapes.extend(parts.into_iter().map(|part| (layer, part)));
-                        }
-                    }
-                }
-            }
+            return lef_via_shapes(via, self.technology, self.design.scale);
         } else {
             return Err(("via_unknown", format!("no via is named {name}")));
         }
@@ -680,19 +766,14 @@ impl<'a> Builder<'a> {
                 (x + at_point.0, y + at_point.1)
             };
             let placed = rect(turn(shape[0], shape[1]), turn(shape[2], shape[3]));
-            drawn.push((layer, placed, self.draw(at, layer, placed)));
+            drawn.push(Drawn {
+                net: at,
+                layer,
+                rect: placed,
+                node: self.draw(at, layer, placed),
+            });
         }
-        // A cut joins the metal it lies over.
-        let (cuts, metal): (Vec<_>, Vec<_>) =
-            drawn.iter().partition(|(layer, _, _)| self.is_cut(*layer));
-        for (_, cut, node) in &cuts {
-            for (_, pad, other) in &metal {
-                let (x, y) = overlap(cut, pad);
-                if x > 0 && y > 0 {
-                    self.sets.join(*node, *other);
-                }
-            }
-        }
+        join_via_cuts(&mut self.sets, &drawn, self.technology);
         Ok(conductors
             .into_iter()
             .find(|other| *other != layer)
@@ -907,6 +988,100 @@ pub(crate) fn placement_metal<'a>(
         .collect())
 }
 
+/// Contact of one bound supply pin, ordered so that merging its ports keeps
+/// any failure, then any reason that contact could not be verified.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PinContact {
+    Reached,
+    WellOnly,
+    NoGeometry,
+    Unplaced,
+    Unreached,
+}
+
+pub(crate) enum GridError {
+    Undrawable(String),
+    /// A piece of drawn metal outside the largest component of the grid.
+    Disconnected {
+        layer: usize,
+        rect: Rect,
+    },
+}
+
+/// Draw the emitted grid by itself, so a pin cannot mask a break in its
+/// wiring. Once all wires, pads and cuts are in one component, draw the
+/// terminals and check every port against that component.
+pub(crate) fn grid_contact<'a>(
+    design: &'a Design,
+    technology: &'a Technology,
+    physical: &PhysicalNet<'a>,
+) -> Result<BTreeMap<PinName<'a>, PinContact>, GridError> {
+    let mut builder = Builder::new(design, technology, None, 1, false);
+    let mut net = Judged {
+        name: physical.name,
+        ..Judged::default()
+    };
+    builder.wiring(0, &mut net, physical);
+    if let Some(finding) = net.unbuilt.pop() {
+        return Err(GridError::Undrawable(finding.message));
+    }
+    if builder.shapes.len() > MAX_SHAPES {
+        return Err(GridError::Undrawable(format!(
+            "grid exceeds {MAX_SHAPES} shapes"
+        )));
+    }
+    join_single_net(&builder.shapes, &mut builder.sets);
+    let roots = builder.shapes.iter().map(|s| builder.sets.find(s.node));
+    let (main, _) = largest_component(roots)
+        .ok_or_else(|| GridError::Undrawable("grid has no drawn metal".to_owned()))?;
+    if let Some(apart) = builder
+        .shapes
+        .iter()
+        .find(|s| builder.sets.find(s.node) != main)
+    {
+        return Err(GridError::Disconnected {
+            layer: apart.layer,
+            rect: apart.rect,
+        });
+    }
+
+    let mut pins = BTreeMap::new();
+    builder.connections(0, &mut net, physical, |pin, code| {
+        let status = match code {
+            "pin_unplaced" => PinContact::Unplaced,
+            "pin_without_geometry" => PinContact::NoGeometry,
+            _ => return false,
+        };
+        pins.insert(pin, status);
+        true
+    });
+    if let Some(finding) = net.unbuilt.pop() {
+        return Err(GridError::Undrawable(format!(
+            "{}: {}",
+            finding.subject, finding.message
+        )));
+    }
+    if builder.shapes.len() > MAX_SHAPES {
+        return Err(GridError::Undrawable(format!(
+            "grid and pins exceed {MAX_SHAPES} shapes"
+        )));
+    }
+    join_single_net(&builder.shapes, &mut builder.sets);
+    let grid = builder.sets.find(main);
+    for terminal in net.terminals {
+        let status = if terminal.well_only {
+            PinContact::WellOnly
+        } else if builder.sets.find(terminal.node) == grid {
+            PinContact::Reached
+        } else {
+            PinContact::Unreached
+        };
+        let pin = pins.entry(terminal.pin).or_insert(status);
+        *pin = (*pin).max(status);
+    }
+    Ok(pins)
+}
+
 /// A packed tree of rectangles, searched for those that meet a given one.
 struct Tree {
     /// The indices of the shapes, in leaf order.
@@ -981,25 +1156,29 @@ struct Drawing<'a> {
     shapes: usize,
 }
 
+/// The most common root and its population, favouring the first drawn on ties.
+fn largest_component(roots: impl Iterator<Item = usize>) -> Option<(usize, usize)> {
+    let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+    for root in roots {
+        *counts.entry(root).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
+}
+
 impl Drawing<'_> {
     /// The terminals of net `at` outside the group most of them are in, the
     /// size of that group, and whether all those apart are on wells alone.
     fn apart(&mut self, at: usize) -> (Vec<String>, usize, bool) {
         let terminals = &self.nets[at].terminals;
         let roots: Vec<usize> = terminals.iter().map(|t| self.sets.find(t.node)).collect();
-        let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
-        for root in &roots {
-            *counts.entry(*root).or_default() += 1;
-        }
-        let Some((main, size)) = counts
-            .into_iter()
-            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
-        else {
+        let Some((main, size)) = largest_component(roots.iter().copied()) else {
             return (Vec::new(), 0, false);
         };
         let apart = terminals.iter().zip(&roots).filter(|(_, r)| **r != main);
         let wells = apart.clone().all(|(t, _)| t.well_only);
-        (apart.map(|(t, _)| t.label()).collect(), size, wells)
+        (apart.map(|(t, _)| t.pin.label()).collect(), size, wells)
     }
 
     fn open(&mut self, at: usize) -> bool {
@@ -1039,6 +1218,11 @@ fn join_contact(sets: &mut Sets, a: &Drawn, b: &Drawn, [x1, y1, x2, y2]: Rect) {
     }
 }
 
+/// Join all same-layer contacts in a drawing that contains a single net.
+fn join_single_net(shapes: &[Drawn], sets: &mut Sets) {
+    contacts(shapes, |a, b, r| join_contact(sets, a, b, r));
+}
+
 struct MetalDrawing<'a> {
     builder: Builder<'a>,
     nets: Vec<Judged<'a>>,
@@ -1061,7 +1245,7 @@ fn draw_metal<'a>(
             supply: physical.is_supply(),
             ..Judged::default()
         };
-        builder.connections(at, &mut net, &physical);
+        builder.connections(at, &mut net, &physical, |_, _| false);
         let unrouted = builder.log.len();
         builder.wiring(at, &mut net, &physical);
         if for_placement {

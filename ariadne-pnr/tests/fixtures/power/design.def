@@ -1,0 +1,41 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN AriadnePower ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( -1400 -1400 ) ( 9800 9800 ) ;
+
+# Three rows of twenty sites with the middle one flipped, so each inner rail
+# is shared by two rows. VPWR has a top-level port above the VPWR strap.
+ROW ROW_0 LokRow 0 0 N DO 20 BY 1 STEP 420 0 ;
+ROW ROW_1 LokRow 0 2800 FS DO 20 BY 1 STEP 420 0 ;
+ROW ROW_2 LokRow 0 5600 N DO 20 BY 1 STEP 420 0 ;
+TRACKS X 210 DO 20 STEP 420 LAYER S1 ;
+
+COMPONENTS 6 ;
+    - u0 CellA + PLACED ( 0 0 ) N ;
+    - u1 CellA + PLACED ( 840 0 ) FN ;
+    - u2 CellA + PLACED ( 0 2800 ) FS ;
+    - u3 CellA + PLACED ( 1680 2800 ) S ;
+    - u4 CellA + PLACED ( 0 5600 ) N ;
+    - u5 CellA + PLACED ( 2520 5600 ) N ;
+END COMPONENTS
+
+PINS 2 ;
+    - VPWR + NET VPWR + SPECIAL + DIRECTION INOUT + USE POWER
+      + LAYER S3 ( -150 -150 ) ( 150 150 )
+      + PLACED ( 2100 9600 ) N ;
+    - in_a + NET n1 + DIRECTION INPUT + USE SIGNAL
+      + LAYER S1 ( -70 -70 ) ( 70 70 )
+      + PLACED ( 210 -1330 ) N ;
+END PINS
+
+BLOCKAGES 1 ;
+    - PLACEMENT RECT ( 6720 0 ) ( 8400 2800 ) ;
+END BLOCKAGES
+
+NETS 2 ;
+    - n1 ( PIN in_a ) ( u0 A ) ;
+    - n2 ( u0 Y ) ( u1 A ) ;
+END NETS
+END DESIGN

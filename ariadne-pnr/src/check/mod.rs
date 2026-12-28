@@ -109,7 +109,7 @@ mod netlist;
 mod sha256;
 mod tools;
 mod unused_ports;
-mod wiring;
+pub(crate) mod wiring;
 
 pub(crate) use wiring::{placement_metal, slabs, verify_placement_connectivity, PlacementError};
 

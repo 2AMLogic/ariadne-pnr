@@ -35,6 +35,10 @@ design from coarse GCell routes through their guides to `+ ROUTED` wiring
 in the DEF, with a bounded JSON report
 ([`ariadne-pnr/README.md`](ariadne-pnr/README.md)).
 
+The `ariadne-power` command writes supply rails, straps and vias into the DEF
+as `SPECIALNETS`, ahead of signal routing
+([`ariadne-pnr/README.md`](ariadne-pnr/README.md#power-grid)).
+
 The `ariadne-check` command judges a finished place-and-route submission
 from any tool against its design inputs: die, ports, macros and sequential
 cells unchanged, DEF and netlist in agreement, netlist equivalence by

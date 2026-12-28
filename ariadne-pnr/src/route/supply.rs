@@ -192,7 +192,7 @@ use crate::def::{
     self, validate_polygon, Axis, Blockage, Design, DieArea, GcellGrid, LayerBlockage, PinRule,
     Placement, RoutePoint, RouteSegment, ViaDefinition, ViaGeometry, ViaReference,
 };
-use crate::geometry::{Dbu, DbuScale};
+use crate::geometry::{polygon_meets_span, Dbu, DbuScale};
 use crate::lef::{
     self, Direction as LayerDirection, Layer, LayerKind, Shape, Technology, ViaShape,
 };
@@ -1577,7 +1577,7 @@ fn set_capacities(
                     .filter(|&&t| {
                         !obstacles
                             .iter()
-                            .any(|o| meets(&o.points, 2 * t, a, b, vertical))
+                            .any(|o| polygon_meets_span(&o.points, 2 * t, a, b, vertical))
                     })
                     .count();
                 let from = if vertical {
@@ -1677,45 +1677,4 @@ impl Polygon {
         };
         lo <= high && hi >= low
     }
-}
-
-/// Whether the closed polygon meets the horizontal line `y = t` over a
-/// positive length of `[a, b)`: the question for a horizontal track at `t`
-/// over the cells `a <= x < b`. For `vertical`, the line is `x = t` and the
-/// span `a <= y < b`, which is the same question after swapping the axes.
-/// The polygon, `t` and the span share one unit, here twice the database
-/// unit.
-fn meets(points: &[(i128, i128)], t: i128, a: i128, b: i128, vertical: bool) -> bool {
-    let mut crossings: Vec<i128> = Vec::new();
-    let mut along: Vec<(i128, i128)> = Vec::new();
-    for (&p, &q) in points.iter().zip(points.iter().cycle().skip(1)) {
-        let ((ax, ay), (bx, by)) = if vertical {
-            ((p.1, p.0), (q.1, q.0))
-        } else {
-            (p, q)
-        };
-        if ay == by {
-            if ay == t {
-                along.push((ax.min(bx), ax.max(bx)));
-            }
-        } else if ay.min(by) <= t && t < ay.max(by) {
-            // A diagonal moves one unit along the track per unit across it.
-            let x = if ax == bx {
-                ax
-            } else if (ax < bx) == (ay < by) {
-                ax + (t - ay)
-            } else {
-                ax - (t - ay)
-            };
-            crossings.push(x);
-        }
-    }
-    crossings.sort_unstable();
-    let overlaps = |low: i128, high: i128| low.max(a) < high.min(b);
-    along.iter().any(|&(low, high)| overlaps(low, high))
-        || crossings
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .any(|&[low, high]| overlaps(low, high))
 }

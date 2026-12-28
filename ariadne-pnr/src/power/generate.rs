@@ -1,0 +1,1390 @@
+//! The stage itself: the geometry, its checks and the DEF records. See the
+//! [module documentation](super) for the rules.
+use super::{
+    Outcome, PowerError, Report, Request, Strap, SupplyReport, MAX_WIRES, UNVERIFIED_LIMIT,
+};
+use crate::check::wiring::{
+    grid_contact, lef_via_shapes, metal_contact, placement_metal, slabs, via_stack_components,
+    GridError, PinContact,
+};
+use crate::def::{
+    self, Blockage, BlockagePurpose, Component, Connection, Design, Net, NetKind, Orientation,
+    PinName, PinRule, Placement, Position, Route, RoutePoint, RouteSegment, RouteStatus, Use,
+    ViaGeometry, ViaReference, EVERY_COMPONENT,
+};
+use crate::geometry::{on_component, polygon_meets_span};
+use crate::lef::{Direction, LayerKind, Macro, MacroClass, PinUse, Shape, Technology};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// `[x1, y1, x2, y2]` in twice the DEF database units.
+type Rect = [i128; 4];
+
+type Result<T> = std::result::Result<T, PowerError>;
+
+/// The greatest magnitude of a requested length.
+const MAX_LENGTH: i64 = 1 << 40;
+
+fn unsupported(message: impl Into<String>) -> PowerError {
+    PowerError::Unsupported(message.into())
+}
+
+fn conflict(message: impl Into<String>) -> PowerError {
+    PowerError::Conflict(message.into())
+}
+
+/// Positive area in common.
+fn overlaps(a: &Rect, b: &Rect) -> bool {
+    a[0].max(b[0]) < a[2].min(b[2]) && a[1].max(b[1]) < a[3].min(b[3])
+}
+
+/// Any point in common.
+fn touches(a: &Rect, b: &Rect) -> bool {
+    a[0].max(b[0]) <= a[2].min(b[2]) && a[1].max(b[1]) <= a[3].min(b[3])
+}
+
+fn doubled([x0, y0, x1, y1]: [i64; 4]) -> Rect {
+    [x0, y0, x1, y1].map(|v| 2 * i128::from(v))
+}
+
+fn bounding(points: impl IntoIterator<Item = (i128, i128)>) -> Option<Rect> {
+    points.into_iter().fold(None, |acc, (x, y)| {
+        Some(match acc {
+            None => [x, y, x, y],
+            Some([a, b, c, d]) => [a.min(x), b.min(y), c.max(x), d.max(y)],
+        })
+    })
+}
+
+fn coordinate(value: i128) -> Result<i64> {
+    i64::try_from(value).map_err(|_| unsupported("a coordinate exceeds the DEF range"))
+}
+
+fn position(component: &Component) -> Option<Position> {
+    match component.placement {
+        Placement::Unplaced => None,
+        Placement::Placed(p) | Placement::Fixed(p) | Placement::Cover(p) => Some(p),
+    }
+}
+
+/// A row as the grid sees it.
+struct RowBox {
+    name: String,
+    x: (i64, i64),
+    y: (i64, i64),
+    flipped: bool,
+    site: String,
+}
+
+/// A rail or a strap.
+struct Wire {
+    /// The index of the supply.
+    supply: usize,
+    layer: usize,
+    horizontal: bool,
+    /// The centre line: y of a horizontal wire, x of a vertical one.
+    at: i64,
+    span: (i64, i64),
+    width: i64,
+    strap: bool,
+    label: String,
+}
+
+impl Wire {
+    /// The drawn metal, in doubled units.
+    fn rect(&self) -> Rect {
+        let at = 2 * i128::from(self.at);
+        let half = i128::from(self.width);
+        let (low, high) = (2 * i128::from(self.span.0), 2 * i128::from(self.span.1));
+        if self.horizontal {
+            [low, at - half, high, at + half]
+        } else {
+            [at - half, low, at + half, high]
+        }
+    }
+}
+
+/// A LEF via by its two conductor layers, lower first, with the shapes about
+/// its origin in doubled units.
+struct ViaKind {
+    name: String,
+    conductors: (usize, usize),
+    shapes: Vec<(usize, Rect)>,
+}
+
+/// One via placed in the grid.
+struct Placed {
+    supply: usize,
+    kind: usize,
+    at: (i64, i64),
+}
+
+struct Obstacle {
+    /// `None` obstructs every layer.
+    layer: Option<usize>,
+    rect: Rect,
+    name: String,
+}
+
+fn layer_index(technology: &Technology, name: &str) -> Result<usize> {
+    technology
+        .layers
+        .iter()
+        .position(|layer| layer.name == name)
+        .ok_or_else(|| PowerError::UnknownLayer(name.to_owned()))
+}
+
+/// The index, direction and minimum width of a routing layer.
+fn routing(technology: &Technology, name: &str) -> Result<(usize, Direction, i64)> {
+    let index = layer_index(technology, name)?;
+    match &technology.layers[index].kind {
+        LayerKind::Routing(routing) => Ok((index, routing.direction, routing.width)),
+        _ => Err(PowerError::IncompatibleLayer {
+            layer: name.to_owned(),
+            reason: "it is not a ROUTING layer",
+        }),
+    }
+}
+
+fn check_width(what: &str, width: i64, minimum: i64) -> Result<()> {
+    if width <= 0 || width % 2 != 0 || width < minimum || width > MAX_LENGTH {
+        return Err(PowerError::InvalidDimension(format!(
+            "{what} width {width} must be even, positive and at least the layer's WIDTH {minimum}"
+        )));
+    }
+    Ok(())
+}
+
+/// The requested supplies, checked.
+fn check_supplies(request: &Request) -> Result<()> {
+    let count = |purpose| {
+        request
+            .supplies
+            .iter()
+            .filter(|s| s.purpose == purpose)
+            .count()
+    };
+    if request.supplies.len() != 2 || count(Use::Power) != 1 || count(Use::Ground) != 1 {
+        return Err(PowerError::Request(
+            "supplies must name one POWER and one GROUND net".to_owned(),
+        ));
+    }
+    if request.supplies[0].net == request.supplies[1].net {
+        return Err(PowerError::Request(
+            "the two supplies must have different net names".to_owned(),
+        ));
+    }
+    for supply in &request.supplies {
+        def::checked_identifier(&supply.net)
+            .map_err(|error| PowerError::Request(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn rows(design: &Design, technology: &Technology) -> Result<Vec<RowBox>> {
+    if design.rows.is_empty() {
+        return Err(unsupported("the design has no ROW"));
+    }
+    design
+        .rows
+        .iter()
+        .map(|row| {
+            let site = technology
+                .sites
+                .iter()
+                .find(|site| site.name == row.site)
+                .ok_or_else(|| {
+                    unsupported(format!("row {} uses unknown site {}", row.name, row.site))
+                })?;
+            let (count, stacked) = row.repeat.map_or((1, 1), |repeat| repeat.count);
+            if stacked != 1 || count < 1 {
+                return Err(unsupported(format!("row {} is not horizontal", row.name)));
+            }
+            let flipped = match row.orientation {
+                Orientation::N | Orientation::FN => false,
+                Orientation::S | Orientation::FS => true,
+                _ => {
+                    return Err(unsupported(format!("row {} is rotated", row.name)));
+                }
+            };
+            let (width, height) = site.size;
+            let step = row
+                .repeat
+                .and_then(|repeat| repeat.step)
+                .map_or(width, |step| step.0);
+            if count > 1 && step != width {
+                return Err(unsupported(format!(
+                    "row {} has a STEP other than its site width",
+                    row.name
+                )));
+            }
+            let (x, y) = row.origin;
+            let right = coordinate(i128::from(x) + i128::from(count) * i128::from(width))?;
+            let top = coordinate(i128::from(y) + i128::from(height))?;
+            Ok(RowBox {
+                name: row.name.clone(),
+                x: (x, right),
+                y: (y, top),
+                flipped,
+                site: row.site.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Which supply `use` of a LEF pin belongs to.
+fn supply_of(request: &Request, purpose: PinUse) -> Option<usize> {
+    let wanted = match purpose {
+        PinUse::Power => Use::Power,
+        PinUse::Ground => Use::Ground,
+        PinUse::Signal | PinUse::Analog | PinUse::Clock => return None,
+    };
+    request.supplies.iter().position(|s| s.purpose == wanted)
+}
+
+/// Which horizontal rail rectangles touch this pin shape over area or an edge.
+/// The rail rectangles are in doubled DBU relative to the LEF origin.
+fn rail_contacts(shape: &Shape, rails: [Rect; 2]) -> [bool; 2] {
+    let vertices = || {
+        shape
+            .vertices()
+            .map(|(x, y)| (2 * i128::from(x), 2 * i128::from(y)))
+    };
+    let Some(bounds) = bounding(vertices()) else {
+        return [false; 2];
+    };
+    rails.map(|rail| {
+        if !metal_contact(&bounds, &rail) {
+            return false;
+        }
+        let [left, bottom, right, top] = rail;
+        if matches!(shape, Shape::Rect(..))
+            || (left <= bounds[0] && bottom <= bounds[1] && right >= bounds[2] && top >= bounds[3])
+        {
+            return true;
+        }
+        // A polygon that meets the rail without lying wholly inside it
+        // shares positive length with at least one of the rail's edges.
+        let points: Vec<_> = vertices().collect();
+        polygon_meets_span(&points, bottom, left, right, false)
+            || polygon_meets_span(&points, top, left, right, false)
+            || polygon_meets_span(&points, left, bottom, top, true)
+            || polygon_meets_span(&points, right, bottom, top, true)
+    })
+}
+
+/// The supply on the bottom edge of an unflipped row, read from the rail-layer
+/// supply pins of the cells.
+fn bottom_supply(
+    design: &Design,
+    technology: &Technology,
+    request: &Request,
+    rows: &[RowBox],
+) -> Result<usize> {
+    let sites: HashSet<&str> = rows.iter().map(|row| row.site.as_str()).collect();
+    let fits = |m: &&Macro| {
+        matches!(m.class, MacroClass::Core(_))
+            && m.site.as_deref().is_some_and(|s| sites.contains(s))
+    };
+    let used: HashSet<&str> = design.components.iter().map(|c| c.model.as_str()).collect();
+    let mut cells: Vec<&Macro> = technology
+        .macros
+        .iter()
+        .filter(fits)
+        .filter(|m| used.contains(m.name.as_str()))
+        .collect();
+    if cells.is_empty() {
+        cells = technology.macros.iter().filter(fits).collect();
+    }
+    let mut bottom = [false; 2];
+    let half_width = i128::from(request.rails.width); // doubled DBU
+    for cell in cells {
+        let Some(size) = cell.size else {
+            continue;
+        };
+        // Candidate rails across an upright cell in its LEF coordinate system.
+        let [ox, oy, width, height] = doubled([cell.origin.0, cell.origin.1, size.0, size.1]);
+        let (left, right) = (-ox, width - ox);
+        let rails = [-oy, height - oy].map(|y| [left, y - half_width, right, y + half_width]);
+        for pin in &cell.pins {
+            let Some(supply) = supply_of(request, pin.purpose) else {
+                continue;
+            };
+            for geometry in pin.ports.iter().flat_map(|port| &port.geometry) {
+                if geometry.layer != request.rails.layer {
+                    continue;
+                }
+                for shape in &geometry.shapes {
+                    let [lower, upper] = rail_contacts(shape, rails);
+                    bottom[supply] |= lower;
+                    bottom[1 - supply] |= upper;
+                }
+            }
+        }
+    }
+    match bottom {
+        [true, false] => Ok(0),
+        [false, true] => Ok(1),
+        [true, true] => Err(unsupported(
+            "the cells do not agree on which supply is on the bottom edge of a row",
+        )),
+        [false, false] => Err(unsupported(format!(
+            "no cell has a supply pin touching a row edge rail on {}",
+            request.rails.layer
+        ))),
+    }
+}
+
+/// A chain of vias stacked at a crossing, and its physical components in
+/// coordinates relative to the crossing.
+struct ViaChain {
+    kinds: Vec<usize>,
+    components: Vec<Vec<(usize, Rect)>>,
+}
+
+impl ViaChain {
+    fn joins(&self, horizontal: &Wire, vertical: &Wire) -> bool {
+        let x = 2 * i128::from(vertical.at);
+        let y = 2 * i128::from(horizontal.at);
+        let relative = |wire: &Wire| {
+            let [a, b, c, d] = wire.rect();
+            [a - x, b - y, c - x, d - y]
+        };
+        let h = relative(horizontal);
+        let v = relative(vertical);
+        self.components.iter().any(|pads| {
+            let reaches = |layer: usize, wire: Rect| {
+                pads.iter()
+                    .any(|(l, pad)| *l == layer && metal_contact(pad, &wire))
+            };
+            reaches(horizontal.layer, h) && reaches(vertical.layer, v)
+        })
+    }
+}
+
+/// The via chains the request's vias form, and their checks.
+struct Vias {
+    kinds: Vec<ViaKind>,
+    /// The kinds that join a layer pair, lower layer first.
+    chains: BTreeMap<(usize, usize), ViaChain>,
+}
+
+fn vias(design: &Design, technology: &Technology, request: &Request) -> Result<Vec<ViaKind>> {
+    let mut kinds: Vec<ViaKind> = Vec::new();
+    for name in &request.vias {
+        let via = technology
+            .vias
+            .iter()
+            .find(|via| via.name == *name)
+            .ok_or_else(|| PowerError::UnknownVia(name.clone()))?;
+        if design.vias.iter().any(|via| via.name == *name) {
+            return Err(conflict(format!(
+                "the DEF defines its own via {name}, which would replace the LEF via"
+            )));
+        }
+        let shapes = lef_via_shapes(via, technology, design.scale)
+            .map_err(|(_, message)| PowerError::IncompatibleVia(message))?;
+        let mut conductors: Vec<usize> = shapes
+            .iter()
+            .map(|&(layer, _)| layer)
+            .filter(|&layer| !matches!(technology.layers[layer].kind, LayerKind::Cut(_)))
+            .collect();
+        conductors.sort_unstable();
+        conductors.dedup();
+        let &[low, high] = conductors.as_slice() else {
+            return Err(PowerError::IncompatibleVia(format!(
+                "{name} does not join two conductor layers"
+            )));
+        };
+        if let Some(other) = kinds.iter().find(|k| k.conductors == (low, high)) {
+            return Err(PowerError::IncompatibleVia(format!(
+                "{} and {name} join the same layers",
+                other.name
+            )));
+        }
+        kinds.push(ViaKind {
+            name: name.clone(),
+            conductors: (low, high),
+            shapes,
+        });
+    }
+    Ok(kinds)
+}
+
+/// The vias that lead from `low` up to `high`, stepping upwards only.
+fn chain(kinds: &[ViaKind], low: usize, high: usize) -> Option<Vec<usize>> {
+    if low == high {
+        return Some(Vec::new());
+    }
+    for (index, kind) in kinds.iter().enumerate() {
+        let (from, to) = kind.conductors;
+        if from == low && to <= high {
+            if let Some(mut rest) = chain(kinds, to, high) {
+                rest.insert(0, index);
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
+impl Vias {
+    /// Chains for every pair of layers on which wires of one net may cross.
+    fn new(
+        kinds: Vec<ViaKind>,
+        pairs: &BTreeSet<(usize, usize)>,
+        technology: &Technology,
+    ) -> Result<Self> {
+        let mut chains = BTreeMap::new();
+        let mut used = vec![false; kinds.len()];
+        for &key in pairs {
+            let found = chain(&kinds, key.0, key.1).ok_or_else(|| {
+                PowerError::IncompatibleVia(format!(
+                    "no chain of the requested vias joins {} and {}",
+                    technology.layers[key.0].name, technology.layers[key.1].name
+                ))
+            })?;
+            for &index in &found {
+                used[index] = true;
+            }
+            let components = via_stack_components(
+                found.iter().map(|&i| kinds[i].shapes.as_slice()),
+                technology,
+            );
+            chains.insert(
+                key,
+                ViaChain {
+                    kinds: found,
+                    components,
+                },
+            );
+        }
+        if let Some(index) = used.iter().position(|used| !used) {
+            return Err(PowerError::IncompatibleVia(format!(
+                "{} joins no layers that the rails and straps need joined",
+                kinds[index].name
+            )));
+        }
+        Ok(Self { kinds, chains })
+    }
+}
+
+/// The footprint of a placed component.
+fn footprint(technology: &Technology, component: &Component) -> Result<Option<Rect>> {
+    let Some(at) = position(component) else {
+        return Ok(None);
+    };
+    let (width, height) = technology
+        .macro_by_name(&component.model)
+        .and_then(|m| m.size)
+        .ok_or_else(|| unsupported(format!("cell {} has no SIZE", component.model)))?;
+    let (width, height) = if at.orientation.swaps_axes() {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let (x, y) = at.location;
+    let right = coordinate(i128::from(x) + i128::from(width))?;
+    let top = coordinate(i128::from(y) + i128::from(height))?;
+    Ok(Some(doubled([x, y, right, top])))
+}
+
+fn is_macro_block(macro_: &Macro) -> bool {
+    !matches!(macro_.class, MacroClass::Core(_) | MacroClass::Endcap(_))
+}
+
+/// Blockages and macro footprints.
+fn obstacles(design: &Design, technology: &Technology) -> Result<Vec<Obstacle>> {
+    let mut found = Vec::new();
+    for (index, blockage) in design.blockages.iter().enumerate() {
+        let Blockage::Layer(blockage) = blockage else {
+            continue;
+        };
+        if blockage.except_pg_net
+            || matches!(
+                blockage.purpose,
+                Some(BlockagePurpose::Slots | BlockagePurpose::Fills)
+            )
+        {
+            continue;
+        }
+        let layer = layer_index(technology, &blockage.layer)?;
+        let grow = match blockage.rule {
+            Some(PinRule::Spacing(spacing)) => 2 * i128::from(spacing),
+            _ => 0,
+        };
+        for shape in &blockage.shapes {
+            let points: Vec<(i64, i64)> = match shape {
+                ViaGeometry::Rect(corners) => corners.to_vec(),
+                ViaGeometry::Polygon(points) => points.clone(),
+            };
+            let points: Vec<_> = points
+                .into_iter()
+                .map(|(x, y)| (2 * i128::from(x), 2 * i128::from(y)))
+                .collect();
+            let parts = match shape {
+                ViaGeometry::Polygon(_) => slabs(&points),
+                ViaGeometry::Rect(_) => None,
+            }
+            .unwrap_or_else(|| bounding(points).into_iter().collect());
+            found.extend(parts.into_iter().map(|[a, b, c, d]| Obstacle {
+                layer: Some(layer),
+                rect: [a - grow, b - grow, c + grow, d + grow],
+                name: format!("blockage {index} on {}", blockage.layer),
+            }));
+        }
+    }
+    for component in &design.components {
+        if technology
+            .macro_by_name(&component.model)
+            .is_some_and(is_macro_block)
+        {
+            found.extend(footprint(technology, component)?.map(|rect| Obstacle {
+                layer: None,
+                rect,
+                name: format!("macro {}", component.name),
+            }));
+        }
+    }
+    Ok(found)
+}
+
+/// The parts of `span` that are free of the obstacles of a rail.
+fn cut(wire: &Wire, obstacles: &[Obstacle]) -> Vec<(i64, i64)> {
+    let rect = wire.rect();
+    let mut blocked: Vec<(i128, i128)> = obstacles
+        .iter()
+        .filter(|o| o.layer.is_none_or(|layer| layer == wire.layer) && overlaps(&rect, &o.rect))
+        .map(|o| (o.rect[0].div_euclid(2), (o.rect[2] + 1).div_euclid(2)))
+        .collect();
+    blocked.sort_unstable();
+    let mut free = Vec::new();
+    let mut low = i128::from(wire.span.0);
+    let end = i128::from(wire.span.1);
+    for (from, to) in blocked {
+        if from > low {
+            free.push((low, from.min(end)));
+        }
+        low = low.max(to);
+    }
+    if low < end {
+        free.push((low, end));
+    }
+    // Both ends lie within the span, so they fit.
+    free.into_iter()
+        .filter(|(a, b)| a < b)
+        .map(|(a, b)| (a as i64, b as i64))
+        .collect()
+}
+
+/// The x range a row puts on a rail, and the row's name.
+type RowRange<'a> = (i64, i64, &'a str);
+
+fn rail_wires(
+    rows: &[RowBox],
+    bottom: usize,
+    layer: usize,
+    request: &Request,
+    obstacles: &[Obstacle],
+) -> Result<Vec<Wire>> {
+    let rail = |at, supply, span, names: &str| Wire {
+        supply,
+        layer,
+        horizontal: true,
+        at,
+        span,
+        width: request.rails.width,
+        strap: false,
+        label: format!("the rail of row {names} at y {at}"),
+    };
+    // (y, supply) to the row ranges on it, with the rows' names.
+    let mut edges: BTreeMap<(i64, usize), Vec<RowRange>> = BTreeMap::new();
+    for row in rows {
+        let low = if row.flipped { 1 - bottom } else { bottom };
+        for (y, supply) in [(row.y.0, low), (row.y.1, 1 - low)] {
+            let wire = rail(y, supply, row.x, &row.name);
+            let spans = cut(&wire, obstacles);
+            if spans.is_empty() {
+                return Err(PowerError::Obstructed {
+                    net: request.supplies[supply].net.clone(),
+                    wire: wire.label,
+                    obstacle: "obstructions covering its entire span".to_owned(),
+                });
+            }
+            edges.entry((y, supply)).or_default().extend(
+                spans
+                    .into_iter()
+                    .map(|(low, high)| (low, high, row.name.as_str())),
+            );
+        }
+    }
+    let mut wires = Vec::new();
+    for ((y, supply), mut ranges) in edges {
+        ranges.sort_unstable();
+        let mut merged: Vec<(i64, i64, Vec<&str>)> = Vec::new();
+        for (low, high, name) in ranges {
+            match merged.last_mut() {
+                Some(last) if low <= last.1 => {
+                    last.1 = last.1.max(high);
+                    last.2.push(name);
+                }
+                _ => merged.push((low, high, vec![name])),
+            }
+        }
+        for (low, high, names) in merged {
+            wires.push(rail(y, supply, (low, high), &names.join(", ")));
+        }
+    }
+    Ok(wires)
+}
+
+fn strap_wires(
+    technology: &Technology,
+    request: &Request,
+    strap: &Strap,
+    rows: Rect,
+    die: Rect,
+    wires: &mut Vec<Wire>,
+) -> Result<()> {
+    let supply = request
+        .supplies
+        .iter()
+        .position(|s| s.net == strap.net)
+        .ok_or_else(|| {
+            PowerError::Request(format!("a strap names {}, which is no supply", strap.net))
+        })?;
+    let (layer, direction, minimum) = routing(technology, &strap.layer)?;
+    if strap.layer == request.rails.layer {
+        return Err(PowerError::IncompatibleLayer {
+            layer: strap.layer.clone(),
+            reason: "straps cannot share the rail layer",
+        });
+    }
+    let horizontal = match direction {
+        Direction::Horizontal => true,
+        Direction::Vertical => false,
+        Direction::Diag45 | Direction::Diag135 => {
+            return Err(PowerError::IncompatibleLayer {
+                layer: strap.layer.clone(),
+                reason: "straps need a horizontal or vertical layer",
+            })
+        }
+    };
+    check_width("strap", strap.width, minimum)?;
+    let dimension = |message: String| Err(PowerError::InvalidDimension(message));
+    if strap.pitch <= strap.width || strap.pitch > MAX_LENGTH {
+        return dimension(format!(
+            "strap pitch {} must exceed the strap width {}",
+            strap.pitch, strap.width
+        ));
+    }
+    if strap.offset < 0 || strap.offset > MAX_LENGTH {
+        return dimension(format!(
+            "strap offset {} must not be negative",
+            strap.offset
+        ));
+    }
+    // The axis the straps are spaced along, and the one they run along.
+    let (across, along) = if horizontal { (1, 0) } else { (0, 1) };
+    let mut at = rows[across] / 2 + i128::from(strap.offset);
+    if at > rows[across + 2] / 2 {
+        return dimension(format!(
+            "strap offset {} puts no strap of {} over the rows",
+            strap.offset, strap.net
+        ));
+    }
+    while at <= rows[across + 2] / 2 {
+        if 2 * at - i128::from(strap.width) < die[across]
+            || 2 * at + i128::from(strap.width) > die[across + 2]
+        {
+            return dimension(format!(
+                "the {} strap of {} at {at} reaches past the die",
+                strap.layer, strap.net
+            ));
+        }
+        let at_dbu = coordinate(at)?;
+        let axis = if horizontal { "y" } else { "x" };
+        wires.push(Wire {
+            supply,
+            layer,
+            horizontal,
+            at: at_dbu,
+            span: (coordinate(die[along] / 2)?, coordinate(die[along + 2] / 2)?),
+            width: strap.width,
+            strap: true,
+            label: format!("the {} strap at {axis} {at_dbu}", strap.layer),
+        });
+        if wires.len() > MAX_WIRES {
+            return dimension(format!("the request makes more than {MAX_WIRES} wires"));
+        }
+        at += i128::from(strap.pitch);
+    }
+    Ok(())
+}
+
+/// Place each required via stack after checking that its metal connects
+/// the two particular wires at this crossing.
+fn connect(wires: &[Wire], vias: &Vias, request: &Request) -> Result<Vec<Placed>> {
+    let mut placed = Vec::new();
+    let mut seen = HashSet::new();
+    let (horizontal, vertical): (Vec<_>, Vec<_>) = wires.iter().partition(|wire| wire.horizontal);
+    if horizontal.len().saturating_mul(vertical.len()) > 100 * MAX_WIRES {
+        return Err(PowerError::InvalidDimension(
+            "the request makes too many crossings".to_owned(),
+        ));
+    }
+    for a in horizontal {
+        for b in &vertical {
+            let crosses = a.supply == b.supply
+                && (a.span.0..=a.span.1).contains(&b.at)
+                && (b.span.0..=b.span.1).contains(&a.at);
+            if !crosses {
+                continue;
+            }
+            if a.layer == b.layer {
+                continue;
+            }
+            let key = (a.layer.min(b.layer), a.layer.max(b.layer));
+            let stack = &vias.chains[&key];
+            if !stack.joins(a, b) {
+                let names: Vec<_> = stack
+                    .kinds
+                    .iter()
+                    .map(|&i| vias.kinds[i].name.as_str())
+                    .collect();
+                return Err(PowerError::Unconnected {
+                    net: request.supplies[a.supply].net.clone(),
+                    wire: format!(
+                        "via {} at {} {} between {} and {}",
+                        names.join("/"),
+                        b.at,
+                        a.at,
+                        a.label,
+                        b.label
+                    ),
+                });
+            }
+            for &kind in &stack.kinds {
+                if seen.insert((a.supply, kind, b.at, a.at)) {
+                    placed.push(Placed {
+                        supply: a.supply,
+                        kind,
+                        at: (b.at, a.at),
+                    });
+                }
+            }
+        }
+    }
+    Ok(placed)
+}
+
+/// Metal the grid must keep off, and which supply may touch it.
+struct Foreign {
+    layer: usize,
+    rect: Rect,
+    /// The supply whose metal may touch this.
+    allowed: Option<usize>,
+    /// Whether contact at an edge is a fault, rather than only overlap.
+    conducts: bool,
+    name: String,
+}
+
+/// The cells' pins and obstructions, and the routes and pins of other nets.
+fn foreign(design: &Design, technology: &Technology, request: &Request) -> Result<Vec<Foreign>> {
+    let mut found = Vec::new();
+    for component in &design.components {
+        let (Some(at), Some(macro_)) = (
+            position(component),
+            technology.macro_by_name(&component.model),
+        ) else {
+            continue;
+        };
+        let size = macro_
+            .size
+            .ok_or_else(|| unsupported(format!("cell {} has no SIZE", component.model)))?;
+        let place = |(x, y): (i64, i64)| {
+            on_component(
+                at.orientation,
+                at.location,
+                size,
+                macro_.origin,
+                (2 * i128::from(x), 2 * i128::from(y)),
+            )
+        };
+        let mut add = |layer: &str, shape: &Shape, allowed, conducts, name: &str| -> Result<()> {
+            let layer = layer_index(technology, layer)?;
+            let points: Vec<_> = shape.vertices().map(place).collect();
+            let parts = match shape {
+                Shape::Polygon(_) => slabs(&points),
+                Shape::Rect(..) => None,
+            }
+            .unwrap_or_else(|| bounding(points).into_iter().collect());
+            found.extend(parts.into_iter().map(|rect| Foreign {
+                layer,
+                rect,
+                allowed,
+                conducts,
+                name: name.to_owned(),
+            }));
+            Ok(())
+        };
+        // A macro footprint blocks overlap, but an exposed pin also conducts
+        // along its edge.
+        for pin in &macro_.pins {
+            let name = format!("pin {}/{}", component.name, pin.name);
+            for geometry in pin.ports.iter().flat_map(|port| &port.geometry) {
+                for shape in &geometry.shapes {
+                    let allowed = supply_of(request, pin.purpose);
+                    add(&geometry.layer, shape, allowed, true, &name)?;
+                }
+            }
+        }
+        let name = format!("an obstruction of {}", component.name);
+        for geometry in &macro_.obstructions {
+            for shape in &geometry.shapes {
+                add(&geometry.layer, shape, None, false, &name)?;
+            }
+        }
+    }
+    // A port that is not placed has shapes and no metal.
+    let mut placed = design.clone();
+    for pin in &mut placed.pins {
+        pin.ports
+            .retain(|port| port.placement != Placement::Unplaced);
+    }
+    let metal = placement_metal(&placed, technology).map_err(|(net, reason)| {
+        unsupported(format!("cannot read the metal of {net}: {reason}"))
+    })?;
+    for shape in metal {
+        found.push(Foreign {
+            layer: layer_index(technology, shape.layer)?,
+            rect: shape.rect,
+            allowed: request.supplies.iter().position(|s| s.net == shape.net),
+            conducts: true,
+            name: format!("the metal of net {}", shape.net),
+        });
+    }
+    Ok(found)
+}
+
+/// Every wire and via pad against the obstructions, the other metal and the
+/// other supply.
+fn check_clear(
+    wires: &[Wire],
+    placed: &[Placed],
+    kinds: &[ViaKind],
+    obstacles: &[Obstacle],
+    foreign: &[Foreign],
+    request: &Request,
+) -> Result<()> {
+    // (layer, rect, supply, wire or via)
+    let mut drawn: Vec<(usize, Rect, usize, String)> = wires
+        .iter()
+        .map(|w| (w.layer, w.rect(), w.supply, w.label.clone()))
+        .collect();
+    for via in placed {
+        let kind = &kinds[via.kind];
+        let (x, y) = (2 * i128::from(via.at.0), 2 * i128::from(via.at.1));
+        let label = format!("via {} at {} {}", kind.name, via.at.0, via.at.1);
+        drawn.extend(kind.shapes.iter().map(|&(layer, [a, b, c, d])| {
+            (
+                layer,
+                [a + x, b + y, c + x, d + y],
+                via.supply,
+                label.clone(),
+            )
+        }));
+    }
+    drawn.sort_by_key(|d| (d.0, d.1[0]));
+    // Per layer: the shapes by their lower edge, and the greatest height.
+    let mut by_layer: HashMap<usize, (Vec<&Foreign>, i128)> = HashMap::new();
+    for shape in foreign {
+        let (list, tallest) = by_layer.entry(shape.layer).or_default();
+        list.push(shape);
+        *tallest = (*tallest).max(shape.rect[3] - shape.rect[1]);
+    }
+    for (list, _) in by_layer.values_mut() {
+        list.sort_by_key(|shape| shape.rect[1]);
+    }
+    for (index, (layer, rect, supply, label)) in drawn.iter().enumerate() {
+        let blocked = |obstacle: String| {
+            Err(PowerError::Obstructed {
+                net: request.supplies[*supply].net.clone(),
+                wire: label.clone(),
+                obstacle,
+            })
+        };
+        if let Some(obstacle) = obstacles
+            .iter()
+            .find(|o| o.layer.is_none_or(|l| l == *layer) && overlaps(rect, &o.rect))
+        {
+            return blocked(obstacle.name.clone());
+        }
+        let meets = |other: &&&Foreign| {
+            other.allowed != Some(*supply)
+                && if other.conducts {
+                    touches(rect, &other.rect)
+                } else {
+                    overlaps(rect, &other.rect)
+                }
+        };
+        let near = by_layer.get(layer).and_then(|(list, tallest)| {
+            let first = list.partition_point(|s| s.rect[1] < rect[1] - tallest);
+            list[first..]
+                .iter()
+                .take_while(|s| s.rect[1] <= rect[3])
+                .find(meets)
+        });
+        if let Some(other) = near {
+            return blocked(other.name.clone());
+        }
+        for (other_layer, other, other_supply, other_label) in &drawn[index + 1..] {
+            if other_layer != layer || other[0] > rect[2] {
+                break;
+            }
+            if other_supply != supply && touches(rect, other) {
+                return blocked(format!(
+                    "{other_label} of net {}",
+                    request.supplies[*other_supply].net
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The supply connections and records of the output.
+struct Records {
+    /// One `SPECIALNETS` record per supply.
+    supplies: Vec<Net>,
+    /// Records of the input that the supply records take in.
+    merged: [Vec<usize>; 2],
+}
+
+/// Binds the supply pins and takes in the existing supply records.
+fn records(design: &mut Design, technology: &Technology, request: &Request) -> Result<Records> {
+    let macros: HashMap<&str, &Macro> = technology
+        .macros
+        .iter()
+        .map(|m| (m.name.as_str(), m))
+        .collect();
+    let mut cells: HashMap<&str, &Macro> = HashMap::new();
+    for component in &design.components {
+        let macro_ = macros.get(component.model.as_str()).ok_or_else(|| {
+            unsupported(format!("component {} uses unknown cell", component.name))
+        })?;
+        cells.insert(&component.name, macro_);
+    }
+    // The supply each LEF pin of a component belongs to.
+    let pin_supply = |component: &str, pin: &str| -> Option<Option<usize>> {
+        cells
+            .get(component)?
+            .pins
+            .iter()
+            .find(|known| known.name == pin)
+            .map(|known| supply_of(request, known.purpose))
+    };
+    // The supply each top-level pin belongs to.
+    let mut ports: HashMap<String, usize> = HashMap::new();
+    for pin in &design.pins {
+        let named = request.supplies.iter().position(|s| s.net == pin.net);
+        let typed = matches!(pin.purpose, Some(Use::Power | Use::Ground));
+        match named {
+            Some(at)
+                if pin
+                    .purpose
+                    .is_none_or(|p| p == request.supplies[at].purpose) =>
+            {
+                ports.insert(pin.name.clone(), at);
+            }
+            Some(_) => {
+                return Err(conflict(format!(
+                    "pin {} of net {} has another USE",
+                    pin.name, pin.net
+                )))
+            }
+            None if typed => {
+                return Err(conflict(format!(
+                    "supply pin {} is on net {}, which is no requested supply of its use",
+                    pin.name, pin.net
+                )))
+            }
+            None => {}
+        }
+    }
+    let mut supplies: Vec<Net> = request
+        .supplies
+        .iter()
+        .map(|s| Net {
+            name: s.net.clone(),
+            connections: Vec::new(),
+            purpose: Some(s.purpose),
+            non_default_rule: None,
+            routes: Vec::new(),
+        })
+        .collect();
+    let mut merged = [Vec::new(), Vec::new()];
+    // Each listed connection as its supply, component (none for a top pin) and pin.
+    let mut listed: HashSet<(usize, Option<String>, String)> = HashSet::new();
+    let key = |at, connection: &Connection| match connection {
+        Connection::Pin(pin) => (at, None, pin.clone()),
+        Connection::Component { component, pin } => (at, Some(component.clone()), pin.clone()),
+    };
+    for (section, nets) in [(0, &design.special_nets), (1, &design.nets)] {
+        for (index, net) in nets.iter().enumerate() {
+            let supply = request.supplies.iter().position(|s| s.net == net.name);
+            if let Some(at) = supply {
+                if !net.routes.is_empty() {
+                    return Err(conflict(format!(
+                        "net {} already has wiring; the stage does not add to a grid",
+                        net.name
+                    )));
+                }
+                if net
+                    .purpose
+                    .is_some_and(|p| p != request.supplies[at].purpose)
+                {
+                    return Err(conflict(format!("net {} has another USE", net.name)));
+                }
+                if let Some(rule) = &net.non_default_rule {
+                    return Err(conflict(format!(
+                        "net {} has NONDEFAULTRULE {rule}, which SPECIALNETS cannot carry",
+                        net.name
+                    )));
+                }
+                merged[section].push(index);
+            }
+            for connection in &net.connections {
+                let wrong_owner =
+                    |component: &str, pin: &str| pin_supply(component, pin).flatten() != supply;
+                let pin_name = PinName::from(connection);
+                let mismatch = match pin_name {
+                    PinName::Top(pin) => ports.get(pin).copied() != supply,
+                    PinName::Component(EVERY_COMPONENT, pin) => design
+                        .wildcard_components(pin, |c, pin| pin_supply(&c.name, pin).is_some())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|c| wrong_owner(&c.name, pin)),
+                    PinName::Component(component, pin) => wrong_owner(component, pin),
+                };
+                if mismatch {
+                    let text = pin_name.label();
+                    return Err(conflict(if supply.is_some() {
+                        format!(
+                            "net {} names {text}, which is not a pin of its use",
+                            net.name
+                        )
+                    } else {
+                        format!("net {} names the supply pin {text}", net.name)
+                    }));
+                }
+                if let Some(at) = supply {
+                    if listed.insert(key(at, connection)) {
+                        supplies[at].connections.push(connection.clone());
+                    }
+                }
+            }
+        }
+    }
+    for component in &design.components {
+        for pin in &cells[component.name.as_str()].pins {
+            let Some(at) = supply_of(request, pin.purpose) else {
+                continue;
+            };
+            let named =
+                |name: &str| listed.contains(&(at, Some(name.to_owned()), pin.name.clone()));
+            if !named(&component.name) && !named(EVERY_COMPONENT) {
+                supplies[at].connections.push(Connection::Component {
+                    component: component.name.clone(),
+                    pin: pin.name.clone(),
+                });
+            }
+        }
+    }
+    for pin in &mut design.pins {
+        if let Some(&at) = ports.get(&pin.name) {
+            pin.purpose = Some(request.supplies[at].purpose);
+            let connection = Connection::Pin(pin.name.clone());
+            if !listed.contains(&key(at, &connection)) {
+                supplies[at].connections.push(connection);
+            }
+        }
+    }
+    Ok(Records { supplies, merged })
+}
+
+/// The wiring of one supply: its rails, its straps, then its vias.
+fn route(
+    technology: &Technology,
+    supply: usize,
+    wires: &[Wire],
+    placed: &[Placed],
+    vias: &Vias,
+) -> Route {
+    let point = |location, vias| RoutePoint {
+        location,
+        extension: None,
+        vias,
+        patches: Vec::new(),
+    };
+    let segment = |layer: usize, width, shape: &str, points| RouteSegment {
+        layer: technology.layers[layer].name.clone(),
+        width: Some(width),
+        taper: None,
+        shape: Some(shape.to_owned()),
+        points,
+    };
+    let mut segments = Vec::new();
+    for wire in wires.iter().filter(|w| w.supply == supply) {
+        let end = |along| {
+            if wire.horizontal {
+                (along, wire.at)
+            } else {
+                (wire.at, along)
+            }
+        };
+        segments.push(segment(
+            wire.layer,
+            wire.width,
+            if wire.strap { "STRIPE" } else { "FOLLOWPIN" },
+            vec![
+                point(end(wire.span.0), Vec::new()),
+                point(end(wire.span.1), Vec::new()),
+            ],
+        ));
+    }
+    for via in placed.iter().filter(|v| v.supply == supply) {
+        let kind = &vias.kinds[via.kind];
+        let low = kind.conductors.0;
+        // A via is written on its lower layer, with that pad's narrower side
+        // as the width: positive, and it draws no metal without a stroke.
+        let width = kind
+            .shapes
+            .iter()
+            .filter(|(layer, _)| *layer == low)
+            .map(|(_, [a, b, c, d])| (c - a).min(d - b) / 2)
+            .max()
+            .and_then(|w| i64::try_from(w).ok())
+            .unwrap_or(0);
+        let reference = ViaReference {
+            name: kind.name.clone(),
+            orientation: None,
+        };
+        segments.push(segment(
+            low,
+            width,
+            "STRIPE",
+            vec![point(via.at, vec![reference])],
+        ));
+    }
+    Route {
+        status: RouteStatus::Routed,
+        segments,
+    }
+}
+
+/// Replaces the input's supply records with the generated ones.
+fn install(design: &mut Design, records: Records) {
+    let [special, regular] = records.merged;
+    if !design.net_order.is_empty() {
+        let (mut next_regular, mut next_special) = (0, 0);
+        design.net_order.retain(|kind| {
+            let (next, dropped) = match kind {
+                NetKind::Regular => (&mut next_regular, &regular),
+                NetKind::Special => (&mut next_special, &special),
+            };
+            let keep = !dropped.contains(next);
+            *next += 1;
+            keep
+        });
+    }
+    let keep = |nets: &mut Vec<Net>, dropped: &[usize]| {
+        let mut index = 0;
+        nets.retain(|_| {
+            index += 1;
+            !dropped.contains(&(index - 1))
+        });
+    };
+    keep(&mut design.nets, &regular);
+    keep(&mut design.special_nets, &special);
+    if !design.net_order.is_empty() {
+        let added = records.supplies.len();
+        design
+            .net_order
+            .extend(std::iter::repeat_n(NetKind::Special, added));
+    }
+    design.special_nets.extend(records.supplies);
+}
+
+/// Verifies from the output's own geometry that the wiring reaches the pins,
+/// and counts them into the report.
+fn verify(
+    design: &Design,
+    technology: &Technology,
+    request: &Request,
+    rows: &[RowBox],
+    wires: &[Wire],
+    report: &mut Report,
+) -> Result<()> {
+    let components: HashMap<&str, &Component> = design
+        .components
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+    let physical = design.physical_nets();
+    for (at, supply) in request.supplies.iter().enumerate() {
+        let net = physical
+            .iter()
+            .find(|n| n.name == supply.net)
+            .expect("the generated supply has a SPECIALNETS record");
+        let pins = grid_contact(design, technology, net).map_err(|err| match err {
+            GridError::Undrawable(message) => unsupported(format!("net {}: {message}", net.name)),
+            GridError::Disconnected { layer, rect } => {
+                let wire = wires
+                    .iter()
+                    .find(|w| w.supply == at && w.layer == layer && w.rect() == rect)
+                    .map(|w| w.label.clone())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "via metal on {} at {} {}",
+                            technology.layers[layer].name,
+                            rect[0] / 2,
+                            rect[1] / 2
+                        )
+                    });
+                PowerError::Unconnected {
+                    net: supply.net.clone(),
+                    wire,
+                }
+            }
+        })?;
+        for (pin, contact) in pins {
+            let reason = match contact {
+                PinContact::Reached => {
+                    report.supplies[at].reached_pins += 1;
+                    continue;
+                }
+                PinContact::Unreached => {
+                    let position = match pin {
+                        PinName::Top(_) => None,
+                        PinName::Component(component, _) => {
+                            components.get(component).and_then(|c| position(c))
+                        }
+                    };
+                    let row = position.and_then(|p| {
+                        rows.iter().find(|row| {
+                            let (x, y) = p.location;
+                            (row.y.0..row.y.1).contains(&y) && (row.x.0..row.x.1).contains(&x)
+                        })
+                    });
+                    return Err(PowerError::UnreachedPin {
+                        net: supply.net.clone(),
+                        pin: pin.label(),
+                        row: row.map(|r| r.name.clone()),
+                    });
+                }
+                PinContact::WellOnly => "well_only",
+                PinContact::NoGeometry => "no_geometry",
+                PinContact::Unplaced => "unplaced",
+            };
+            if report.unverified.len() < UNVERIFIED_LIMIT {
+                report.unverified.push((pin.label(), reason));
+            } else {
+                report.unverified_omitted += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Adds the power grid of `request` to `design`. See the
+/// [module documentation](super).
+pub fn generate(design: &Design, technology: &Technology, request: &Request) -> Result<Outcome> {
+    check_supplies(request)?;
+    let scale = design
+        .scale
+        .ok_or_else(|| unsupported("the design declares no UNITS"))?;
+    if scale != technology.scale {
+        return Err(unsupported("the DEF and LEF database units differ"));
+    }
+    let die = design
+        .die_area
+        .as_ref()
+        .and_then(|die| die.bounds().filter(|&bounds| die.is_rectangle(bounds)))
+        .ok_or_else(|| unsupported("the design needs a rectangular DIEAREA"))?;
+    let die = doubled([die[0].0, die[0].1, die[1].0, die[1].1]);
+    // Existing records are judged before any geometry is drawn from them.
+    let mut output = design.clone();
+    let mut records = records(&mut output, technology, request)?;
+    let (rail_layer, _, minimum) = routing(technology, &request.rails.layer)?;
+    check_width("rail", request.rails.width, minimum)?;
+    let rows = rows(design, technology)?;
+    let extent = bounding(rows.iter().flat_map(|row| {
+        let [a, b, c, d] = doubled([row.x.0, row.y.0, row.x.1, row.y.1]);
+        [(a, b), (c, d)]
+    }))
+    .expect("there is a row");
+    let kinds = vias(design, technology, request)?;
+    let obstacles = obstacles(design, technology)?;
+    let bottom = bottom_supply(design, technology, request, &rows)?;
+    let mut wires = rail_wires(&rows, bottom, rail_layer, request, &obstacles)?;
+    let rails = wires.len();
+    for strap in &request.straps {
+        strap_wires(technology, request, strap, extent, die, &mut wires)?;
+    }
+    // A cut strap is reported as such, ahead of what it leaves unconnected.
+    check_clear(&wires[rails..], &[], &[], &obstacles, &[], request)?;
+    // The layer pairs on which a horizontal and a vertical wire may cross.
+    let layers = |horizontal| -> BTreeSet<(usize, usize)> {
+        wires
+            .iter()
+            .filter(|w| w.horizontal == horizontal)
+            .map(|w| (w.supply, w.layer))
+            .collect()
+    };
+    let (flat, upright) = (layers(true), layers(false));
+    let pairs: BTreeSet<(usize, usize)> = flat
+        .iter()
+        .flat_map(|&(supply, a)| {
+            upright
+                .iter()
+                .filter(move |&&(other, b)| other == supply && a != b)
+                .map(move |&(_, b)| (a.min(b), a.max(b)))
+        })
+        .collect();
+    let vias = Vias::new(kinds, &pairs, technology)?;
+    let placed = connect(&wires, &vias, request)?;
+    let foreign = foreign(design, technology, request)?;
+    check_clear(&wires, &placed, &vias.kinds, &obstacles, &foreign, request)?;
+
+    let mut report = Report {
+        design: design.name.clone(),
+        supplies: Vec::new(),
+        unverified: Vec::new(),
+        unverified_omitted: 0,
+    };
+    for (supply, net) in records.supplies.iter_mut().enumerate() {
+        let count = |strap| {
+            wires
+                .iter()
+                .filter(|w| w.supply == supply && w.strap == strap)
+                .count()
+        };
+        report.supplies.push(SupplyReport {
+            net: net.name.clone(),
+            rails: count(false),
+            straps: count(true),
+            vias: placed.iter().filter(|v| v.supply == supply).count(),
+            reached_pins: 0,
+        });
+        let route = route(technology, supply, &wires, &placed, &vias);
+        if !route.segments.is_empty() {
+            net.routes.push(route);
+        }
+    }
+    install(&mut output, records);
+    verify(&output, technology, request, &rows, &wires, &mut report)?;
+    Ok(Outcome {
+        design: output,
+        report,
+    })
+}
