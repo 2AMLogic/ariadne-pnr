@@ -519,6 +519,58 @@ it with:
 cargo test -p ariadne-pnr --test floorplan
 ```
 
+## Pin placement
+
+`place::pins::place_pins`, and the `ariadne-place-pins` command over it,
+give every unplaced top-level signal pin a track on the die edge, ahead of
+global placement, which needs every pin a net names to have a position. The
+caller names the horizontal routing layers, for the left and right edges, and
+the vertical ones, for the bottom and top edges:
+
+```
+cargo run -p ariadne-pnr --bin ariadne-place-pins -- \
+    --lef tests/fixtures/pins/technology.lef --lef tests/fixtures/pins/macros.lef \
+    --def tests/fixtures/pins/design.def \
+    --def-out pinned.def --hor-layer Across --ver-layer Up
+```
+
+Supply pins, `SPECIAL` pins and placed pins are left as they are. A pin is
+the layer's `WIDTH` across its track and `--depth` into the die (the width
+unless given), clears by `SPACING` or `SPACINGTABLE` the other pins, placed
+macro metal, blockages and existing wiring, and stays out of hard placement
+blockages. That is a clearance check, not a routability check: metal near
+the edge can leave a legal pin the router cannot reach. `MINWIDTH` and minimum `AREA` are not modelled, so a square pin
+can be below a process's minimum area; give `--depth` where that matters.
+The die must be a rectangle, the LEF and DEF must state the same database
+units, and each named layer needs `TRACKS` in the DEF.
+
+Pins whose nets have located endpoints (placed cells or pins) are assigned at
+minimum total half-perimeter wirelength, which is the optimum over the slots
+when no net holds more than one pin to assign. Pins of nets that share
+several are then moved or swapped while that shortens the total, a local
+optimum. Endpoints on unplaced cells are left out, and pins with nothing
+located are spread evenly over the free slots. The
+`ariadne_pnr::place::pins` module documentation states the rules in full.
+The report is `ariadne-pnr/pin-place/1`; too few slots is a typed error with
+both counts, and nothing is written. The command follows the conventions of
+the [stage commands](#stage-commands). Test with:
+
+```
+cargo test -p ariadne-pnr --test pin_place
+```
+
+On the 21 ports of the counter block ([`docs/sky130-block.md`](../docs/sky130-block.md)),
+measured on one component placement (this engine's, made with OpenROAD's
+pins in place), the total HPWL of the 21 port nets is 498.85 um with the pins
+of OpenROAD 26Q3-1510-g6cb3f2b704 `place_pins -hor_layers met3 -ver_layers
+met2` and 460.91 um with this stage's on the same layers; over all nets it is
+750.38 um and 712.45 um. This is one small design, recorded on 2026-12-28 on
+an 8-vCPU AWS dispatch worker, and is not a claim beyond it. To reproduce, run
+`scripts/checker/run.py engine counter` as that document describes, run
+`ariadne-place` on its `floorplan.def`, remove the port shapes and placements
+from the result, run `ariadne-place-pins`, and evaluate both DEFs with
+`metrics::evaluate` over the technology and cell LEFs.
+
 ## Stage commands
 
 `ariadne-place`, `ariadne-cts` and `ariadne-route` run placement, clock-tree

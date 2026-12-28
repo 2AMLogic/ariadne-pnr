@@ -1,5 +1,5 @@
-//! What the stage commands (`ariadne-place`, `ariadne-cts` and
-//! `ariadne-route`) share: the arguments every design takes, the reading of
+//! What the stage commands (`ariadne-place-pins`, `ariadne-place`,
+//! `ariadne-cts` and `ariadne-route`) share: the arguments every design takes, the reading of
 //! its LEF files and its DEF, and the writing of its outputs as one set.
 //! Each command includes it with `#[path = "cli/mod.rs"] mod cli;`, as the
 //! tests include their `common.rs`.
