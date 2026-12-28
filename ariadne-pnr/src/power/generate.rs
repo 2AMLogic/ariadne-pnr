@@ -12,7 +12,7 @@ use crate::def::{
     PinName, PinRule, Placement, Position, Route, RoutePoint, RouteSegment, RouteStatus, Use,
     ViaGeometry, ViaReference, EVERY_COMPONENT,
 };
-use crate::geometry::on_component;
+use crate::geometry::{on_component, polygon_meets_span};
 use crate::lef::{Direction, LayerKind, Macro, MacroClass, PinUse, Shape, Technology};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -241,6 +241,37 @@ fn supply_of(request: &Request, purpose: PinUse) -> Option<usize> {
     request.supplies.iter().position(|s| s.purpose == wanted)
 }
 
+/// Which horizontal rail rectangles touch this pin shape over area or an edge.
+/// The rail rectangles are in doubled DBU relative to the LEF origin.
+fn rail_contacts(shape: &Shape, rails: [Rect; 2]) -> [bool; 2] {
+    let vertices = || {
+        shape
+            .vertices()
+            .map(|(x, y)| (2 * i128::from(x), 2 * i128::from(y)))
+    };
+    let Some(bounds) = bounding(vertices()) else {
+        return [false; 2];
+    };
+    rails.map(|rail| {
+        if !metal_contact(&bounds, &rail) {
+            return false;
+        }
+        let [left, bottom, right, top] = rail;
+        if matches!(shape, Shape::Rect(..))
+            || (left <= bounds[0] && bottom <= bounds[1] && right >= bounds[2] && top >= bounds[3])
+        {
+            return true;
+        }
+        // A polygon that meets the rail without lying wholly inside it
+        // shares positive length with at least one of the rail's edges.
+        let points: Vec<_> = vertices().collect();
+        polygon_meets_span(&points, bottom, left, right, false)
+            || polygon_meets_span(&points, top, left, right, false)
+            || polygon_meets_span(&points, left, bottom, top, true)
+            || polygon_meets_span(&points, right, bottom, top, true)
+    })
+}
+
 /// The supply on the bottom edge of an unflipped row, read from the rail-layer
 /// supply pins of the cells.
 fn bottom_supply(
@@ -248,7 +279,6 @@ fn bottom_supply(
     technology: &Technology,
     request: &Request,
     rows: &[RowBox],
-    rail_layer: &str,
 ) -> Result<usize> {
     let sites: HashSet<&str> = rows.iter().map(|row| row.site.as_str()).collect();
     let fits = |m: &&Macro| {
@@ -265,43 +295,30 @@ fn bottom_supply(
     if cells.is_empty() {
         cells = technology.macros.iter().filter(fits).collect();
     }
-    // Per supply: whether a pin was seen in the lower and in the upper half.
-    let mut seen = [[false; 2]; 2];
+    let mut bottom = [false; 2];
+    let half_width = i128::from(request.rails.width); // doubled DBU
     for cell in cells {
-        let Some((_, height)) = cell.size else {
+        let Some(size) = cell.size else {
             continue;
         };
+        // Candidate rails across an upright cell in its LEF coordinate system.
+        let [ox, oy, width, height] = doubled([cell.origin.0, cell.origin.1, size.0, size.1]);
+        let (left, right) = (-ox, width - ox);
+        let rails = [-oy, height - oy].map(|y| [left, y - half_width, right, y + half_width]);
         for pin in &cell.pins {
             let Some(supply) = supply_of(request, pin.purpose) else {
                 continue;
             };
             for geometry in pin.ports.iter().flat_map(|port| &port.geometry) {
-                if geometry.layer != rail_layer {
+                if geometry.layer != request.rails.layer {
                     continue;
                 }
                 for shape in &geometry.shapes {
-                    let points = shape
-                        .vertices()
-                        .map(|(x, y)| (i128::from(x), i128::from(y)));
-                    let Some([_, low, _, high]) = bounding(points) else {
-                        continue;
-                    };
-                    // Twice the centre, above the cell's lower edge.
-                    let centre = low + high + 2 * i128::from(cell.origin.1);
-                    if centre != i128::from(height) {
-                        seen[supply][usize::from(centre > i128::from(height))] = true;
-                    }
+                    let [lower, upper] = rail_contacts(shape, rails);
+                    bottom[supply] |= lower;
+                    bottom[1 - supply] |= upper;
                 }
             }
-        }
-    }
-    let mut bottom = [false; 2];
-    for (supply, [low, high]) in seen.into_iter().enumerate() {
-        if low {
-            bottom[supply] = true;
-        }
-        if high {
-            bottom[1 - supply] = true;
         }
     }
     match bottom {
@@ -311,7 +328,8 @@ fn bottom_supply(
             "the cells do not agree on which supply is on the bottom edge of a row",
         )),
         [false, false] => Err(unsupported(format!(
-            "no cell has a supply pin on rail layer {rail_layer} to show which edge is which supply"
+            "no cell has a supply pin touching a row edge rail on {}",
+            request.rails.layer
         ))),
     }
 }
@@ -780,10 +798,6 @@ fn foreign(design: &Design, technology: &Technology, request: &Request) -> Resul
         ) else {
             continue;
         };
-        if is_macro_block(macro_) {
-            // Its whole footprint is an obstacle.
-            continue;
-        }
         let size = macro_
             .size
             .ok_or_else(|| unsupported(format!("cell {} has no SIZE", component.model)))?;
@@ -813,6 +827,8 @@ fn foreign(design: &Design, technology: &Technology, request: &Request) -> Resul
             }));
             Ok(())
         };
+        // A macro footprint blocks overlap, but an exposed pin also conducts
+        // along its edge.
         for pin in &macro_.pins {
             let name = format!("pin {}/{}", component.name, pin.name);
             for geometry in pin.ports.iter().flat_map(|port| &port.geometry) {
@@ -1038,43 +1054,32 @@ fn records(design: &mut Design, technology: &Technology, request: &Request) -> R
                 merged[section].push(index);
             }
             for connection in &net.connections {
-                // The supplies the connection's pins belong to.
-                let owners: Vec<Option<usize>> = match connection {
-                    Connection::Pin(pin) => vec![ports.get(pin).copied()],
-                    Connection::Component { component, pin } if component == EVERY_COMPONENT => {
-                        design
-                            .components
-                            .iter()
-                            .filter_map(|c| pin_supply(&c.name, pin))
-                            .collect()
-                    }
-                    Connection::Component { component, pin } => {
-                        vec![pin_supply(component, pin).flatten()]
-                    }
+                let wrong_owner =
+                    |component: &str, pin: &str| pin_supply(component, pin).flatten() != supply;
+                let pin_name = PinName::from(connection);
+                let mismatch = match pin_name {
+                    PinName::Top(pin) => ports.get(pin).copied() != supply,
+                    PinName::Component(EVERY_COMPONENT, pin) => design
+                        .wildcard_components(pin, |c, pin| pin_supply(&c.name, pin).is_some())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|c| wrong_owner(&c.name, pin)),
+                    PinName::Component(component, pin) => wrong_owner(component, pin),
                 };
-                let text = match connection {
-                    Connection::Pin(pin) => format!("PIN {pin}"),
-                    Connection::Component { component, pin } => format!("{component}/{pin}"),
-                };
-                match supply {
-                    Some(at) => {
-                        if owners.iter().any(|owner| *owner != Some(at)) {
-                            return Err(conflict(format!(
-                                "net {} names {text}, which is not a pin of its use",
-                                net.name
-                            )));
-                        }
-                        if listed.insert(key(at, connection)) {
-                            supplies[at].connections.push(connection.clone());
-                        }
-                    }
-                    None => {
-                        if owners.iter().any(Option::is_some) {
-                            return Err(conflict(format!(
-                                "net {} names the supply pin {text}",
-                                net.name
-                            )));
-                        }
+                if mismatch {
+                    let text = pin_name.label();
+                    return Err(conflict(if supply.is_some() {
+                        format!(
+                            "net {} names {text}, which is not a pin of its use",
+                            net.name
+                        )
+                    } else {
+                        format!("net {} names the supply pin {text}", net.name)
+                    }));
+                }
+                if let Some(at) = supply {
+                    if listed.insert(key(at, connection)) {
+                        supplies[at].connections.push(connection.clone());
                     }
                 }
             }
@@ -1320,7 +1325,7 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
     .expect("there is a row");
     let kinds = vias(design, technology, request)?;
     let obstacles = obstacles(design, technology)?;
-    let bottom = bottom_supply(design, technology, request, &rows, &request.rails.layer)?;
+    let bottom = bottom_supply(design, technology, request, &rows)?;
     let mut wires = rail_wires(&rows, bottom, rail_layer, request, &obstacles)?;
     let rails = wires.len();
     for strap in &request.straps {

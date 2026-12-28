@@ -31,10 +31,11 @@
 //! - **Rails** run along the bottom and top edge of every `ROW`, centred on
 //!   the edge, from the row's first site to its last. A row must be
 //!   horizontal and oriented `N`, `FN`, `S` or `FS`. Which supply is on which
-//!   edge is read from the rail-layer supply pins of the `CORE` cells the
-//!   design uses (every library `CORE` cell of the rows' sites when the
-//!   design uses none), and turns over in an `S` or `FS` row. Rails that two
-//!   rows share are one wire.
+//!   edge is read from the `CORE` cells the design uses (every library
+//!   `CORE` cell of the rows' sites when the design uses none). A supply
+//!   pin identifies an edge when its metal shares area or an edge with the
+//!   requested rail on that layer. The supplies turn over in an `S` or
+//!   `FS` row. Rails that two rows share are one wire.
 //! - **Straps** run the full die in their layer's preferred direction. A
 //!   strap entry gives one strap at each `offset + k * pitch`, `k >= 0`, up
 //!   to the far side of the rows. `offset` is measured from the **lower left
@@ -53,7 +54,9 @@
 //! A `BLOCKAGES` layer shape (grown by its `SPACING`) and the footprint of a
 //! placed macro that is neither `CORE` nor `ENDCAP` are obstructions. `SLOTS`,
 //! `FILLS` and `EXCEPTPGNET` blockages do not apply to supply metal. A macro
-//! footprint obstructs every layer. A rail is **cut** around an obstruction,
+//! footprint obstructs every layer. Supply metal may abut a macro footprint
+//! and may touch exposed pins there only if they belong to that supply.
+//! A rail is **cut** around an obstruction,
 //! and every row edge must retain a rail. Each surviving piece must reach
 //! its net. A strap or via that meets an obstruction is an error. Generated
 //! metal must also keep clear of the other supply, routes and pins of other
@@ -73,7 +76,9 @@
 //!
 //! - A `NETS` or `SPECIALNETS` record of a requested net that has connections
 //!   and no wiring is kept: its connections carry over, and a `NETS` record
-//!   moves to `SPECIALNETS`. Its `USE` is set.
+//!   moves to `SPECIALNETS`. Its `USE` is set. A `( * pin )` connection
+//!   applies to instances declaring that pin after excluding every instance
+//!   pin explicitly connected in either net section.
 //! - It is an error ([`PowerError::Conflict`]) when such a record has wiring
 //!   (the stage does not add to a grid), a regular-net `NONDEFAULTRULE`
 //!   that `SPECIALNETS` cannot represent, another `USE`, or a pin of another

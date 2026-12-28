@@ -18,14 +18,14 @@ const REQUEST: &str = include_str!("fixtures/power/request.json");
 /// The via that alone feeds the top `VPWR` rail, as the output spells it.
 const LONE_VIA: &str = "\n      NEW S2 170 + SHAPE STRIPE ( 2100 8400 ) S2_Cut2_S3";
 
-fn library() -> Technology {
+fn library(cells: &str) -> Technology {
     let mut library = lef::parse(TECH).expect("the technology reads");
-    lef::load_cells(CELLS, &mut library).expect("the cells read");
+    lef::load_cells(cells, &mut library).expect("the cells read");
     library
 }
 
 fn design(text: &str) -> Design {
-    def::validate(text, &library()).expect("the design reads")
+    def::validate(text, &library(CELLS)).expect("the design reads")
 }
 
 fn replaced(text: &str, from: &str, to: &str) -> String {
@@ -34,11 +34,13 @@ fn replaced(text: &str, from: &str, to: &str) -> String {
 }
 
 fn run(design_text: &str, request: &str) -> Result<Outcome, PowerError> {
-    generate(
-        &design(design_text),
-        &library(),
-        &Request::parse_json(request)?,
-    )
+    run_with_cells(design_text, CELLS, request)
+}
+
+fn run_with_cells(design_text: &str, cells: &str, request: &str) -> Result<Outcome, PowerError> {
+    let tech = library(cells);
+    let input = def::validate(design_text, &tech).expect("the design reads");
+    generate(&input, &tech, &Request::parse_json(request)?)
 }
 
 fn error(design_text: &str, request: &str) -> String {
@@ -64,10 +66,10 @@ fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
 }
 
 /// The `pins` and `def_geometry` parts of `power_connected` for a submission.
-fn judged(name: &str, submission: &str) -> (Part, Part) {
+fn judged(name: &str, cells: &str, submission: &str) -> (Part, Part) {
     let dir = scratch(name);
     write(&dir, "technology.lef", TECH);
-    write(&dir, "cells.lef", CELLS);
+    write(&dir, "cells.lef", cells);
     write(&dir, "out.def", submission);
     let request = r#"{ "schema": "ariadne-pnr/check-request/1", "top": "AriadnePower",
         "inputs": { "netlist": "none.v", "def": "none.def",
@@ -105,11 +107,11 @@ fn the_generated_grid_passes_the_def_checks_and_needs_its_lone_via() {
     // Six cells, and the VPWR port.
     assert_eq!(reached, [("VPWR", 2, 1, 2, 7), ("VGND", 2, 1, 2, 6)]);
     let text = output();
-    let (pins, geometry) = judged("whole", &text);
+    let (pins, geometry) = judged("whole", CELLS, &text);
     assert_eq!(pins.status(), Status::Pass, "{:?}", pins.findings);
     assert_eq!(geometry.status(), Status::Pass, "{:?}", geometry.findings);
 
-    let (pins, geometry) = judged("cut", &replaced(&text, LONE_VIA, ""));
+    let (pins, geometry) = judged("cut", CELLS, &replaced(&text, LONE_VIA, ""));
     assert_eq!(pins.status(), Status::Pass, "{:?}", pins.findings);
     let found: Vec<_> = geometry
         .findings
@@ -140,6 +142,60 @@ fn rails_alternate_with_the_rows_and_every_crossing_has_a_via() {
 }
 
 #[test]
+fn rail_polarity_is_independent_of_how_pin_metal_is_partitioned() {
+    let expected = run(DESIGN, REQUEST).unwrap();
+    let upper_rail = "RECT 0 2.66 0.84 2.8 ;";
+    for interior in [
+        "RECT 0.35 0.42 0.49 2.66 ;",
+        "RECT 0.35 0.42 0.49 1.40 ; RECT 0.35 1.40 0.49 2.66 ;",
+    ] {
+        let cells = replaced(CELLS, upper_rail, &format!("{upper_rail} {interior}"));
+        let outcome = run_with_cells(DESIGN, &cells, REQUEST).unwrap();
+        assert_eq!(outcome, expected);
+        let (pins, geometry) = judged("partitioned", &cells, &def::write(&outcome.design).unwrap());
+        assert_eq!(pins.status(), Status::Pass, "{:?}", pins.findings);
+        assert_eq!(geometry.status(), Status::Pass, "{:?}", geometry.findings);
+    }
+}
+
+#[test]
+fn rail_polarity_uses_the_requested_width_and_lef_origin() {
+    // In the placed cell the pin edges are 140 DBU in from both row edges.
+    let cells = replaced(CELLS, "ORIGIN 0 0 ;", "ORIGIN 0 0.28 ;");
+    let cells = replaced(&cells, "RECT 0 2.66 0.84 2.8", "RECT 0 2.24 0.84 2.38");
+    let cells = replaced(&cells, "RECT 0 0 0.84 0.14", "RECT 0 -0.14 0.84 0");
+    let expected = run(DESIGN, REQUEST).unwrap();
+    assert_eq!(run_with_cells(DESIGN, &cells, REQUEST).unwrap(), expected);
+
+    let narrow = replaced(REQUEST, "\"width\": 280", "\"width\": 140");
+    let err = run_with_cells(DESIGN, &cells, &narrow).unwrap_err();
+    assert!(
+        matches!(err, PowerError::Unsupported(ref why) if why.contains("row edge rail on S2")),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_pin_polygon_must_meet_the_rail_with_its_actual_metal() {
+    // The first triangle crosses the upper rail. The second one's bounding
+    // box meets the lower rail, but its metal ends outside the cell there.
+    let cells = replaced(
+        CELLS,
+        "RECT 0 2.66 0.84 2.8 ;",
+        "POLYGON 0.21 2.52 0.21 2.8 0.49 2.8 ;
+        POLYGON -0.28 0.14 -0.28 0.56 0.14 0.56 ;",
+    );
+    let cells = replaced(&cells, "RECT 0 0 0.84 0.14", "RECT 0 0.42 0.84 0.56");
+    let input = floorplan(DESIGN);
+    let request = Request::parse_json(REQUEST).unwrap();
+    let expected = generate(&input, &library(CELLS), &request).unwrap();
+    assert_eq!(
+        generate(&input, &library(&cells), &request).unwrap(),
+        expected
+    );
+}
+
+#[test]
 fn the_output_keeps_the_design_round_trips_and_repeats() {
     let input = design(DESIGN);
     let outcome = run(DESIGN, REQUEST).expect("the grid builds");
@@ -163,7 +219,7 @@ fn the_output_keeps_the_design_round_trips_and_repeats() {
     );
     supply(
         &design(&gcells),
-        &library(),
+        &library(CELLS),
         1,
         PlacedObstructions::Excluded,
     )
@@ -221,6 +277,55 @@ fn a_blocked_strap_or_via_is_an_error() {
         error(&macro_, REQUEST),
         "obstructed: net VGND, the S3 strap at x 5460 meets macro m"
     );
+}
+
+#[test]
+fn a_strap_must_clear_an_exposed_macro_signal_pin() {
+    let cells = replaced(
+        CELLS,
+        "END LIBRARY",
+        "MACRO Pad CLASS BLOCK ; SIZE 0.84 BY 0.70 ;
+           PIN PAD DIRECTION INOUT ; USE SIGNAL ;
+             PORT LAYER S3 ; RECT 0 0.2 0.3 0.5 ; END
+           END PAD
+         END Pad
+         END LIBRARY",
+    );
+    let input = replaced(
+        DESIGN,
+        "COMPONENTS 6 ;",
+        "COMPONENTS 7 ;\n    - m Pad + FIXED ( 2250 8950 ) N ;",
+    );
+    let touching = replaced(&input, "- n2 ( u0 Y )", "- n2 ( m PAD ) ( u0 Y )");
+    let clear = replaced(&touching, "2250 8950", "2255 8950");
+    let outcome = run_with_cells(&clear, &cells, REQUEST).unwrap();
+    let grid = def::write(&outcome.design).unwrap();
+    let (_, geometry) = judged("macro-gap", &cells, &grid);
+    assert_eq!(geometry.status(), Status::Pass, "{:?}", geometry.findings);
+    let (_, geometry) = judged(
+        "macro-touch",
+        &cells,
+        &replaced(&grid, "2255 8950", "2250 8950"),
+    );
+    assert!(geometry
+        .findings
+        .iter()
+        .any(|f| f.code == "power_net_short" && f.subject == "VPWR" && f.message.contains("n2")));
+
+    let err =
+        run_with_cells(&touching, &cells, REQUEST).expect_err("the strap would short the pin");
+    assert_eq!(
+        err.to_string(),
+        "obstructed: net VPWR, the S3 strap at x 2100 meets pin m/PAD"
+    );
+
+    let supply_pad = replaced(
+        &cells,
+        "PIN PAD DIRECTION INOUT ; USE SIGNAL",
+        "PIN PAD DIRECTION INOUT ; USE POWER",
+    );
+    let abutting = run_with_cells(&input, &supply_pad, REQUEST).unwrap();
+    assert_eq!(abutting.report.supplies[0].reached_pins, 8);
 }
 
 #[test]
@@ -294,7 +399,7 @@ fn floorplan(text: &str) -> Design {
 
 /// Shift the fixture via's rectangles on the indicated layers in DEF DBU.
 fn shifted_via(dx: i64, layers: &[&str]) -> Technology {
-    let mut tech = library();
+    let mut tech = library(CELLS);
     let via = tech
         .vias
         .iter_mut()
@@ -399,7 +504,7 @@ fn every_row_edge_needs_a_surviving_rail() {
         );
         let message = generate(
             &floorplan(&blocked),
-            &library(),
+            &library(CELLS),
             &Request::parse_json(REQUEST).unwrap(),
         )
         .unwrap_err()
@@ -578,7 +683,7 @@ fn existing_supply_records_are_taken_in_or_refused() {
     assert!(text.contains("- VGND ( * VGND ) + USE GROUND"), "{text}");
     assert_eq!(text.matches("( u0 VPWR )").count(), 1);
     assert_eq!(design(&text), outcome.design);
-    let (_, geometry) = judged("listed", &text);
+    let (_, geometry) = judged("listed", CELLS, &text);
     assert_eq!(geometry.status(), Status::Pass, "{:?}", geometry.findings);
 
     let special = |record: &str| {
@@ -608,6 +713,62 @@ fn existing_supply_records_are_taken_in_or_refused() {
     }
     // A second run does not add to the grid.
     assert!(error(&output(), REQUEST).starts_with("conflicting supply record"));
+}
+
+#[test]
+fn wildcard_ownership_excludes_explicitly_connected_pins() {
+    let cells = replaced(
+        CELLS,
+        "END LIBRARY",
+        "MACRO PowerPad CLASS PAD ; SIZE 0.84 BY 0.70 ;
+            PIN PAD DIRECTION INOUT ; USE POWER ;
+              PORT LAYER S3 ; RECT 0 0 0.3 0.3 ; END
+            END PAD
+        END PowerPad
+        MACRO SignalPad CLASS PAD ; SIZE 0.84 BY 0.70 ;
+            PIN PAD DIRECTION INOUT ; USE SIGNAL ;
+              PORT LAYER S3 ; RECT 0 0 0.3 0.3 ; END
+            END PAD
+        END SignalPad
+        END LIBRARY",
+    );
+    let input = replaced(
+        DESIGN,
+        "COMPONENTS 6 ;",
+        "COMPONENTS 8 ;\n    - p PowerPad ;\n    - s SignalPad ;",
+    );
+    let input = replaced(&input, "- n2 ( u0 Y )", "- n2 ( s PAD ) ( u0 Y )");
+    let explicit = replaced(
+        &input,
+        "NETS 2 ;",
+        "SPECIALNETS 1 ;\n    - VPWR ( p PAD ) + USE POWER ;\nEND SPECIALNETS\nNETS 2 ;",
+    );
+    let expected = run_with_cells(&explicit, &cells, REQUEST).unwrap();
+    assert_eq!(
+        expected.report.unverified,
+        [("p/PAD".to_owned(), "unplaced")]
+    );
+
+    // A wildcard on either the supply or the signal binds the remaining pad.
+    for pin in ["( p PAD )", "( s PAD )"] {
+        let wildcard = replaced(&explicit, pin, "( * PAD )");
+        let outcome = run_with_cells(&wildcard, &cells, REQUEST).unwrap();
+        assert_eq!(outcome.report, expected.report);
+        let written = def::write(&outcome.design).unwrap();
+        assert_eq!(
+            written,
+            replaced(&def::write(&expected.design).unwrap(), pin, "( * PAD )")
+        );
+    }
+    let unbound = replaced(
+        &replaced(&explicit, "( p PAD )", "( * PAD )"),
+        "( s PAD )",
+        "",
+    );
+    assert!(matches!(
+        run_with_cells(&unbound, &cells, REQUEST),
+        Err(PowerError::Conflict(_))
+    ));
 }
 
 #[test]
@@ -721,6 +882,6 @@ fn layers_further_apart_are_joined_by_a_stack_of_vias() {
     // Two rail crossings, and three vias where the two straps cross.
     assert_eq!(outcome.report.supplies[0].vias, 5);
     let text = def::write(&outcome.design).expect("the DEF writes");
-    let (_, geometry) = judged("stacked", &text);
+    let (_, geometry) = judged("stacked", CELLS, &text);
     assert_eq!(geometry.status(), Status::Pass, "{:?}", geometry.findings);
 }
