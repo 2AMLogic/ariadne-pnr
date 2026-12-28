@@ -1,6 +1,7 @@
 //! Prints the size of the detailed-routing graph of a placed DEF design,
-//! over the whole die and as the guided flow builds it (#271). A stage that
-//! stops prints its typed error in place of the counts.
+//! over the whole die and as the guided flow builds it (#271), then runs the
+//! detailed search inside the guides. A stage that stops prints its typed
+//! error.
 //!
 //! ```text
 //! cargo run -p ariadne-pnr --release --example route_graph -- \
@@ -40,7 +41,17 @@ fn run(tech: &str, cells: &str, design: &str) -> Result<(), String> {
         Err(error) => println!("whole die: stop: {error:?}"),
     }
     match flow::guided_inputs(&design, &library, &Options::default()) {
-        Ok(prepared) => line("guided", &prepared.inputs),
+        Ok(prepared) => {
+            line("guided", &prepared.inputs);
+            let options = Options::default().detailed;
+            match prepared.inputs.route_guided(&prepared.regions, &options) {
+                Ok(routing) => println!(
+                    "guided search: success {}, {} iterations",
+                    routing.success, routing.iterations
+                ),
+                Err(error) => println!("guided search: stop: {error:?}"),
+            }
+        }
         Err(error) => println!("guided: stop: {error:?}"),
     }
     Ok(())
