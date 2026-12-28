@@ -603,4 +603,49 @@ cargo run -p ariadne-pnr --bin ariadne-route -- \
     --def-out routed.def --output route.json
 ```
 
+**Filler insertion.** `ariadne-fill` takes a placed DEF and one `--filler
+MACRO` per filler cell, and writes the DEF with the empty row sites filled by
+`legalize::fill`. The fillers are appended to `COMPONENTS` as
+`+ SOURCE DIST + PLACED`; no existing record changes, except that a supply net
+may gain `( filler pin )` connections. A filler macro must be known, have no
+pin but `USE POWER` and `USE GROUND` ones, and be one site high and a whole
+number of sites wide on the site of some row, else the command exits 1 and
+writes nothing. So does a placement that does not pass `legalize::verify`.
+
+```
+cargo run -p ariadne-pnr --bin ariadne-fill -- \
+    --lef tech.lef --lef cells.lef --def placed.def \
+    --filler FILL4 --filler FILL2 --filler FILL1 \
+    --def-out filled.def --output fill.json
+```
+
+Each empty run of sites gets the combination of the widths that covers the
+most sites, so widths 4 and 3 fill a run of 6 with 3 and 3. No filler meets
+a component, a hard or soft placement blockage or a halo, and the result
+passes `legalize::verify`:
+
+- Fillers inside a `FENCE` get its `+ REGION`. Sites a fence covers in part,
+  or two fences share, stay empty.
+- **`PARTIAL` blockages keep sites empty.** A filler is `PLACED` area like any
+  other cell, so where a full fill would exceed a cap, sites are admitted in
+  increasing `(y, x)` order while the capacity holds them. The rest stay
+  empty, breaking the rails there; the report counts them in `capped_sites`.
+- A supply pin is covered by a `( * pin )` connection on a net of its use, or
+  added to the net of that use that names the pin, or to the only net of that
+  use. With no such net, or several and none naming the pin, the pin is left
+  unconnected and counted in `unbound_supply_pins`; the command still exits 0.
+  A floorplan without supply nets therefore reports every filler pin.
+
+The report is `ariadne-pnr/fill/1`: `fillers`, `sites_filled`, `cells` per
+macro, `capped_sites`, `empty_sites`, `gap_count`, the first 256 `gaps` (row,
+`x`, `y`, width in sites) and the `unbound` pins. `ariadne-check` needs a
+Liberty entry for each filler cell when supply nets use wildcards (see
+`docs/checker-baselines.md`). `tests/fill.rs` hand-counts the fill of small
+designs and, where OpenROAD is installed, runs its `check_placement` on a
+filled one:
+
+```
+cargo test -p ariadne-pnr --test fill
+```
+
 Electrical repair has no command yet: `RepairOptions` has no file form.
