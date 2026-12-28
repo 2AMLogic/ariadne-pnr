@@ -1,10 +1,15 @@
 //! `ariadne-metrics`: the metrics evaluator as a command.
 //!
 //! ```text
-//! ariadne-metrics --lef FILE --def FILE [--reference FILE] [--grid COLSxROWS]
-//!                 [--envelope X0 Y0 X1 Y1] [--top-hotspots N] [--top-nets N]
-//!                 [--top-groups N] [--output FILE]
+//! ariadne-metrics --lef FILE [--lef FILE]... --def FILE [--reference FILE]
+//!                 [--grid COLSxROWS] [--envelope X0 Y0 X1 Y1] [--top-hotspots N]
+//!                 [--top-nets N] [--top-groups N] [--output FILE]
 //! ```
+//!
+//! The first `--lef` file is the technology LEF and each further one a cell
+//! LEF whose macros join the first file's library, the order
+//! [`lef::parse`] and [`lef::load_cells`] read and the `lef` list of a check
+//! request names them.
 //!
 //! The report goes to standard output, or to `--output`. A failure goes to
 //! standard error as JSON, [`MetricsError::to_json`]: `{"schema":
@@ -21,9 +26,9 @@ use std::time::Instant;
 
 const USAGE: &str = "ariadne-metrics: physical metrics of a placed DEF design as JSON
 
-Usage: ariadne-metrics --lef FILE --def FILE [options]
+Usage: ariadne-metrics --lef FILE [--lef FILE]... --def FILE [options]
 
-  --lef FILE             LEF 5.8 technology and macros
+  --lef FILE             the technology LEF; repeat to append a cell LEF
   --def FILE             DEF 5.8 design to evaluate
   --reference FILE       DEF 5.8 design holding the reference placement
   --grid COLSxROWS       bin grid, 1 to 256 bins per axis (default 16x16)
@@ -41,7 +46,7 @@ Distances are DEF DBU, areas square DEF DBU. The schema is documented in the
 
 /// The parsed command line.
 struct Args {
-    lef: PathBuf,
+    lef: Vec<PathBuf>,
     def: PathBuf,
     reference: Option<PathBuf>,
     output: Option<PathBuf>,
@@ -51,9 +56,7 @@ struct Args {
 /// Reads the LEF and DEF files, evaluates and writes the report.
 fn run(args: &Args) -> Result<(), MetricsError> {
     let started = Instant::now();
-    let library = lef::parse(&read(&args.lef)?).map_err(|diagnostic| {
-        MetricsError::single(Code::InvalidInput, show(&args.lef), diagnostic.to_string())
-    })?;
+    let library = read_library(&args.lef)?;
     let design = def::parse(&read(&args.def)?).map_err(|diagnostic| {
         MetricsError::single(Code::InvalidInput, show(&args.def), diagnostic.to_string())
     })?;
@@ -83,6 +86,21 @@ fn run(args: &Args) -> Result<(), MetricsError> {
     Ok(())
 }
 
+/// The library of the LEF files: the technology of the first, with the
+/// macros of each further one appended.
+fn read_library(paths: &[PathBuf]) -> Result<lef::Technology, MetricsError> {
+    let (first, rest) = paths.split_first().expect("--lef is required");
+    let mut library = lef::parse(&read(first)?).map_err(|diagnostic| {
+        MetricsError::single(Code::InvalidInput, show(first), diagnostic.to_string())
+    })?;
+    for path in rest {
+        lef::load_cells(&read(path)?, &mut library).map_err(|diagnostic| {
+            MetricsError::single(Code::InvalidInput, show(path), diagnostic.to_string())
+        })?;
+    }
+    Ok(library)
+}
+
 fn show(path: &Path) -> String {
     path.display().to_string()
 }
@@ -98,7 +116,7 @@ fn read(path: &Path) -> Result<String, MetricsError> {
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut lef = None;
+    let mut lef = Vec::new();
     let mut def = None;
     let mut reference = None;
     let mut output = None;
@@ -118,7 +136,7 @@ fn parse_args() -> Result<Args, String> {
                 .map_err(|_| format!("{flag} needs a UTF-8 value"))
         };
         match flag.as_ref() {
-            "--lef" => lef = Some(PathBuf::from(value()?)),
+            "--lef" => lef.push(PathBuf::from(value()?)),
             "--def" => def = Some(PathBuf::from(value()?)),
             "--reference" => reference = Some(PathBuf::from(value()?)),
             "--output" => output = Some(PathBuf::from(value()?)),
@@ -150,9 +168,12 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
         }
     }
+    if lef.is_empty() {
+        return Err(format!("--lef is required\n\n{USAGE}"));
+    }
     options.envelope = envelope;
     Ok(Args {
-        lef: lef.ok_or_else(|| format!("--lef is required\n\n{USAGE}"))?,
+        lef,
         def: def.ok_or_else(|| format!("--def is required\n\n{USAGE}"))?,
         reference,
         output,
