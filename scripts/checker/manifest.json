@@ -5,7 +5,8 @@
     "openroad": "26Q3-1510",
     "openroad_image": "openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b",
     "openroad_binary": "/OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad",
-    "rcx_rules": "/OpenROAD-flow-scripts/flow/platforms/sky130hd/rcx_patterns.rules"
+    "rcx_rules": "/OpenROAD-flow-scripts/flow/platforms/sky130hd/rcx_patterns.rules",
+    "layer_rc": "/OpenROAD-flow-scripts/flow/platforms/sky130hd/setRC.tcl"
   },
   "pdk": {
     "name": "sky130A",
