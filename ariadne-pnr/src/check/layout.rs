@@ -12,8 +12,8 @@
 use super::json::Value;
 use super::{Failure, Finding, Gate, Part, Status};
 use crate::def::{
-    Component, Connection, Design, PhysicalNet, Pin as DefPin, PinName, PinShape, Placement, Use,
-    EVERY_COMPONENT,
+    effective_net_uses, Component, Connection, Design, PhysicalNet, Pin as DefPin, PinName,
+    PinShape, Placement, Use, EVERY_COMPONENT,
 };
 use crate::geometry::on_component;
 use crate::lef::{LayerKind, PinUse, Shape, Technology};
@@ -202,19 +202,24 @@ pub(crate) fn power_connected(
         PinUse::Ground => Use::Ground,
         PinUse::Signal | PinUse::Analog | PinUse::Clock => Use::Signal,
     };
-    // One pass over the nets; the first net to name an endpoint keeps it.
+    // The first net to name an endpoint keeps it. Its USE applies to all
+    // records of that physical net, whichever one names the endpoint.
+    let uses = effective_net_uses(
+        &submission.nets,
+        &submission.special_nets,
+        &submission.net_order,
+    );
     let mut component_pins: HashMap<(&str, &str), Option<Use>> = HashMap::new();
     let mut top_pins: HashMap<&str, Option<Use>> = HashMap::new();
     for net in submission.nets.iter().chain(&submission.special_nets) {
+        let purpose = uses.get(net.name.as_str()).copied();
         for connection in &net.connections {
             match connection {
                 Connection::Component { component, pin } => {
-                    component_pins
-                        .entry((component, pin))
-                        .or_insert(net.purpose);
+                    component_pins.entry((component, pin)).or_insert(purpose);
                 }
                 Connection::Pin(name) => {
-                    top_pins.entry(name).or_insert(net.purpose);
+                    top_pins.entry(name).or_insert(purpose);
                 }
             }
         }

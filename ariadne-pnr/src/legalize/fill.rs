@@ -1,7 +1,10 @@
 //! Filler insertion; see [`fill`](super::fill()).
 
-use super::regions::carve;
-use super::{orientation_in_row, verify, LegalizeError, Model, Scale, SiteInterval, ViolationKind};
+use super::partial::forbidden_starts;
+use super::regions::{carve, contains, rects};
+use super::{
+    orientation_in_row, verify, LegalizeError, Model, Rect, Scale, SiteInterval, ViolationKind,
+};
 use crate::def::{
     effective_net_uses, is_pattern, matches, Component, ComponentOptions, ComponentSource,
     Connection, Design, Orientation, Placement, Position, RegionType, Use,
@@ -17,6 +20,9 @@ pub const FILL_SCHEMA: &str = "ariadne-pnr/fill/1";
 
 /// The most gaps a [`FillReport`] lists. The counts stay exact.
 pub const MAX_GAPS: usize = 256;
+
+/// The most unbound pin details a [`FillReport`] lists. The total stays exact.
+pub const MAX_UNBOUND: usize = 256;
 
 /// The widest filler accepted, in sites.
 pub const MAX_FILLER_SITES: i64 = 4096;
@@ -76,6 +82,13 @@ pub enum FillError {
     NameClaimed {
         name: String,
     },
+    /// A wildcard would capture the pin without an unambiguous override.
+    WildcardSupplyConflict {
+        model: String,
+        pin: String,
+        purpose: Use,
+        net: String,
+    },
     /// The design cannot be read.
     Legalize(LegalizeError),
 }
@@ -114,6 +127,16 @@ impl fmt::Display for FillError {
             Self::NameClaimed { name } => write!(
                 f,
                 "a group claims the filler name {name} for a region the filler cannot join"
+            ),
+            Self::WildcardSupplyConflict {
+                model,
+                pin,
+                purpose,
+                net,
+            } => write!(
+                f,
+                "a wildcard on net {net} claims filler macro {model} pin {pin} without an unambiguous {} connection",
+                purpose.keyword()
             ),
             Self::Legalize(error) => error.fmt(f),
         }
@@ -161,7 +184,8 @@ pub struct FillReport {
     /// Fillers added per macro, in the order the macros are listed, each
     /// macro once.
     pub cells: Vec<(String, u64)>,
-    /// Empty sites held back by the cap of a `PARTIAL` blockage.
+    /// Empty sites held back when the remaining `PARTIAL` capacity is
+    /// assigned to the otherwise eligible empty sites in `(y, x)` order.
     pub capped_sites: i64,
     /// Sites that are empty in the result, the capped ones among them.
     pub empty_sites: i64,
@@ -169,15 +193,16 @@ pub struct FillReport {
     pub gap_count: u64,
     /// The first [`MAX_GAPS`] of them, in increasing `(y, x)`.
     pub gaps: Vec<Gap>,
-    /// The supply pins left unconnected, by macro in listing order and then
-    /// by pin in declaration order.
+    unbound_supply_pins: u64,
+    /// The first [`MAX_UNBOUND`] unbound pin details, by macro in listing
+    /// order and then by pin in declaration order.
     pub unbound: Vec<Unbound>,
 }
 
 impl FillReport {
     /// Filler supply pins left unconnected.
     pub fn unbound_pins(&self) -> u64 {
-        self.unbound.iter().map(|entry| entry.count).sum()
+        self.unbound_supply_pins
     }
 
     /// The report as JSON of the schema [`FILL_SCHEMA`].
@@ -348,16 +373,59 @@ fn read_fillers<'a>(
 
 /// The widest covering of any run by a set of widths.
 ///
-/// With `W` the largest width, `least[r]` is the smallest total of the
-/// widths that leaves the remainder `r` modulo `W`, a shortest path over the
-/// remainders. Every coverable length is such a total plus a multiple of
-/// `W`, so a run of any length needs one look at each remainder.
+/// With `W` the largest width, the shortest length for a remainder modulo
+/// `W` gives every reachable length of that remainder by adding copies of
+/// `W`. For the fewest cells at a fixed length, minimize the deficit
+/// `count * W - length`. A width `w` adds `W - w` to it, so a second shortest
+/// path over the same remainders gives the minimum deficit.
 struct Tiling {
     /// The widths and the filler of each, the widest first.
     widths: Vec<(i64, usize)>,
-    /// Per remainder, the smallest total, its number of cells and the width
-    /// of the last one.
-    least: Vec<Option<(i64, i64, usize)>>,
+    shortest: Vec<Option<ResiduePath>>,
+    least_deficit: Vec<Option<ResiduePath>>,
+    /// Exact minimum counts for lengths shorter than their minimum-deficit
+    /// path, computed as needed and shared by all runs of these widths.
+    min_count: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct ResiduePath {
+    cost: i64,
+    length: i64,
+    last: usize,
+}
+
+fn residue_paths(
+    widths: &[(i64, usize)],
+    largest: i64,
+    edge_cost: impl Fn(i64) -> i64,
+) -> Vec<Option<ResiduePath>> {
+    let mut paths = vec![None; largest as usize];
+    paths[0] = Some(ResiduePath {
+        cost: 0,
+        length: 0,
+        last: 0,
+    });
+    let mut queue = BinaryHeap::from([Reverse((0_i64, 0_i64, 0_i64))]);
+    while let Some(Reverse((cost, length, rest))) = queue.pop() {
+        if paths[rest as usize].is_some_and(|path| (path.cost, path.length) < (cost, length)) {
+            continue;
+        }
+        for (last, &(width, _)) in widths.iter().enumerate().skip(1) {
+            let next = (rest + width) % largest;
+            let reached = (cost + edge_cost(width), length + width);
+            let slot = &mut paths[next as usize];
+            if slot.is_none_or(|path| reached < (path.cost, path.length)) {
+                *slot = Some(ResiduePath {
+                    cost: reached.0,
+                    length: reached.1,
+                    last,
+                });
+                queue.push(Reverse((reached.0, reached.1, next)));
+            }
+        }
+    }
+    paths
 }
 
 impl Tiling {
@@ -365,53 +433,75 @@ impl Tiling {
         widths.sort_by_key(|&(width, _)| Reverse(width));
         widths.dedup_by_key(|&mut (width, _)| width);
         let largest = widths.first().map_or(1, |&(width, _)| width);
-        let mut least = vec![None; largest as usize];
-        least[0] = Some((0, 0, 0));
-        let mut queue = BinaryHeap::from([Reverse((0_i64, 0_i64, 0_i64))]);
-        while let Some(Reverse((total, count, rest))) = queue.pop() {
-            if least[rest as usize].is_some_and(|(t, c, _)| (t, c) < (total, count)) {
-                continue;
-            }
-            for (index, &(width, _)) in widths.iter().enumerate().skip(1) {
-                let next = (rest + width) % largest;
-                let reached = (total + width, count + 1);
-                let slot = &mut least[next as usize];
-                if slot.is_none_or(|(t, c, _)| reached < (t, c)) {
-                    *slot = Some((reached.0, reached.1, index));
-                    queue.push(Reverse((reached.0, reached.1, next)));
-                }
-            }
+        Self {
+            shortest: residue_paths(&widths, largest, |width| width),
+            least_deficit: residue_paths(&widths, largest, |width| largest - width),
+            widths,
+            min_count: vec![0],
         }
-        Self { widths, least }
     }
 
     /// How many cells of each of `self.widths` cover the most of `length`
     /// sites, the fewest cells among equal coverings.
-    fn cover(&self, length: i64) -> Vec<i64> {
+    fn cover(&mut self, length: i64) -> Vec<i64> {
         let mut counts = vec![0; self.widths.len()];
         let Some(&(largest, _)) = self.widths.first() else {
             return counts;
         };
-        let (_, _, mut rest, total) = self
-            .least
-            .iter()
-            .enumerate()
-            .filter_map(|(rest, entry)| {
-                let (total, count, _) = (*entry)?;
-                (total <= length).then(|| {
-                    let more = (length - total) / largest;
-                    (total + more * largest, count + more, rest as i64, total)
-                })
+        // At most W candidates: the nearest multiple of W is always reachable.
+        let covered = (length - length % largest..=length)
+            .rev()
+            .find(|&total| {
+                self.shortest[(total % largest) as usize].is_some_and(|path| path.length <= total)
             })
-            .min_by_key(|&(covered, count, rest, _)| (Reverse(covered), count, rest))
-            .expect("the empty covering");
-        counts[0] = (length - total) / largest;
+            .expect("a multiple of the largest width is reachable");
+        let mut rest = covered % largest;
+        let best = self.least_deficit[rest as usize].expect("a reached remainder");
+        if best.length > covered {
+            // A shortest deficit path visits at most W distinct remainders.
+            // Thus this fallback is bounded by (W - 1)^2, even on long rows.
+            self.cover_short(covered as usize, &mut counts);
+            return counts;
+        }
+        counts[0] = (covered - best.length) / largest;
         while rest != 0 {
-            let (_, _, index) = self.least[rest as usize].expect("a reached remainder");
+            let index = self.least_deficit[rest as usize]
+                .expect("a reached remainder")
+                .last;
             counts[index] += 1;
             rest = (rest - self.widths[index].0).rem_euclid(largest);
         }
         counts
+    }
+
+    fn cover_short(&mut self, mut length: usize, counts: &mut [i64]) {
+        let largest = self.widths[0].0 as usize;
+        for target in self.min_count.len()..=length {
+            let mut best = u32::MAX;
+            let lower_bound = target.div_ceil(largest) as u32;
+            for &(width, _) in &self.widths {
+                if let Some(rest) = target.checked_sub(width as usize) {
+                    best = best.min(self.min_count[rest].saturating_add(1));
+                    if best == lower_bound {
+                        break;
+                    }
+                }
+            }
+            self.min_count.push(best);
+        }
+        while length != 0 {
+            let (index, rest) = self
+                .widths
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &(width, _))| {
+                    Some((index, length.checked_sub(width as usize)?))
+                })
+                .find(|&(_, rest)| self.min_count[rest] == self.min_count[length] - 1)
+                .expect("a reachable length has a predecessor");
+            counts[index] += 1;
+            length = rest;
+        }
     }
 }
 
@@ -444,70 +534,132 @@ fn runs(design: &Design, free: &[SiteInterval]) -> Vec<(SiteInterval, Option<usi
     runs
 }
 
-/// The parts of `run` that the remaining capacity of the capped rectangles
-/// holds, as `(first site, sites)`. `room[p]` is the capacity left in
-/// `model.partials[p]`, and `binding[p]` whether it is enforced.
-fn admitted(
-    model: &Model<'_>,
-    run: &SiteInterval,
-    room: &[i128],
-    binding: &[bool],
-) -> Vec<(i64, i64)> {
-    let mut hits = Vec::new();
-    model.partial_hits(run.footprint(0, run.sites), &mut hits);
-    hits.retain(|&p| binding[p]);
-    if hits.is_empty() {
-        return vec![(0, run.sites)];
-    }
-    // Between these cuts every site shares the same area with each
-    // rectangle.
-    let mut cuts = vec![0, run.sites];
-    let pitch = i128::from(run.site_width);
-    for &p in &hits {
-        let rect = model.partials[p].rect;
-        for edge in [rect.x0, rect.x1] {
-            let offset = i128::from(edge) - i128::from(run.x);
-            for site in [offset.div_euclid(pitch), -(-offset).div_euclid(pitch)] {
-                cuts.push(site.clamp(0, i128::from(run.sites)) as i64);
+/// The area available to new `PLACED` footprints in each `PARTIAL` rectangle.
+struct RemainingCapacity<'a, 'design> {
+    model: &'a Model<'design>,
+    area: Vec<i128>,
+}
+
+impl<'a, 'design> RemainingCapacity<'a, 'design> {
+    fn new(model: &'a Model<'design>, footprints: &[Rect], owners: &[usize]) -> Self {
+        let mut capacity = Self {
+            model,
+            area: model.partials.iter().map(|cap| cap.capacity).collect(),
+        };
+        let mut hits = Vec::new();
+        for (&footprint, &owner) in footprints.iter().zip(owners) {
+            if matches!(
+                model.design.components[owner].placement,
+                Placement::Placed(_)
+            ) {
+                capacity.hits(footprint, &mut hits);
+                capacity.charge(footprint, &hits);
             }
         }
+        capacity
     }
-    cuts.sort_unstable();
-    cuts.dedup();
-    let mut room: Vec<i128> = hits.iter().map(|&p| room[p]).collect();
-    let mut parts: Vec<(i64, i64)> = Vec::new();
-    for cut in cuts.windows(2) {
-        let (from, until) = (cut[0], cut[1]);
-        let site = run.footprint(from, 1);
-        let charges: Vec<i128> = hits
+
+    fn hits(&self, footprint: Rect, hits: &mut Vec<usize>) {
+        self.model.partial_hits(footprint, hits);
+        hits.retain(|&i| self.model.partials[i].capacity < self.model.partials[i].usable);
+    }
+
+    fn charge(&mut self, footprint: Rect, caps: &[usize]) {
+        for &i in caps {
+            self.area[i] -= footprint.shared_area(&self.model.partials[i].rect);
+        }
+    }
+
+    fn forbidden(&self, run: &SiteInterval, width: i64, caps: &[usize]) -> Vec<(i128, i128)> {
+        let mut ranges: Vec<_> = caps
             .iter()
-            .map(|&p| site.shared_area(&model.partials[p].rect))
+            .filter_map(|&i| {
+                forbidden_starts(run, width, self.model.partials[i].rect, self.area[i])
+            })
             .collect();
-        let mut take = i128::from(until - from);
-        for (&charge, &left) in charges.iter().zip(&room) {
-            if charge > 0 {
-                take = take.min(left.max(0) / charge);
+        ranges.sort_unstable();
+        ranges
+    }
+
+    /// Find the first start for the narrowest filler, then the longest
+    /// affordable prefix at that start. A skipped start cannot take any
+    /// filler now or after the remaining capacity decreases.
+    fn next_prefix(
+        &self,
+        run: &SiteInterval,
+        mut start: i64,
+        narrowest: i64,
+        caps: &[usize],
+    ) -> Option<(i64, i64)> {
+        let last = run.sites - narrowest;
+        if start > last {
+            return None;
+        }
+        let fits = |start, width| {
+            let footprint = run.footprint(start, width);
+            caps.iter()
+                .all(|&i| footprint.shared_area(&self.model.partials[i].rect) <= self.area[i])
+        };
+        if !fits(start, narrowest) {
+            let mut candidate = i128::from(start);
+            for (first, last) in self.forbidden(run, narrowest, caps) {
+                if first <= candidate && candidate <= last {
+                    candidate = last + 1;
+                }
+            }
+            if candidate > i128::from(last) {
+                return None;
+            }
+            start = candidate as i64;
+        }
+
+        let mut high = run.sites - start;
+        if fits(start, high) {
+            return Some((start, high));
+        }
+        let mut low = narrowest;
+        // Overlap area can only increase when the prefix grows.
+        while low < high {
+            let middle = low + (high - low + 1) / 2;
+            if fits(start, middle) {
+                low = middle;
+            } else {
+                high = middle - 1;
             }
         }
-        for (&charge, left) in charges.iter().zip(&mut room) {
-            *left -= charge * take;
-        }
-        let take = take as i64;
-        if take == 0 {
-            continue;
-        }
-        match parts.last_mut() {
-            Some(last) if last.0 + last.1 == from => last.1 += take,
-            _ => parts.push((from, take)),
-        }
+        Some((start, low))
     }
-    parts
+
+    fn capped_sites(mut self, free: &[SiteInterval]) -> i64 {
+        if self
+            .model
+            .partials
+            .iter()
+            .all(|cap| cap.capacity >= cap.usable)
+        {
+            return 0;
+        }
+        let mut hits = Vec::new();
+        let mut count = 0;
+        for (run, _) in runs(self.model.design, free) {
+            self.hits(run.footprint(0, run.sites), &mut hits);
+            count += run.sites;
+            let mut site = 0;
+            while let Some((first, length)) = self.next_prefix(&run, site, 1, &hits) {
+                self.charge(run.footprint(first, length), &hits);
+                site = first + length;
+                count -= length;
+            }
+        }
+        count
+    }
 }
 
 /// Names for the fillers that no component has and no group claims for a
 /// region the filler cannot join.
 struct Names<'a> {
     design: &'a Design,
+    regions: Vec<Vec<Rect>>,
     taken: HashSet<&'a str>,
     /// The literal members of the groups with a region, with its index.
     literal: HashMap<&'a str, Vec<usize>>,
@@ -535,19 +687,34 @@ impl<'a> Names<'a> {
                 }
             }
         }
+        // An existing outright endpoint must keep its meaning when a filler
+        // is named, including an endpoint whose component is absent.
+        let endpoints = design
+            .nets
+            .iter()
+            .chain(&design.special_nets)
+            .flat_map(|net| &net.connections)
+            .filter_map(|connection| match connection {
+                Connection::Component { component, .. } => Some(component.as_str()),
+                Connection::Pin(_) => None,
+            });
         Self {
             design,
-            taken: design.components.iter().map(|c| c.name.as_str()).collect(),
+            regions: design.regions.iter().map(rects).collect(),
+            taken: design
+                .components
+                .iter()
+                .map(|c| c.name.as_str())
+                .chain(endpoints)
+                .collect(),
             literal,
             patterns,
             next: [0; PREFIXES.len()],
         }
     }
 
-    /// Whether the groups leave a filler of `fence` named `name` legal: one
-    /// that claims it names the filler's fence, or a `GUIDE` for a filler in
-    /// no fence.
-    fn allows(&self, name: &str, fence: Option<usize>) -> bool {
+    /// A claimed name must give the filler a single compatible membership.
+    fn allows(&self, name: &str, fence: Option<usize>, footprint: &Rect) -> bool {
         let claims: BTreeSet<usize> = self
             .literal
             .get(name)
@@ -564,11 +731,15 @@ impl<'a> Names<'a> {
         claims.len() <= 1
             && claims.iter().all(|&region| match fence {
                 Some(fence) => region == fence,
-                None => self.design.regions[region].region_type() == RegionType::Guide,
+                None => match self.design.regions[region].region_type() {
+                    RegionType::Guide => true,
+                    RegionType::Inclusive => contains(&self.regions[region], footprint),
+                    RegionType::Fence => false,
+                },
             })
     }
 
-    fn take(&mut self, fence: Option<usize>) -> Result<String, FillError> {
+    fn take(&mut self, fence: Option<usize>, footprint: &Rect) -> Result<String, FillError> {
         let mut refused = String::new();
         for (index, prefix) in PREFIXES.iter().enumerate() {
             let mut number = self.next[index];
@@ -579,8 +750,8 @@ impl<'a> Names<'a> {
                     break name;
                 }
             };
-            // A refused number stays free for a filler of another fence.
-            if self.allows(&name, fence) {
+            // A refused number stays free for a filler at another site.
+            if self.allows(&name, fence, footprint) {
                 self.next[index] = number;
                 return Ok(name);
             }
@@ -590,71 +761,118 @@ impl<'a> Names<'a> {
     }
 }
 
-/// Connects the supply pins of the fillers of each macro and lists those no
-/// net takes; see [`fill`].
+#[derive(Default)]
+struct PinNets<'a> {
+    named: BTreeSet<&'a str>,
+    wildcards: BTreeSet<&'a str>,
+}
+
+/// Connects the supply pins of the fillers of each macro and reports those
+/// no net takes; see [`fill`].
 fn bind_supplies(
     design: &mut Design,
     fillers: &[Filler<'_>],
     added: &[Vec<String>],
-) -> Vec<Unbound> {
+) -> Result<(u64, Vec<Unbound>), FillError> {
+    if added.iter().all(Vec::is_empty) {
+        return Ok((0, Vec::new()));
+    }
+    let mut unbound_count = 0;
     let mut unbound = Vec::new();
     // The connections to add, per `(special, record)`.
     let mut additions: BTreeMap<(bool, usize), Vec<Connection>> = BTreeMap::new();
     let uses = effective_net_uses(&design.nets, &design.special_nets, &design.net_order);
-    let records = || {
-        let special = design.special_nets.iter().enumerate();
-        let regular = design.nets.iter().enumerate();
-        special
-            .map(|(index, net)| ((true, index), net))
-            .chain(regular.map(|(index, net)| ((false, index), net)))
-    };
+    let power: Vec<_> = uses
+        .iter()
+        .filter_map(|(&net, &use_)| (use_ == Use::Power).then_some(net))
+        .collect();
+    let ground: Vec<_> = uses
+        .iter()
+        .filter_map(|(&net, &use_)| (use_ == Use::Ground).then_some(net))
+        .collect();
+    let mut records = HashMap::new();
+    let mut pins: HashMap<_, PinNets<'_>> = fillers
+        .iter()
+        .zip(added)
+        .filter(|(_, names)| !names.is_empty())
+        .flat_map(|(filler, _)| {
+            filler
+                .supply
+                .iter()
+                .map(|&(pin, _)| (pin, PinNets::default()))
+        })
+        .collect();
+    for (special, nets) in [(true, &design.special_nets), (false, &design.nets)] {
+        for (index, net) in nets.iter().enumerate() {
+            let name = net.name.as_str();
+            records.entry(name).or_insert((special, index));
+            for connection in &net.connections {
+                if let Connection::Component { pin, .. } = connection {
+                    let Some(pin_nets) = pins.get_mut(pin.as_str()) else {
+                        continue;
+                    };
+                    pin_nets.named.insert(name);
+                    if connection.wildcard_pin().is_some() {
+                        pin_nets.wildcards.insert(name);
+                    }
+                }
+            }
+        }
+    }
     for (filler, names) in fillers.iter().zip(added) {
         if names.is_empty() {
             continue;
         }
         for &(pin, purpose) in &filler.supply {
-            let mut wildcard = BTreeSet::new();
-            let mut naming = BTreeSet::new();
-            for (_, net) in records() {
-                for connection in &net.connections {
-                    if let Connection::Component { pin: named, .. } = connection {
-                        if named == pin {
-                            naming.insert(net.name.as_str());
-                            if connection.wildcard_pin().is_some() {
-                                wildcard.insert(net.name.as_str());
-                            }
-                        }
-                    }
-                }
-            }
-            let fits = |name: &str| uses.get(name) == Some(&purpose);
-            if wildcard.len() == 1 && wildcard.iter().all(|name| fits(name)) {
+            let pin_nets = &pins[pin];
+            let mut matching_wildcards = pin_nets
+                .wildcards
+                .iter()
+                .copied()
+                .filter(|name| uses.get(name) == Some(&purpose));
+            let matching = matching_wildcards.next();
+            if pin_nets.wildcards.len() == 1 && matching.is_some() {
                 continue;
             }
-            let mut candidates: Vec<&str> = Vec::new();
-            for (_, net) in records() {
-                let name = net.name.as_str();
-                if fits(name) && !candidates.contains(&name) {
-                    candidates.push(name);
+            let candidates = if purpose == Use::Power {
+                &power
+            } else {
+                &ground
+            };
+            let mut named = candidates
+                .iter()
+                .copied()
+                .filter(|net| pin_nets.named.contains(net));
+            let net = match matching {
+                Some(net) if matching_wildcards.next().is_none() => Some(net),
+                _ => match named.next() {
+                    Some(net) if named.next().is_none() => Some(net),
+                    None if candidates.len() == 1 => Some(candidates[0]),
+                    _ => None,
+                },
+            };
+            let Some(net) = net else {
+                if let Some(&net) = pin_nets.wildcards.first() {
+                    return Err(FillError::WildcardSupplyConflict {
+                        model: filler.model.to_owned(),
+                        pin: pin.to_owned(),
+                        purpose,
+                        net: net.to_owned(),
+                    });
                 }
-            }
-            if candidates.iter().any(|name| naming.contains(name)) {
-                candidates.retain(|name| naming.contains(name));
-            }
-            let &[net] = candidates.as_slice() else {
-                unbound.push(Unbound {
-                    model: filler.model.to_owned(),
-                    pin: pin.to_owned(),
-                    purpose,
-                    count: names.len() as u64,
-                });
+                unbound_count += names.len() as u64;
+                if unbound.len() < MAX_UNBOUND {
+                    unbound.push(Unbound {
+                        model: filler.model.to_owned(),
+                        pin: pin.to_owned(),
+                        purpose,
+                        count: names.len() as u64,
+                    });
+                }
                 continue;
             };
-            let (record, _) = records()
-                .find(|(_, entry)| entry.name == net)
-                .expect("a candidate has a record");
             additions
-                .entry(record)
+                .entry(records[net])
                 .or_default()
                 .extend(names.iter().map(|name| Connection::Component {
                     component: name.clone(),
@@ -670,7 +888,7 @@ fn bind_supplies(
         };
         nets[index].connections.extend(connections);
     }
-    unbound
+    Ok((unbound_count, unbound))
 }
 
 /// Fills the empty sites of a placed design with the macros `filler_macros`.
@@ -678,10 +896,9 @@ fn bind_supplies(
 /// Filler cells go to the empty sites of a placed design, so that wells and
 /// supply rails run unbroken along the rows.
 ///
-/// The input must pass [`verify`]. It is not modified: the
-/// result is a new design with the fillers appended to `COMPONENTS` as
-/// `+ SOURCE DIST + PLACED` entries, and with the supply connections below.
-/// Every record of the input stays as it was.
+/// The input must pass [`verify`]. The result is a new design with the
+/// fillers appended to `COMPONENTS` as `+ SOURCE DIST + PLACED` entries
+/// and with their connections appended to the chosen supply nets.
 ///
 /// # Where fillers go
 ///
@@ -690,39 +907,45 @@ fn bind_supplies(
 /// them. They are cut into runs that one filler may span:
 ///
 /// - A run inside a `FENCE` takes fillers with that `+ REGION`. Sites a
-///   fence covers in part, and sites two fences share, take none. Inclusive
-///   and `GUIDE` regions ask nothing of a filler.
+///   fence covers in part, and sites two fences share, take none. A filler
+///   claimed by a group for an inclusive region must lie wholly inside it.
+///   A `GUIDE` does not constrain a filler's position.
 /// - A `PARTIAL` blockage is a cap on `PLACED` area, and a filler is charged
-///   like any other placed cell. Where filling every site would exceed a
-///   cap, sites are admitted in increasing `(y, x)` order while the
-///   remaining capacity of every rectangle they meet holds them. The sites
-///   held back stay empty and are counted in [`FillReport::capped_sites`].
+///   like any other placed cell. Runs are processed in increasing `(y, x)`
+///   order. At the first site where a filler fits within the remaining
+///   capacity, the longest affordable prefix is tiled and only the placed
+///   footprints spend capacity. Filling then resumes at the next site.
 ///
-/// Each run of admitted sites gets the combination of the filler widths that
-/// covers the most sites, the widest cells first from its left. A filler
-/// takes the row's orientation, or its mirror image about the y axis, as in
+/// Each affordable prefix gets the combination of widths that covers the
+/// most sites, using the fewest cells for that coverage. Wider cells go
+/// first from the left. A filler takes the row's orientation, or its
+/// mirror image about the y axis, as in
 /// [legalization](super#orientation); a macro that allows neither is not
 /// used in that row. Of several macros of one width, the first listed is
-/// used. Every site left empty is in [`FillReport::gaps`].
+/// used. Unfilled sites are counted in [`FillReport::empty_sites`], with
+/// bounded detail in [`FillReport::gaps`].
 ///
 /// Fillers are named `FILLER_<n>`, or `ariadne_filler_<n>` where a group
-/// would claim the former for a region the filler cannot join. Names of
-/// existing components are skipped.
+/// would claim the former for a region the filler cannot join. A generated
+/// name is skipped if it already belongs to a component or appears in an
+/// explicit net endpoint.
 ///
 /// # Supply pins
 ///
 /// For each `USE POWER` or `GROUND` pin of a filler, a net of the same use
-/// must name it. A `( * pin )` connection on such a net covers it. Otherwise
-/// `( filler pin )` is added to the one net of that use that already names
-/// that pin, or, where none does, to the only net of that use. Where there is
-/// no such net, or the choice is ambiguous, the pin is left unconnected and
-/// counted in [`FillReport::unbound`]. An added connection goes to the
-/// net's `SPECIALNETS` record if it has one.
+/// must name it. A sole wildcard `( * pin )` on a net of the correct use
+/// covers the pin. An explicit `( filler pin )` can override competing or
+/// incompatible wildcards. The target is the unique compatible wildcard
+/// net, the unique same-use net naming the pin, or the only same-use net.
+/// If the target is unclear, a wildcard conflict is an error. A pin without
+/// a wildcard or a clear target is counted in [`FillReport::unbound_pins`].
+/// An added connection goes to the net's `SPECIALNETS` record if it has one.
+/// All records of the same net share its effective `USE`.
 ///
 /// # Errors
 ///
-/// A [`FillError`] for a macro that cannot be a filler, a placement that
-/// does not pass [`verify`], or a design that cannot be read.
+/// A [`FillError`] for a macro that cannot be a filler, an illegal placement,
+/// a conflicting supply wildcard, or a design that cannot be read.
 pub fn fill(
     design: &Design,
     technology: &Technology,
@@ -743,25 +966,8 @@ pub fn fill(
         });
     }
 
-    // What is left of each capacity, and which rectangles filling could
-    // overrun.
-    let mut room: Vec<i128> = model.partials.iter().map(|p| p.capacity).collect();
-    let binding: Vec<bool> = model
-        .partials
-        .iter()
-        .map(|p| p.capacity < p.usable)
-        .collect();
-    let mut hits = Vec::new();
     let (footprints, owners) = model.placed_footprints(true)?;
-    for (&footprint, &owner) in footprints.iter().zip(&owners) {
-        if matches!(design.components[owner].placement, Placement::Placed(_)) {
-            model.partial_hits(footprint, &mut hits);
-            for &p in &hits {
-                room[p] -= footprint.shared_area(&model.partials[p].rect);
-            }
-        }
-    }
-
+    let mut capacity = RemainingCapacity::new(&model, &footprints, &owners);
     let free = super::abacus::free_intervals(&model, model.takes_sites(&footprints));
     let mut names = Names::new(design);
     // The widths usable in the rows of one site and orientation.
@@ -769,7 +975,7 @@ pub fn fill(
     let mut components = Vec::new();
     let mut added = vec![Vec::new(); fillers.len()];
     let mut sites_filled = 0;
-    let mut capped_sites = 0;
+    let mut hits = Vec::new();
     for (run, fence) in runs(design, &free) {
         let row = &model.rows[run.row];
         let orientation_index = super::regions::HORIZONTAL
@@ -791,19 +997,19 @@ pub fn fill(
                         .collect(),
                 )
             });
-        let parts = admitted(&model, &run, &room, &binding);
-        capped_sites += run.sites - parts.iter().map(|part| part.1).sum::<i64>();
-        for (first, length) in parts {
-            let mut site = first;
-            for (&(width, index), count) in tiling.widths.iter().zip(tiling.cover(length)) {
+        let Some(&(narrowest, _)) = tiling.widths.last() else {
+            continue;
+        };
+        capacity.hits(run.footprint(0, run.sites), &mut hits);
+        let mut site = 0;
+        while let Some((first, length)) = capacity.next_prefix(&run, site, narrowest, &hits) {
+            site = first;
+            let counts = tiling.cover(length);
+            for (&(width, index), count) in tiling.widths.iter().zip(counts) {
                 let filler = &fillers[index];
                 for _ in 0..count {
                     let footprint = run.footprint(site, width);
-                    model.partial_hits(footprint, &mut hits);
-                    for &p in &hits {
-                        room[p] -= footprint.shared_area(&model.partials[p].rect);
-                    }
-                    let name = names.take(fence)?;
+                    let name = names.take(fence, &footprint)?;
                     added[index].push(name.clone());
                     components.push(Component {
                         name,
@@ -821,16 +1027,18 @@ pub fn fill(
                         },
                     });
                     site += width;
-                    sites_filled += width;
                 }
             }
+            let covered = site - first;
+            capacity.charge(run.footprint(first, covered), &hits);
+            sites_filled += covered;
         }
     }
 
     let count = components.len() as u64;
     let mut filled = design.clone();
     filled.components.extend(components);
-    let unbound = bind_supplies(&mut filled, &fillers, &added);
+    let (unbound_supply_pins, unbound) = bind_supplies(&mut filled, &fillers, &added)?;
 
     let left = super::empty_site_intervals(&filled, technology)?;
     let report = FillReport {
@@ -841,7 +1049,7 @@ pub fn fill(
             .zip(&added)
             .map(|(filler, names)| (filler.model.to_owned(), names.len() as u64))
             .collect(),
-        capped_sites,
+        capped_sites: capacity.capped_sites(&left),
         empty_sites: left.iter().map(|interval| interval.sites).sum(),
         gap_count: left.len() as u64,
         gaps: left
@@ -854,6 +1062,7 @@ pub fn fill(
                 sites: interval.sites,
             })
             .collect(),
+        unbound_supply_pins,
         unbound,
     };
     Ok(Filled {
@@ -867,28 +1076,46 @@ mod tests {
     use super::Tiling;
 
     #[test]
-    fn a_covering_is_the_widest_any_combination_allows() {
-        for widths in [&[4, 3][..], &[7, 5, 3], &[1], &[9, 6, 4], &[12, 8, 5, 2]] {
-            let tiling = Tiling::new(widths.iter().copied().zip(0..).collect());
-            // Every coverable length up to the limit, by exhaustion.
-            let mut coverable = vec![false; 300];
-            coverable[0] = true;
-            for length in 1..coverable.len() {
-                coverable[length] = widths
+    fn a_covering_maximizes_width_then_minimizes_cell_count() {
+        for mask in 1..1 << 8 {
+            let widths: Vec<i64> = (1..=8)
+                .filter(|width| mask & (1 << (width - 1)) != 0)
+                .collect();
+            let mut tiling = Tiling::new(widths.iter().copied().zip(0..).collect());
+            // A length-indexed reference, independent of the residue paths.
+            let mut optimal = [None; 100];
+            optimal[0] = Some(0);
+            for length in 1..optimal.len() {
+                optimal[length] = widths
                     .iter()
-                    .any(|&w| w as usize <= length && coverable[length - w as usize]);
+                    .filter_map(|&width| Some(optimal[length.checked_sub(width as usize)?]? + 1))
+                    .min();
             }
-            for length in 0..coverable.len() {
-                let best = (0..=length).rev().find(|&l| coverable[l]).unwrap();
+            for length in 0..optimal.len() {
+                let (best_width, best_count) = (0..=length)
+                    .rev()
+                    .find_map(|l| Some((l as i64, optimal[l]?)))
+                    .unwrap();
+                let counts = tiling.cover(length as i64);
                 let covered: i64 = tiling
                     .widths
                     .iter()
-                    .zip(tiling.cover(length as i64))
+                    .zip(&counts)
                     .map(|(&(width, _), count)| width * count)
                     .sum();
-                assert_eq!(covered, best as i64, "{widths:?} over {length}");
+                assert_eq!(
+                    (covered, counts.iter().sum()),
+                    (best_width, best_count),
+                    "{widths:?} over {length}"
+                );
             }
         }
         assert_eq!(Tiling::new(Vec::new()).cover(5), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn two_nearly_widest_cells_beat_the_shortest_base_for_the_remainder() {
+        let mut tiling = Tiling::new(vec![(4096, 0), (4095, 1), (1, 2)]);
+        assert_eq!(tiling.cover(8190), [0, 2, 0]);
     }
 }

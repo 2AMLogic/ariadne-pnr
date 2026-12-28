@@ -620,25 +620,32 @@ cargo run -p ariadne-pnr --bin ariadne-fill -- \
 ```
 
 Each empty run of sites gets the combination of the widths that covers the
-most sites, so widths 4 and 3 fill a run of 6 with 3 and 3. No filler meets
+most sites, with the fewest cells at that coverage. Widths 4, 3 and 1 fill
+a run of 6 with 3 and 3. No filler meets
 a component, a hard or soft placement blockage or a halo, and the result
 passes `legalize::verify`:
 
 - Fillers inside a `FENCE` get its `+ REGION`. Sites a fence covers in part,
-  or two fences share, stay empty.
-- **`PARTIAL` blockages keep sites empty.** A filler is `PLACED` area like any
-  other cell, so where a full fill would exceed a cap, sites are admitted in
-  increasing `(y, x)` order while the capacity holds them. The rest stay
-  empty, breaking the rails there; the report counts them in `capped_sites`.
+  or two fences share, stay empty. A group can claim a filler name for an
+  inclusive region when that region contains the entire filler.
+- **`PARTIAL` blockages keep sites empty.** The stage processes runs in
+  increasing `(y, x)` order. It tiles the longest affordable prefix at the
+  first site that fits a filler, charges the placed footprints and continues
+  with the remaining capacity. A repeat fill adds nothing. `capped_sites`
+  counts how many eligible empty sites would still be held back if the
+  remaining area budget were assigned in site order.
 - A supply pin is covered by a `( * pin )` connection on a net of its use, or
   added to the net of that use that names the pin, or to the only net of that
-  use. With no such net, or several and none naming the pin, the pin is left
-  unconnected and counted in `unbound_supply_pins`; the command still exits 0.
-  A floorplan without supply nets therefore reports every filler pin.
+  use. If a conflicting wildcard cannot be overridden by an unambiguous
+  explicit connection, the stage returns `WildcardSupplyConflict` and the
+  command writes nothing. A pin without a wildcard or an unambiguous supply
+  net is counted in `unbound_supply_pins` and the command still exits 0.
+  `NETS` and `SPECIALNETS` records of the same net share its effective use.
 
 The report is `ariadne-pnr/fill/1`: `fillers`, `sites_filled`, `cells` per
 macro, `capped_sites`, `empty_sites`, `gap_count`, the first 256 `gaps` (row,
-`x`, `y`, width in sites) and the `unbound` pins. `ariadne-check` needs a
+`x`, `y`, width in sites), the exact `unbound_supply_pins` total and the first
+256 `unbound` pin details in macro and pin order. `ariadne-check` needs a
 Liberty entry for each filler cell when supply nets use wildcards (see
 `docs/checker-baselines.md`). `tests/fill.rs` hand-counts the fill of small
 designs and, where OpenROAD is installed, runs its `check_placement` on a

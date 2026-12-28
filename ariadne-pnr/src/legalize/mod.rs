@@ -270,7 +270,7 @@ pub(crate) use abacus::legalize_with;
 pub use abacus::{empty_site_intervals, legalize, site_intervals, Legalized, SiteInterval, Stats};
 pub use fill::{
     fill, FillError, FillReport, Filled, Gap, Misfit, Unbound, FILL_SCHEMA, MAX_FILLER_SITES,
-    MAX_GAPS,
+    MAX_GAPS, MAX_UNBOUND,
 };
 pub(crate) use regions::{
     allowed_rows, confinement, region_compliance_with, RegionSites, RowCapacity, HORIZONTAL,

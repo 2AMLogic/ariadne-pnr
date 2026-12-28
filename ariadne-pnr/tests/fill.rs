@@ -2,6 +2,7 @@
 //! `ariadne-fill` command, and OpenROAD's `check_placement` on a filled
 //! design as a black-box oracle.
 
+use ariadne_pnr::check::{self, Status};
 use ariadne_pnr::def::{self, Component, ComponentSource, Design, Orientation, Placement};
 use ariadne_pnr::lef::{self, Technology};
 use ariadne_pnr::legalize::{
@@ -54,7 +55,7 @@ fn cells_lef() -> String {
     let signal = "  PIN A\n    DIRECTION INPUT ;\n    PORT\n      LAYER M1 ;\n        RECT 0.02 0.4 0.08 0.5 ;\n    END\n  END A\n";
     let mut text = String::from("VERSION 5.8 ;\n");
     text += &cell("Gate", "CORE", 2, "core", signal);
-    for sites in [1, 3, 4] {
+    for sites in [1, 2, 3, 4] {
         text += &cell(&format!("Fill{sites}"), "CORE SPACER", sites, "core", "");
     }
     text += &cell("Signal", "CORE SPACER", 1, "core", signal);
@@ -195,6 +196,8 @@ fn widths_cover_a_gap_that_the_largest_first_would_not() {
         result.report.cells,
         [("Fill4".to_owned(), 2), ("Fill3".to_owned(), 2)]
     );
+    let with_unit_filler = filled(&input, &["Fill4", "Fill3", "Fill1"]);
+    assert_eq!(added(&input, &with_unit_filler), added(&input, &result));
 }
 
 #[test]
@@ -357,6 +360,30 @@ END GROUPS
 }
 
 #[test]
+fn a_group_can_claim_a_filler_whose_footprint_is_inside_its_inclusive_region() {
+    let body = "REGIONS 1 ;
+  - incl ( 0 0 ) ( 150 1000 ) ( 150 0 ) ( 600 1000 ) ;
+END REGIONS
+BLOCKAGES 1 ;
+  - PLACEMENT RECT ( 800 0 ) ( 2000 1000 ) ;
+END BLOCKAGES
+GROUPS 1 ;
+  - all FILLER_* + REGION incl ;
+END GROUPS
+";
+    let input = design(1, &[], body);
+    let result = filled(&input, &["Fill4"]);
+    assert_eq!(result.report.sites_filled, 8);
+    let components = &result.design.components;
+    assert_eq!(components[0].name, "FILLER_0");
+    assert_eq!(components[1].name, "ariadne_filler_0");
+    assert_eq!(
+        result.design.region_membership().unwrap().region_of,
+        [Some(0), None]
+    );
+}
+
+#[test]
 fn a_partial_blockage_holds_sites_back() {
     // Half of sites 0..10 may be filled: five, admitted from the left.
     let body = "BLOCKAGES 1 ;
@@ -386,6 +413,38 @@ END BLOCKAGES
     let result = filled(&input, &["Fill1"]);
     assert_eq!(result.report.capped_sites, 2);
     assert_eq!(result.report.gaps, [gap("r0", 1500, 0, 2)]);
+}
+
+#[test]
+fn a_partial_budget_is_spent_only_on_whole_fillers() {
+    let body = "BLOCKAGES 3 ;
+  - PLACEMENT + PARTIAL 50 RECT ( 0 0 ) ( 1200 1000 ) ;
+  - PLACEMENT + PARTIAL 0 RECT ( 300 0 ) ( 400 1000 ) ;
+  - PLACEMENT RECT ( 1200 0 ) ( 2000 1000 ) ;
+END BLOCKAGES
+";
+    let input = design(1, &[], body);
+    let result = filled(&input, &["Fill2"]);
+    let xs: Vec<i64> = added(&input, &result).iter().map(|f| f.1 / 100).collect();
+    assert_eq!(xs, [0, 4, 6]);
+    assert_eq!(result.report.sites_filled, 6);
+    assert_eq!(result.report.capped_sites, 6);
+
+    // With room for five sites, only two width-two fillers fit. A one-site
+    // remainder of the budget can cover one of the six empty sites.
+    let input = design(
+        1,
+        &[],
+        "BLOCKAGES 2 ;
+  - PLACEMENT + PARTIAL 50 RECT ( 0 0 ) ( 1000 1000 ) ;
+  - PLACEMENT RECT ( 1000 0 ) ( 2000 1000 ) ;
+END BLOCKAGES
+",
+    );
+    let result = filled(&input, &["Fill2"]);
+    assert_eq!(result.report.sites_filled, 4);
+    assert_eq!(result.report.empty_sites, 6);
+    assert_eq!(result.report.capped_sites, 5);
 }
 
 /// The connections of each net, and how many supply pins are unconnected.
@@ -432,13 +491,6 @@ END NETS
 END SPECIALNETS
 ";
     assert_eq!(supplies(ambiguous), (counts(&[("AON", 0), ("SW", 0)]), 12));
-    // A wildcard on a net of the wrong use does not count.
-    let wrong = "SPECIALNETS 2 ;
-  - VPWR ( * VPWR ) + USE SIGNAL ;
-  - VGND ( * VGND ) + USE GROUND ;
-END SPECIALNETS
-";
-    assert_eq!(supplies(wrong), (counts(&[("VPWR", 1), ("VGND", 1)]), 6));
     // No supply net at all: every pin is reported.
     let input = design(1, &[], "");
     let report = filled(&input, &["Fill4"]).report;
@@ -449,6 +501,138 @@ END SPECIALNETS
         .collect();
     assert_eq!(unbound, [("VPWR", 5), ("VGND", 5)]);
     assert!(report.to_json().contains("\"unbound_supply_pins\":10"));
+}
+
+#[test]
+fn an_incompatible_wildcard_requires_an_explicit_override() {
+    let body = "SPECIALNETS 3 ;
+  - VSS ( * VGND ) + USE GROUND ;
+  - VDD ( a VPWR ) + USE POWER ;
+  - OTHER + USE POWER ;
+END SPECIALNETS
+";
+    let mut input = design(1, &["a Gate + PLACED ( 0 0 ) N"], body);
+    let dir = scratch("supply-conflict", &input);
+    let model = cell("Mixed", "CORE SPACER", 3, "core", "").replace("USE GROUND", "USE POWER");
+    let cells = cells_lef().replace("END LIBRARY", &format!("{model}END LIBRARY"));
+    std::fs::write(dir.join("cells.lef"), &cells).unwrap();
+    let mut technology = lef::parse(TECHNOLOGY).unwrap();
+    lef::load_cells(&cells, &mut technology).unwrap();
+    assert_eq!(
+        fill(&input, &technology, &names(&["Mixed"])),
+        Err(FillError::WildcardSupplyConflict {
+            model: "Mixed".into(),
+            pin: "VGND".into(),
+            purpose: def::Use::Power,
+            net: "VSS".into(),
+        })
+    );
+    let run = command(&dir, &["Mixed"], "refused.def");
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    let message = String::from_utf8(run.stderr).unwrap();
+    assert!(message.contains("wildcard") && message.contains("Mixed") && message.contains("VGND"));
+    assert!(run.stdout.is_empty());
+    assert!(!dir.join("refused.def").exists());
+
+    // Once VDD is the only power net, the outright endpoints override VSS.
+    input.special_nets.pop();
+    std::fs::write(dir.join("design.def"), def::write(&input).unwrap()).unwrap();
+    let run = command(&dir, &["Mixed"], "filled.def");
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert!(String::from_utf8(run.stdout)
+        .unwrap()
+        .contains("\"unbound_supply_pins\":0"));
+    let output = def::parse(&std::fs::read_to_string(dir.join("filled.def")).unwrap()).unwrap();
+    assert_eq!(output.special_nets[0], input.special_nets[0]);
+    for filler in &output.components[1..] {
+        assert!(output.special_nets[1]
+            .connections
+            .contains(&def::Connection::Component {
+                component: filler.name.clone(),
+                pin: "VGND".into(),
+            }));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_checker_uses_the_physical_net_type_for_split_supply_records() {
+    let input = design(
+        1,
+        &["a Gate + PLACED ( 0 0 ) N"],
+        "SPECIALNETS 2 ;
+  - VDD ;
+  - VSS ( a VGND ) + USE GROUND ;
+END SPECIALNETS
+NETS 1 ;
+  - VDD ( a VPWR ) + USE POWER ;
+END NETS
+",
+    );
+    let result = filled(&input, &["Fill3"]);
+    assert_eq!(result.report.unbound_pins(), 0);
+    assert_eq!(result.design.special_nets[0].connections.len(), 6);
+    assert_eq!(result.design.special_nets[0].purpose, None);
+    assert_eq!(result.design.nets, input.nets);
+
+    let dir = scratch("split-supply", &input);
+    std::fs::write(dir.join("filled.def"), def::write(&result.design).unwrap()).unwrap();
+    std::fs::write(dir.join("top.v"), "module top; endmodule\n").unwrap();
+    std::fs::write(dir.join("cells.lib"), "library (test) {}\n").unwrap();
+    for (submission, pin_count) in [("design.def", 2), ("filled.def", 14)] {
+        let request = check::parse_request(
+            &format!(
+                r#"{{
+            "schema": "ariadne-pnr/check-request/1", "top": "top",
+            "inputs": {{ "netlist": "top.v", "def": "design.def",
+                         "lef": ["technology.lef", "cells.lef"], "liberty": ["cells.lib"] }},
+            "submission": {{ "def": "{submission}", "netlist": "top.v" }},
+            "tools": {{ "openroad": {{ "binary": "ariadne-no-openroad" }},
+                        "yosys": {{ "binary": "ariadne-no-yosys" }},
+                        "klt": {{ "binary": "ariadne-no-klt" }} }}
+        }}"#
+            ),
+            &dir,
+        )
+        .unwrap();
+        let report = check::run(&request);
+        let pins = &report
+            .gates
+            .iter()
+            .find(|gate| gate.name == "power_connected")
+            .unwrap()
+            .checks[0];
+        assert_eq!(pins.status(), Status::Pass, "{submission}: {pins:?}");
+        assert_eq!(pins.counts, [("pins", pin_count), ("connected", pin_count)]);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn unbound_pin_details_are_bounded_without_truncating_the_total() {
+    let mut extra = String::new();
+    for index in 0..300 {
+        extra.push_str(&format!("PIN P{index}\n  DIRECTION INOUT ;\n  USE POWER ;\n  PORT\n    LAYER M1 ;\n    RECT 0 0 0.05 0.05 ;\n  END\nEND P{index}\n"));
+    }
+    let mut technology = library();
+    let model = cell("ManyPins", "CORE SPACER", 1, "core", &extra);
+    lef::load_cells(&format!("{model}END LIBRARY\n"), &mut technology).unwrap();
+    let input = design(
+        1,
+        &[],
+        "BLOCKAGES 1 ;
+  - PLACEMENT RECT ( 200 0 ) ( 2000 1000 ) ;
+END BLOCKAGES
+",
+    );
+    let result = fill(&input, &technology, &names(&["ManyPins"])).unwrap();
+    assert_eq!(result.report.fillers, 2);
+    assert_eq!(result.report.unbound_pins(), 604);
+    assert_eq!(result.report.unbound.len(), 256);
+    let json = result.report.to_json();
+    assert!(json.contains("\"unbound_supply_pins\":604"));
+    assert_eq!(json.matches("\"pin\":").count(), 256);
+    assert_eq!(result.report.unbound.last().unwrap().pin, "P253");
 }
 
 #[test]
