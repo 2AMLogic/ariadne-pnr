@@ -357,13 +357,24 @@ impl MetricsError {
     }
 }
 
+/// Writes the diagnostics an error lists, as [`MetricsError`] and
+/// [`crate::place::guidance::GuidanceError`] display them: the number found,
+/// listed and omitted alike, then one line per listed diagnostic.
+pub(crate) fn write_diagnostics<D: fmt::Display>(
+    f: &mut fmt::Formatter<'_>,
+    diagnostics: &[D],
+    omitted: usize,
+) -> fmt::Result {
+    write!(f, "{} diagnostic(s)", diagnostics.len() + omitted)?;
+    for diagnostic in diagnostics {
+        write!(f, "\n{diagnostic}")?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for MetricsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} diagnostic(s)", self.diagnostics.len() + self.omitted)?;
-        for diagnostic in &self.diagnostics {
-            write!(f, "\n{diagnostic}")?;
-        }
-        Ok(())
+        write_diagnostics(f, &self.diagnostics, self.omitted)
     }
 }
 
