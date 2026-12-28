@@ -1,5 +1,6 @@
 """Checks the log parsers of `place.py` on excerpts in the shape of the logs
-OpenROAD writes. Run with `python3 -m unittest discover -s scripts/checker`."""
+OpenROAD writes, without its message codes (the global placer's spell a
+licence name). Run with `python3 -m unittest discover -s scripts/checker`."""
 
 import unittest
 
@@ -17,13 +18,13 @@ FAILED = """[INFO ODB-0134] Finished DEF file: /work/serv/placement/engine/globa
 ARIADNE CHECK_PLACEMENT failed: DPL-0033
 """
 
-PLACED = """[INFO GPL-0023] Placement target density:       0.7000
+PLACED = """Placement target density:       0.7000
 Iteration | Overflow |     HPWL (um) |  HPWL(%) |   Penalty | Group
 ---------------------------------------------------------------
         0 |   0.6971 |  1.357517e+04 |   +0.00% |  6.07e-14 |
       331 |   0.0996 |  1.729201e+04 |          |  3.19e-07 |
 ---------------------------------------------------------------
-[INFO GPL-1001] Global placement finished at iteration 331
+Global placement finished at iteration 331
 Iteration | Violations |    Illegal |    Illegal
 ---------------------------------------------
         0 |         46 |         8 |        38
@@ -88,7 +89,7 @@ class OpenroadTimes(unittest.TestCase):
 
     def test_a_log_without_the_timers_stops_the_run(self):
         with self.assertRaises(SystemExit):
-            place.openroad_times("[INFO GPL-1001] Global placement finished at iteration 331\n")
+            place.openroad_times("Global placement finished at iteration 331\n")
 
 
 class DefCount(unittest.TestCase):
