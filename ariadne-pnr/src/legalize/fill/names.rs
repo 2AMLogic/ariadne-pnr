@@ -5,21 +5,29 @@ use super::{FillError, Rect, SiteInterval};
 use crate::def::{is_pattern, matches, Connection, Design, RegionType};
 use std::collections::{HashMap, HashSet};
 
-const PREFIXES: [&str; 2] = ["FILLER_", "ariadne_filler_"];
+/// The two name prefixes of one kind of added cell, tried in order.
+pub(in crate::legalize) type Prefixes = [&'static str; 2];
+pub(in crate::legalize) const FILLERS: Prefixes = ["FILLER_", "ariadne_filler_"];
+pub(in crate::legalize) const TAPS: Prefixes = ["TAP_", "ariadne_tap_"];
 
-pub(super) struct Names<'a> {
+pub(in crate::legalize) struct Names<'a> {
+    prefixes: Prefixes,
     regions: Vec<(RegionType, Vec<Rect>)>,
     taken: HashSet<&'a str>,
     literal: HashMap<&'a str, Vec<usize>>,
     patterns: Vec<(&'a str, usize)>,
-    used: [HashSet<u64>; PREFIXES.len()],
+    used: [HashSet<u64>; 2],
     // A number skipped for one set of compatible regions may still be
     // available to a filler with a different footprint.
-    next: HashMap<Vec<bool>, [Option<u64>; PREFIXES.len()]>,
+    next: HashMap<Vec<bool>, [Option<u64>; 2]>,
 }
 
 impl<'a> Names<'a> {
-    pub(super) fn new(design: &'a Design, declared: &HashMap<&str, usize>) -> Self {
+    pub(in crate::legalize) fn new(
+        design: &'a Design,
+        declared: &HashMap<&str, usize>,
+        prefixes: Prefixes,
+    ) -> Self {
         let mut literal: HashMap<&str, Vec<usize>> = HashMap::new();
         let mut patterns = Vec::new();
         for group in &design.groups {
@@ -46,6 +54,7 @@ impl<'a> Names<'a> {
                 Connection::Pin(_) => None,
             });
         Self {
+            prefixes,
             regions: design
                 .regions
                 .iter()
@@ -100,7 +109,7 @@ impl<'a> Names<'a> {
         Ok(spans)
     }
 
-    pub(super) fn take(
+    pub(in crate::legalize) fn take(
         &mut self,
         fence: Option<usize>,
         footprint: &Rect,
@@ -121,7 +130,7 @@ impl<'a> Names<'a> {
         let (name, index, number) = self.find(&compatible)?;
         self.used[index].insert(number);
         // Earlier prefixes have been exhausted for this membership.
-        let mut next = [Some(0); PREFIXES.len()];
+        let mut next = [Some(0); 2];
         next[..index].fill(None);
         next[index] = number.checked_add(1);
         self.next.insert(compatible, next);
@@ -132,7 +141,7 @@ impl<'a> Names<'a> {
     fn find(&self, compatible: &[bool]) -> Result<(String, usize, u64), FillError> {
         let mut next = self.next.get(compatible).copied().unwrap_or([Some(0); 2]);
         let mut refused = None;
-        for (index, (prefix, cursor)) in PREFIXES.into_iter().zip(&mut next).enumerate() {
+        for (index, (prefix, cursor)) in self.prefixes.into_iter().zip(&mut next).enumerate() {
             while let Some(number) = *cursor {
                 let name = format!("{prefix}{number}");
                 *cursor = number.checked_add(1);
@@ -160,7 +169,7 @@ impl<'a> Names<'a> {
             }
         }
         Err(FillError::NameClaimed {
-            name: refused.unwrap_or_else(|| format!("{}{}", PREFIXES[1], u64::MAX)),
+            name: refused.unwrap_or_else(|| format!("{}{}", self.prefixes[1], u64::MAX)),
         })
     }
 }

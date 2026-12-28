@@ -53,7 +53,8 @@ The `ariadne-place-pins`, `ariadne-place`, `ariadne-cts` and `ariadne-route`
 commands run top-level pin placement, clock-tree buffering and routing from LEF and DEF files, each
 writing the DEF of its stage and the stage's JSON report, so a design goes
 through the flow from a script
-([`ariadne-pnr/README.md`](ariadne-pnr/README.md)). `ariadne-fill` then fills
+([`ariadne-pnr/README.md`](ariadne-pnr/README.md)). `ariadne-tap` adds well-tap
+cells to a floorplan's rows before placement. `ariadne-fill` then fills
 the empty row sites of a placed design with filler cells.
 
 ## Why build this

@@ -10,6 +10,7 @@
 //! [`site_intervals`] lists the free sites of the rows, those no immutable
 //! footprint and no keep-out meets, and [`empty_site_intervals`] those no
 //! placed footprint occupies either, and [`fill`] puts filler cells on them.
+//! Before placement, [`tap`] adds the well-tap cells as `FIXED` components.
 //!
 //! # Sources
 //!
@@ -263,6 +264,7 @@ mod abacus;
 mod fill;
 mod partial;
 mod regions;
+mod tap;
 mod verify;
 
 use abacus::free_intervals;
@@ -278,6 +280,9 @@ pub(crate) use regions::{
 };
 pub use regions::{
     owned_site_intervals, region_compliance, OwnedInterval, RegionCompliance, Regions, MAX_REGIONS,
+};
+pub use tap::{
+    tap, TapError, TapReport, TapRow, Tapped, MAX_TAP_ROWS, MAX_TAP_ROW_SITES, TAP_SCHEMA,
 };
 pub(crate) use verify::verify_with;
 pub use verify::{verify, Verification, Violation, ViolationKind, MAX_VIOLATIONS};
