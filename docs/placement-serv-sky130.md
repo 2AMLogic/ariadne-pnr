@@ -38,7 +38,7 @@ does.
 | HPWL of the global result, the placer's own figure | 15,376,331 (the telemetry's `final_hpwl`) | 17,324,200 (`original HPWL` in its Placement Analysis) |
 | Legalized HPWL, the tool's own figure | 16,950,280 (`ariadne-metrics` on the written DEF) | 19,231,700 (`legalized HPWL` in its Placement Analysis) |
 | Displacement, the tool's own figure | L1 sum 1,907,698.09 (`Legalized::stats`, against the exact targets) | sum 2204.7 um, mean 3.7 um, max 21.2 um (its Placement Analysis) |
-| Placement run time | 0.196 s, 0.200 s and 0.252 s | 0.137 s + 0.013 s, 0.138 s + 0.014 s and 0.135 s + 0.014 s |
+| Placement run time | 0.196 s, 0.200 s and 0.252 s | Global 0.137 s, 0.138 s and 0.135 s. Global DEF write and detailed placement 0.013 s, 0.014 s and 0.014 s, respectively |
 
 The two HPWL figures of the global results come from each placer's own pin
 model and are not compared. OpenROAD's own displacement figure is not L1
@@ -61,7 +61,7 @@ how much that setting moves the result:
 | Legalization displacement, L1 sum | 996,519 | 2,635,648 |
 | max | 5,560 | 25,426 |
 | Stop | `overflow_reached` at iteration 199 | iteration 340 |
-| Placement run time | 0.200 s | 0.148 s + 0.029 s |
+| Placement run time | 0.200 s | Global 0.148 s. Global DEF write and detailed placement 0.029 s |
 
 Both are legal (`legalize::verify` for the engine; `check_placement` for
 OpenROAD). At OpenROAD's target the engine's HPWL rises 5.6% and stays 6.9%
@@ -80,11 +80,12 @@ The engine's time is `Instant::elapsed` around one call of
 release build of the branch for #251 (`rustc 1.101.0`); the three figures
 are the three script runs, the third while `cargo test` ran on the host,
 and the repeat runs inside them took 0.185 s, 0.151 s and 0.248 s.
-OpenROAD's are `[clock milliseconds]` around `global_placement` and
-around `detailed_placement` in `place.tcl`, inside the container; reading the
-LEF and DEF and writing the two DEF files are outside both timers. The
-OpenROAD step as a whole, container start included, took 0.7 s of wall time.
-Neither figure includes reading the inputs.
+The recorded OpenROAD timings used `clock milliseconds` inside the container.
+The second interval included both the global DEF write and detailed placement,
+so the historical runs provide no separate detailed-placement time. The
+current `place.tcl` times each placement command separately and excludes both
+DEF writes. The recorded OpenROAD step as a whole, including container start,
+took 0.7 s of wall time. The per-command timers exclude reading inputs.
 
 ## OpenROAD `check_placement`
 
@@ -193,7 +194,8 @@ differ or a `check_placement` finds a violation.
 - `floorplan()` in [`run.py`](../scripts/checker/run.py): the baseline's
   steps up to the floorplan DEF, which `baseline()` now calls too.
 - [`place.py`](../scripts/checker/place.py): the experiment, `run.py place`;
-  [`test_place.py`](../scripts/checker/test_place.py) checks its log parsers.
+  [`test_place.py`](../scripts/checker/test_place.py) checks its log parsers
+  and the Tcl timing boundaries.
 - [`place.tcl`](../scripts/checker/place.tcl): OpenROAD's two placers and
   the two DEF writes.
 - [`check-placement.tcl`](../scripts/checker/check-placement.tcl): OpenROAD

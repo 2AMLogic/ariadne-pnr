@@ -1,8 +1,9 @@
-"""Checks the log parsers of `place.py` on excerpts in the shape of the logs
-OpenROAD writes. The global placer's message codes are left out, since they
-spell a licence name; the others stay, and `check_verdict` matches the `DPL`
-ones. Run with `python3 -m unittest discover -s scripts/checker`."""
+"""Checks the placement timers and the log parsers of `place.py`.
+The global placer's message codes are omitted from the log excerpts because
+they spell a licence name. Run with `python3 -m unittest discover -s scripts/checker`."""
 
+import shutil
+import subprocess
 import unittest
 
 import place
@@ -71,6 +72,35 @@ class CheckVerdict(unittest.TestCase):
 
 
 class OpenroadTimes(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("tclsh"), "tclsh is required")
+    def test_placement_timers_exclude_both_def_writes(self):
+        # Advance a fake clock in each command to test the actual Tcl timing
+        # boundaries without sleeping or running OpenROAD.
+        run = subprocess.run(
+            ["tclsh"],
+            cwd=place.HERE,
+            input="""
+rename clock real_clock
+set now 0
+proc clock {unit} { return $::now }
+proc read_lef {path} { incr ::now 100 }
+proc read_def {path} { incr ::now 200 }
+proc global_placement {} { incr ::now 120 }
+proc detailed_placement {} { incr ::now 30 }
+proc write_def {path} { incr ::now 250 }
+set env(OPENROAD_CHECKER_LEF) {tech.lef cells.lef}
+set env(OPENROAD_CHECKER_DEF) floorplan.def
+set env(OPENROAD_CHECKER_GLOBAL) global.def
+set env(OPENROAD_CHECKER_OUT) placed.def
+source place.tcl
+""",
+            capture_output=True,
+            check=True,
+            text=True,
+        )
+        self.assertEqual(run.stderr, "")
+        self.assertEqual(place.openroad_times(run.stdout), {"global_s": 0.12, "detailed_s": 0.03})
+
     def test_the_timers_the_analysis_and_the_last_global_iteration_are_read(self):
         self.assertEqual(
             place.openroad_times(PLACED),
