@@ -369,6 +369,11 @@ positive wire resistance, the designed and rebalanced skew is zero within
 cannot equalize two branches, the pass returns `CtsError::Unbalanceable`.
 A measured skew above the bound returns `BufferError::SkewExceeded`.
 
+On a real PDK, [`docs/cts-serv-sky130.md`](../docs/cts-serv-sky130.md) records
+this pass and OpenROAD's clock tree synthesis on the placed SERV design with
+SKY130 clock buffers, both timed by OpenSTA before routing, and the load limits
+at which the pass refuses that design.
+
 `tests/fixtures/cts` is a placed design written for this pass: a clock
 driver, sixteen flip-flop-like sinks in two rows, eight unrelated data nets
 and wildcard supply nets, on an original cell library of two clock buffers,

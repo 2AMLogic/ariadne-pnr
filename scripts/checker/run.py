@@ -6,12 +6,14 @@
     run.py faults   DESIGN --work DIR --checker PATH
     run.py engine   DESIGN --work DIR --engine PATH [--checker PATH]
     run.py place    DESIGN --work DIR --placer PATH --metrics PATH
+    run.py cts      DESIGN --work DIR --cts PATH
 
 `manifest.json` pins the upstream RTL by commit and SHA-256, a design kept in
 this repository by SHA-256 alone, the PDK files by SHA-256 and the tools by
 version. The results are in `docs/checker-baselines.md` for the baselines,
-`docs/sky130-block.md` for the engine run and `docs/placement-serv-sky130.md`
-for the placement comparison. The runner uses the standard library and
+`docs/sky130-block.md` for the engine run, `docs/placement-serv-sky130.md`
+for the placement comparison and `docs/cts-serv-sky130.md` for the clock
+trees. The runner uses the standard library and
 invokes the tools as programs.
 """
 
@@ -353,13 +355,14 @@ def check(design, work, checker):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=["baseline", "check", "faults", "engine", "place"])
+    parser.add_argument("command", choices=["baseline", "check", "faults", "engine", "place", "cts"])
     parser.add_argument("design", choices=sorted(MANIFEST["designs"]))
     parser.add_argument("--work", type=Path, required=True, help="directory for every output")
     parser.add_argument("--checker", type=Path, help="the ariadne-check binary")
     parser.add_argument("--engine", type=Path, help="the place_route example binary")
     parser.add_argument("--placer", type=Path, help="the ariadne-place binary, a release build")
     parser.add_argument("--metrics", type=Path, help="the ariadne-metrics binary")
+    parser.add_argument("--cts", type=Path, help="the ariadne-cts binary")
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -375,6 +378,12 @@ def main():
         import place
 
         return place.run(args.design, work, args.placer.resolve(), args.metrics.resolve())
+    if args.command == "cts":
+        if not args.cts:
+            parser.error("cts needs --cts")
+        import cts
+
+        return cts.run(args.design, work, args.cts.resolve())
     if not args.checker:
         parser.error(f"{args.command} needs --checker")
     checker = args.checker.resolve()
