@@ -5,10 +5,11 @@
 //! Syntax”, sections “Units”, “Manufacturing Grid”, “Site”, “Layer (Routing)”,
 //! “Layer (Nonrouting)”, “Via”, “Via Rule Generate”, “Macro”, “Macro Pin”, “Obs”
 //! and “Layer Geometries”. Distances in this
-//! model are signed DBUs. Routing spacing supports plain SPACING records; cut
-//! spacing additionally supports CENTERTOCENTER and SAMENET. The other rules
-//! listed under “Statements outside the model” are read and counted, not
-//! kept. Any further keyword produces a diagnostic.
+//! model are signed DBUs. Routing spacing supports plain SPACING records and a
+//! SPACINGTABLE of parallel run lengths ([`SpacingTable`]); cut spacing
+//! additionally supports CENTERTOCENTER and SAMENET. The other rules listed
+//! under “Statements outside the model” are read and counted, not kept. Any
+//! further keyword produces a diagnostic.
 //!
 //! # Versions
 //!
@@ -30,7 +31,7 @@
 //! |---|---|
 //! | library | `BUSBITCHARS`, `DIVIDERCHAR`, `CLEARANCEMEASURE`, `NOWIREEXTENSIONATPIN`, `USEMINSPACING`, `PROPERTYDEFINITIONS`, `SPACING` |
 //! | `UNITS` | `TIME`, `CAPACITANCE`, `RESISTANCE`, `POWER`, `CURRENT`, `VOLTAGE`, `FREQUENCY` |
-//! | routing layer | `SPACING` with a qualifier, `SPACINGTABLE`, `MINWIDTH`, `MAXWIDTH`, `AREA`, `MINENCLOSEDAREA`, `MINIMUMCUT`, `THICKNESS`, `HEIGHT`, `RESISTANCE`, `CAPACITANCE`, `EDGECAPACITANCE`, `MINIMUMDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP`, `FILLACTIVESPACING`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
+//! | routing layer | `SPACING` with a qualifier, the `SPACINGTABLE` forms `INFLUENCE`, `TWOWIDTHS` and `ORTHOGONAL`, `MINWIDTH`, `MAXWIDTH`, `AREA`, `MINENCLOSEDAREA`, `MINIMUMCUT`, `THICKNESS`, `HEIGHT`, `RESISTANCE`, `CAPACITANCE`, `EDGECAPACITANCE`, `MINIMUMDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP`, `FILLACTIVESPACING`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
 //! | cut layer | `SPACING` with a qualifier other than `CENTERTOCENTER` and `SAMENET`, `SPACINGTABLE`, `ARRAYSPACING`, `PREFERENCLOSURE`, `RESISTANCE`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
 //! | masterslice layer, overlap layer, fixed via | `PROPERTY` |
 //! | macro `PIN` | `ANTENNAPARTIALMETALAREA`, `ANTENNAPARTIALMETALSIDEAREA`, `ANTENNAGATEAREA`, `ANTENNADIFFAREA`, each `value [LAYER layerName]`; `ANTENNAMODEL {OXIDE1 | OXIDE2 | OXIDE3 | OXIDE4}`; `SHAPE {ABUTMENT | RING | FEEDTHRU}`; `NETEXPR "netExprPropName defaultNetName"` |
@@ -229,6 +230,82 @@ pub struct RoutingLayer {
     pub width: Dbu,
     pub offset: Option<AxisValues>,
     pub spacing: Vec<Dbu>,
+    /// The `SPACINGTABLE` of parallel run lengths, when the layer declares
+    /// one; the `INFLUENCE`, `TWOWIDTHS` and `ORTHOGONAL` tables are counted
+    /// as omitted.
+    pub spacing_table: Option<SpacingTable>,
+}
+
+/// A routing layer's `SPACINGTABLE` of parallel run lengths (*LEF/DEF 5.8
+/// Language Reference*, “Layer (Routing)”): the spacing between two wires
+/// of a width that run side by side for at least a length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpacingTable {
+    /// The least parallel run length of each column, in increasing order.
+    pub run_lengths: Vec<Dbu>,
+    /// One `WIDTH` row, in declaration order.
+    pub rows: Vec<SpacingRow>,
+}
+
+impl SpacingTable {
+    /// Check the public model before using the table to emit LEF or route metal.
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.run_lengths.is_empty() || self.rows.is_empty() {
+            return Err("SPACINGTABLE needs at least one run length and one WIDTH row");
+        }
+        if self.run_lengths[0] < 0 || self.run_lengths.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("SPACINGTABLE run lengths must be nonnegative and increasing");
+        }
+        if self
+            .rows
+            .windows(2)
+            .any(|w| w[0].min_width >= w[1].min_width)
+        {
+            return Err("SPACINGTABLE WIDTH rows must be in increasing order");
+        }
+        for row in &self.rows {
+            if row.min_width < 0 || row.max_width.is_some_and(|max| max < row.min_width) {
+                return Err("SPACINGTABLE widths must be nonnegative and ordered");
+            }
+            if row.spacings.len() != self.run_lengths.len() {
+                return Err("SPACINGTABLE needs one spacing per run length in every WIDTH row");
+            }
+            if row.spacings.iter().any(|&spacing| spacing < 0) {
+                return Err("SPACINGTABLE spacings must be nonnegative");
+            }
+        }
+        Ok(())
+    }
+
+    /// The largest spacing of the row that applies to a wire of `width`:
+    /// the row with the greatest `min_width` not above it, or the first row
+    /// when every row starts above it. The row's greatest value is taken
+    /// over its run lengths, the spacing of the longest parallel run.
+    ///
+    /// The `max_width` of a row is kept and written back but does not
+    /// choose the row: a width above every row's `min_width` belongs to the
+    /// widest row, as a `SPACING ... RANGE` list applies its last rule to
+    /// the widest wire.
+    pub fn spacing(&self, width: Dbu) -> Option<Dbu> {
+        let row = self
+            .rows
+            .iter()
+            .rev()
+            .find(|row| row.min_width <= width)
+            .or(self.rows.first())?;
+        row.spacings.iter().copied().max()
+    }
+}
+
+/// One `WIDTH` row of a [`SpacingTable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpacingRow {
+    /// The least wire width the row applies to.
+    pub min_width: Dbu,
+    /// The greatest wire width the row applies to, when it states one.
+    pub max_width: Option<Dbu>,
+    /// One spacing per run length of the table.
+    pub spacings: Vec<Dbu>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

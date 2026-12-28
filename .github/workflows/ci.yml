@@ -122,5 +122,7 @@ jobs:
         run: python3 -m unittest discover -s scripts/agentic-eda -p 'test_*.py' -v
       - name: Trial channel and token reading
         run: python3 -m unittest discover -s scripts/trials/agent-pnr -p 'test_*.py' -v
+      - name: Checker experiment runner
+        run: python3 -m unittest discover -s scripts/checker -v
       - name: Trial container script
         run: bash -n scripts/trials/agent-pnr/container.sh

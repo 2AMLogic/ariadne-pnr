@@ -25,11 +25,11 @@
 //! # Tracks
 //!
 //! The graph holds the `TYPE ROUTING` layers whose `DIRECTION` is
-//! `HORIZONTAL` or `VERTICAL` and whose plain `SPACING` the reader kept, in
-//! declaration order. A `DIAG45` or `DIAG135` layer and a layer with no plain
-//! `SPACING` are left out and reported. Each kept layer needs a positive
-//! `WIDTH`. Negative routing or cut `SPACING` is invalid. These layer
-//! errors return [`Error::Grid`].
+//! `HORIZONTAL` or `VERTICAL` and that declare plain `SPACING` or a
+//! `SPACINGTABLE PARALLELRUNLENGTH`, in declaration order. Diagonal layers
+//! and layers with no supported spacing are left out and reported. Each kept
+//! layer needs a positive `WIDTH`. Negative routing or cut spacing is invalid.
+//! These layer errors return [`Error::Grid`].
 //!
 //! A layer's tracks are the `TRACKS` statements that name it and run across
 //! its direction: `TRACKS Y` for a `HORIZONTAL` layer, giving the `y` of its
@@ -76,9 +76,12 @@
 //! The width of a wire is the layer's `WIDTH`; the width of existing wiring
 //! is the one its `+ ROUTED` segment states, its rule states, else the
 //! layer's. Two shapes on one routing layer are too close when the gap
-//! between them is less than the layer's `SPACING` on both axes; at exactly
-//! positive `SPACING` they are legal. Contact between different nets is a
-//! short. Same-net metal can join. After the search, [`Inputs::route`] reports
+//! between them is less than the required spacing on both axes. The router
+//! takes the largest plain spacing and table entry applicable up to the wider
+//! shape's width, over all parallel run lengths. Polygons and compound via
+//! pads use their bounding box's shorter side as a conservative width.
+//! Exactly the required positive clearance is legal. Contact between different
+//! nets is a short. Same-net metal can join. After the search, [`Inputs::route`] reports
 //! potential same-net conductor spacing gaps left by selected shapes, on
 //! each affected layer, after checking whether the net's other metal fills
 //! the gap. These findings leave the result of the connectivity search intact.
@@ -393,6 +396,9 @@ pub struct Obstacle {
     pub layer: String,
     /// The shape, in twice the DEF database units.
     pub rect: [i128; 4],
+    /// Width used for table spacing, in doubled DBU. A short wire or one
+    /// slab of a polygon can be smaller than the feature that drew it.
+    pub rule_width: i128,
     pub source: Source,
     /// The net the metal belongs to, whose own access wires it does not
     /// stop; `None` for metal that stops every net.
@@ -425,6 +431,18 @@ pub struct Access {
     /// units. Strokes come first, followed by any corner or landing fill.
     /// A via landing can require several connected pad rectangles.
     pub shapes: Vec<[i128; 4]>,
+}
+
+impl Access {
+    fn layer_rects(&self, layer: usize, wire_width: i64) -> impl Iterator<Item = LayerRect> + '_ {
+        let width = match self.kind {
+            AccessKind::Via => pad_width(&self.shapes),
+            _ => 2 * i128::from(wire_width),
+        };
+        self.shapes
+            .iter()
+            .map(move |&r| LayerRect::new(layer, r).with_width(width))
+    }
 }
 
 /// One terminal of a routed net and its candidates.
@@ -500,8 +518,8 @@ pub struct Inputs {
     pub layers: Vec<Layer>,
     pub vias: Vec<Via>,
     contacts: ContactGeometry,
-    /// LEF layer names and plain spacing in doubled DBU, in graph order.
-    routing_spacing: Vec<(String, i128)>,
+    /// LEF layer names and width-dependent clearance, in graph order.
+    routing_spacing: Vec<(String, RoutingSpacing)>,
     /// The moves no net may use, in graph order.
     pub blocked: Vec<Move>,
     /// The pairs of moves too close for two nets, in graph order.
@@ -626,7 +644,7 @@ impl Inputs {
                 existing
                     .entry(net)
                     .or_default()
-                    .push(LayerRect::new(layer, obstacle.rect));
+                    .push(LayerRect::new(layer, obstacle.rect).with_width(obstacle.rule_width));
             }
         }
         let mut probes = MAX_SHAPE_PROBES;
@@ -650,7 +668,10 @@ impl Inputs {
                             self.layers[layer].direction,
                             self.contacts.widths[layer],
                         );
-                        metal.push(LayerRect::new(layer, shape));
+                        metal.push(
+                            LayerRect::new(layer, shape)
+                                .with_width(2 * i128::from(self.contacts.widths[layer])),
+                        );
                     }
                     Move::Via { via, x, y } => {
                         let via_layers = [self.vias[via].bottom, self.vias[via].top];
@@ -658,19 +679,19 @@ impl Inputs {
                             via_layers.into_iter().zip(&self.contacts.via_pads[via])
                         {
                             let (x, y) = doubled((x, y));
+                            let width = pad_width(pads);
                             metal.extend(pads.iter().map(|&[x0, y0, x1, y1]| {
                                 LayerRect::new(layer, [x + x0, y + y0, x + x1, y + y1])
+                                    .with_width(width)
                             }));
                         }
                     }
                     Move::Access(id) => {
                         let access = self.access(id).ok_or(DetailedError::NoSuchMove(m))?;
-                        metal.extend(
-                            access
-                                .shapes
-                                .iter()
-                                .map(|&r| LayerRect::new(access.node.layer, r)),
-                        );
+                        metal.extend(access.layer_rects(
+                            access.node.layer,
+                            self.contacts.widths[access.node.layer],
+                        ));
                     }
                 }
             }
@@ -774,26 +795,27 @@ fn centres_close(a: &LayerRect, b: &LayerRect, spacing: i128) -> bool {
 fn same_net_gaps(
     metal: &[LayerRect],
     old: usize,
-    layers: &[(String, i128)],
+    layers: &[(String, RoutingSpacing)],
     remaining: &mut usize,
 ) -> Result<BTreeSet<usize>, DetailedError> {
-    let bins = Bins::new(metal.iter().map(LayerRect::extent), 0)
+    let bins = Bins::new(metal.iter().map(LayerRect::extent), &[])
         .map_err(|_| DetailedError::TooManySpacingChecks)?;
     let mut unverified = BTreeSet::new();
     let mut seen = BTreeSet::new();
     for (i, shape) in metal.iter().enumerate().skip(old) {
-        let spacing = layers[shape.layer].1;
-        if spacing == 0 || unverified.contains(&shape.layer) {
+        let rule = &layers[shape.layer].1;
+        if rule.radius() == 0 || unverified.contains(&shape.layer) {
             continue;
         }
         seen.clear();
-        for j in bins.near(shape, spacing) {
+        for j in bins.near(shape, rule.radius()) {
             *remaining = remaining
                 .checked_sub(1)
                 .ok_or(DetailedError::TooManySpacingChecks)?;
             if j >= i || !seen.insert(j) {
                 continue;
             }
+            let spacing = rule.between(shape, &metal[j]);
             let other = &metal[j].rect;
             let (dx, dy) = gap(&shape.rect, other);
             if (dx <= 0 && dy <= 0) || dx >= spacing || dy >= spacing {
@@ -827,6 +849,26 @@ fn doubled((x, y): (i64, i64)) -> (i128, i128) {
     (2 * i128::from(x), 2 * i128::from(y))
 }
 
+fn union_bounds(a: Rect, b: Rect) -> Rect {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+fn rect_width([x0, y0, x1, y1]: Rect) -> i128 {
+    (x1 - x0).min(y1 - y0)
+}
+
+fn pad_width(pads: &[Rect]) -> i128 {
+    pads.iter()
+        .copied()
+        .reduce(union_bounds)
+        .map_or(0, rect_width)
+}
+
 fn bound(points: &[(i128, i128)]) -> Rect {
     let mut out = [points[0].0, points[0].1, points[0].0, points[0].1];
     for &(x, y) in points {
@@ -839,6 +881,7 @@ fn bound(points: &[(i128, i128)]) -> Rect {
 struct LayerRect {
     layer: usize,
     rect: Rect,
+    rule_width: i128,
     /// Center of the cut's bounding box, shared by its pieces.
     cut_center: Option<(i128, i128)>,
 }
@@ -848,16 +891,22 @@ impl LayerRect {
         Self {
             layer,
             rect,
+            rule_width: rect_width(rect),
             cut_center: None,
         }
+    }
+
+    fn with_width(mut self, width: i128) -> Self {
+        self.rule_width = self.rule_width.max(width);
+        self
     }
 
     fn placed(self, place: impl Fn((i128, i128)) -> (i128, i128)) -> Self {
         let [x0, y0, x1, y1] = self.rect;
         Self {
-            layer: self.layer,
             rect: rect(place((x0, y0)), place((x1, y1))),
             cut_center: self.cut_center.map(place),
+            ..self
         }
     }
 
@@ -918,35 +967,53 @@ struct Geometry {
     boxed: Vec<LayerRect>,
 }
 
-/// A uniform grid of cells over every layer, for the shapes that meet a
+/// A uniform grid of cells over each layer, for the shapes that meet a
 /// given one.
 struct Bins {
-    size: i128,
+    /// The cell size of each layer, in doubled DBU.
+    sizes: Vec<i128>,
     origin: (i128, i128),
     cells: BTreeMap<(usize, i64, i64), Vec<usize>>,
 }
 
 impl Bins {
-    /// Cells of at least `least`, covering the extent of the items in about
-    /// sixty-four cells an axis.
-    fn new(items: impl Iterator<Item = (usize, Rect)> + Clone, least: i128) -> Result<Self, Error> {
+    /// Cells per layer covering the extent of that layer's items in about
+    /// sixty-four cells an axis, and at least `least[layer]`. Each layer is
+    /// sized alone: a coarse layer's track step does not enlarge the cells
+    /// of a fine one, which would put every shape of the fine layer beside
+    /// hundreds of others.
+    fn new(
+        items: impl Iterator<Item = (usize, Rect)> + Clone,
+        least: &[i128],
+    ) -> Result<Self, Error> {
         let origin = items
             .clone()
             .map(|(_, r)| (r[0], r[1]))
             .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
             .unwrap_or((0, 0));
-        let extent = items
-            .clone()
-            .map(|(_, r)| (r[2] - origin.0).max(r[3] - origin.1))
-            .max()
-            .unwrap_or(0);
-        let size = ((extent + 63) / 64).max(least).max(2);
+        let mut extents: Vec<i128> = Vec::new();
+        for (layer, r) in items.clone() {
+            if extents.len() <= layer {
+                extents.resize(layer + 1, 0);
+            }
+            extents[layer] = extents[layer].max((r[2] - origin.0).max(r[3] - origin.1));
+        }
+        let sizes: Vec<i128> = extents
+            .iter()
+            .enumerate()
+            .map(|(layer, &extent)| {
+                ((extent + 63) / 64)
+                    .max(least.get(layer).copied().unwrap_or(0))
+                    .max(2)
+            })
+            .collect();
+        let size = |layer: usize| sizes.get(layer).copied().unwrap_or(2);
         let mut remaining = MAX_BIN_ENTRIES;
-        let cell = |c: i128, origin: i128| ((c - origin).max(0) / size) as i64;
+        let cell = |layer: usize, c: i128, origin: i128| ((c - origin).max(0) / size(layer)) as i64;
         let mut cells: BTreeMap<(usize, i64, i64), Vec<usize>> = BTreeMap::new();
         for (i, (layer, r)) in items.enumerate() {
-            let xs = cell(r[0], origin.0)..=cell(r[2], origin.0);
-            let ys = cell(r[1], origin.1)..=cell(r[3], origin.1);
+            let xs = cell(layer, r[0], origin.0)..=cell(layer, r[2], origin.0);
+            let ys = cell(layer, r[1], origin.1)..=cell(layer, r[3], origin.1);
             let entries = (xs.end() - xs.start() + 1) * (ys.end() - ys.start() + 1);
             remaining = remaining
                 .checked_sub(entries as usize)
@@ -958,14 +1025,15 @@ impl Bins {
             }
         }
         Ok(Self {
-            size,
+            sizes,
             origin,
             cells,
         })
     }
 
-    fn cell(&self, c: i128, origin: i128) -> i64 {
-        ((c - origin) / self.size).clamp(0, 64) as i64
+    fn cell(&self, layer: usize, c: i128, origin: i128) -> i64 {
+        let size = self.sizes.get(layer).copied().unwrap_or(2);
+        ((c - origin) / size).clamp(0, 64) as i64
     }
 
     /// Visit spatial-index entries touched by the clearance box. A shape may
@@ -973,10 +1041,10 @@ impl Bins {
     /// or deduplicate the resulting move pairs.
     fn near(&self, shape: &LayerRect, spacing: i128) -> impl Iterator<Item = usize> + '_ {
         let (layer, r) = shape.extent();
-        let xs =
-            self.cell(r[0] - spacing, self.origin.0)..=self.cell(r[2] + spacing, self.origin.0);
-        let ys =
-            self.cell(r[1] - spacing, self.origin.1)..=self.cell(r[3] + spacing, self.origin.1);
+        let xs = self.cell(layer, r[0] - spacing, self.origin.0)
+            ..=self.cell(layer, r[2] + spacing, self.origin.0);
+        let ys = self.cell(layer, r[1] - spacing, self.origin.1)
+            ..=self.cell(layer, r[3] + spacing, self.origin.1);
         xs.flat_map(move |x| {
             ys.clone()
                 .filter_map(move |y| self.cells.get(&(layer, x, y)))
@@ -1008,6 +1076,51 @@ impl CutSpacing {
     }
 }
 
+/// Routing clearance in doubled DBU. The baseline covers the plain rules
+/// and the first table row. Each threshold raises it for wider metal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoutingSpacing {
+    baseline: i128,
+    increases: Vec<(i128, i128)>,
+}
+
+impl RoutingSpacing {
+    fn from_layer(layer: &lef::RoutingLayer) -> Option<Self> {
+        let mut rows = layer.spacing_table.iter().flat_map(|table| &table.rows);
+        let largest = |row: &lef::SpacingRow| row.spacings.iter().copied().max();
+        let first = rows.next().and_then(largest);
+        let baseline = 2 * i128::from(layer.spacing.iter().copied().max().max(first)?);
+        let mut rule = Self {
+            baseline,
+            increases: Vec::new(),
+        };
+        for row in rows {
+            let distance = 2 * i128::from(largest(row).expect("validated spacing table"));
+            if distance > rule.radius() {
+                rule.increases
+                    .push((2 * i128::from(row.min_width), distance));
+            }
+        }
+        Some(rule)
+    }
+
+    fn radius(&self) -> i128 {
+        self.increases
+            .last()
+            .map_or(self.baseline, |&(_, distance)| distance)
+    }
+
+    fn between(&self, a: &LayerRect, b: &LayerRect) -> i128 {
+        let width = a.rule_width.max(b.rule_width);
+        let end = self
+            .increases
+            .partition_point(|&(threshold, _)| threshold <= width);
+        self.increases[..end]
+            .last()
+            .map_or(self.baseline, |&(_, distance)| distance)
+    }
+}
+
 /// What the slice knows of one LEF layer.
 enum Info {
     /// A routing layer of the graph: its index there, and its width and
@@ -1016,7 +1129,7 @@ enum Info {
         index: usize,
         direction: Direction,
         width: i64,
-        spacing: i64,
+        spacing: RoutingSpacing,
     },
     Cut {
         spacing: CutSpacing,
@@ -1039,7 +1152,7 @@ impl Info {
     /// Broad-phase search distance in doubled DBU, covering both cut rules.
     fn search_radius(&self) -> i128 {
         match self {
-            Info::Routing { spacing, .. } => 2 * i128::from(*spacing),
+            Info::Routing { spacing, .. } => spacing.radius(),
             Info::Cut {
                 spacing,
                 same_net_spacing,
@@ -1062,10 +1175,11 @@ impl Info {
         }
         match self {
             Info::Cut { spacing, .. } => spacing.violated(a, b),
-            _ => {
-                let spacing = self.search_radius();
-                dx < spacing && dy < spacing
+            Info::Routing { spacing, .. } => {
+                let clearance = spacing.between(a, b);
+                dx < clearance && dy < clearance
             }
+            Info::Other => false,
         }
     }
 }
@@ -1289,16 +1403,24 @@ fn derive_with_obstacle_limit(
     if def != Some(lef) {
         return Err(Error::Units { lef, def });
     }
-    let invalid_spacing = technology.layers.iter().find(|layer| match &layer.kind {
-        LayerKind::Routing(r) => r.spacing.iter().any(|&spacing| spacing < 0),
-        LayerKind::Cut(c) => c.spacing.iter().any(|spacing| spacing.distance < 0),
-        _ => false,
-    });
-    if let Some(layer) = invalid_spacing {
-        return Err(Error::Grid {
+    for layer in &technology.layers {
+        let result = match &layer.kind {
+            LayerKind::Routing(r) if r.spacing.iter().any(|&s| s < 0) => {
+                Err("SPACING must be nonnegative")
+            }
+            LayerKind::Cut(c) if c.spacing.iter().any(|s| s.distance < 0) => {
+                Err("SPACING must be nonnegative")
+            }
+            LayerKind::Routing(r) => r
+                .spacing_table
+                .as_ref()
+                .map_or(Ok(()), lef::SpacingTable::validate),
+            _ => Ok(()),
+        };
+        result.map_err(|reason| Error::Grid {
             layer: layer.name.clone(),
-            reason: "SPACING must be nonnegative",
-        });
+            reason,
+        })?;
     }
     let mut findings = Findings::default();
     let info = layer_info(technology, &mut findings);
@@ -1388,14 +1510,15 @@ fn layer_info(tech: &Technology, findings: &mut Findings) -> Vec<Info> {
                     });
                     return Info::Other;
                 };
-                let Some(spacing) = r.spacing.iter().copied().max() else {
+                let Some(spacing) = RoutingSpacing::from_layer(r) else {
                     findings.push(Finding {
                         status: Status::Unverified,
                         code: "spacing_unverified",
                         subject: layer.name.clone(),
                         message: format!(
-                            "layer {} declares no plain SPACING the reader keeps, so nothing on \
-                             it can be checked; it is left out of the graph",
+                            "layer {} declares no plain SPACING and no SPACINGTABLE of parallel \
+                             run lengths the reader keeps, so nothing on it can be checked; \
+                             it is left out of the graph",
                             layer.name
                         ),
                     });
@@ -1790,8 +1913,10 @@ impl<'a> Derive<'a> {
         room: usize,
         resource: &'static str,
     ) -> Result<(Vec<LayerRect>, bool), Error> {
+        let bounds = bound(points);
+        let rule_width = rect_width(bounds);
         let cut_center = self.info[layer].uses_cut_center().then(|| {
-            let [x0, y0, x1, y1] = bound(points);
+            let [x0, y0, x1, y1] = bounds;
             ((x0 + x1) / 2, (y0 + y1) / 2)
         });
         let mut parts = Vec::new();
@@ -1802,13 +1927,14 @@ impl<'a> Derive<'a> {
             parts.push(LayerRect {
                 layer,
                 rect,
+                rule_width,
                 cut_center,
             });
             Ok(())
         };
         let exact = draw_slabs(points, &mut self.polygon_budget, &mut emit)?;
         if !exact {
-            emit(bound(points))?;
+            emit(bounds)?;
             self.boxed(label, layer);
         }
         Ok((parts, !exact))
@@ -1895,12 +2021,12 @@ impl<'a> Derive<'a> {
         self.group_placed_cuts()?;
         self.blockages()?;
         self.wiring()?;
-        let least = grids
-            .iter()
-            .map(|grid| 2 * i128::from(grid.step))
-            .max()
-            .unwrap_or(2);
-        let bins = Bins::new(self.shapes.iter().map(|s| s.geometry.extent()), least)?;
+        // A cell of each layer is at least that layer's own track step.
+        let mut least = vec![0; self.info.len()];
+        for grid in &grids {
+            least[grid.tech] = 2 * i128::from(grid.step);
+        }
+        let bins = Bins::new(self.shapes.iter().map(|s| s.geometry.extent()), &least)?;
         let defs: Vec<&ViaDef> = self.vias.iter().filter(|def| def.stack.is_some()).collect();
         // Every admitted pad contains the origin. Expand that point to the
         // greatest reach of any pad on the layer to bound the crossing search.
@@ -1908,8 +2034,7 @@ impl<'a> Derive<'a> {
         for shape in defs.iter().flat_map(|def| &def.shapes) {
             if let Some(layer) = self.routing(shape.layer) {
                 let b = &mut pad_bounds[layer];
-                let [x0, y0, x1, y1] = shape.rect;
-                *b = [b[0].min(x0), b[1].min(y0), b[2].max(x1), b[3].max(y1)];
+                *b = union_bounds(*b, shape.rect);
             }
         }
         let contacts = ContactGeometry {
@@ -1998,7 +2123,7 @@ impl<'a> Derive<'a> {
             } = landing.id;
             let a = &nets[net].terminals[terminal].access[candidate];
             let layer = grids[a.node.layer].tech;
-            move_shapes.push(a.shapes.iter().map(|&r| LayerRect::new(layer, r)).collect());
+            move_shapes.push(a.layer_rects(layer, grids[a.node.layer].width).collect());
         }
         let mut graph = Graph::with_access(&layers, &vias, &blocked, &[], landings, &reserved)
             .map_err(Error::Kernel)?;
@@ -2007,7 +2132,7 @@ impl<'a> Derive<'a> {
             &self.info,
             &graph,
             &move_shapes,
-            least,
+            &least,
             detailed::MAX_CONFLICTS,
             MAX_SHAPE_PROBES,
         )?;
@@ -2018,6 +2143,7 @@ impl<'a> Derive<'a> {
                 .map(|shape| Obstacle {
                     layer: self.tech.layers[shape.geometry.layer].name.clone(),
                     rect: shape.geometry.rect,
+                    rule_width: shape.geometry.rule_width,
                     source: shape.source,
                     net: shape.net.map(str::to_owned),
                 })
@@ -2028,10 +2154,10 @@ impl<'a> Derive<'a> {
             routing_spacing: grids
                 .iter()
                 .map(|grid| {
-                    (
-                        self.tech.layers[grid.tech].name.clone(),
-                        self.info[grid.tech].search_radius(),
-                    )
+                    let Info::Routing { spacing, .. } = &self.info[grid.tech] else {
+                        unreachable!("grids contain routing layers")
+                    };
+                    (self.tech.layers[grid.tech].name.clone(), spacing.clone())
                 })
                 .collect(),
             blocked,
@@ -2588,6 +2714,22 @@ impl<'a> Derive<'a> {
             conductors,
             shapes,
         };
+        // A wide landing may be drawn as several narrow rectangles. Give
+        // every piece the width bound of the complete pad on its layer.
+        let mut pad_bounds = BTreeMap::new();
+        for s in &def.shapes {
+            if self.is_conductor(s.layer) {
+                pad_bounds
+                    .entry(s.layer)
+                    .and_modify(|b| *b = union_bounds(*b, s.rect))
+                    .or_insert(s.rect);
+            }
+        }
+        for s in &mut def.shapes {
+            if let Some(&bounds) = pad_bounds.get(&s.layer) {
+                s.rule_width = rect_width(bounds);
+            }
+        }
         let cuts = self.group_cuts(&mut def.shapes, &outlines)?;
         if def.stack.is_some() {
             let pads = [def.conductors[0], def.conductors[1]].map(|layer| {
@@ -2742,7 +2884,7 @@ impl<'a> Derive<'a> {
             pieces
                 .iter()
                 .map(|&(_, i)| (shapes[i].layer, shapes[i].rect)),
-            0,
+            &[],
         )?;
         let mut parents: Vec<_> = (0..outlines.len()).collect();
         for (p, &(cut, i)) in pieces.iter().enumerate() {
@@ -2807,7 +2949,7 @@ impl<'a> Derive<'a> {
             .enumerate()
             .flat_map(|(cut, shapes)| shapes.iter().map(move |s| (cut, s)))
             .collect();
-        let bins = Bins::new(pieces.iter().map(|(_, s)| s.extent()), 0)?;
+        let bins = Bins::new(pieces.iter().map(|(_, s)| s.extent()), &[])?;
         for (i, &(cut, shape)) in pieces.iter().enumerate() {
             let Info::Cut {
                 same_net_spacing, ..
@@ -3393,9 +3535,17 @@ impl<'a> Derive<'a> {
                     ),
                 );
             }
-            self.push(LayerRect::new(layer, bounds), Source::Wiring, net)?;
+            self.push(
+                LayerRect::new(layer, bounds).with_width(2 * i128::from(size.0)),
+                Source::Wiring,
+                net,
+            )?;
         }
-        self.push(LayerRect::new(layer, stroke.body), Source::Wiring, net)?;
+        self.push(
+            LayerRect::new(layer, stroke.body).with_width(2 * i128::from(size.0)),
+            Source::Wiring,
+            net,
+        )?;
         Ok(Some(stroke.delta))
     }
 
@@ -3412,7 +3562,11 @@ impl<'a> Derive<'a> {
     ) -> Result<(), Error> {
         let (rects, undirected) = coincident_metal(ends[0], ends[1], size, special);
         for rect in rects {
-            self.push(LayerRect::new(layer, rect), Source::Wiring, net)?;
+            self.push(
+                LayerRect::new(layer, rect).with_width(2 * i128::from(size.0)),
+                Source::Wiring,
+                net,
+            )?;
         }
         if undirected {
             self.add(
@@ -3474,7 +3628,7 @@ impl<'a> Derive<'a> {
                         .ok_or(Error::WorkLimit("move shapes"))?;
                     let grid = &grids[from.layer];
                     let r = wire_rect(from, to, grid.direction, grid.width);
-                    vec![LayerRect::new(grid.tech, r)]
+                    vec![LayerRect::new(grid.tech, r).with_width(2 * i128::from(grid.width))]
                 }
                 Move::Via { via, x, y } => {
                     remaining = remaining
@@ -3710,7 +3864,13 @@ impl<'a> Derive<'a> {
                         if (from, to) == (a, b) || (from, to) == (b, a))
             })
         };
-        let crosses = |r| self.shape_blocked(ctx.bins, &LayerRect::new(tech, r), Some(net));
+        let crosses = |r| {
+            self.shape_blocked(
+                ctx.bins,
+                &LayerRect::new(tech, r).with_width(2 * half),
+                Some(net),
+            )
+        };
         let stops = &ctx.graph.layers()[routing].stops;
         // Wires that share an edge with the pin may make contact at the stop.
         // Extending a stub from the pin's end needs positive overlap across the track.
@@ -4266,7 +4426,7 @@ fn conflicts(
     info: &[Info],
     graph: &Graph,
     move_shapes: &[MoveShapes],
-    least: i128,
+    least: &[i128],
     max_pairs: usize,
     mut probes: usize,
 ) -> Result<MoveConflicts, Error> {
@@ -4375,6 +4535,40 @@ fn via_cost(def: &ViaDef, grids: &[Grid]) -> u32 {
 mod tests {
     use super::*;
 
+    /// A coarse layer's step floors the cells of that layer alone. With one
+    /// floor for every layer, as sky130's met5 at a 3.4 um step beside met1
+    /// at 0.34 um, each shape of the fine layer probes hundreds of its
+    /// neighbours (#252).
+    #[test]
+    fn bins_floor_the_cells_of_each_layer_by_its_own_step() {
+        let fine: Vec<(usize, Rect)> = (0..40)
+            .flat_map(|y| {
+                (0..40).map(move |x| (0, [200 * x, 200 * y, 200 * x + 100, 200 * y + 100]))
+            })
+            .collect();
+        let coarse = [(1, [0, 0, 7900, 7900])];
+        let items = || fine.iter().copied().chain(coarse);
+        let per_layer = Bins::new(items(), &[0, 16_000]).unwrap();
+        let every_layer = Bins::new(items(), &[16_000, 16_000]).unwrap();
+        // The extent of 7,900 in sixty-four cells is 124; the coarse layer's
+        // step of 16,000 is its floor and the fine layer's is not.
+        assert_eq!((per_layer.sizes[0], per_layer.sizes[1]), (124, 16_000));
+        assert_eq!(every_layer.sizes, [16_000, 16_000]);
+        let probe = LayerRect::new(0, [4000, 4000, 4100, 4100]);
+        let (few, many) = (
+            per_layer.near(&probe, 200).count(),
+            every_layer.near(&probe, 200).count(),
+        );
+        assert!(few > 0 && many > 4 * few, "({few}, {many})");
+        // A layer with no item has a cell of the least size, and no entry.
+        assert_eq!(
+            per_layer
+                .near(&LayerRect::new(2, [0, 0, 10, 10]), 0)
+                .count(),
+            0
+        );
+    }
+
     #[test]
     fn conflict_collection_stops_at_the_work_and_pair_limits() {
         let layers = [Layer {
@@ -4388,10 +4582,13 @@ mod tests {
             index: 0,
             direction: Direction::Horizontal,
             width: 4,
-            spacing: 2,
+            spacing: RoutingSpacing {
+                baseline: 4,
+                increases: Vec::new(),
+            },
         }];
         let shapes = [0, 10, 20].map(|y| vec![LayerRect::new(0, [0, y - 4, 20, y + 4])]);
-        let pairs = |budget, limit| conflicts(&info, &graph, &shapes, 10, limit, budget);
+        let pairs = |budget, limit| conflicts(&info, &graph, &shapes, &[10], limit, budget);
         // Adjacent wires are exactly two doubled DBU apart, under SPACING 2 DBU.
         assert_eq!(pairs(100, 2).unwrap().different_net.len(), 2);
         assert_eq!(
