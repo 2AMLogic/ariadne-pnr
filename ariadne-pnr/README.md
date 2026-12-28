@@ -283,6 +283,78 @@ them with:
 cargo test -p ariadne-pnr --test repair --test repair_equivalence -- --nocapture
 ```
 
+### Clock-tree buffering
+
+`ariadne_pnr::cts::buffer::insert` buffers the clock net of a placed DEF
+design: it builds the zero-skew tree of `ariadne_pnr::cts` over the net's
+sinks, inserts buffers bottom-up where a load exceeds a limit, places each
+buffer on a legal site near its merging point with `legalize::legalize`,
+splits the net so that the source and every buffer drive their own stage,
+and verifies the result with `legalize::verify`; an error returns no design.
+The split includes terminals from every regular net record and from `PINS`.
+Instances on routed signal wiring stay where they are, as in
+`ariadne_pnr::repair`. Placement checks existing routes and top-level pin
+metal for shorts. Every buffer of a returned design holds its limit
+after placement: an excess is planned around by reserving it under the
+limits, and if it remains the result is an error naming the stage.
+It takes the wire's resistance and capacitance per DBU, the capacitance of
+every sink pin by `(cell, pin)`, and the buffer cells that may be inserted,
+each with its pins, input capacitance, drive resistance, intrinsic delay and
+largest load. Each LEF buffer master supplies one input, one output and
+one electrical model. Capacitance is in fF, resistance in ohms and delay in fs, the
+units of the kernel. The delay model counts, below every driver, the wire
+and the pin capacitances down to the next buffer inputs, and adds to every
+sink below a buffer its intrinsic delay and its drive resistance times its
+load; the module documentation states the method, with its sources, the
+policies that refuse a net, and the report schema `ariadne-pnr/cts/1`, whose
+lists are bounded and byte-identical across runs.
+
+The tree is measured three times and the report names the phase of every
+figure: *designed*, before legalization, when the balance of the kernel
+holds; *legalized*, the designed wire with every pin where the final
+placement puts it, each edge lengthened to the distance between its final
+ends; and *rebalanced*, the embedding run again from the final pin
+positions, the faster side of each merge taking detour wire. With
+positive wire resistance, the designed and rebalanced skew is zero within
+`cts::buffer::SKEW_BOUND`, relative to the largest arrival. If wire delay
+cannot equalize two branches, the pass returns `CtsError::Unbalanceable`.
+A measured skew above the bound returns `BufferError::SkewExceeded`.
+
+`tests/fixtures/cts` is a placed design written for this pass: a clock
+driver, sixteen flip-flop-like sinks in two rows, eight unrelated data nets
+and wildcard supply nets, on an original cell library of two clock buffers,
+two sinks, a driver and a filler. With a wire of 1 ohm and 1e-4 fF per DBU,
+clock pins of 2 fF and two buffer cells (1 fF input, 1 ohm, 10 fs and a 6 fF
+limit; 2 fF, 0.5 ohm, 8 fs and 20 fF), the pass inserts five buffers, all
+the larger cell since every merge loads it with more than 6 fF: the source
+drives one, that buffer drives four, and each of those drives four sinks
+through junctions. Two of them target sites that fixed fillers hold and
+legalization moves them by 1,000 DBU, so the designed wire, 99,500 DBU long
+with a latency of 121,638.7 fs and no skew, reads 8,425 fs of skew once
+legalized; the rebalanced wire is 106,500 DBU long with a latency of
+132,463.9 fs and no skew within the bound. The largest load is 11.5 fF on
+the buffer at the top merge, under its 20 fF limit. `tests/cts_fixture.rs`
+reads the written DEF back, finds it legal, walks the tree from the source
+through the buffers to every sink exactly once, checks the unrelated nets
+unchanged, and recomputes every stage load and sink arrival from the final
+placement by the documented model. OpenROAD `26Q3-1510-g6cb3f2b704` reads
+the fixture LEFs and the written DEF through `tests/openroad-import.tcl`,
+copied into a temporary tree with them in place of the recipe's default
+inputs, with no warning or error line: `Created 15 nets and 48 connections.`,
+`Created 2 special nets and 52 connections.` and `ARIADNE IMPORT OK
+regular_nets=15 special_nets=2 connections=111`, the connection count of
+every net as the tree has it, the wildcard supply nets reaching the five
+new instances. `tests/cts_buffer.rs` runs the pass on smaller designs built
+from the same library: a four-sink case whose three buffers and path delays
+are summed by hand, a sixteen-sink case of unequal loads, every refusal with
+its typed error, identical DEF and JSON from identical requests, and a
+600-sink tree whose report truncates its lists while its summary covers the
+whole tree. Run them with:
+
+```
+cargo test -p ariadne-pnr --test cts_buffer --test cts_fixture -- --nocapture
+```
+
 ### Placement keep-outs
 
 A `PLACEMENT` blockage and the `HALO` of a `FIXED` or `COVER` component

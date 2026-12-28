@@ -28,7 +28,7 @@ use crate::def::{
     Design, Net, NetKind, PhysicalNet, Pin as DefPin, PinName, PinShape, Placement, RouteSegment,
     Taper, ViaDefinition, ViaGeometry, ViaReference,
 };
-use crate::geometry::on_component;
+use crate::geometry::{on_component, DbuScale};
 use crate::lef::{LayerKind, Macro, PinUse, Shape, Technology};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -62,7 +62,7 @@ fn overlap(a: &Rect, b: &Rect) -> (i128, i128) {
 
 /// The rectangles of a rectilinear polygon, one per horizontal slab and
 /// interval, or `None` when an edge is neither horizontal nor vertical.
-fn slabs(points: &[(i128, i128)]) -> Option<Vec<Rect>> {
+pub(crate) fn slabs(points: &[(i128, i128)]) -> Option<Vec<Rect>> {
     let edges = || points.iter().zip(points.iter().cycle().skip(1));
     if points.len() < 4 || edges().any(|(a, b)| a.0 != b.0 && a.1 != b.1) {
         return None;
@@ -90,7 +90,7 @@ fn slabs(points: &[(i128, i128)]) -> Option<Vec<Rect>> {
 }
 
 /// Disjoint sets of terminals and shapes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Sets(Vec<usize>);
 
 impl Sets {
@@ -120,23 +120,38 @@ struct Drawn {
     node: usize,
 }
 
-struct Terminal {
-    label: String,
+struct Terminal<'a> {
+    pin: PinName<'a>,
+    port: usize,
     node: usize,
     /// Drawn on masterslice layers alone, which DEF wiring does not reach.
     well_only: bool,
+}
+
+impl Terminal<'_> {
+    fn label(&self) -> String {
+        match self.pin {
+            PinName::Top(name) => format!("PIN {name}"),
+            PinName::Component(component, pin) => format!("{component}/{pin}"),
+        }
+    }
 }
 
 #[derive(Default)]
 struct Judged<'a> {
     name: &'a str,
     supply: bool,
-    terminals: Vec<Terminal>,
+    terminals: Vec<Terminal<'a>>,
     /// Why part of the net was not built: the first few, and how many.
     unbuilt: Vec<Finding>,
     unbuilt_beyond: usize,
     well_pins: usize,
     regular_wiring: bool,
+    /// Set for a component pin that no net connects, drawn for a placement
+    /// guard as a net of its own: the pin, with `name` the component.
+    unused: Option<&'a str>,
+    /// The nodes of the net's routed metal, kept for a placement guard.
+    routed: Vec<usize>,
 }
 
 /// One shape of a via about its origin: the layer, the rectangle.
@@ -145,6 +160,20 @@ type ViaShapes = Vec<(usize, Rect)>;
 /// Why a part of a net cannot be drawn.
 type Unbuilt = (&'static str, String);
 
+fn lef_dbu(lef: DbuScale, def: Option<DbuScale>, value: i64) -> Result<i64, Unbuilt> {
+    if def == Some(lef) {
+        return Ok(value);
+    }
+    def.and_then(|scale| lef.convert_to(scale, i128::from(value)))
+        .and_then(|value| i64::try_from(value).ok())
+        .ok_or_else(|| {
+            (
+                "inexact_lef_geometry",
+                format!("{value} LEF database units do not convert to DEF database units"),
+            )
+        })
+}
+
 struct Builder<'a> {
     design: &'a Design,
     technology: &'a Technology,
@@ -152,6 +181,8 @@ struct Builder<'a> {
     limit: usize,
     /// Whether the default extension of regular wire ends is left out.
     bare_ends: bool,
+    /// Abstract pins with no shapes contribute no placement metal.
+    allow_abstract_pins: bool,
     layers: HashMap<&'a str, usize>,
     macros: HashMap<&'a str, &'a Macro>,
     components: HashMap<&'a str, &'a crate::def::Component>,
@@ -160,9 +191,66 @@ struct Builder<'a> {
     sets: Sets,
     shapes: Vec<Drawn>,
     seen: HashMap<(usize, usize, Rect), usize>,
+    /// The node of every shape drawn, including one that was drawn before.
+    log: Vec<usize>,
 }
 
 impl<'a> Builder<'a> {
+    fn new(
+        design: &'a Design,
+        technology: &'a Technology,
+        stack: Option<&'a Stack>,
+        limit: usize,
+        bare_ends: bool,
+    ) -> Self {
+        Self {
+            design,
+            technology,
+            stack,
+            limit,
+            bare_ends,
+            allow_abstract_pins: false,
+            layers: technology
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(at, layer)| (layer.name.as_str(), at))
+                .collect(),
+            macros: technology
+                .macros
+                .iter()
+                .map(|m| (m.name.as_str(), m))
+                .collect(),
+            components: design
+                .components
+                .iter()
+                .map(|c| (c.name.as_str(), c))
+                .collect(),
+            pins: design.pins.iter().map(|p| (p.name.as_str(), p)).collect(),
+            vias: HashMap::new(),
+            sets: Sets::default(),
+            shapes: Vec::new(),
+            seen: HashMap::new(),
+            log: Vec::new(),
+        }
+    }
+
+    /// Whether the LEF makes `pin` a power or a ground pin.
+    fn is_supply_pin(&self, pin: PinName<'_>) -> bool {
+        let PinName::Component(component, pin) = pin else {
+            return false;
+        };
+        self.components
+            .get(component)
+            .and_then(|known| self.macros.get(known.model.as_str()))
+            .and_then(|macro_| macro_.pins.iter().find(|known| known.name == pin))
+            .is_some_and(|pin| matches!(pin.purpose, PinUse::Power | PinUse::Ground))
+    }
+
+    fn lef_dbu(&self, value: i64) -> Result<i64, Unbuilt> {
+        lef_dbu(self.technology.scale, self.design.scale, value)
+    }
+
     fn layer(&self, name: &str) -> Result<usize, Unbuilt> {
         self.layers
             .get(name)
@@ -176,11 +264,13 @@ impl<'a> Builder<'a> {
 
     /// The node of a shape of `net`, the same one for the same shape again.
     fn draw(&mut self, net: usize, layer: usize, rect: Rect) -> usize {
-        if let Some(node) = self.seen.get(&(net, layer, rect)) {
-            return *node;
+        if let Some(&node) = self.seen.get(&(net, layer, rect)) {
+            self.log.push(node);
+            return node;
         }
         let node = self.sets.add();
         self.seen.insert((net, layer, rect), node);
+        self.log.push(node);
         self.shapes.push(Drawn {
             net,
             layer,
@@ -191,7 +281,14 @@ impl<'a> Builder<'a> {
     }
 
     /// One terminal of `net`, its shapes joined by the pin.
-    fn terminal(&mut self, at: usize, net: &mut Judged<'a>, label: &str, drawn: &[(usize, Rect)]) {
+    fn terminal(
+        &mut self,
+        at: usize,
+        net: &mut Judged<'a>,
+        pin: PinName<'a>,
+        port: usize,
+        drawn: &[(usize, Rect)],
+    ) {
         let node = self.sets.add();
         let mut well_only = true;
         for (layer, rect) in drawn {
@@ -200,13 +297,19 @@ impl<'a> Builder<'a> {
             self.sets.join(node, shape);
         }
         net.terminals.push(Terminal {
-            label: label.to_owned(),
+            pin,
+            port,
             node,
             well_only,
         });
     }
 
     fn unbuilt(&self, net: &mut Judged<'a>, subject: &str, (code, message): Unbuilt) {
+        if self.allow_abstract_pins
+            && matches!(code, "pin_without_geometry" | "wildcard_matches_nothing")
+        {
+            return;
+        }
         if net.unbuilt.len() < self.limit {
             net.unbuilt
                 .push(Finding::new(Status::Unverified, code, subject, message));
@@ -219,8 +322,8 @@ impl<'a> Builder<'a> {
         &mut self,
         at: usize,
         net: &mut Judged<'a>,
-        component: &str,
-        pin: &str,
+        component: &'a str,
+        pin: &'a str,
     ) -> Result<(), Unbuilt> {
         let known = *self.components.get(component).ok_or_else(|| {
             (
@@ -255,18 +358,21 @@ impl<'a> Builder<'a> {
                 format!("the LEF cell {} declares no SIZE", known.model),
             )
         })?;
-        let place = |x: i64, y: i64| {
-            on_component(
+        let (lef, def) = (self.technology.scale, self.design.scale);
+        let convert = |(x, y)| Ok::<_, Unbuilt>((lef_dbu(lef, def, x)?, lef_dbu(lef, def, y)?));
+        let (size, origin) = (convert(size)?, convert(macro_.origin)?);
+        let place = |point| {
+            let (x, y) = convert(point)?;
+            Ok::<_, Unbuilt>(on_component(
                 position.orientation,
                 position.location,
                 size,
-                macro_.origin,
+                origin,
                 (2 * i128::from(x), 2 * i128::from(y)),
-            )
+            ))
         };
-        let label = format!("{component}/{pin}");
         let (mut drawn_ports, mut wells) = (0, 0);
-        for port in &declared.ports {
+        for (port_index, port) in declared.ports.iter().enumerate() {
             let mut drawn = Vec::new();
             for geometry in &port.geometry {
                 if self.stack.is_some_and(|stack| {
@@ -279,14 +385,18 @@ impl<'a> Builder<'a> {
                 for shape in &geometry.shapes {
                     match shape {
                         Shape::Rect(a, b) => {
-                            drawn.push((layer, rect(place(a.0, a.1), place(b.0, b.1))));
+                            drawn.push((layer, rect(place(*a)?, place(*b)?)));
                         }
                         Shape::Polygon(points) => {
-                            let points: Vec<_> = points.iter().map(|p| place(p.0, p.1)).collect();
+                            let points = points
+                                .iter()
+                                .copied()
+                                .map(place)
+                                .collect::<Result<Vec<_>, _>>()?;
                             let parts = slabs(&points).ok_or_else(|| {
                                 (
                                     "shape_unsupported",
-                                    format!("a polygon of {label} is not rectilinear"),
+                                    format!("a polygon of {component}/{pin} is not rectilinear"),
                                 )
                             })?;
                             drawn.extend(parts.into_iter().map(|part| (layer, part)));
@@ -297,7 +407,13 @@ impl<'a> Builder<'a> {
             drawn.retain(|(_, rect)| has_area(rect));
             if !drawn.is_empty() {
                 drawn_ports += 1;
-                self.terminal(at, net, &label, &drawn);
+                self.terminal(
+                    at,
+                    net,
+                    PinName::Component(component, pin),
+                    port_index,
+                    &drawn,
+                );
             }
         }
         if drawn_ports == 0 {
@@ -313,7 +429,7 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn top_pin(&mut self, at: usize, net: &mut Judged<'a>, name: &str) -> Result<(), Unbuilt> {
+    fn top_pin(&mut self, at: usize, net: &mut Judged<'a>, name: &'a str) -> Result<(), Unbuilt> {
         let pin = *self.pins.get(name).ok_or_else(|| {
             (
                 "pin_unknown",
@@ -322,7 +438,10 @@ impl<'a> Builder<'a> {
         })?;
         let label = format!("PIN {name}");
         let mut drawn_ports = 0;
-        for port in &pin.ports {
+        for (port_index, port) in pin.ports.iter().enumerate() {
+            if self.allow_abstract_pins && port.shapes.is_empty() {
+                continue;
+            }
             let (Placement::Placed(position)
             | Placement::Fixed(position)
             | Placement::Cover(position)) = port.placement
@@ -361,7 +480,7 @@ impl<'a> Builder<'a> {
             drawn.retain(|(_, rect)| has_area(rect));
             if !drawn.is_empty() {
                 drawn_ports += 1;
-                self.terminal(at, net, &label, &drawn);
+                self.terminal(at, net, PinName::Top(name), port_index, &drawn);
             }
         }
         if drawn_ports == 0 {
@@ -497,15 +616,20 @@ impl<'a> Builder<'a> {
                 }
             }
         } else if let Some(via) = self.technology.vias.iter().find(|via| via.name == name) {
+            let convert = |(x, y)| Ok(double((self.lef_dbu(x)?, self.lef_dbu(y)?)));
             for entry in &via.layers {
                 let layer = self.layer(&entry.name)?;
                 for shape in &entry.shapes {
                     match shape {
                         crate::lef::ViaShape::Rect { corners, .. } => {
-                            shapes.push((layer, rect(double(corners[0]), double(corners[1]))));
+                            shapes.push((layer, rect(convert(corners[0])?, convert(corners[1])?)));
                         }
                         crate::lef::ViaShape::Polygon { points, .. } => {
-                            let points: Vec<_> = points.iter().map(|p| double(*p)).collect();
+                            let points = points.iter().copied().map(convert).collect::<Result<
+                                Vec<_>,
+                                Unbuilt,
+                            >>(
+                            )?;
                             let parts = slabs(&points).ok_or_else(polygon_error)?;
                             shapes.extend(parts.into_iter().map(|part| (layer, part)));
                         }
@@ -616,7 +740,7 @@ impl<'a> Builder<'a> {
                 (found.width, found.wire_extension)
             }
             None => match &self.technology.layers[layer].kind {
-                LayerKind::Routing(routing) => (routing.width, None),
+                LayerKind::Routing(routing) => (self.lef_dbu(routing.width)?, None),
                 _ => {
                     return Err((
                         "wire_width_unknown",
@@ -723,6 +847,66 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// Existing DEF metal that can obstruct a placement, in twice DEF units:
+/// routes (including via pads and patches) and placed top-level pin shapes.
+pub(crate) struct PlacementMetal<'a> {
+    pub net: &'a str,
+    pub layer: &'a str,
+    pub rect: Rect,
+}
+
+/// Draws the existing metal using the same rules as the DEF geometry check.
+pub(crate) fn placement_metal<'a>(
+    design: &'a Design,
+    technology: &'a Technology,
+) -> Result<Vec<PlacementMetal<'a>>, (String, String)> {
+    let mut builder = Builder::new(design, technology, None, 1, false);
+    let nets = design.physical_nets();
+    for (at, physical) in nets.iter().enumerate() {
+        let mut net = Judged {
+            name: physical.name,
+            ..Judged::default()
+        };
+        builder.wiring(at, &mut net, physical);
+        if let Some(finding) = net.unbuilt.pop() {
+            return Err((physical.name.to_owned(), finding.message));
+        }
+        for pin in physical.connections().filter_map(|pin| match pin {
+            PinName::Top(name) => Some(name),
+            PinName::Component(..) => None,
+        }) {
+            if builder
+                .pins
+                .get(pin)
+                .is_some_and(|pin| pin.ports.iter().all(|port| port.shapes.is_empty()))
+            {
+                continue;
+            }
+            builder
+                .top_pin(at, &mut net, pin)
+                .map_err(|(_, reason)| (physical.name.to_owned(), reason))?;
+            if builder.shapes.len() > MAX_SHAPES {
+                break;
+            }
+        }
+        if builder.shapes.len() > MAX_SHAPES {
+            return Err((
+                physical.name.to_owned(),
+                format!("the design has more than {MAX_SHAPES} shapes"),
+            ));
+        }
+    }
+    Ok(builder
+        .shapes
+        .into_iter()
+        .map(|shape| PlacementMetal {
+            net: nets[shape.net].name,
+            layer: technology.layers[shape.layer].name.as_str(),
+            rect: shape.rect,
+        })
+        .collect())
+}
+
 /// A packed tree of rectangles, searched for those that meet a given one.
 struct Tree {
     /// The indices of the shapes, in leaf order.
@@ -815,12 +999,149 @@ impl Drawing<'_> {
         };
         let apart = terminals.iter().zip(&roots).filter(|(_, r)| **r != main);
         let wells = apart.clone().all(|(t, _)| t.well_only);
-        (apart.map(|(t, _)| t.label.clone()).collect(), size, wells)
+        (apart.map(|(t, _)| t.label()).collect(), size, wells)
     }
 
     fn open(&mut self, at: usize) -> bool {
         !self.apart(at).0.is_empty()
     }
+}
+
+/// Visit each distinct pair of shapes that meets on a layer.
+fn contacts(shapes: &[Drawn], mut visit: impl FnMut(&Drawn, &Drawn, Rect)) {
+    let mut by_layer: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (at, shape) in shapes.iter().enumerate() {
+        by_layer.entry(shape.layer).or_default().push(at);
+    }
+    for members in by_layer.into_values() {
+        let tree = Tree::new(shapes, members.clone());
+        for at in members {
+            let a = &shapes[at];
+            tree.meeting(&a.rect, |other| {
+                if other > at {
+                    let b = &shapes[other];
+                    let intersection = [
+                        a.rect[0].max(b.rect[0]),
+                        a.rect[1].max(b.rect[1]),
+                        a.rect[2].min(b.rect[2]),
+                        a.rect[3].min(b.rect[3]),
+                    ];
+                    visit(a, b, intersection);
+                }
+            });
+        }
+    }
+}
+
+fn join_contact(sets: &mut Sets, a: &Drawn, b: &Drawn, [x1, y1, x2, y2]: Rect) {
+    if x1 < x2 || y1 < y2 {
+        sets.join(a.node, b.node);
+    }
+}
+
+struct MetalDrawing<'a> {
+    builder: Builder<'a>,
+    nets: Vec<Judged<'a>>,
+}
+
+fn draw_metal<'a>(
+    design: &'a Design,
+    technology: &'a Technology,
+    stack: Option<&'a Stack>,
+    limit: usize,
+    bare_ends: bool,
+    for_placement: bool,
+) -> Result<MetalDrawing<'a>, (&'a str, Unbuilt)> {
+    let mut builder = Builder::new(design, technology, stack, limit, bare_ends);
+    builder.allow_abstract_pins = for_placement;
+    let mut nets = Vec::new();
+    for (at, physical) in design.physical_nets().into_iter().enumerate() {
+        let mut net = Judged {
+            name: physical.name,
+            supply: physical.is_supply(),
+            ..Judged::default()
+        };
+        builder.connections(at, &mut net, &physical);
+        let unrouted = builder.log.len();
+        builder.wiring(at, &mut net, &physical);
+        if for_placement {
+            // A wire that lies exactly on a pin's shape is routed metal too.
+            net.routed = builder.log[unrouted..].to_vec();
+            // A design need not state `USE` on the net of its supply pins.
+            net.supply |= net.terminals.iter().any(|t| builder.is_supply_pin(t.pin));
+            if let Some(finding) = net.unbuilt.pop() {
+                return Err((physical.name, (finding.code, finding.message)));
+            }
+        }
+        nets.push(net);
+        if builder.shapes.len() > MAX_SHAPES {
+            return Err((
+                physical.name,
+                (
+                    "shape_limit",
+                    format!("the design has more than {MAX_SHAPES} shapes, so none are judged"),
+                ),
+            ));
+        }
+    }
+    if for_placement {
+        draw_unused(&mut builder, &mut nets)
+            .map_err(|(component, finding)| (component, (finding.code, finding.message)))?;
+    }
+    Ok(MetalDrawing { builder, nets })
+}
+
+/// Draws every component pin that no net connects. Its metal is as real as
+/// any other: a net that touches it gains whatever drives or loads it.
+fn draw_unused<'a>(
+    builder: &mut Builder<'a>,
+    nets: &mut Vec<Judged<'a>>,
+) -> Result<(), (&'a str, Finding)> {
+    let connected: BTreeSet<(&str, &str)> = nets
+        .iter()
+        .flat_map(|net| &net.terminals)
+        .filter_map(|terminal| match terminal.pin {
+            PinName::Component(component, pin) => Some((component, pin)),
+            PinName::Top(_) => None,
+        })
+        .collect();
+    let design = builder.design;
+    for component in &design.components {
+        let Some(&macro_) = builder.macros.get(component.model.as_str()) else {
+            continue;
+        };
+        for pin in &macro_.pins {
+            let name = component.name.as_str();
+            if connected.contains(&(name, pin.name.as_str())) {
+                continue;
+            }
+            let mut net = Judged {
+                name,
+                supply: matches!(pin.purpose, PinUse::Power | PinUse::Ground),
+                unused: Some(pin.name.as_str()),
+                ..Judged::default()
+            };
+            if let Err(why) = builder.component_pin(nets.len(), &mut net, name, &pin.name) {
+                builder.unbuilt(&mut net, name, why);
+            }
+            if let Some(finding) = net.unbuilt.pop() {
+                return Err((name, finding));
+            }
+            nets.push(net);
+            if builder.shapes.len() > MAX_SHAPES {
+                return Err((
+                    name,
+                    Finding::new(
+                        Status::Unverified,
+                        "shape_limit",
+                        name,
+                        format!("the design has more than {MAX_SHAPES} shapes"),
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn draw<'a>(
@@ -830,95 +1151,251 @@ fn draw<'a>(
     limit: usize,
     bare_ends: bool,
 ) -> Result<Drawing<'a>, Unbuilt> {
-    let mut builder = Builder {
-        design,
-        technology,
-        stack,
-        limit,
-        bare_ends,
-        layers: technology
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(at, layer)| (layer.name.as_str(), at))
-            .collect(),
-        macros: technology
-            .macros
-            .iter()
-            .map(|m| (m.name.as_str(), m))
-            .collect(),
-        components: design
-            .components
-            .iter()
-            .map(|c| (c.name.as_str(), c))
-            .collect(),
-        pins: design.pins.iter().map(|p| (p.name.as_str(), p)).collect(),
-        vias: HashMap::new(),
-        sets: Sets::default(),
-        shapes: Vec::new(),
-        seen: HashMap::new(),
-    };
-    let mut nets = Vec::new();
-    for (at, physical) in design.physical_nets().into_iter().enumerate() {
-        let mut net = Judged {
-            name: physical.name,
-            supply: physical.is_supply(),
-            ..Judged::default()
-        };
-        builder.connections(at, &mut net, &physical);
-        builder.wiring(at, &mut net, &physical);
-        nets.push(net);
-        if builder.shapes.len() > MAX_SHAPES {
-            return Err((
-                "shape_limit",
-                format!("the design has more than {MAX_SHAPES} shapes, so none are judged"),
-            ));
-        }
-    }
+    let MetalDrawing { builder, nets } =
+        draw_metal(design, technology, stack, limit, bare_ends, false).map_err(|(_, why)| why)?;
     let Builder {
         mut sets, shapes, ..
     } = builder;
     let mut shorts = vec![BTreeMap::new(); nets.len()];
-    let mut by_layer: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (at, shape) in shapes.iter().enumerate() {
-        by_layer.entry(shape.layer).or_default().push(at);
-    }
-    for (layer, members) in by_layer {
-        let tree = Tree::new(&shapes, members.clone());
-        for at in members {
-            let a = &shapes[at];
-            tree.meeting(&a.rect, |other| {
-                if other <= at {
-                    return;
-                }
-                let b = &shapes[other];
-                let (x, y) = overlap(&a.rect, &b.rect);
-                if a.net == b.net {
-                    if x > 0 || y > 0 {
-                        sets.join(a.node, b.node);
-                    }
-                    return;
-                }
-                let at_rect = [
-                    a.rect[0].max(b.rect[0]),
-                    a.rect[1].max(b.rect[1]),
-                    a.rect[2].min(b.rect[2]),
-                    a.rect[3].min(b.rect[3]),
-                ];
-                let contact = (layer, at_rect);
-                for (net, partner) in [(a.net, b.net), (b.net, a.net)] {
-                    let known = shorts[net].entry(partner).or_insert(contact);
-                    *known = (*known).min(contact);
-                }
-            });
+    contacts(&shapes, |a, b, rect| {
+        if a.net == b.net {
+            join_contact(&mut sets, a, b, rect);
+        } else {
+            let contact = (a.layer, rect);
+            for (net, partner) in [(a.net, b.net), (b.net, a.net)] {
+                let known = shorts[net].entry(partner).or_insert(contact);
+                *known = (*known).min(contact);
+            }
         }
-    }
+    });
     Ok(Drawing {
         nets,
         sets,
         shorts,
         shapes: shapes.len(),
     })
+}
+
+pub(crate) enum PlacementError {
+    Unverified { net: String, reason: String },
+    Short { net: String, other_net: String },
+    Open { net: String },
+}
+
+/// The net or unconnected signal pin a shape belongs to. An unconnected
+/// supply pin names nothing: it only conducts.
+fn electrical_name<'a>(net: &Judged<'a>) -> Option<(&'a str, Option<&'a str>)> {
+    (net.unused.is_none() || !net.supply).then_some((net.name, net.unused))
+}
+
+fn spelled((name, unused): (&str, Option<&str>)) -> String {
+    match unused {
+        Some(pin) => format!("{name}/{pin}"),
+        None => name.to_owned(),
+    }
+}
+
+fn short_between(first: (&str, Option<&str>), second: (&str, Option<&str>)) -> PlacementError {
+    let mut names = [spelled(first), spelled(second)];
+    names.sort_unstable();
+    let [net, other_net] = names;
+    PlacementError::Short { net, other_net }
+}
+
+/// Every shape that touches another conducts to it, whatever nets the two
+/// are drawn for.
+fn conductors(drawing: &MetalDrawing) -> Sets {
+    let mut sets = drawing.builder.sets.clone();
+    contacts(&drawing.builder.shapes, |a, b, rect| {
+        if a.net == b.net {
+            join_contact(&mut sets, a, b, rect);
+        } else {
+            sets.join(a.node, b.node);
+        }
+    });
+    sets
+}
+
+/// A conductor of `after` must not reach two names that `before` kept
+/// electrically apart, even by way of pins no net connects.
+fn new_bridge(before: &MetalDrawing, after: &MetalDrawing) -> Option<PlacementError> {
+    let mut old = conductors(before);
+    // All the metal of one name is one electrical node.
+    let mut names = HashMap::new();
+    for shape in &before.builder.shapes {
+        if let Some(name) = electrical_name(&before.nets[shape.net]) {
+            let node = *names.entry(name).or_insert(shape.node);
+            old.join(node, shape.node);
+        }
+    }
+    let mut new = conductors(after);
+    let mut reached = HashMap::new();
+    for shape in &after.builder.shapes {
+        let Some(name) = electrical_name(&after.nets[shape.net]) else {
+            continue;
+        };
+        // A name `before` did not draw stands apart from every other.
+        let class = names.get(&name).map(|&node| old.find(node));
+        let root = new.find(shape.node);
+        let &mut (first, known) = reached.entry(root).or_insert((name, class));
+        if first != name && (class.is_none() || class != known) {
+            return Some(short_between(first, name));
+        }
+    }
+    None
+}
+
+/// Joins each net's metal, and whatever a pin no net connects carries: a
+/// rail can be the only path between two parts of a net.
+fn join_through_unused(drawing: &mut MetalDrawing) {
+    let MetalDrawing { builder, nets } = drawing;
+    let sets = &mut builder.sets;
+    contacts(&builder.shapes, |a, b, rect| {
+        if a.net == b.net || nets[a.net].unused.is_some() || nets[b.net].unused.is_some() {
+            join_contact(sets, a, b, rect);
+        }
+    });
+}
+
+/// Guard electrical connectivity across a placement edit and clock split.
+/// New shorts, direct or through pins no net connects, splits of existing
+/// connected groups and new supply pins off a routed or connected supply are
+/// errors. A design can be partially wired before and after the edit.
+pub(crate) fn verify_placement_connectivity(
+    before: &Design,
+    after: &Design,
+    technology: &Technology,
+    clock: &str,
+) -> Result<(), PlacementError> {
+    let draw = |design| {
+        draw_metal(design, technology, None, 1, false, true).map_err(|(net, (_, reason))| {
+            PlacementError::Unverified {
+                net: net.to_owned(),
+                reason,
+            }
+        })
+    };
+    let mut before = draw(before)?;
+    let mut after = draw(after)?;
+
+    let old_nets: HashMap<_, _> = before
+        .nets
+        .iter()
+        .enumerate()
+        .map(|(i, n)| ((n.name, n.unused), i))
+        .collect();
+    let existed = |shape: &Drawn| {
+        let net = &after.nets[shape.net];
+        old_nets.get(&(net.name, net.unused)).is_some_and(|&net| {
+            before
+                .builder
+                .seen
+                .contains_key(&(net, shape.layer, shape.rect))
+        })
+    };
+    let mut short = None;
+    contacts(&after.builder.shapes, |a, b, _| {
+        if a.net != b.net && short.is_none() && !(existed(a) && existed(b)) {
+            let (first, second) = (&after.nets[a.net], &after.nets[b.net]);
+            // Abutting supply rails that no net connects are how a row is
+            // built. Two signal pins stay apart even with no net on either:
+            // they may both be drivers.
+            let harmless = match (first.unused, second.unused) {
+                (Some(_), Some(_)) => first.supply || second.supply,
+                (Some(_), None) => first.supply && second.supply,
+                (None, Some(_)) => first.supply && second.supply,
+                (None, None) => false,
+            };
+            if harmless {
+                return;
+            }
+            short = Some(short_between(
+                (first.name, first.unused),
+                (second.name, second.unused),
+            ));
+        }
+    });
+    if let Some(short) = short.or_else(|| new_bridge(&before, &after)) {
+        return Err(short);
+    }
+
+    join_through_unused(&mut before);
+    join_through_unused(&mut after);
+    // Compare the partitions by typed endpoint and port: a partial net may
+    // already have several groups, each of which must stay connected.
+    let mut new_roots = HashMap::new();
+    for net in &after.nets {
+        for terminal in &net.terminals {
+            let root = after.builder.sets.find(terminal.node);
+            new_roots.insert((net.name, terminal.pin, terminal.port), root);
+        }
+    }
+    let mut groups = HashMap::new();
+    for net in before.nets.iter().filter(|net| net.name != clock) {
+        for terminal in &net.terminals {
+            let old_root = before.builder.sets.find(terminal.node);
+            let new_root = new_roots
+                .get(&(net.name, terminal.pin, terminal.port))
+                .copied();
+            // Keyed by net: a floating rail may already join two of them.
+            let group = groups.entry((net.name, old_root)).or_insert(new_root);
+            if new_root.is_none() || *group != new_root {
+                return Err(PlacementError::Open {
+                    net: net.name.to_owned(),
+                });
+            }
+        }
+    }
+    // Every pin the edit adds to a supply must reach its reference metal: the
+    // one group its terminals formed, by route or abutment, else any of its
+    // routes. A supply with neither has no grid to join. Wells are not routed.
+    for net in after
+        .nets
+        .iter()
+        .filter(|net| net.supply && net.unused.is_none())
+    {
+        let Some(&at) = old_nets.get(&(net.name, None)) else {
+            continue;
+        };
+        let old: Vec<_> = before.nets[at]
+            .terminals
+            .iter()
+            .filter(|terminal| !terminal.well_only)
+            .collect();
+        let roots: BTreeSet<_> = old
+            .iter()
+            .map(|terminal| before.builder.sets.find(terminal.node))
+            .collect();
+        let routed = !net.routed.is_empty();
+        let grouped = roots.len() == 1 && (old.len() > 1 || routed);
+        if !grouped && !routed {
+            continue;
+        }
+        let known: BTreeSet<_> = old.iter().map(|t| (t.pin, t.port)).collect();
+        let reference: Vec<usize> = if grouped {
+            net.terminals
+                .iter()
+                .filter(|t| known.contains(&(t.pin, t.port)))
+                .map(|t| t.node)
+                .collect()
+        } else {
+            net.routed.clone()
+        };
+        let grid: BTreeSet<_> = reference
+            .into_iter()
+            .map(|node| after.builder.sets.find(node))
+            .collect();
+        for terminal in net.terminals.iter().filter(|t| !t.well_only) {
+            if !known.contains(&(terminal.pin, terminal.port))
+                && !grid.contains(&after.builder.sets.find(terminal.node))
+            {
+                return Err(PlacementError::Open {
+                    net: net.name.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The `def_geometry` check of the signal nets and that of the supply nets.

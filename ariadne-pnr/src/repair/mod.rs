@@ -227,7 +227,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 mod edit;
-mod electrical;
+pub(crate) mod electrical;
 mod guidance;
 mod report;
 

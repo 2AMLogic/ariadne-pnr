@@ -2,12 +2,13 @@
 //! which of them drive it, and the wire a net needs. The documentation of
 //! [`super`] gives the units and the load model.
 use super::{RepairError, RepairOptions};
+use crate::check::{placement_metal, slabs};
 use crate::def::PinDirection as PortDirection;
 use crate::def::Use;
 use crate::def::{Connection, Design, Placement, Position};
 use crate::geometry::DbuScale;
 use crate::lef::{LayerKind, Macro, PinDirection, PinUse, Shape, Technology};
-use crate::legalize::LegalizeError;
+use crate::legalize::{LegalizeError, Legalized};
 use crate::metrics::geometry::Library;
 use crate::metrics::steiner::{self, SteinerError};
 use crate::metrics::{macro_library, pin_bounds};
@@ -212,7 +213,7 @@ pub(super) struct Wire {
 
 /// The design's pins in DEF database units, with the directions of LEF and
 /// the declared capacitances.
-pub(super) struct Geometry<'a> {
+pub(crate) struct Geometry<'a> {
     design: &'a Design,
     library: Library<'a>,
     macros: HashMap<&'a str, Option<&'a Macro>>,
@@ -222,12 +223,22 @@ pub(super) struct Geometry<'a> {
     ports: HashMap<&'a str, usize>,
     pin_capacitance: HashMap<&'a str, HashMap<&'a str, f64>>,
     port_capacitance: HashMap<&'a str, f64>,
-    wires: Vec<Piece<'a>>,
+    obstacles: Vec<Piece<'a>>,
 }
 
 impl<'a> Geometry<'a> {
     /// Converts the macros `design` instantiates.
-    pub(super) fn build(
+    pub(crate) fn build(
+        design: &'a Design,
+        technology: &'a Technology,
+        options: &'a RepairOptions,
+    ) -> Result<Self, RepairError> {
+        let mut geometry = Self::build_pins(design, technology, options)?;
+        geometry.obstacles = wire_pieces(design, technology, technology.scale, geometry.def_scale);
+        Ok(geometry)
+    }
+
+    pub(crate) fn build_pins(
         design: &'a Design,
         technology: &'a Technology,
         options: &'a RepairOptions,
@@ -266,8 +277,26 @@ impl<'a> Geometry<'a> {
             ports,
             pin_capacitance,
             port_capacitance,
-            wires: wire_pieces(design, technology, technology.scale, def_scale),
+            obstacles: Vec::new(),
         })
+    }
+
+    /// Checks placement against drawn DEF metal, including ports and
+    /// nondefault routes. A drawing failure makes the edit unverifiable.
+    pub(crate) fn with_def_metal(
+        mut self,
+        technology: &'a Technology,
+    ) -> Result<Self, (String, String)> {
+        self.obstacles = placement_metal(self.design, technology)?
+            .into_iter()
+            .map(|metal| Piece {
+                net: metal.net,
+                layer: Some(metal.layer),
+                solid: metal.rect,
+                may: metal.rect,
+            })
+            .collect();
+        Ok(self)
     }
 
     /// How the guidance spells a connection: `instance/pin`, or the name of
@@ -318,7 +347,7 @@ impl<'a> Geometry<'a> {
         before: Option<(&str, Position)>,
         after: (&str, Position),
     ) -> Option<RoutingObjection> {
-        if self.wires.is_empty() {
+        if self.obstacles.is_empty() {
             return None;
         }
         let old = before.map_or_else(Vec::new, |(cell, at)| self.metal(cell, at));
@@ -343,7 +372,7 @@ impl<'a> Geometry<'a> {
                 .chain(&new)
                 .any(|shape| shape.pin == owner && shape.supply);
             let nets = owner.map_or_else(HashSet::new, |pin| self.nets_of(instance, after.0, pin));
-            for wire in &self.wires {
+            for wire in &self.obstacles {
                 let touches = |metal: &[(&str, [i128; 4])], rect: &[i128; 4]| {
                     metal.iter().any(|(on, shape)| {
                         wire.layer.is_none_or(|layer| layer == *on)
@@ -429,13 +458,28 @@ impl<'a> Geometry<'a> {
         let obstructions = macro_.obstructions.iter().map(|layer| (None, false, layer));
         pins.chain(obstructions)
             .flat_map(|(pin, supply, layer)| {
-                layer.shapes.iter().filter_map(move |shape| {
-                    Some(Metal {
-                        pin,
-                        supply,
-                        layer: layer.layer.as_str(),
-                        rect: bounds(shape.vertices().map(place))?,
-                    })
+                layer.shapes.iter().flat_map(move |shape| {
+                    // A polygon is its pieces: the empty corners of its
+                    // bounding box are no metal.
+                    let pieces = match shape {
+                        Shape::Polygon(_) => shape
+                            .vertices()
+                            .map(place)
+                            .collect::<Option<Vec<_>>>()
+                            .and_then(|points| slabs(&points)),
+                        Shape::Rect(..) => None,
+                    };
+                    pieces
+                        .unwrap_or_else(|| {
+                            bounds(shape.vertices().map(place)).into_iter().collect()
+                        })
+                        .into_iter()
+                        .map(move |rect| Metal {
+                            pin,
+                            supply,
+                            layer: layer.layer.as_str(),
+                            rect,
+                        })
                 })
             })
             .collect()
@@ -529,6 +573,90 @@ impl<'a> Geometry<'a> {
             .collect()
     }
 
+    /// Legalizes `edited`, an edit of this geometry's `design` that only
+    /// appends components or changes the cells in `resized`, without taking
+    /// an instance off its routed wiring. A `PLACED` instance with a wired
+    /// signal pin is an obstacle to the legalizer, then what it was. One
+    /// whose move would take a supply pin off its routed wiring or bring
+    /// metal onto another net's is held where it was and the design
+    /// legalized again; each retry fixes at least one more instance at its
+    /// original placement.
+    pub(crate) fn legalize_holding(
+        &self,
+        design: &Design,
+        mut edited: Design,
+        resized: &HashMap<usize, String>,
+        run: impl Fn(&Design) -> Result<Legalized, LegalizeError>,
+    ) -> Result<Legalized, LegalizeError> {
+        let wired = self.wired_components();
+        let mut held = HashSet::new();
+        for component in &mut edited.components {
+            if let Placement::Placed(at) = component.placement {
+                if wired.contains(component.name.as_str()) {
+                    component.placement = Placement::Fixed(at);
+                    held.insert(component.name.clone());
+                }
+            }
+        }
+        loop {
+            let mut legalized = run(&edited)?;
+            let stranded = self.stranded(design, resized, &legalized.design);
+            if stranded.is_empty() {
+                for component in &mut legalized.design.components {
+                    if let Placement::Fixed(at) = component.placement {
+                        if held.contains(&component.name) {
+                            component.placement = Placement::Placed(at);
+                        }
+                    }
+                }
+                return Ok(legalized);
+            }
+            for component in &mut edited.components {
+                if let Some(&at) = stranded.get(component.name.as_str()) {
+                    component.placement = Placement::Fixed(at);
+                    held.insert(component.name.clone());
+                }
+            }
+        }
+    }
+
+    /// The instances of `design` whose move in `legalized` would take a
+    /// supply pin off its routed wiring or bring metal onto another net's,
+    /// and where each was. One already held is where it was.
+    fn stranded<'d>(
+        &self,
+        design: &'d Design,
+        resized: &HashMap<usize, String>,
+        legalized: &Design,
+    ) -> HashMap<&'d str, Position> {
+        let position = |placement| match placement {
+            Placement::Placed(at) | Placement::Fixed(at) | Placement::Cover(at) => Some(at),
+            Placement::Unplaced => None,
+        };
+        design
+            .components
+            .iter()
+            .enumerate()
+            .zip(&legalized.components)
+            .filter_map(|((index, before), after)| {
+                let (was, now) = (position(before.placement)?, position(after.placement)?);
+                if was == now {
+                    return None;
+                }
+                let cell = resized.get(&index).unwrap_or(&before.model);
+                self.routing_objection(&before.name, Some((&before.model, was)), (cell, now))
+                    .map(|_| (before.name.as_str(), was))
+            })
+            .collect()
+    }
+
+    /// Whether a new instance of `cell` at `position` would touch existing
+    /// metal of a net it is not on.
+    pub(crate) fn shorts(&self, instance: &str, cell: &str, position: Position) -> bool {
+        self.routing_objection(instance, None, (cell, position))
+            .is_some()
+    }
+
     /// The first supply pin a new instance of `cell` would leave
     /// unconnected. A `( * pin )` connection reaches a new instance; a
     /// design that connects no pin of that supply's kind models none.
@@ -560,21 +688,7 @@ impl<'a> Geometry<'a> {
     /// no other signal pin.
     pub(super) fn buffer_pins(&self, cell: &str) -> Option<(&'a str, &'a str)> {
         let macro_ = self.macros.get(cell).copied().flatten()?;
-        let signal = |pin: &crate::lef::Pin| !matches!(pin.purpose, PinUse::Power | PinUse::Ground);
-        let mut pins = macro_.pins.iter().filter(|pin| signal(pin));
-        let (first, second) = (pins.next()?, pins.next()?);
-        if pins.next().is_some() {
-            return None;
-        }
-        match (first.direction, second.direction) {
-            (PinDirection::Input, PinDirection::Output) => {
-                Some((first.name.as_str(), second.name.as_str()))
-            }
-            (PinDirection::Output, PinDirection::Input) => {
-                Some((second.name.as_str(), first.name.as_str()))
-            }
-            _ => None,
-        }
+        buffer_pins(macro_)
     }
 
     /// Twice the representative point of `pin` of `cell` placed with `N`
@@ -743,4 +857,23 @@ pub(super) fn wire(points: &[(i128, i128)], root: (i128, i128)) -> Result<Wire, 
         length_dbu: tree.length as f64 / 2.0,
         longest_path_dbu: longest as f64 / 2.0,
     })
+}
+
+/// The input and output of a macro with exactly two signal pins.
+pub(crate) fn buffer_pins(macro_: &Macro) -> Option<(&str, &str)> {
+    let signal = |pin: &crate::lef::Pin| !matches!(pin.purpose, PinUse::Power | PinUse::Ground);
+    let mut pins = macro_.pins.iter().filter(|pin| signal(pin));
+    let (first, second) = (pins.next()?, pins.next()?);
+    if pins.next().is_some() {
+        return None;
+    }
+    match (first.direction, second.direction) {
+        (PinDirection::Input, PinDirection::Output) => {
+            Some((first.name.as_str(), second.name.as_str()))
+        }
+        (PinDirection::Output, PinDirection::Input) => {
+            Some((second.name.as_str(), first.name.as_str()))
+        }
+        _ => None,
+    }
 }
