@@ -489,7 +489,7 @@ impl LayerBlockage {
         }
         for shape in &self.shapes {
             if let ViaGeometry::Polygon(points) = shape {
-                super::validate_pin_polygon(points)?;
+                super::validate_polygon(points)?;
             }
         }
         Ok(())
