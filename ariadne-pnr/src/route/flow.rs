@@ -12,8 +12,10 @@
 //!    terminals and the access candidates of each terminal on the track
 //!    graph.
 //! 2. [`super::supply::supply`] gives the GCell grid of the DEF's
-//!    `GCELLGRID` statements, the capacity of each of its edges and the
-//!    layer stack.
+//!    `GCELLGRID` statements, the layer stack and the capacity of each of
+//!    its edges: its tracks less the blockages, the `OBS` of every placed
+//!    component and the wiring of `SPECIALNETS`, which the detailed route
+//!    keeps clear of as well.
 //! 3. Each terminal of a net is one cell of the grid: the cell of its
 //!    cheapest access candidate, on that candidate's layer.
 //!    [`super::global::route`] routes the cells. A run that does not
@@ -421,7 +423,13 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
             findings: bounded(missing.terminals),
         });
     }
-    let supply = supply::supply(design, technology, options.via_cost).map_err(Error::Supply)?;
+    let supply = supply::supply(
+        design,
+        technology,
+        options.via_cost,
+        supply::PlacedObstructions::Included,
+    )
+    .map_err(Error::Supply)?;
     let mut pins = Vec::with_capacity(inputs.nets.len());
     let mut candidates = Vec::with_capacity(inputs.nets.len());
     for net in &inputs.nets {
