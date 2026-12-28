@@ -1,0 +1,61 @@
+# An original deck for the route geometry of the SG13G2-like fixture, in the
+# layer map of layer_map.json. `klt drc --engine klayout --deck-file` runs it
+# as
+#
+#   klayout -b -r route.drc -rd input=<layout> -rd report=<file>.lyrdb
+#
+# Every rule is a value of technology.lef: the WIDTH and narrow-wire spacing
+# of the seven routing layers, the spacing the SPACINGTABLE adds for a wide
+# Metal1 to Metal5 shape, the SPACING of the six cut layers and, per metal
+# side of a cut, the smaller overhang of its ENCLOSURE. Minimum area is not
+# declared by the fixture LEF and not checked. Nothing comes from another
+# tool's deck.
+source($input)
+report("ariadne sg13g2-like route deck", $report)
+m1 = input(1, 0)
+via1 = input(2, 0)
+m2 = input(3, 0)
+via2 = input(4, 0)
+m3 = input(5, 0)
+via3 = input(6, 0)
+m4 = input(7, 0)
+via4 = input(8, 0)
+m5 = input(9, 0)
+topvia1 = input(10, 0)
+tm1 = input(11, 0)
+topvia2 = input(12, 0)
+tm2 = input(13, 0)
+
+[[m1, "metal1", 0.16, 0.18], [m2, "metal2", 0.2, 0.21], [m3, "metal3", 0.2, 0.21],
+ [m4, "metal4", 0.2, 0.21], [m5, "metal5", 0.2, 0.21], [tm1, "topmetal1", 1.64, 1.64],
+ [tm2, "topmetal2", 2.0, 2.0]].each do |layer, name, width, space|
+  layer.width(width.um).output("#{name}.width.1", "#{name} width < #{width}")
+  layer.space(space.um).output("#{name}.space.1", "#{name} spacing < #{space}")
+end
+
+# A shape at least `wide` across that runs 1 um or more beside another.
+[[m1, "metal1", 0.3, 0.22], [m2, "metal2", 0.39, 0.24], [m3, "metal3", 0.39, 0.24],
+ [m4, "metal4", 0.39, 0.24], [m5, "metal5", 0.39, 0.24]].each do |layer, name, wide, space|
+  broad = layer.sized(-(wide / 2 - 0.0005).um).sized((wide / 2 - 0.0005).um) & layer
+  broad.separation(layer, space.um, projection, projecting >= 1.um)
+       .output("#{name}.widespace.1", "#{name} spacing beside a wide shape < #{space}")
+end
+
+[[via1, "via1", 0.22], [via2, "via2", 0.22], [via3, "via3", 0.22], [via4, "via4", 0.22],
+ [topvia1, "topvia1", 0.42], [topvia2, "topvia2", 1.06]].each do |layer, name, space|
+  layer.space(space.um).output("#{name}.space.1", "#{name} spacing < #{space}")
+end
+
+# Every cut plus its required overhang must be covered, including a cut that
+# meets neither conductor.
+[[via1, "via1", m1, "metal1", 0.01], [via1, "via1", m2, "metal2", 0.005],
+ [via2, "via2", m2, "metal2", 0.005], [via2, "via2", m3, "metal3", 0.005],
+ [via3, "via3", m3, "metal3", 0.005], [via3, "via3", m4, "metal4", 0.005],
+ [via4, "via4", m4, "metal4", 0.005], [via4, "via4", m5, "metal5", 0.005],
+ [topvia1, "topvia1", m5, "metal5", 0.1], [topvia1, "topvia1", tm1, "topmetal1", 0.42],
+ [topvia2, "topvia2", tm1, "topmetal1", 0.5], [topvia2, "topvia2", tm2, "topmetal2", 0.5]
+].each do |cut, cut_name, metal, metal_name, margin|
+  (cut.sized(margin.um) - metal).output(
+    "#{metal_name}.#{cut_name}.enclosure.1",
+    "#{metal_name} does not cover #{cut_name} with its #{margin} overhang")
+end

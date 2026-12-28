@@ -1,0 +1,19 @@
+{
+  "schema": "ariadne-pnr/cts-request/1",
+  "net": "clk",
+  "wire": { "resistance_ohm_per_dbu": 1.0, "capacitance_ff_per_dbu": 0.0001 },
+  "buffers": [
+    {
+      "cell": "SgBuf",
+      "input": "A",
+      "output": "Z",
+      "input_capacitance_ff": 1.0,
+      "drive_resistance_ohm": 1.0,
+      "intrinsic_delay_fs": 10.0,
+      "max_load_ff": 12.0
+    }
+  ],
+  "pin_capacitance_ff": [
+    { "cell": "SgFF", "pin": "CK", "capacitance_ff": 2.0 }
+  ]
+}
