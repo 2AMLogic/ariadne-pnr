@@ -1,0 +1,24 @@
+VERSION 5.8 ;
+MACRO Buf
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 0.4 BY 1.0 ;
+  SITE core ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER Across ;
+      RECT 0.0 0.4 0.1 0.6 ;
+    END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER Across ;
+      RECT 0.3 0.4 0.4 0.6 ;
+    END
+  END Y
+END Buf
+END LIBRARY

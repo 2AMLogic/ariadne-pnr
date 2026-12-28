@@ -1,0 +1,43 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN pins ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 4000 4000 ) ;
+ROW r0 core 0 0 N DO 20 BY 1 STEP 200 0 ;
+ROW r1 core 0 1000 FS DO 20 BY 1 STEP 200 0 ;
+ROW r2 core 0 2000 N DO 20 BY 1 STEP 200 0 ;
+ROW r3 core 0 3000 FS DO 20 BY 1 STEP 200 0 ;
+TRACKS X 200 DO 10 STEP 400 LAYER Up ;
+TRACKS Y 200 DO 10 STEP 400 LAYER Across ;
+COMPONENTS 3 ;
+    - u0 Buf + PLACED ( 200 0 ) N ;
+    - u1 Buf + PLACED ( 3400 1000 ) FS ;
+    - u2 Buf + PLACED ( 1600 3000 ) FS ;
+END COMPONENTS
+PINS 7 ;
+    - a + NET a + DIRECTION INPUT + USE SIGNAL ;
+    - b + NET b + DIRECTION INPUT + USE SIGNAL ;
+    - y + NET y + DIRECTION OUTPUT + USE SIGNAL ;
+    - spare + NET spare + DIRECTION INPUT + USE SIGNAL ;
+    - fixed + NET fixed + DIRECTION INPUT + USE SIGNAL
+      + LAYER Across ( 0 -50 ) ( 100 50 ) + FIXED ( 0 2200 ) N ;
+    - vdd + NET vdd + SPECIAL + DIRECTION INOUT + USE POWER ;
+    - vss + NET vss + DIRECTION INOUT + USE GROUND ;
+END PINS
+BLOCKAGES 2 ;
+    - LAYER Up RECT ( 0 0 ) ( 1100 300 ) ;
+    - PLACEMENT RECT ( 3900 3300 ) ( 4000 4000 ) ;
+END BLOCKAGES
+SPECIALNETS 2 ;
+    - vdd + USE POWER
+      + ROUTED Across 300 + SHAPE STRIPE ( 0 1000 ) ( 4000 * ) ;
+    - vss + USE GROUND
+      + ROUTED Up 200 + SHAPE STRIPE ( 3000 0 ) ( * 4000 ) ;
+END SPECIALNETS
+NETS 3 ;
+    - a ( PIN a ) ( u0 A ) ;
+    - b ( PIN b ) ( u1 A ) ;
+    - y ( u2 Y ) ( PIN y ) ;
+END NETS
+END DESIGN
