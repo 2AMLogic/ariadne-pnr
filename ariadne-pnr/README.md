@@ -699,15 +699,17 @@ a run of 6 with 3 and 3. No filler meets
 a component, a hard or soft placement blockage or a halo, and the result
 passes `legalize::verify`:
 
-- Fillers inside a `FENCE` get its `+ REGION`. Sites a fence covers in part,
-  or two fences share, stay empty. A group can claim a filler name for an
-  inclusive region when that region contains the entire filler.
+- Fillers inside a `FENCE` get its `+ REGION`. Sites partly covered by a
+  fence, shared by fences, or inside a later fence with the same name stay
+  empty. A group can claim a filler name for an inclusive region when that
+  region contains the entire filler. The stage skips names that would give
+  a filler an incompatible membership and reports `NameClaimed` if neither
+  name prefix offers a compatible suffix.
 - **`PARTIAL` blockages keep sites empty.** The stage processes runs in
-  increasing `(y, x)` order. It tiles the longest affordable prefix at the
-  first site that fits a filler, charges the placed footprints and continues
-  with the remaining capacity. A repeat fill adds nothing. `capped_sites`
-  counts how many eligible empty sites would still be held back if the
-  remaining area budget were assigned in site order.
+  increasing `(y, x)` order. It considers later starts and coverings with
+  gaps and charges only the chosen filler footprints. A repeat fill adds
+  nothing. `capped_sites` counts how many eligible empty sites would still
+  be held back if the remaining area budget were assigned in site order.
 - A supply pin is covered by a `( * pin )` connection on a net of its use, or
   added to the net of that use that names the pin, or to the only net of that
   use. If a conflicting wildcard cannot be overridden by an unambiguous

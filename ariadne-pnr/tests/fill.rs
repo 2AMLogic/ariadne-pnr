@@ -327,6 +327,37 @@ END REGIONS
 }
 
 #[test]
+fn only_the_first_declaration_of_a_fence_name_can_take_fillers() {
+    let input = design(
+        1,
+        &[],
+        "REGIONS 2 ;
+  - pen ( 0 0 ) ( 100 1000 ) + TYPE FENCE ;
+  - pen ( 100 0 ) ( 200 1000 ) + TYPE FENCE ;
+END REGIONS
+BLOCKAGES 1 ;
+  - PLACEMENT RECT ( 200 0 ) ( 2000 1000 ) ;
+END BLOCKAGES
+",
+    );
+    let result = filled(&input, &["Fill1"]);
+    assert_eq!(result.report.sites_filled, 1);
+    assert_eq!(result.report.gaps, [gap("r0", 100, 0, 1)]);
+    assert_eq!(
+        result.design.region_membership().unwrap().region_of,
+        [Some(0)]
+    );
+    let dir = scratch("duplicate-fence", &input);
+    let run = command(&dir, &["Fill1"], "filled.def");
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let output = std::fs::read_to_string(dir.join("filled.def")).unwrap();
+    let output = def::validate(&output, &library()).unwrap();
+    assert!(verify(&output, &library()).unwrap().is_legal());
+    assert_eq!(output, result.design);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_group_that_claims_the_names_is_answered_by_another_or_by_an_error() {
     let body = |pattern: &str| {
         format!(
@@ -360,6 +391,36 @@ END GROUPS
 }
 
 #[test]
+fn a_name_skipped_outside_a_fence_can_be_used_inside_it() {
+    let input = design(
+        1,
+        &[],
+        "REGIONS 1 ;
+  - pen ( 100 0 ) ( 200 1000 ) + TYPE FENCE ;
+END REGIONS
+BLOCKAGES 1 ;
+  - PLACEMENT RECT ( 200 0 ) ( 2000 1000 ) ;
+END BLOCKAGES
+GROUPS 1 ;
+  - claimed *0 + REGION pen ;
+END GROUPS
+",
+    );
+    let result = filled(&input, &["Fill1"]);
+    let names: Vec<_> = result
+        .design
+        .components
+        .iter()
+        .map(|component| component.name.as_str())
+        .collect();
+    assert_eq!(names, ["FILLER_1", "FILLER_0"]);
+    assert_eq!(
+        result.design.region_membership().unwrap().region_of,
+        [None, Some(0)]
+    );
+}
+
+#[test]
 fn a_group_can_claim_a_filler_whose_footprint_is_inside_its_inclusive_region() {
     let body = "REGIONS 1 ;
   - incl ( 0 0 ) ( 150 1000 ) ( 150 0 ) ( 600 1000 ) ;
@@ -385,7 +446,7 @@ END GROUPS
 
 #[test]
 fn a_partial_blockage_holds_sites_back() {
-    // Half of sites 0..10 may be filled: five, admitted from the left.
+    // The gate leaves room for three more sites under the cap.
     let body = "BLOCKAGES 1 ;
   - PLACEMENT + PARTIAL 50 RECT ( 0 0 ) ( 1000 1000 ) ;
 END BLOCKAGES
@@ -394,11 +455,13 @@ END BLOCKAGES
         + SUPPLIES;
     let input = design(1, &["a Gate + PLACED ( 100 0 ) N"], &body);
     let result = filled(&input, &["Fill1", "Fill4"]);
-    // The gate takes 2 of the 5, so sites 0, 3 and 4 are admitted.
+    // Site 0 takes one. The other two join the ten uncapped sites in
+    // three width-four fillers, the fewest cells for that coverage.
     let xs: Vec<i64> = added(&input, &result).iter().map(|f| f.1 / 100).collect();
-    assert_eq!(xs, [0, 3, 4, 10, 14, 18, 19]);
+    assert_eq!(xs, [0, 8, 12, 16]);
+    assert_eq!(result.report.sites_filled, 13);
     assert_eq!(result.report.capped_sites, 5);
-    assert_eq!(result.report.gaps, [gap("r0", 500, 0, 5)]);
+    assert_eq!(result.report.gaps, [gap("r0", 300, 0, 5)]);
 
     // A cap that nothing can reach holds nothing back, and a cap of zero
     // over half a site's width takes that site.
@@ -445,6 +508,108 @@ END BLOCKAGES
     assert_eq!(result.report.sites_filled, 4);
     assert_eq!(result.report.empty_sites, 6);
     assert_eq!(result.report.capped_sites, 5);
+}
+
+#[test]
+fn a_narrow_filler_does_not_hide_a_wider_covering_at_a_later_site() {
+    let input = design(
+        1,
+        &[],
+        "BLOCKAGES 2 ;
+  - PLACEMENT + PARTIAL 75 RECT ( 0 0 ) ( 400 1000 ) ;
+  - PLACEMENT RECT ( 500 0 ) ( 2000 1000 ) ;
+END BLOCKAGES
+",
+    );
+    for widths in [&["Fill4"][..], &["Fill4", "Fill3"][..]] {
+        let result = filled(&input, widths);
+        assert_eq!(result.report.sites_filled, 4);
+        assert_eq!(
+            added(&input, &result),
+            [entry("Fill4", 100, 0, Orientation::N)]
+        );
+        assert_eq!(result.report.gaps, [gap("r0", 0, 0, 1)]);
+    }
+}
+
+#[test]
+fn a_cap_can_make_two_separated_fillers_cover_more_than_one_wide_filler() {
+    let input = design(
+        1,
+        &[],
+        "BLOCKAGES 2 ;
+  - PLACEMENT + PARTIAL 50 RECT ( 100 0 ) ( 300 1000 ) ;
+  - PLACEMENT RECT ( 500 0 ) ( 2000 1000 ) ;
+END BLOCKAGES
+",
+    );
+    for widths in [&["Fill2"][..], &["Fill2", "Fill3"][..]] {
+        let result = filled(&input, widths);
+        assert_eq!(result.report.sites_filled, 4);
+        assert_eq!(
+            added(&input, &result),
+            [
+                entry("Fill2", 0, 0, Orientation::N),
+                entry("Fill2", 300, 0, Orientation::N)
+            ],
+        );
+    }
+}
+
+#[test]
+fn tiling_with_overlapping_caps_matches_exhaustive_small_placements() {
+    // Occupancy masks independently enumerate every placement on nine sites.
+    // For each contiguous occupied span the table gives the minimum number
+    // of cells of widths 2, 3 and 4.
+    let min_cells = [0, 99, 1, 1, 1, 2, 2, 2, 2, 3];
+    for first_percent in [0, 25, 50, 75] {
+        for second_percent in [25, 50, 75] {
+            let caps = [(75_i64, 475_i64, first_percent), (250, 825, second_percent)];
+            let input = design(
+                1,
+                &[],
+                &format!(
+                    "BLOCKAGES 3 ;
+  - PLACEMENT + PARTIAL {first_percent} RECT ( 75 0 ) ( 475 1000 ) ;
+  - PLACEMENT + PARTIAL {second_percent} RECT ( 250 0 ) ( 825 1000 ) ;
+  - PLACEMENT RECT ( 900 0 ) ( 2000 1000 ) ;
+END BLOCKAGES
+",
+                ),
+            );
+            let expected = (0_u32..1 << 9)
+                .filter(|&mask| {
+                    caps.iter().all(|&(left, right, percent)| {
+                        let covered: i64 = (0..9)
+                            .filter(|&site| mask & (1 << site) != 0)
+                            .map(|site| (right.min((site + 1) * 100) - left.max(site * 100)).max(0))
+                            .sum();
+                        covered * 100 <= (right - left) * percent
+                    })
+                })
+                .filter_map(|mask| {
+                    let mut spans = 0;
+                    let mut cells = 0;
+                    for site in 0..=9 {
+                        if mask & (1 << site) == 0 {
+                            cells += min_cells[spans];
+                            spans = 0;
+                        } else {
+                            spans += 1;
+                        }
+                    }
+                    (cells < 99).then_some((mask.count_ones() as i64, -(cells as i64)))
+                })
+                .max()
+                .unwrap();
+            let result = filled(&input, &["Fill2", "Fill3", "Fill4"]);
+            assert_eq!(
+                (result.report.sites_filled, -(result.report.fillers as i64)),
+                expected,
+                "{caps:?}",
+            );
+        }
+    }
 }
 
 /// The connections of each net, and how many supply pins are unconnected.

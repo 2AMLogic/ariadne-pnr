@@ -1,19 +1,23 @@
 //! Filler insertion; see [`fill`](super::fill()).
 
-use super::partial::forbidden_starts;
-use super::regions::{carve, contains, rects};
+use super::regions::carve;
 use super::{
     orientation_in_row, verify, LegalizeError, Model, Rect, Scale, SiteInterval, ViolationKind,
 };
 use crate::def::{
-    effective_net_uses, is_pattern, matches, Component, ComponentOptions, ComponentSource,
-    Connection, Design, Orientation, Placement, Position, RegionType, Use,
+    effective_net_uses, Component, ComponentOptions, ComponentSource, Connection, Design,
+    Orientation, Placement, Position, RegionType, Use,
 };
 use crate::lef::{PinUse, Technology};
 use crate::metrics::json::Writer;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt;
+
+mod capacity;
+mod names;
+use capacity::RemainingCapacity;
+use names::Names;
 
 /// The schema of [`FillReport::to_json`].
 pub const FILL_SCHEMA: &str = "ariadne-pnr/fill/1";
@@ -26,9 +30,6 @@ pub const MAX_UNBOUND: usize = 256;
 
 /// The widest filler accepted, in sites.
 pub const MAX_FILLER_SITES: i64 = 4096;
-
-/// The prefixes of filler names, in order of preference.
-const PREFIXES: [&str; 2] = ["FILLER_", "ariadne_filler_"];
 
 /// Why a macro cannot serve as a filler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -506,8 +507,13 @@ impl Tiling {
 }
 
 /// The empty intervals cut into the runs one filler may span, each with the
-/// `FENCE` it lies in.
-fn runs(design: &Design, free: &[SiteInterval]) -> Vec<(SiteInterval, Option<usize>)> {
+/// `FENCE` it lies in. A later fence of the same name still keeps cells out,
+/// but its name can only assign cells to the first declaration.
+fn runs(
+    design: &Design,
+    declared: &HashMap<&str, usize>,
+    free: &[SiteInterval],
+) -> Vec<(SiteInterval, Option<usize>)> {
     let mut runs: Vec<(SiteInterval, Option<usize>)> = Vec::new();
     for piece in carve(free, design) {
         let mut fences = piece
@@ -516,7 +522,9 @@ fn runs(design: &Design, free: &[SiteInterval]) -> Vec<(SiteInterval, Option<usi
             .copied()
             .filter(|&region| design.regions[region].region_type() == RegionType::Fence);
         let fence = fences.next();
-        if fences.next().is_some() {
+        if fences.next().is_some()
+            || fence.is_some_and(|index| declared[design.regions[index].name.as_str()] != index)
+        {
             continue;
         }
         let next = piece.interval;
@@ -532,233 +540,6 @@ fn runs(design: &Design, free: &[SiteInterval]) -> Vec<(SiteInterval, Option<usi
         }
     }
     runs
-}
-
-/// The area available to new `PLACED` footprints in each `PARTIAL` rectangle.
-struct RemainingCapacity<'a, 'design> {
-    model: &'a Model<'design>,
-    area: Vec<i128>,
-}
-
-impl<'a, 'design> RemainingCapacity<'a, 'design> {
-    fn new(model: &'a Model<'design>, footprints: &[Rect], owners: &[usize]) -> Self {
-        let mut capacity = Self {
-            model,
-            area: model.partials.iter().map(|cap| cap.capacity).collect(),
-        };
-        let mut hits = Vec::new();
-        for (&footprint, &owner) in footprints.iter().zip(owners) {
-            if matches!(
-                model.design.components[owner].placement,
-                Placement::Placed(_)
-            ) {
-                capacity.hits(footprint, &mut hits);
-                capacity.charge(footprint, &hits);
-            }
-        }
-        capacity
-    }
-
-    fn hits(&self, footprint: Rect, hits: &mut Vec<usize>) {
-        self.model.partial_hits(footprint, hits);
-        hits.retain(|&i| self.model.partials[i].capacity < self.model.partials[i].usable);
-    }
-
-    fn charge(&mut self, footprint: Rect, caps: &[usize]) {
-        for &i in caps {
-            self.area[i] -= footprint.shared_area(&self.model.partials[i].rect);
-        }
-    }
-
-    fn forbidden(&self, run: &SiteInterval, width: i64, caps: &[usize]) -> Vec<(i128, i128)> {
-        let mut ranges: Vec<_> = caps
-            .iter()
-            .filter_map(|&i| {
-                forbidden_starts(run, width, self.model.partials[i].rect, self.area[i])
-            })
-            .collect();
-        ranges.sort_unstable();
-        ranges
-    }
-
-    /// Find the first start for the narrowest filler, then the longest
-    /// affordable prefix at that start. A skipped start cannot take any
-    /// filler now or after the remaining capacity decreases.
-    fn next_prefix(
-        &self,
-        run: &SiteInterval,
-        mut start: i64,
-        narrowest: i64,
-        caps: &[usize],
-    ) -> Option<(i64, i64)> {
-        let last = run.sites - narrowest;
-        if start > last {
-            return None;
-        }
-        let fits = |start, width| {
-            let footprint = run.footprint(start, width);
-            caps.iter()
-                .all(|&i| footprint.shared_area(&self.model.partials[i].rect) <= self.area[i])
-        };
-        if !fits(start, narrowest) {
-            let mut candidate = i128::from(start);
-            for (first, last) in self.forbidden(run, narrowest, caps) {
-                if first <= candidate && candidate <= last {
-                    candidate = last + 1;
-                }
-            }
-            if candidate > i128::from(last) {
-                return None;
-            }
-            start = candidate as i64;
-        }
-
-        let mut high = run.sites - start;
-        if fits(start, high) {
-            return Some((start, high));
-        }
-        let mut low = narrowest;
-        // Overlap area can only increase when the prefix grows.
-        while low < high {
-            let middle = low + (high - low + 1) / 2;
-            if fits(start, middle) {
-                low = middle;
-            } else {
-                high = middle - 1;
-            }
-        }
-        Some((start, low))
-    }
-
-    fn capped_sites(mut self, free: &[SiteInterval]) -> i64 {
-        if self
-            .model
-            .partials
-            .iter()
-            .all(|cap| cap.capacity >= cap.usable)
-        {
-            return 0;
-        }
-        let mut hits = Vec::new();
-        let mut count = 0;
-        for (run, _) in runs(self.model.design, free) {
-            self.hits(run.footprint(0, run.sites), &mut hits);
-            count += run.sites;
-            let mut site = 0;
-            while let Some((first, length)) = self.next_prefix(&run, site, 1, &hits) {
-                self.charge(run.footprint(first, length), &hits);
-                site = first + length;
-                count -= length;
-            }
-        }
-        count
-    }
-}
-
-/// Names for the fillers that no component has and no group claims for a
-/// region the filler cannot join.
-struct Names<'a> {
-    design: &'a Design,
-    regions: Vec<Vec<Rect>>,
-    taken: HashSet<&'a str>,
-    /// The literal members of the groups with a region, with its index.
-    literal: HashMap<&'a str, Vec<usize>>,
-    patterns: Vec<(&'a str, usize)>,
-    next: [u64; PREFIXES.len()],
-}
-
-impl<'a> Names<'a> {
-    fn new(design: &'a Design) -> Self {
-        let mut literal: HashMap<&str, Vec<usize>> = HashMap::new();
-        let mut patterns = Vec::new();
-        for group in &design.groups {
-            let Some(region) = group
-                .region
-                .as_ref()
-                .and_then(|name| design.regions.iter().position(|r| &r.name == name))
-            else {
-                continue;
-            };
-            for member in &group.members {
-                if is_pattern(member) {
-                    patterns.push((member.as_str(), region));
-                } else {
-                    literal.entry(member).or_default().push(region);
-                }
-            }
-        }
-        // An existing outright endpoint must keep its meaning when a filler
-        // is named, including an endpoint whose component is absent.
-        let endpoints = design
-            .nets
-            .iter()
-            .chain(&design.special_nets)
-            .flat_map(|net| &net.connections)
-            .filter_map(|connection| match connection {
-                Connection::Component { component, .. } => Some(component.as_str()),
-                Connection::Pin(_) => None,
-            });
-        Self {
-            design,
-            regions: design.regions.iter().map(rects).collect(),
-            taken: design
-                .components
-                .iter()
-                .map(|c| c.name.as_str())
-                .chain(endpoints)
-                .collect(),
-            literal,
-            patterns,
-            next: [0; PREFIXES.len()],
-        }
-    }
-
-    /// A claimed name must give the filler a single compatible membership.
-    fn allows(&self, name: &str, fence: Option<usize>, footprint: &Rect) -> bool {
-        let claims: BTreeSet<usize> = self
-            .literal
-            .get(name)
-            .into_iter()
-            .flatten()
-            .copied()
-            .chain(
-                self.patterns
-                    .iter()
-                    .filter(|(pattern, _)| matches(pattern, name))
-                    .map(|&(_, region)| region),
-            )
-            .collect();
-        claims.len() <= 1
-            && claims.iter().all(|&region| match fence {
-                Some(fence) => region == fence,
-                None => match self.design.regions[region].region_type() {
-                    RegionType::Guide => true,
-                    RegionType::Inclusive => contains(&self.regions[region], footprint),
-                    RegionType::Fence => false,
-                },
-            })
-    }
-
-    fn take(&mut self, fence: Option<usize>, footprint: &Rect) -> Result<String, FillError> {
-        let mut refused = String::new();
-        for (index, prefix) in PREFIXES.iter().enumerate() {
-            let mut number = self.next[index];
-            let name = loop {
-                let name = format!("{prefix}{number}");
-                number += 1;
-                if !self.taken.contains(name.as_str()) {
-                    break name;
-                }
-            };
-            // A refused number stays free for a filler at another site.
-            if self.allows(&name, fence, footprint) {
-                self.next[index] = number;
-                return Ok(name);
-            }
-            refused = name;
-        }
-        Err(FillError::NameClaimed { name: refused })
-    }
 }
 
 #[derive(Default)]
@@ -906,29 +687,29 @@ fn bind_supplies(
 /// no component footprint, hard or soft placement blockage or halo meets
 /// them. They are cut into runs that one filler may span:
 ///
-/// - A run inside a `FENCE` takes fillers with that `+ REGION`. Sites a
-///   fence covers in part, and sites two fences share, take none. A filler
-///   claimed by a group for an inclusive region must lie wholly inside it.
-///   A `GUIDE` does not constrain a filler's position.
+/// - A run inside a `FENCE` takes fillers with that `+ REGION`. Sites
+///   partly covered by a fence, shared by fences, or inside a later fence
+///   with the same name stay empty. A filler claimed by a group for an
+///   inclusive region must lie wholly inside it. A `GUIDE` does not
+///   constrain a filler's position.
 /// - A `PARTIAL` blockage is a cap on `PLACED` area, and a filler is charged
 ///   like any other placed cell. Runs are processed in increasing `(y, x)`
-///   order. At the first site where a filler fits within the remaining
-///   capacity, the longest affordable prefix is tiled and only the placed
-///   footprints spend capacity. Filling then resumes at the next site.
+///   order. Later starts and coverings with gaps are considered within the
+///   remaining capacity. Only the chosen footprints spend that capacity.
 ///
-/// Each affordable prefix gets the combination of widths that covers the
-/// most sites, using the fewest cells for that coverage. Wider cells go
-/// first from the left. A filler takes the row's orientation, or its
-/// mirror image about the y axis, as in
-/// [legalization](super#orientation); a macro that allows neither is not
+/// Each run gets the combination of widths that covers the most sites,
+/// using the fewest cells for that coverage. Where the run fits under all
+/// caps, wider cells go first from the left. A filler takes the row's
+/// orientation or its mirror image about the y axis, as in
+/// [legalization](super#orientation). A macro that allows neither is not
 /// used in that row. Of several macros of one width, the first listed is
 /// used. Unfilled sites are counted in [`FillReport::empty_sites`], with
 /// bounded detail in [`FillReport::gaps`].
 ///
-/// Fillers are named `FILLER_<n>`, or `ariadne_filler_<n>` where a group
-/// would claim the former for a region the filler cannot join. A generated
-/// name is skipped if it already belongs to a component or appears in an
-/// explicit net endpoint.
+/// Fillers take the first compatible unused suffix for `FILLER_<n>`, or
+/// `ariadne_filler_<n>` if the first prefix offers none. A generated name
+/// is skipped if it already belongs to a component, appears in an explicit
+/// net endpoint, or would assign the filler to an incompatible region.
 ///
 /// # Supply pins
 ///
@@ -945,7 +726,8 @@ fn bind_supplies(
 /// # Errors
 ///
 /// A [`FillError`] for a macro that cannot be a filler, an illegal placement,
-/// a conflicting supply wildcard, or a design that cannot be read.
+/// an unavailable filler name, a conflicting supply wildcard, or a design
+/// that cannot be read.
 pub fn fill(
     design: &Design,
     technology: &Technology,
@@ -969,14 +751,15 @@ pub fn fill(
     let (footprints, owners) = model.placed_footprints(true)?;
     let mut capacity = RemainingCapacity::new(&model, &footprints, &owners);
     let free = super::abacus::free_intervals(&model, model.takes_sites(&footprints));
-    let mut names = Names::new(design);
+    let declared = design.region_indices();
+    let mut names = Names::new(design, &declared);
     // The widths usable in the rows of one site and orientation.
     let mut tilings: HashMap<(usize, usize), Tiling> = HashMap::new();
     let mut components = Vec::new();
     let mut added = vec![Vec::new(); fillers.len()];
     let mut sites_filled = 0;
     let mut hits = Vec::new();
-    for (run, fence) in runs(design, &free) {
+    for (run, fence) in runs(design, &declared, &free) {
         let row = &model.rows[run.row];
         let orientation_index = super::regions::HORIZONTAL
             .iter()
@@ -997,41 +780,32 @@ pub fn fill(
                         .collect(),
                 )
             });
-        let Some(&(narrowest, _)) = tiling.widths.last() else {
+        if tiling.widths.is_empty() {
             continue;
-        };
+        }
         capacity.hits(run.footprint(0, run.sites), &mut hits);
-        let mut site = 0;
-        while let Some((first, length)) = capacity.next_prefix(&run, site, narrowest, &hits) {
-            site = first;
-            let counts = tiling.cover(length);
-            for (&(width, index), count) in tiling.widths.iter().zip(counts) {
-                let filler = &fillers[index];
-                for _ in 0..count {
-                    let footprint = run.footprint(site, width);
-                    let name = names.take(fence, &footprint)?;
-                    added[index].push(name.clone());
-                    components.push(Component {
-                        name,
-                        model: filler.model.to_owned(),
-                        placement: Placement::Placed(Position {
-                            location: (footprint.x0, footprint.y0),
-                            orientation: filler
-                                .orientation(&model, row.orientation)
-                                .expect("the tiling holds orientable fillers"),
-                        }),
-                        options: ComponentOptions {
-                            source: Some(ComponentSource::Dist),
-                            region: fence.map(|region| design.regions[region].name.clone()),
-                            ..ComponentOptions::default()
-                        },
-                    });
-                    site += width;
-                }
-            }
-            let covered = site - first;
-            capacity.charge(run.footprint(first, covered), &hits);
-            sites_filled += covered;
+        for (site, width_index) in capacity.tile(&run, tiling, &hits) {
+            let (width, filler_index) = tiling.widths[width_index];
+            let filler = &fillers[filler_index];
+            let footprint = run.footprint(site, width);
+            let name = names.take(fence, &footprint)?;
+            added[filler_index].push(name.clone());
+            components.push(Component {
+                name,
+                model: filler.model.to_owned(),
+                placement: Placement::Placed(Position {
+                    location: (footprint.x0, footprint.y0),
+                    orientation: filler
+                        .orientation(&model, row.orientation)
+                        .expect("the tiling holds orientable fillers"),
+                }),
+                options: ComponentOptions {
+                    source: Some(ComponentSource::Dist),
+                    region: fence.map(|region| design.regions[region].name.clone()),
+                    ..ComponentOptions::default()
+                },
+            });
+            sites_filled += width;
         }
     }
 
@@ -1049,7 +823,7 @@ pub fn fill(
             .zip(&added)
             .map(|(filler, names)| (filler.model.to_owned(), names.len() as u64))
             .collect(),
-        capped_sites: capacity.capped_sites(&left),
+        capped_sites: capacity.capped_sites(&declared, &left),
         empty_sites: left.iter().map(|interval| interval.sites).sum(),
         gap_count: left.len() as u64,
         gaps: left
