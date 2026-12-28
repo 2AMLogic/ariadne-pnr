@@ -376,6 +376,15 @@ impl Design {
             .collect()
     }
 
+    /// The first declaration of each region name, as used by membership.
+    pub(crate) fn region_indices(&self) -> HashMap<&str, usize> {
+        let mut declared = HashMap::with_capacity(self.regions.len());
+        for (index, region) in self.regions.iter().enumerate() {
+            declared.entry(region.name.as_str()).or_insert(index);
+        }
+        declared
+    }
+
     /// Which components belong to which region, from the `+ REGION` of a
     /// component and from that of every group that names it, outright or
     /// through a pattern, with the membership of [`Self::unbound_groups`].
@@ -383,11 +392,7 @@ impl Design {
     /// assigned to two regions is [`RegionError::ConflictingMembership`],
     /// the first in `COMPONENTS` order, then `GROUPS` order.
     pub fn region_membership(&self) -> Result<RegionMembership, RegionError> {
-        // The first declaration of a name.
-        let mut declared: HashMap<&str, usize> = HashMap::with_capacity(self.regions.len());
-        for (index, region) in self.regions.iter().enumerate() {
-            declared.entry(region.name.as_str()).or_insert(index);
-        }
+        let declared = self.region_indices();
         let mut members = vec![Vec::new(); self.regions.len()];
         let mut region_of = vec![None; self.components.len()];
         let assign = |component: usize,

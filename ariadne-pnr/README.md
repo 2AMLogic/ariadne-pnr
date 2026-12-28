@@ -708,4 +708,59 @@ cargo run -p ariadne-pnr --bin ariadne-route -- \
     --def-out routed.def --output route.json
 ```
 
+**Filler insertion.** `ariadne-fill` takes a placed DEF and one `--filler
+MACRO` per filler cell, and writes the DEF with the empty row sites filled by
+`legalize::fill`. The fillers are appended to `COMPONENTS` as
+`+ SOURCE DIST + PLACED`; no existing record changes, except that a supply net
+may gain `( filler pin )` connections. A filler macro must be known, have no
+pin but `USE POWER` and `USE GROUND` ones, and be one site high and a whole
+number of sites wide on the site of some row, else the command exits 1 and
+writes nothing. So does a placement that does not pass `legalize::verify`.
+
+```
+cargo run -p ariadne-pnr --bin ariadne-fill -- \
+    --lef tech.lef --lef cells.lef --def placed.def \
+    --filler FILL4 --filler FILL2 --filler FILL1 \
+    --def-out filled.def --output fill.json
+```
+
+Each empty run of sites gets the combination of the widths that covers the
+most sites, with the fewest cells at that coverage. Widths 4, 3 and 1 fill
+a run of 6 with 3 and 3. No filler meets
+a component, a hard or soft placement blockage or a halo, and the result
+passes `legalize::verify`:
+
+- Fillers inside a `FENCE` get its `+ REGION`. Sites partly covered by a
+  fence, shared by fences, or inside a later fence with the same name stay
+  empty. A group can claim a filler name for an inclusive region when that
+  region contains the entire filler. The tiler considers narrower cells and
+  later starts when group membership rules out a footprint. If neither
+  prefix offers a compatible name anywhere in an otherwise fillable run,
+  the command reports `NameClaimed`.
+- **`PARTIAL` blockages keep sites empty.** The stage processes runs in
+  increasing `(y, x)` order. It considers later starts and coverings with
+  gaps and charges only the chosen filler footprints. A repeat fill adds
+  nothing. `capped_sites` counts how many eligible empty sites would still
+  be held back if the remaining area budget were assigned in site order.
+- A supply pin is covered by a `( * pin )` connection on a net of its use, or
+  added to the net of that use that names the pin, or to the only net of that
+  use. If a conflicting wildcard cannot be overridden by an unambiguous
+  explicit connection, the stage returns `WildcardSupplyConflict` and the
+  command writes nothing. A pin without a wildcard or an unambiguous supply
+  net is counted in `unbound_supply_pins` and the command still exits 0.
+  `NETS` and `SPECIALNETS` records of the same net share its effective use.
+
+The report is `ariadne-pnr/fill/1`: `fillers`, `sites_filled`, `cells` per
+macro, `capped_sites`, `empty_sites`, `gap_count`, the first 256 `gaps` (row,
+`x`, `y`, width in sites), the exact `unbound_supply_pins` total and the first
+256 `unbound` pin details in macro and pin order. `ariadne-check` needs a
+Liberty entry for each filler cell when supply nets use wildcards (see
+`docs/checker-baselines.md`). `tests/fill.rs` hand-counts the fill of small
+designs and, where OpenROAD is installed, runs its `check_placement` on a
+filled one:
+
+```
+cargo test -p ariadne-pnr --test fill
+```
+
 Electrical repair has no command yet: `RepairOptions` has no file form.

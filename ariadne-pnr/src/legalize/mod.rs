@@ -9,7 +9,7 @@
 //! intervals nor its assignment, so each can be tested against the other.
 //! [`site_intervals`] lists the free sites of the rows, those no immutable
 //! footprint and no keep-out meets, and [`empty_site_intervals`] those no
-//! placed footprint occupies either.
+//! placed footprint occupies either, and [`fill`] puts filler cells on them.
 //!
 //! # Sources
 //!
@@ -260,6 +260,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 mod abacus;
+mod fill;
 mod partial;
 mod regions;
 mod verify;
@@ -267,6 +268,10 @@ mod verify;
 use abacus::free_intervals;
 pub(crate) use abacus::legalize_with;
 pub use abacus::{empty_site_intervals, legalize, site_intervals, Legalized, SiteInterval, Stats};
+pub use fill::{
+    fill, FillError, FillReport, Filled, Gap, Misfit, Unbound, FILL_SCHEMA, MAX_FILLER_SITES,
+    MAX_GAPS, MAX_UNBOUND,
+};
 pub(crate) use regions::{
     allowed_rows, confinement, region_compliance_with, RegionSites, RowCapacity, HORIZONTAL,
     ORIENTATION_MASKS,
