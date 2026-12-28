@@ -375,25 +375,6 @@ def main():
     return faults.run(args.design, work, checker)
 
 
-def gcell_grid(text, x_step, y_step):
-    """`text` with a `GCELLGRID` on each axis added before the first
-    component, if it declares none. The grid starts at the die's origin and
-    its lines lie inside the die."""
-    if "GCELLGRID" in text:
-        return text
-    match = re.search(r"^DIEAREA \( (-?\d+) (-?\d+) \) \( (-?\d+) (-?\d+) \) ;", text, re.M)
-    if not match:
-        sys.exit("the floorplan DEF declares no DIEAREA")
-    (x0, y0, x1, y1) = map(int, match.groups())
-    lines = []
-    for axis, start, end, step in (("X", x0, x1, x_step), ("Y", y0, y1, y_step)):
-        count = (end - start) // step + 1
-        lines.append(f"GCELLGRID {axis} {start} DO {count} STEP {step} ;")
-    grid = "\n".join(lines) + "\n"
-    at = text.index("COMPONENTS ")
-    return text[:at] + grid + text[at:]
-
-
 def engine(design, work, engine_binary, checker):
     """Run each attempt in a fresh directory and publish its completed outcome."""
     runs = work / design / "engine-runs"
@@ -414,9 +395,6 @@ def engine_attempt(design, work, attempt, engine_binary, checker):
     top = spec["top"]
     run, steps, synthesized = floorplan(design, work, attempt)
     submission = attempt / "submission"
-    gcell = [round(um * 1000) for um in spec["gcell_um"]]
-    floor = (run / "floorplan.def").read_text()
-    (run / "routable.def").write_text(gcell_grid(floor, *gcell))
     engine_binary = engine_binary.resolve()
 
     command = [
@@ -426,7 +404,7 @@ def engine_attempt(design, work, attempt, engine_binary, checker):
         "--cells",
         str(submission / "cells.lef"),
         "--def",
-        str(run / "routable.def"),
+        str(run / "floorplan.def"),
         "--placed",
         str(run / "placed.def"),
         "--routed",
@@ -445,7 +423,6 @@ def engine_attempt(design, work, attempt, engine_binary, checker):
         "design": design,
         "top": top,
         "synthesized_cells": synthesized["instance_count"],
-        "gcell_um": spec["gcell_um"],
         "steps": steps,
         "engine_exit": status,
     }

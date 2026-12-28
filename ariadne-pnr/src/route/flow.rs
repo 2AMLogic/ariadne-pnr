@@ -11,7 +11,11 @@
 //! 1. [`super::inputs::derive`] names the signal nets to route, their
 //!    terminals and the access candidates of each terminal on the track
 //!    graph.
-//! 2. [`super::supply::supply`] gives the GCell grid of the DEF's
+//! 2. A DEF without a `GCELLGRID` on either axis gets the one of
+//!    [`super::supply::derived_gcell_grids`], of the size
+//!    [`Options::gcell_size`] sets, and the routed design keeps it. A grid
+//!    the DEF declares is used unchanged, and one on a single axis is
+//!    refused. [`super::supply::supply`] gives the GCell grid of the
 //!    `GCELLGRID` statements, the layer stack and the capacity of each of
 //!    its edges: its tracks less the blockages, the `OBS` of every placed
 //!    component and the wiring of `SPECIALNETS`, which the detailed route
@@ -83,6 +87,7 @@ use super::supply::{self, Supply, SupplyError};
 use crate::def::{
     self, Design, NetKind, Route, RoutePoint, RouteSegment, RouteStatus, ViaReference,
 };
+use crate::geometry::Dbu;
 use crate::lef::Technology;
 use crate::metrics::json::Writer;
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,11 +100,16 @@ pub const MAX_REPORT_NETS: usize = 1000;
 /// The most edges, nets and findings an error names.
 pub const MAX_ERROR_ITEMS: usize = 20;
 
-/// The settings of the two routers.
+/// The settings of the GCell grid and the two routers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// The cost of a via edge of the coarse grid, in wire edges.
     pub via_cost: u32,
+    /// The GCell size `(x, y)` in DEF database units of the grid derived for
+    /// a design without one, or `None` for the rule of
+    /// [`supply::derived_gcell_grids`]. A nonpositive size is refused even
+    /// when the design has a grid, which is used unchanged.
+    pub gcell_size: Option<(Dbu, Dbu)>,
     /// The negotiation schedule of the coarse router.
     pub global: Schedule,
     /// The settings of the detailed router.
@@ -110,6 +120,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             via_cost: 1,
+            gcell_size: None,
             global: Schedule::default(),
             detailed: DetailedOptions::default(),
         }
@@ -397,7 +408,8 @@ pub fn guides(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Routed {
     /// The input design with the `+ ROUTED` wiring of every signal net
-    /// added; everything else is as read.
+    /// added, and the derived `GCELLGRID` statements if it had none;
+    /// everything else is as read.
     pub design: Design,
     /// The coarse route the guides came from, per net in the inputs' order.
     pub coarse: Coarse,
@@ -410,6 +422,9 @@ pub struct Routed {
 /// Route every signal net of a placed design, or say why none of it is
 /// written. See the [module documentation](self) for the stages.
 pub fn route(design: &Design, technology: &Technology, options: &Options) -> Result<Routed, Error> {
+    if let Some(size) = options.gcell_size {
+        supply::check_gcell_size(size).map_err(Error::Supply)?;
+    }
     let inputs = inputs::derive(design, technology).map_err(Error::Inputs)?;
     check_retained_vias(design, &inputs.illegal_vias)?;
     if !inputs.omitted.nets.is_empty() {
@@ -423,8 +438,14 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
             findings: bounded(missing.terminals),
         });
     }
+    let mut design = design.clone();
+    let derived = design.gcell_grids.is_empty();
+    if derived {
+        design.gcell_grids =
+            supply::derived_gcell_grids(&design, options.gcell_size).map_err(Error::Supply)?;
+    }
     let supply = supply::supply(
-        design,
+        &design,
         technology,
         options.via_cost,
         supply::PlacedObstructions::Included,
@@ -488,7 +509,6 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
         return Err(unrouted(&routing));
     }
     let wiring = wiring(&inputs, &routing.routes)?;
-    let mut design = design.clone();
     for (net, routes) in inputs.nets.iter().zip(&wiring) {
         if !design.nets.iter().any(|known| known.name == net.name) {
             add_regular(&mut design, &net.name);
@@ -497,9 +517,12 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
             record.routes.extend(routes.iter().cloned());
         }
     }
-    let report = Report::new(
+    let mut report = Report::new(
         &design, &supply, &coarse, &guides, &inputs, &routing, &wiring,
     );
+    if derived {
+        report.grid.source = GridSource::derived(&supply);
+    }
     Ok(Routed {
         design,
         coarse,
@@ -785,6 +808,39 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
 /// A count by name, sorted as the report says.
 pub type ByName = Vec<(String, u64)>;
 
+/// Where the GCell grid came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridSource {
+    /// The `GCELLGRID` statements of the input DEF.
+    Read,
+    /// [`supply::derived_gcell_grids`], with its steps `(x, y)` in database
+    /// units.
+    Derived {
+        /// The step of every cell but the last of each axis.
+        step: (Dbu, Dbu),
+        /// The step of the last cell of each axis.
+        last_step: (Dbu, Dbu),
+    },
+}
+
+impl GridSource {
+    /// The steps of the derived grid of `supply`.
+    fn derived(supply: &Supply) -> Self {
+        // A derived grid has two lines or more, inside the die on each axis.
+        let steps = |lines: &[Dbu]| {
+            (
+                lines[1] - lines[0],
+                lines[lines.len() - 1] - lines[lines.len() - 2],
+            )
+        };
+        let ((x, x_last), (y, y_last)) = (steps(supply.x_lines()), steps(supply.y_lines()));
+        Self::Derived {
+            step: (x, y),
+            last_step: (x_last, y_last),
+        }
+    }
+}
+
 /// The GCell grid the coarse route ran on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GridReport {
@@ -794,6 +850,8 @@ pub struct GridReport {
     pub rows: usize,
     /// The layers of the stack, and their names from the bottom.
     pub layers: (usize, Vec<String>),
+    /// Whether the grid was read or derived.
+    pub source: GridSource,
 }
 
 /// The coarse route and how its negotiation went.
@@ -939,6 +997,7 @@ impl Report {
                 columns: supply.x_lines().len() - 1,
                 rows: supply.y_lines().len() - 1,
                 layers: (supply.grid().layer_count(), supply.layers().to_vec()),
+                source: GridSource::Read,
             },
             coarse: CoarseReport {
                 iterations: coarse.iterations,
@@ -1020,6 +1079,22 @@ impl Report {
             w.string(layer);
         }
         w.end_array();
+        w.key("source");
+        match self.grid.source {
+            GridSource::Read => w.string("read"),
+            GridSource::Derived { step, last_step } => {
+                w.string("derived");
+                for (key, (x, y)) in [("step", step), ("last_step", last_step)] {
+                    w.key(key);
+                    w.begin_object();
+                    w.key("x");
+                    w.int(i128::from(x));
+                    w.key("y");
+                    w.int(i128::from(y));
+                    w.end_object();
+                }
+            }
+        }
         w.end_object();
         w.key("coarse");
         w.begin_object();
@@ -1180,6 +1255,7 @@ mod tests {
                 columns: 1,
                 rows: 1,
                 layers: (0, Vec::new()),
+                source: GridSource::Read,
             },
             coarse: CoarseReport {
                 iterations: 1,

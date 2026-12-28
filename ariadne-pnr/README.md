@@ -44,8 +44,18 @@ The import check reads the fixture as committed and rewrites nothing. The GF180-
 
 `ariadne_pnr::route::flow::route` takes a placed DEF design with its LEF
 library and returns the design with the `+ ROUTED` wiring of every signal
-net added and a report of the schema `ariadne-pnr/route/1`. Each terminal of
-a net is one GCell of the DEF's `GCELLGRID`, `route::global` routes the
+net added and a report of the schema `ariadne-pnr/route/1`. A DEF without a
+`GCELLGRID` gets one derived from its `DIEAREA`, `TRACKS` and `ROW`s by
+`route::supply::derived_gcell_grids`, written into the routed DEF:
+`Options::gcell_size` (`ariadne-route --gcell-size X Y`, DEF database units)
+sets the cell size, and without it each cell spans three steps of the finest
+tracks on each axis, its height at most the row pitch. The lines start at the
+die's lower left corner and the last cell widens to end on the far edge. A
+grid the DEF declares is used unchanged, a grid on one axis is refused, and
+the report's `grid.source` says `read` or `derived`, with the steps of a
+derived grid. Cells much larger than the default can leave a net whose
+terminals share one cell without a path. Each terminal of
+a net is one GCell of that grid, `route::global` routes the
 cells on the capacity grid `route::supply` derives from the tracks, the
 blockages, the obstructions of the placed components and the wiring of
 `SPECIALNETS`, `route::flow::guides` turns each net's tree
