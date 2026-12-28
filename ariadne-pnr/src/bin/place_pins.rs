@@ -16,7 +16,6 @@
 #[path = "cli/mod.rs"]
 mod cli;
 
-use ariadne_pnr::def;
 use ariadne_pnr::place::pins::{place_pins, PinPlaceOptions};
 use std::process::ExitCode;
 
@@ -52,11 +51,8 @@ fn run(args: &Args) -> Result<(), cli::Failure> {
     let library = args.files.library()?;
     let design = args.files.design(&library)?;
     let placed = place_pins(&design, &library, &args.options).map_err(cli::stage)?;
-    let def = def::write(&placed.design)
-        .map_err(|error| cli::Failure::Output(format!("cannot write the DEF: {error}")))?;
     cli::emit(
-        &args.files.def_out,
-        &def,
+        &[(&args.files.def_out, &placed.design)],
         args.files.output.as_deref(),
         &placed.report.to_json(),
     )
@@ -84,7 +80,7 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    let files = common.finish()?;
+    let files = common.finish(None)?;
     for (given, flag) in [
         (&options.hor_layers, "--hor-layer"),
         (&options.ver_layers, "--ver-layer"),
