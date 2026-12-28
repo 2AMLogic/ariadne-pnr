@@ -247,3 +247,47 @@ pub(crate) fn on_component(
     );
     (x + doubled(location.0), y + doubled(location.1))
 }
+
+/// Whether a simple octilinear polygon shares positive length with the span
+/// from `a` to `b` at coordinate `t`. All coordinates use the same units.
+/// A vertical span fixes x at `t` and a horizontal span fixes y.
+pub(crate) fn polygon_meets_span(
+    points: &[(i128, i128)],
+    t: i128,
+    a: i128,
+    b: i128,
+    vertical: bool,
+) -> bool {
+    let mut crossings: Vec<i128> = Vec::new();
+    let mut along: Vec<(i128, i128)> = Vec::new();
+    for (&p, &q) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let ((ax, ay), (bx, by)) = if vertical {
+            ((p.1, p.0), (q.1, q.0))
+        } else {
+            (p, q)
+        };
+        if ay == by {
+            if ay == t {
+                along.push((ax.min(bx), ax.max(bx)));
+            }
+        } else if ay.min(by) <= t && t < ay.max(by) {
+            // A diagonal moves one unit along the track per unit across it.
+            let x = if ax == bx {
+                ax
+            } else if (ax < bx) == (ay < by) {
+                ax + (t - ay)
+            } else {
+                ax - (t - ay)
+            };
+            crossings.push(x);
+        }
+    }
+    crossings.sort_unstable();
+    let overlaps = |low: i128, high: i128| low.max(a) < high.min(b);
+    along.iter().any(|&(low, high)| overlaps(low, high))
+        || crossings
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|&[low, high]| overlaps(low, high))
+}
