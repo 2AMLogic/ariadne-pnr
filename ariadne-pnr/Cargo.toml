@@ -22,6 +22,18 @@ path = "src/bin/check.rs"
 name = "ariadne-floorplan"
 path = "src/bin/floorplan.rs"
 
+[[bin]]
+name = "ariadne-place"
+path = "src/bin/place.rs"
+
+[[bin]]
+name = "ariadne-cts"
+path = "src/bin/cts.rs"
+
+[[bin]]
+name = "ariadne-route"
+path = "src/bin/route.rs"
+
 [dependencies]
 dashu-base = "0.6.2"
 dashu-ratio = { version = "0.6.2", default-features = false, features = ["std"] }

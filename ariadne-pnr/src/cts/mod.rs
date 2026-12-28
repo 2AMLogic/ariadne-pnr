@@ -88,6 +88,7 @@ use crate::geometry::Dbu;
 
 pub mod buffer;
 mod report;
+pub mod request;
 
 /// A clock sink: a pin position and its capacitance.
 #[derive(Debug, Clone, Copy, PartialEq)]
