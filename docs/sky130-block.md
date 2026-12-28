@@ -102,18 +102,42 @@ The last row is instead one run of the release `place_route` on the first
 run's `routable.def` under `/usr/bin/time`, built at `8d759e8` with rustc
 1.101.0 (4fe83d837 2026-12-22), on another host than the other rows: a
 16-vCPU Intel Xeon Platinum 8488C dispatch worker shared with other work, at
-a load average of about 17. Its arguments are those `run.py engine` passes,
-with the outputs written outside the attempt. Run it from the repository root
-after the command above; `run_directory` names the attempt that holds the
-inputs:
+a load average of about 17.
 
-```
-block=/tmp/ariadne-block
-run=$block/counter/$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["run_directory"])' $block/counter/engine.json)
+To repeat that measurement, build the engine and generate its inputs from the
+same revision. Its runner adds the explicit GCell grid to `routable.def`.
+The current runner passes `floorplan.def` directly to the engine, which derives
+its own grid. From the repository root, with the prerequisites under
+[Reproducing](#reproducing), run
+
+```sh
+revision=8d759e837754081d7534eb1522f6a43b0f5413f5
+git fetch origin "$revision"
+src=$(mktemp -d ../ariadne-255.XXXXXX)
+git worktree add --detach "$src" "$revision"
+cd "$src"
+cargo build --release --locked -p ariadne-pnr --example place_route --target-dir target
+block=$(mktemp -d /tmp/ariadne-255.XXXXXX)
+python3 scripts/checker/run.py engine counter --work "$block" \
+    --engine target/release/examples/place_route
+
+attempt=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["run_directory"])' < "$block/counter/engine.json")
+run="$block/counter/$attempt"
 /usr/bin/time -f '%es %MKiB' target/release/examples/place_route \
-    --technology $run/submission/tech.lef --cells $run/submission/cells.lef \
-    --def $run/build/routable.def --placed $block/placed.def --routed $block/routed.def \
-    --place-report $block/place.json --route-report $block/route.json
+    --technology "$run/submission/tech.lef" --cells "$run/submission/cells.lef" \
+    --def "$run/build/routable.def" --placed "$block/placed.def" --routed "$block/routed.def" \
+    --place-report "$block/place.json" --route-report "$block/route.json"
+```
+
+The timed command writes `placed.def`, then exits 1 with the `Unrouted` stop
+in [step 3](#3-fifteen-input-pins-have-no-access-remains). The timer reports
+elapsed seconds and peak resident memory in KiB. Check that the replay used
+the recorded grid and reproduced the setup run's placement with
+
+```sh
+grep -Fx 'GCELLGRID X 0 DO 23 STEP 1840 ;' "$run/build/routable.def" &&
+grep -Fx 'GCELLGRID Y 0 DO 16 STEP 2720 ;' "$run/build/routable.def" &&
+cmp "$run/build/placed.def" "$block/placed.def"
 ```
 
 | Step | Time | Host peak / OpenROAD peak |
