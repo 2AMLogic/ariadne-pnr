@@ -102,13 +102,18 @@ The last row is instead one run of the release `place_route` on the first
 run's `routable.def` under `/usr/bin/time`, built at `8d759e8` with rustc
 1.101.0 (4fe83d837 2026-12-22), on another host than the other rows: a
 16-vCPU Intel Xeon Platinum 8488C dispatch worker shared with other work, at
-a load average of about 17. Its arguments are those `run.py engine` passes:
+a load average of about 17. Its arguments are those `run.py engine` passes,
+with the outputs written outside the attempt. Run it from the repository root
+after the command above; `run_directory` names the attempt that holds the
+inputs:
 
 ```
+block=/tmp/ariadne-block
+run=$block/counter/$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["run_directory"])' $block/counter/engine.json)
 /usr/bin/time -f '%es %MKiB' target/release/examples/place_route \
-    --technology counter/submission/tech.lef --cells counter/submission/cells.lef \
-    --def counter/build/routable.def --placed placed.def --routed routed.def \
-    --place-report place.json --route-report route.json
+    --technology $run/submission/tech.lef --cells $run/submission/cells.lef \
+    --def $run/build/routable.def --placed $block/placed.def --routed $block/routed.def \
+    --place-report $block/place.json --route-report $block/route.json
 ```
 
 | Step | Time | Host peak / OpenROAD peak |

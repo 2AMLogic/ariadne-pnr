@@ -216,8 +216,9 @@
 //! 2²⁶ index probes to find conflicts, and 2²⁵ shape comparisons each for
 //! same-net cut exclusions, endpoint contacts and reporting potential
 //! same-net spacing gaps. A conflict probe is one index entry of a later move
-//! met by a shape's clearance box; a move's own entries and those of earlier
-//! moves are skipped, so each side of a pair of shapes is looked up once.
+//! met by a shape's clearance box. A move's own entries and those of earlier
+//! moves are skipped, so only the earlier move of a pair queries the later one;
+//! a shape indexed in several of the queried cells costs a probe for each.
 //! Polygon decomposition has a cumulative budget of 4,000,000 slab-edge
 //! visits. Cut grouping, pad connectivity and enclosure checks share a
 //! 4,000,000-comparison budget. Exceeding a budget returns [`Error::WorkLimit`].
