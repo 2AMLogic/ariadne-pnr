@@ -26,6 +26,12 @@
 //! empty; the two limits may be absent or `null` and judge nothing. A
 //! `(cell, pin)` pair, a port or a cell may be named in its list once at
 //! most. The units are those of [`RepairOptions`].
+//!
+//! Two things are judged on a number as it is written, because reading it
+//! loses them. A capacitance below zero but too small to read as anything
+//! except `-0.0` is [`RequestError::Format`]; a zero written with a minus
+//! sign is zero. `max_fanout` is an integer, without a point or an
+//! exponent, of at most [`usize::MAX`].
 use super::RepairOptions;
 use crate::check::json::{self, Value};
 use crate::cts::request::{list, number, object, optional, text};
@@ -67,13 +73,13 @@ impl RepairOptions {
     /// [`RequestError`] for a document the schema does not describe.
     pub fn parse_json(text: &str) -> Result<Self, RequestError> {
         let value = json::parse(text).map_err(RequestError::Format)?;
-        read(&value)
+        read(&value, text)
     }
 }
 
 const ROLE: &str = "the request";
 
-fn read(value: &Value) -> Result<RepairOptions, RequestError> {
+fn read(value: &Value, source: &str) -> Result<RepairOptions, RequestError> {
     object(
         value,
         ROLE,
@@ -92,14 +98,46 @@ fn read(value: &Value) -> Result<RepairOptions, RequestError> {
     if schema != REQUEST_SCHEMA {
         return Err(RequestError::Schema(schema.to_owned()));
     }
-    body(value).map_err(RequestError::Format)
+    body(value, &json::members(source)).map_err(RequestError::Format)
 }
 
-fn body(value: &Value) -> Result<RepairOptions, String> {
+/// The members of an object, each value as written.
+type Written<'a> = [(String, &'a str)];
+
+/// The text of the member `name`.
+fn written<'a>(members: &Written<'a>, name: &str) -> Option<&'a str> {
+    members
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, text)| *text)
+}
+
+/// The capacitance `key`. One written below zero that reads as `-0.0`, such
+/// as `-1e-400`, is refused here: no later check of the range can tell it
+/// from zero.
+fn capacitance(value: &Value, members: &Written, role: &str, key: &str) -> Result<f64, String> {
+    let read = number(value, role, key)?;
+    let negative = written(members, key)
+        .and_then(|text| text.strip_prefix('-'))
+        .and_then(|magnitude| magnitude.split(['e', 'E']).next())
+        .is_some_and(|mantissa| mantissa.bytes().any(|digit| matches!(digit, b'1'..=b'9')));
+    if negative && read == 0.0 {
+        return Err(format!("{role}: {key} must not be negative"));
+    }
+    Ok(read)
+}
+
+fn body(value: &Value, members: &Written) -> Result<RepairOptions, String> {
     Ok(RepairOptions {
-        wire_capacitance_ff_per_dbu: number(value, ROLE, "wire_capacitance_ff_per_dbu")?,
+        wire_capacitance_ff_per_dbu: capacitance(
+            value,
+            members,
+            ROLE,
+            "wire_capacitance_ff_per_dbu",
+        )?,
         pin_capacitance_ff: capacitances(
             value,
+            members,
             "pin_capacitance_ff",
             &["cell", "pin"],
             |entry, role| {
@@ -111,21 +149,26 @@ fn body(value: &Value) -> Result<RepairOptions, String> {
         )?,
         port_capacitance_ff: capacitances(
             value,
+            members,
             "port_capacitance_ff",
             &["pin"],
             |entry, role| Ok(text(entry, role, "pin")?.to_owned()),
         )?,
-        max_capacitance_ff: capacitances(value, "max_capacitance_ff", &["cell"], |entry, role| {
-            Ok(text(entry, role, "cell")?.to_owned())
-        })?,
+        max_capacitance_ff: capacitances(
+            value,
+            members,
+            "max_capacitance_ff",
+            &["cell"],
+            |entry, role| Ok(text(entry, role, "cell")?.to_owned()),
+        )?,
         max_wire_length_dbu: optional(value, "max_wire_length_dbu")
             .map(|_| number(value, ROLE, "max_wire_length_dbu"))
             .transpose()?,
         max_fanout: optional(value, "max_fanout")
-            .map(|found| {
-                found
-                    .as_int()
-                    .and_then(|fanout| usize::try_from(fanout).ok())
+            .map(|_| {
+                // Parsed from the text: `Value` holds no integer above `i64`.
+                written(members, "max_fanout")
+                    .and_then(|text| text.parse().ok())
                     .ok_or_else(|| format!("{ROLE}: max_fanout must be a whole number"))
             })
             .transpose()?,
@@ -136,16 +179,21 @@ fn body(value: &Value) -> Result<RepairOptions, String> {
 /// `key` reads and a `capacitance_ff`, and no key is named twice.
 fn capacitances<K: Eq + Hash>(
     value: &Value,
+    members: &Written,
     name: &str,
     keys: &[&str],
     key: impl Fn(&Value, &str) -> Result<K, String>,
 ) -> Result<HashMap<K, f64>, String> {
     let allowed: Vec<&str> = keys.iter().copied().chain(["capacitance_ff"]).collect();
     let mut map = HashMap::new();
+    let texts = written(members, name).map_or_else(Vec::new, json::elements);
     for (index, entry) in list(value, ROLE, name)?.iter().enumerate() {
         let role = format!("{name}[{index}]");
         object(entry, &role, &allowed)?;
-        let capacitance = number(entry, &role, "capacitance_ff")?;
+        let members = texts
+            .get(index)
+            .map_or_else(Vec::new, |text| json::members(text));
+        let capacitance = capacitance(entry, &members, &role, "capacitance_ff")?;
         match map.entry(key(entry, &role)?) {
             Entry::Vacant(slot) => slot.insert(capacitance),
             Entry::Occupied(_) => {

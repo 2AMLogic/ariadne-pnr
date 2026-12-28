@@ -1375,6 +1375,26 @@ fn a_repair_input_that_is_not_accepted_exits_1_and_writes_nothing() {
             "option wire_capacitance_ff_per_dbu is out of range",
         ),
         (
+            wire,
+            r#""wire_capacitance_ff_per_dbu":-1e-400"#,
+            "wire_capacitance_ff_per_dbu must not be negative",
+        ),
+        (
+            pin,
+            r#"{"cell":"RBUF_1","pin":"A","capacitance_ff":-1e-400}"#,
+            "must not be negative",
+        ),
+        (
+            port,
+            r#"{"pin":"out1","capacitance_ff":-0.001E-400}"#,
+            "port_capacitance_ff[0]: capacitance_ff must not be negative",
+        ),
+        (
+            limit,
+            r#"{"cell":"RBUF_1","capacitance_ff":-1e-400}"#,
+            "max_capacitance_ff[",
+        ),
+        (
             length,
             r#""max_wire_length_dbu":true"#,
             "max_wire_length_dbu must be a finite number",
@@ -1454,6 +1474,26 @@ fn a_repair_input_that_is_not_accepted_exits_1_and_writes_nothing() {
         ))
     );
     refused(&good, "{", "guidance.json: ");
+
+    // `max_fanout` has the whole range of `usize`, and no more.
+    let fanout_of = |text: String| good.replace(fanout, &format!(r#""max_fanout":{text}"#));
+    assert_eq!(
+        RepairOptions::parse_json(&fanout_of(usize::MAX.to_string()))
+            .map(|options| options.max_fanout),
+        Ok(Some(usize::MAX))
+    );
+    refused(
+        &fanout_of((usize::MAX as u128 + 1).to_string()),
+        repairs::UPSIZING,
+        "max_fanout must be a whole number",
+    );
+
+    // A zero written with a minus sign is zero.
+    for zero in ["-0", "-0.0", "-0e-400", "-0.000E5"] {
+        let text =
+            format!(r#"{{"schema":"{REPAIR_SCHEMA}","wire_capacitance_ff_per_dbu":{zero}}}"#);
+        assert!(RepairOptions::parse_json(&text).is_ok(), "{zero}");
+    }
 
     // The lists and the limits may be absent or `null`.
     let bare = format!(
