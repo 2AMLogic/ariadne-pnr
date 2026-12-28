@@ -27,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 MANIFEST = json.loads((HERE / "manifest.json").read_text())
 TOOLS = MANIFEST["tools"]
 THREADS = 2
+PLACE_AND_ROUTE = ["klt", "place-and-route", "--backend", "local", "--threads", str(THREADS), "--format", "json"]
 
 # GDSII layer and datatype of each LEF routing and cut layer of sky130.
 CONDUCTORS = [("li1", 67), ("met1", 68), ("met2", 69), ("met3", 70), ("met4", 71), ("met5", 72)]
@@ -233,8 +234,7 @@ def floorplan(design, work):
     )
     steps["flatten"], _ = measured("flatten", ["yosys", "-q", "-s", "flatten.ys"], run, work)
 
-    par = ["klt", "place-and-route", "--backend", "local", "--threads", str(THREADS), "--format", "json"]
-    steps["floorplan"], _ = measured("floorplan", [*par, "floorplan.json"], run, work)
+    steps["floorplan"], _ = measured("floorplan", [*PLACE_AND_ROUTE, "floorplan.json"], run, work)
     os.environ["OPENROAD_CHECKER_DB"] = str(run / f".klt/place-and-route/{top}_floorplan.odb")
     os.environ["OPENROAD_CHECKER_OUT"] = str(run / "floorplan.def")
     steps["place_pins"], _ = measured(
@@ -248,9 +248,8 @@ def baseline(design, work):
     run, submission, top, steps, synthesized = floorplan(design, work)
     shutil.copyfile(HERE / "designs" / design / "place-and-route.json", run / "place-and-route.json")
     shutil.copyfile(HERE / "extract-spef.tcl", run / "extract-spef.tcl")
-    par = ["klt", "place-and-route", "--backend", "local", "--threads", str(THREADS), "--format", "json"]
     steps["place_and_route"], out = measured(
-        "place_and_route", [*par, "place-and-route.json"], run, work
+        "place_and_route", [*PLACE_AND_ROUTE, "place-and-route.json"], run, work
     )
     routed = json.loads(out)
     os.environ["OPENROAD_CHECKER_DB"] = str(run / f".klt/place-and-route/{top}_route.odb")

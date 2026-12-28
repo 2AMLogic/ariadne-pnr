@@ -28,6 +28,7 @@ use ariadne_pnr::lef;
 use ariadne_pnr::legalize::{self, Stats, Verification};
 use ariadne_pnr::metrics::json::Writer;
 use ariadne_pnr::place::global::{self, GlobalPlaceError, GlobalPlaceOptions, Placed};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -90,7 +91,7 @@ fn run(args: &Args) -> Result<(), Failure> {
             path,
             format!(
                 "{}\n",
-                def::write(&global_design(&design, &placed)).map_err(Failure::Def)?
+                def::write(&global_design(&design, &placed)?).map_err(Failure::Def)?
             ),
         ));
     }
@@ -104,9 +105,10 @@ fn run(args: &Args) -> Result<(), Failure> {
 
 /// The input design with every target component `PLACED` at its global
 /// position, rounded to the nearest DBU, with the orientation the legalizer
-/// chose for it.
-fn global_design(input: &def::Design, placed: &Placed) -> def::Design {
-    let orientations: Vec<_> = placed
+/// chose for it. Components are paired by name: `FIXED` and `COVER` ones have
+/// no target and stay as they were.
+fn global_design(input: &def::Design, placed: &Placed) -> Result<def::Design, Failure> {
+    let orientations: HashMap<&str, _> = placed
         .legalized
         .design
         .components
@@ -117,16 +119,18 @@ fn global_design(input: &def::Design, placed: &Placed) -> def::Design {
         })
         .collect();
     let mut design = input.clone();
-    for (component, &(name, orientation)) in std::iter::zip(&mut design.components, &orientations) {
-        if let Some(&(x, y)) = placed.global.targets.get(name) {
-            debug_assert_eq!(component.name, name);
+    for component in &mut design.components {
+        if let Some(&(x, y)) = placed.global.targets.get(&component.name) {
+            let orientation = *orientations
+                .get(component.name.as_str())
+                .ok_or_else(|| Failure::NotLegalized(component.name.clone()))?;
             component.placement = Placement::Placed(Position {
                 location: (x.round() as i64, y.round() as i64),
                 orientation,
             });
         }
     }
-    design
+    Ok(design)
 }
 
 /// The library of the LEF files: the technology of the first, with the
@@ -204,6 +208,8 @@ enum Failure {
     Legalize(legalize::LegalizeError),
     /// `legalize::verify` found this many violations in the legalized design.
     Violations(u64),
+    /// The component of this name has a global target and no legal placement.
+    NotLegalized(String),
     Def(def::WriteError),
     Output(String),
 }
@@ -216,6 +222,9 @@ impl Failure {
             Self::Legalize(error) => error.to_string(),
             Self::Violations(count) => {
                 format!("legalize::verify found {count} violations in the placement")
+            }
+            Self::NotLegalized(name) => {
+                format!("component {name} has a global position and no legalized one")
             }
             Self::Def(error) => error.to_string(),
             Self::Output(message) => message.clone(),
@@ -356,6 +365,65 @@ fn main() -> ExitCode {
             };
             eprintln!("place_def: {}", failure.message());
             ExitCode::from(status)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DESIGN: &str = "VERSION 5.8 ;
+DESIGN fixed_first ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 6720 11200 ) ;
+ROW ROW_0 LokRow 0 0 N DO 16 BY 1 STEP 420 0 ;
+ROW ROW_1 LokRow 0 2800 FS DO 16 BY 1 STEP 420 0 ;
+ROW ROW_2 LokRow 0 5600 N DO 16 BY 1 STEP 420 0 ;
+ROW ROW_3 LokRow 0 8400 S DO 16 BY 1 STEP 420 0 ;
+COMPONENTS 5 ;
+    - u_bank0 BankA + FIXED ( 2940 2800 ) N ;
+    - u_inv0 InvA + PLACED ( 0 0 ) N ;
+    - u_inv1 InvA + PLACED ( 420 0 ) N ;
+    - u_inv2 InvA + UNPLACED ;
+    - u_inv3 InvA + PLACED ( 1260 5600 ) N ;
+END COMPONENTS
+END DESIGN
+";
+
+    #[test]
+    fn global_positions_are_paired_by_name_around_a_fixed_component() {
+        let mut library = lef::parse(include_str!("../tests/fixtures/sky130_like/technology.lef"))
+            .expect("technology LEF");
+        let abstracts = lef::parse(include_str!("../tests/fixtures/sky130_like/macros.lef"))
+            .expect("macro LEF");
+        library.macros.extend(abstracts.macros);
+        let input = def::parse(DESIGN).expect("DEF");
+        let Ok(placed) = global::place(&input, &library, &GlobalPlaceOptions::default()) else {
+            panic!("the design places");
+        };
+
+        let Ok(design) = global_design(&input, &placed) else {
+            panic!("every target has a legalized placement");
+        };
+
+        assert_eq!(design.components[0], input.components[0]);
+        assert_eq!(placed.global.targets.len(), 4);
+        for (component, legal) in
+            std::iter::zip(&design.components, &placed.legalized.design.components).skip(1)
+        {
+            assert_eq!(component.name, legal.name);
+            let (x, y) = placed.global.targets[&component.name];
+            let Placement::Placed(legal) = legal.placement else {
+                panic!("{} is not placed", component.name);
+            };
+            assert_eq!(
+                component.placement,
+                Placement::Placed(Position {
+                    location: (x.round() as i64, y.round() as i64),
+                    orientation: legal.orientation,
+                })
+            );
         }
     }
 }

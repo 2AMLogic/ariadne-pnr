@@ -22,6 +22,11 @@ path = "src/bin/check.rs"
 name = "ariadne-floorplan"
 path = "src/bin/floorplan.rs"
 
+# The example carries its own unit test.
+[[example]]
+name = "place_def"
+test = true
+
 [dependencies]
 dashu-base = "0.6.2"
 dashu-ratio = { version = "0.6.2", default-features = false, features = ["std"] }

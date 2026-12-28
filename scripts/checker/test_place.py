@@ -1,6 +1,7 @@
 """Checks the log parsers of `place.py` on excerpts in the shape of the logs
-OpenROAD writes, without its message codes (the global placer's spell a
-licence name). Run with `python3 -m unittest discover -s scripts/checker`."""
+OpenROAD writes. The global placer's message codes are left out, since they
+spell a licence name; the others stay, and `check_verdict` matches the `DPL`
+ones. Run with `python3 -m unittest discover -s scripts/checker`."""
 
 import unittest
 
