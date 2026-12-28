@@ -17,7 +17,6 @@
 #[path = "cli/mod.rs"]
 mod cli;
 
-use ariadne_pnr::def;
 use ariadne_pnr::route::flow::{route, Options};
 use std::process::ExitCode;
 
@@ -58,11 +57,8 @@ fn run(args: &Args) -> Result<(), cli::Failure> {
     let library = args.files.library()?;
     let design = args.files.design(&library)?;
     let routed = route(&design, &library, &args.options).map_err(cli::stage)?;
-    let def = def::write(&routed.design)
-        .map_err(|error| cli::Failure::Output(format!("cannot write the DEF: {error}")))?;
     cli::emit(
-        &args.files.def_out,
-        &def,
+        &[(&args.files.def_out, &routed.design)],
         args.files.output.as_deref(),
         &routed.report.to_json(),
     )
@@ -94,7 +90,7 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(Args {
-        files: common.finish()?,
+        files: common.finish(None)?,
         options,
     })
 }

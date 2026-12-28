@@ -195,6 +195,13 @@
 //!   Record 0 is the start. `final_overflow` and `final_hpwl` repeat those
 //!   of the last item.
 //!
+//! The command's verified placement report ([`Placed::report_json`]) uses
+//! `ariadne-pnr/global-place/3`. It keeps these fields and appends two objects:
+//! `legalization` contains the cell, obstacle, interval, trial and merge counts
+//! and both displacement sums from [`legalize::Stats`] (L1 in DBU, squared in
+//! DBU²). `verification` contains `legal`, `placed`, `violations` and
+//! `overlap_tests` from a post-legalization [`legalize::verify`].
+//!
 //! `hpwl` and `final_hpwl` are the wirelength as the pins span it, whatever
 //! the net weights; the `lambda` update judges the weighted one.
 //!
@@ -253,6 +260,8 @@ use std::ops::Range;
 
 /// The telemetry schema spelling.
 pub const SCHEMA: &str = "ariadne-pnr/global-place/2";
+/// The schema of the placement report with post-legalization verification.
+pub const REPORT_SCHEMA: &str = "ariadne-pnr/global-place/3";
 /// The largest permitted [`GlobalPlaceOptions::max_records`].
 pub const MAX_RECORDS: usize = 10_000;
 /// How sharply the penalties of a `GUIDE`'s rectangles are joined.
@@ -396,6 +405,12 @@ impl Telemetry {
         w.begin_object();
         w.key("schema");
         w.string(SCHEMA);
+        self.write_fields(&mut w);
+        w.end_object();
+        out
+    }
+
+    fn write_fields(&self, w: &mut Writer<'_>) {
         w.key("design");
         w.string(&self.design);
         w.key("seed");
@@ -459,8 +474,6 @@ impl Telemetry {
         }
         w.end_array();
         w.end_object();
-        w.end_object();
-        out
     }
 }
 
@@ -482,6 +495,71 @@ pub struct GlobalPlacement {
 pub struct Placed {
     pub global: GlobalPlacement,
     pub legalized: Legalized,
+}
+
+impl Placed {
+    /// The design at the global targets rounded to DEF DBU, retaining each
+    /// legalized orientation. Fixed and cover components keep their placement.
+    pub fn global_design(&self) -> Design {
+        let mut design = self.legalized.design.clone();
+        for component in &mut design.components {
+            if let (Placement::Placed(position), Some(&(x, y))) = (
+                &mut component.placement,
+                self.global.targets.get(&component.name),
+            ) {
+                position.location = (x.round() as i64, y.round() as i64);
+            }
+        }
+        design
+    }
+
+    /// The version 3 placement report, with `verification` from checking
+    /// [`Self::legalized`]'s design against the placement library.
+    pub fn report_json(&self, verification: &legalize::Verification) -> String {
+        let stats = &self.legalized.stats;
+        let mut out = String::new();
+        let mut w = Writer::new(&mut out);
+        w.begin_object();
+        w.key("schema");
+        w.string(REPORT_SCHEMA);
+        self.global.telemetry.write_fields(&mut w);
+        w.key("legalization");
+        w.begin_object();
+        for (key, value) in [
+            ("cells", stats.cells),
+            ("obstacles", stats.obstacles),
+            ("intervals", stats.intervals),
+        ] {
+            w.key(key);
+            w.usize(value);
+        }
+        for (key, value) in [
+            ("row_trials", stats.row_trials),
+            ("interval_trials", stats.interval_trials),
+            ("merges", stats.merges),
+        ] {
+            w.key(key);
+            w.int(i128::from(value));
+        }
+        w.key("squared_displacement");
+        w.float(stats.squared_displacement);
+        w.key("l1_displacement");
+        w.float(stats.l1_displacement);
+        w.end_object();
+        w.key("verification");
+        w.begin_object();
+        w.key("legal");
+        w.boolean(verification.is_legal());
+        w.key("placed");
+        w.usize(verification.placed);
+        w.key("violations");
+        w.int(i128::from(verification.violation_count));
+        w.key("overlap_tests");
+        w.int(i128::from(verification.overlap_tests));
+        w.end_object();
+        w.end_object();
+        out
+    }
 }
 
 /// Why a design could not be placed.

@@ -79,6 +79,9 @@ files in `<work>/<design>/submission/`.
 3. `klt place-and-route` to the floorplan, then
    [`place-pins.tcl`](../scripts/checker/place-pins.tcl). The result is the
    reference floorplan DEF: die, rows, tracks and placed ports.
+   `run.py place` builds the same DEF, `floorplan()` in `run.py`, and places
+   it with the engine and with OpenROAD
+   ([`placement-serv-sky130.md`](placement-serv-sky130.md)).
 4. `klt place-and-route` from that DEF to a routed design.
 5. [`extract-spef.tcl`](../scripts/checker/extract-spef.tcl): OpenRCX with the
    `sky130hd` rules of the OpenROAD image.
@@ -152,6 +155,11 @@ hold no run time or memory figure.
 | `routed_wirelength_um` | 26279.735 | 361962.995 |
 | `max_capacitance_violations` | unverified | unverified |
 | `max_transition_violations` | unverified | unverified |
+
+The checker measures `cell_area_um2` on the **routed submission** by
+summing the LEF footprints of components with a signal, analog or clock pin.
+The [SERV placement benchmark](placement-serv-sky130.md#input) measures
+the 591 movable cells in the floorplan before routing (7484.6784 um²).
 
 The seven `unverified` ones are `spef_annotation_incomplete`, linked to
 [klayout-tools#11187](https://github.com/2AMLogic/klayout-tools/issues/11187).
