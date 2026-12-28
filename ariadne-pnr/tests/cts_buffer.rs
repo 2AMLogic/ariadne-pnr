@@ -1222,6 +1222,52 @@ fn special_wire(width: i64, from: (i64, i64), to: (i64, i64)) -> Route {
     }
 }
 
+/// The fixture library with the flip-flop's power pin named `VDD_FF`, so
+/// that `( * VPWR )` leaves it out.
+fn own_flip_flop_supply() -> ariadne_pnr::lef::Technology {
+    let (head, tail) = MACROS.split_once("MACRO CtsFF\n").unwrap();
+    let (flip_flop, rest) = tail.split_once("END CtsFF\n").unwrap();
+    let flip_flop = flip_flop.replace("VPWR", "VDD_FF");
+    let macros = format!("{head}MACRO CtsFF\n{flip_flop}END CtsFF\n{rest}");
+    let mut technology = ariadne_pnr::lef::parse(TECHNOLOGY).unwrap();
+    ariadne_pnr::lef::load_cells(&macros, &mut technology).unwrap();
+    technology
+}
+
+#[test]
+fn an_unassigned_rail_cannot_bridge_two_supply_domains() {
+    let technology = own_flip_flop_supply();
+    let mut design = hand_case();
+    design.special_nets[0]
+        .connections
+        .extend(["s1", "s2", "s3"].map(|s| comp(s, "VDD_FF")));
+    // Abutting the unassigned rail of `s0` within one domain is how a row is
+    // built.
+    let control = def::validate(&def::write(&design).unwrap(), &technology).unwrap();
+    let control = insert(&control, &technology, &hand_request(UNIT)).unwrap();
+    assert_eq!(at(&control.design, "clk_buf2"), (4500, 0));
+    assert_eq!(at(&control.design, "s0"), (5500, 0));
+
+    // `vdda` reaches that rail: the buffer would now join it to `vdd`.
+    let mut port = input("vdda", (6000, 1925));
+    let PinShape::Rect { corners, .. } = &mut port.ports[0].shapes[0] else {
+        unreachable!("the test port is rectangular");
+    };
+    *corners = [(-50, -50), (50, 50)];
+    design.pins.push(port);
+    let mut other_supply = net("vdda", vec![pin("vdda")]);
+    other_supply.purpose = Some(def::Use::Power);
+    design.special_nets.push(other_supply);
+    let design = def::validate(&def::write(&design).unwrap(), &technology).unwrap();
+    assert_eq!(
+        insert(&design, &technology, &hand_request(UNIT)),
+        Err(BufferError::NetShort {
+            net: "vdd".into(),
+            other_net: "vdda".into(),
+        })
+    );
+}
+
 #[test]
 fn a_new_buffer_must_join_a_connected_supply_grid() {
     let mut components = vec![fixed("u_clk", "CtsDrv", (1000, 0))];
@@ -1266,6 +1312,27 @@ fn a_new_buffer_must_join_a_connected_supply_grid() {
     // A trunk along the rails reaches the buffers wherever they land.
     assert!(run(1925).unwrap().report.summary.buffers > 0);
     assert_eq!(run(1600), Err(BufferError::NetOpen { net: "vdd".into() }));
+
+    // One routed terminal is as much a reference as several: the flip-flops
+    // have a supply of their own, and a short wire feeds the driver alone.
+    let technology = own_flip_flop_supply();
+    let mut own = net("vdd_ff", vec![wildcard("VDD_FF")]);
+    own.purpose = Some(def::Use::Power);
+    own.routes.push(special_wire(100, (0, 1600), (40000, 1600)));
+    own.routes.extend(
+        taps[1..]
+            .iter()
+            .map(|&x| special_wire(100, (x, 1600), (x, 1925))),
+    );
+    design.special_nets[0]
+        .routes
+        .push(special_wire(100, (0, 1925), (1800, 1925)));
+    design.special_nets.push(own);
+    let design = def::validate(&def::write(&design).unwrap(), &technology).unwrap();
+    assert_eq!(
+        insert(&design, &technology, &request),
+        Err(BufferError::NetOpen { net: "vdd".into() })
+    );
 }
 
 #[test]

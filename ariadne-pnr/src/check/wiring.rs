@@ -90,7 +90,7 @@ pub(crate) fn slabs(points: &[(i128, i128)]) -> Option<Vec<Rect>> {
 }
 
 /// Disjoint sets of terminals and shapes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Sets(Vec<usize>);
 
 impl Sets {
@@ -150,6 +150,8 @@ struct Judged<'a> {
     /// Set for a component pin that no net connects, drawn for a placement
     /// guard as a net of its own: the pin, with `name` the component.
     unused: Option<&'a str>,
+    /// The nodes of the net's routed metal, kept for a placement guard.
+    routed: Vec<usize>,
 }
 
 /// One shape of a via about its origin: the layer, the rectangle.
@@ -1055,8 +1057,10 @@ fn draw_metal<'a>(
             ..Judged::default()
         };
         builder.connections(at, &mut net, &physical);
+        let unrouted = builder.shapes.len();
         builder.wiring(at, &mut net, &physical);
         if for_placement {
+            net.routed = builder.shapes[unrouted..].iter().map(|s| s.node).collect();
             // A design need not state `USE` on the net of its supply pins.
             net.supply |= net.terminals.iter().any(|t| builder.is_supply_pin(t.pin));
             if let Some(finding) = net.unbuilt.pop() {
@@ -1172,9 +1176,83 @@ pub(crate) enum PlacementError {
     Open { net: String },
 }
 
+/// The net or unconnected signal pin a shape belongs to. An unconnected
+/// supply pin names nothing: it only conducts.
+fn electrical_name<'a>(net: &Judged<'a>) -> Option<(&'a str, Option<&'a str>)> {
+    (net.unused.is_none() || !net.supply).then_some((net.name, net.unused))
+}
+
+fn spelled((name, unused): (&str, Option<&str>)) -> String {
+    match unused {
+        Some(pin) => format!("{name}/{pin}"),
+        None => name.to_owned(),
+    }
+}
+
+fn short_between(first: (&str, Option<&str>), second: (&str, Option<&str>)) -> PlacementError {
+    let mut names = [spelled(first), spelled(second)];
+    names.sort_unstable();
+    let [net, other_net] = names;
+    PlacementError::Short { net, other_net }
+}
+
+/// Every shape that touches another conducts to it, whatever nets the two
+/// are drawn for.
+fn conductors(drawing: &MetalDrawing) -> Sets {
+    let mut sets = drawing.builder.sets.clone();
+    contacts(&drawing.builder.shapes, |a, b, rect| {
+        if a.net == b.net {
+            join_contact(&mut sets, a, b, rect);
+        } else {
+            sets.join(a.node, b.node);
+        }
+    });
+    sets
+}
+
+/// A conductor of `after` must not reach two names that `before` kept
+/// electrically apart, even by way of pins no net connects.
+fn new_bridge(before: &MetalDrawing, after: &MetalDrawing) -> Option<PlacementError> {
+    let mut old = conductors(before);
+    // All the metal of one name is one electrical node.
+    let mut names = HashMap::new();
+    for shape in &before.builder.shapes {
+        if let Some(name) = electrical_name(&before.nets[shape.net]) {
+            let node = *names.entry(name).or_insert(shape.node);
+            old.join(node, shape.node);
+        }
+    }
+    let mut new = conductors(after);
+    let mut reached = HashMap::new();
+    // Named nets first, so that two floating pins alone are no bridge.
+    for floating in [false, true] {
+        for shape in &after.builder.shapes {
+            let Some(name) = electrical_name(&after.nets[shape.net]) else {
+                continue;
+            };
+            if name.1.is_some() != floating {
+                continue;
+            }
+            // A name `before` did not draw stands apart from every other.
+            let class = names.get(&name).map(|&node| old.find(node));
+            let root = new.find(shape.node);
+            let Some(&(first, known)) = reached.get(&root) else {
+                if !floating {
+                    reached.insert(root, (name, class));
+                }
+                continue;
+            };
+            if first != name && (class.is_none() || class != known) {
+                return Some(short_between(first, name));
+            }
+        }
+    }
+    None
+}
+
 /// Guard electrical connectivity across a placement edit and clock split.
-/// New shorts, including those onto a pin no net connects, splits of
-/// existing connected groups and new supply pins off a connected supply are
+/// New shorts, direct or through pins no net connects, splits of existing
+/// connected groups and new supply pins off a routed or connected supply are
 /// errors. A design can be partially wired before and after the edit.
 pub(crate) fn verify_placement_connectivity(
     before: &Design,
@@ -1225,19 +1303,13 @@ pub(crate) fn verify_placement_connectivity(
             if harmless {
                 return;
             }
-            let spell = |net: &Judged| match net.unused {
-                Some(pin) => format!("{}/{pin}", net.name),
-                None => net.name.to_owned(),
-            };
-            let mut names = [spell(first), spell(second)];
-            names.sort_unstable();
-            short = Some(PlacementError::Short {
-                net: std::mem::take(&mut names[0]),
-                other_net: std::mem::take(&mut names[1]),
-            });
+            short = Some(short_between(
+                (first.name, first.unused),
+                (second.name, second.unused),
+            ));
         }
     });
-    if let Some(short) = short {
+    if let Some(short) = short.or_else(|| new_bridge(&before, &after)) {
         return Err(short);
     }
 
@@ -1269,8 +1341,9 @@ pub(crate) fn verify_placement_connectivity(
             }
         }
     }
-    // A supply that was routed, or joined by abutment, as one group must
-    // also reach every pin the edit adds to it. Wells are not routed.
+    // Every pin the edit adds to a supply must reach its reference metal: the
+    // one group its terminals formed, by route or abutment, else any of its
+    // routes. A supply with neither has no grid to join. Wells are not routed.
     for net in after
         .nets
         .iter()
@@ -1288,15 +1361,24 @@ pub(crate) fn verify_placement_connectivity(
             .iter()
             .map(|terminal| before.builder.sets.find(terminal.node))
             .collect();
-        if roots.len() != 1 || old.len() < 2 {
+        let routed = !net.routed.is_empty();
+        let grouped = roots.len() == 1 && (old.len() > 1 || routed);
+        if !grouped && !routed {
             continue;
         }
         let known: BTreeSet<_> = old.iter().map(|t| (t.pin, t.port)).collect();
-        let grid: BTreeSet<_> = net
-            .terminals
-            .iter()
-            .filter(|t| known.contains(&(t.pin, t.port)))
-            .map(|t| after.builder.sets.find(t.node))
+        let reference: Vec<usize> = if grouped {
+            net.terminals
+                .iter()
+                .filter(|t| known.contains(&(t.pin, t.port)))
+                .map(|t| t.node)
+                .collect()
+        } else {
+            net.routed.clone()
+        };
+        let grid: BTreeSet<_> = reference
+            .into_iter()
+            .map(|node| after.builder.sets.find(node))
             .collect();
         for terminal in net.terminals.iter().filter(|t| !t.well_only) {
             if !known.contains(&(terminal.pin, terminal.port))
