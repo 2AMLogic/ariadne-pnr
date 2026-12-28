@@ -1792,3 +1792,222 @@ fn sparse_stops_cannot_bridge_a_gap_in_the_layer_guide_with_an_access_patch() {
         "{wiring:?}"
     );
 }
+
+/// The fixture's DEF without its `GCELLGRID` statements.
+fn without_grid() -> def::Design {
+    let mut design = design(DEF);
+    design.gcell_grids.clear();
+    design
+}
+
+fn grid(axis: def::Axis, start: i64, count: i64, step: i64) -> def::GcellGrid {
+    def::GcellGrid {
+        axis,
+        start,
+        count,
+        step,
+    }
+}
+
+/// The lines of the statements of `axis`, ascending and distinct.
+fn lines_of(grids: &[def::GcellGrid], axis: def::Axis) -> Vec<i64> {
+    let lines: BTreeSet<i64> = grids
+        .iter()
+        .filter(|grid| grid.axis == axis)
+        .flat_map(|grid| (0..grid.count).map(move |k| grid.start + k * grid.step))
+        .collect();
+    lines.into_iter().collect()
+}
+
+/// X tracks every 420 and Y tracks every 280 give GCells of 1260 by 840 on
+/// the die of 8400 by 6300, the remainders in the last cells.
+#[test]
+fn a_design_without_a_grid_routes_on_a_derived_one_that_reads_back() {
+    use def::Axis::{X, Y};
+    let routed = flow::route(&without_grid(), &library(), &Options::default())
+        .expect("the fixture routes on a derived grid");
+    assert_eq!(
+        routed.design.gcell_grids,
+        [
+            grid(X, 0, 6, 1260),
+            grid(X, 6300, 2, 2100),
+            grid(Y, 0, 7, 840),
+            grid(Y, 5040, 2, 1260),
+        ]
+    );
+    let back = design(&written(&routed.design));
+    assert_eq!(back.gcell_grids, routed.design.gcell_grids);
+    assert_eq!(
+        lines_of(&back.gcell_grids, X),
+        [0, 1260, 2520, 3780, 5040, 6300, 8400]
+    );
+    let supply = supply::supply(&back, &library(), 1, supply::PlacedObstructions::Included)
+        .expect("the written grid supplies");
+    assert_eq!(supply.x_lines(), lines_of(&back.gcell_grids, X));
+    assert_eq!(supply.y_lines(), lines_of(&back.gcell_grids, Y));
+    assert_eq!(
+        (routed.report.grid.columns, routed.report.grid.rows),
+        (6, 7)
+    );
+    let json = routed.report.to_json();
+    let derived = "\"source\":\"derived\",\"step\":{\"x\":1260,\"y\":840},\
+                   \"last_step\":{\"x\":2100,\"y\":1260}}";
+    assert!(json.contains(derived), "{json}");
+    // Routing the output again, without its wiring, reads the grid it carries.
+    let mut unrouted = back.clone();
+    for net in &mut unrouted.nets {
+        net.routes.clear();
+    }
+    let again = flow::route(&unrouted, &library(), &Options::default()).expect("it routes again");
+    assert!(again.report.to_json().contains("\"source\":\"read\"}"));
+}
+
+#[test]
+fn the_caller_sets_the_derived_gcell_size_and_a_declared_grid_stays() {
+    use def::Axis::{X, Y};
+    let options = |size| Options {
+        gcell_size: Some(size),
+        ..Options::default()
+    };
+    let sized = flow::route(&without_grid(), &library(), &options((700, 700))).expect("it routes");
+    assert_eq!(
+        sized.design.gcell_grids,
+        design(DEF).gcell_grids,
+        "a die of a whole number of steps needs one statement an axis"
+    );
+    let kept = flow::route(&design(DEF), &library(), &options((1400, 1400))).expect("it routes");
+    assert_eq!(kept.design.gcell_grids, design(DEF).gcell_grids);
+    assert!(kept.report.to_json().contains("\"source\":\"read\"}"));
+    for (size, axis) in [((0, 700), X), ((700, -1), Y)] {
+        for design in [without_grid(), design(DEF)] {
+            assert_eq!(
+                flow::route(&design, &library(), &options(size)),
+                Err(Error::Supply(supply::SupplyError::InvalidGcellSize {
+                    axis
+                }))
+            );
+        }
+    }
+    for (kept, missing) in [(X, Y), (Y, X)] {
+        let mut one_axis = design(DEF);
+        one_axis.gcell_grids.retain(|grid| grid.axis == kept);
+        assert_eq!(
+            flow::route(&one_axis, &library(), &Options::default()),
+            Err(Error::Supply(supply::SupplyError::MissingGcellGrid {
+                axis: missing
+            }))
+        );
+    }
+}
+
+/// A die from (-100, 50) to (3000, 2550): 3100 by 2500, neither a whole
+/// number of steps of 1000. The X track at 2900 and the point there lie past
+/// the last uniform line.
+#[test]
+fn a_derived_grid_reaches_the_far_edges_of_a_die_away_from_the_origin() {
+    use def::Axis::{X, Y};
+    let text = "VERSION 5.8 ; DESIGN d ; UNITS DISTANCE MICRONS 1000 ;
+        DIEAREA ( -100 50 ) ( 3000 2550 ) ;
+        TRACKS X 100 DO 5 STEP 700 LAYER S1 ; TRACKS Y 190 DO 9 STEP 280 LAYER S2 ;
+        END DESIGN";
+    let mut design = design(text);
+    design.gcell_grids =
+        supply::derived_gcell_grids(&design, Some((1000, 1000))).expect("a grid derives");
+    assert_eq!(lines_of(&design.gcell_grids, X), [-100, 900, 1900, 3000]);
+    assert_eq!(lines_of(&design.gcell_grids, Y), [50, 1050, 2550]);
+    let supply = supply::supply(&design, &library(), 1, supply::PlacedObstructions::Included)
+        .expect("every track is in a cell");
+    assert_eq!(supply.cell(2900, 2430), Some((2, 1)), "the remainder");
+    assert_eq!(supply.cell(2999, 2549), Some((2, 1)));
+    assert_eq!(supply.cell(3000, 2550), None, "the far edge is in no cell");
+
+    // A die shorter than one step is one cell.
+    let one = supply::derived_gcell_grids(&design, Some((5000, i64::MAX))).expect("one cell");
+    assert_eq!(one, [grid(X, -100, 2, 3100), grid(Y, 50, 2, 2500)]);
+}
+
+#[test]
+fn the_derived_size_follows_the_tracks_and_the_row_pitch() {
+    use def::Axis::{X, Y};
+    let derive = |records: &str| {
+        let text = format!(
+            "VERSION 5.8 ; DESIGN d ; UNITS DISTANCE MICRONS 1000 ;
+             DIEAREA ( 0 0 ) ( 6000 6000 ) ; {records} END DESIGN"
+        );
+        supply::derived_gcell_grids(&design(&text), None)
+    };
+    let rows = "ROW a LokRow 0 0 N ; ROW b LokRow 0 1500 S ;";
+    let x = "TRACKS X 0 DO 2 STEP 500 LAYER S1 ; TRACKS X 0 DO 2 STEP 400 LAYER S3 ;";
+    // The finest X step is 400; the row pitch caps three Y steps of 600.
+    assert_eq!(
+        derive(&format!("{rows} {x} TRACKS Y 0 DO 2 STEP 600 LAYER S2 ;")),
+        Ok(vec![grid(X, 0, 6, 1200), grid(Y, 0, 5, 1500)])
+    );
+    assert_eq!(
+        derive(&format!("{rows} {x}")),
+        Ok(vec![grid(X, 0, 6, 1200), grid(Y, 0, 5, 1500)])
+    );
+    for (records, axis) in [
+        (rows.to_owned(), X),
+        (format!("ROW a LokRow 0 0 N ; {x}"), Y),
+    ] {
+        assert_eq!(
+            derive(&records),
+            Err(supply::SupplyError::MissingGcellPitch { axis })
+        );
+    }
+}
+
+#[test]
+fn a_design_no_grid_derives_from_is_a_typed_error() {
+    use supply::SupplyError;
+    let refused = |design: &def::Design| {
+        flow::route(design, &library(), &Options::default()).expect_err("no grid derives")
+    };
+    // Without a DIEAREA every layer needs TRACKS, or the inputs stop first.
+    let mut bare = without_grid();
+    bare.die_area = None;
+    bare.tracks.push(def::Tracks {
+        axis: def::Axis::Y,
+        start: 140,
+        count: 22,
+        step: 280,
+        layers: vec!["Lok".to_owned()],
+    });
+    assert_eq!(refused(&bare), Error::Supply(SupplyError::MissingDieArea));
+    // An L: the rectangle of its bounds leaves the outline.
+    let mut bent = without_grid();
+    bent.die_area = Some(def::DieArea {
+        points: vec![
+            (0, 0),
+            (8400, 0),
+            (8400, 6300),
+            (4200, 6300),
+            (4200, 6000),
+            (0, 6000),
+        ],
+    });
+    assert_eq!(
+        refused(&bent),
+        Error::Supply(SupplyError::GcellGridOutsideDie)
+    );
+    let mut flat = without_grid();
+    flat.die_area = Some(def::DieArea {
+        points: vec![(0, 0), (8400, 0)],
+    });
+    assert_eq!(
+        supply::derived_gcell_grids(&flat, None),
+        Err(SupplyError::EmptyDie { axis: def::Axis::Y })
+    );
+    // 8400 by 6300 cells of one unit are more than the kernel holds.
+    let fine = Options {
+        gcell_size: Some((1, 1)),
+        ..Options::default()
+    };
+    assert_eq!(
+        flow::route(&without_grid(), &library(), &fine),
+        Err(Error::Supply(SupplyError::Route(
+            global::RouteError::GridTooLarge
+        )))
+    );
+}

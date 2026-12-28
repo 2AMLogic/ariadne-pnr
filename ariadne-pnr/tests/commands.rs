@@ -363,6 +363,7 @@ fn route_writes_what_the_library_writes() {
     assert_eq!(run.status, 0, "{}", run.stderr);
     let options = RouteOptions {
         via_cost: 3,
+        gcell_size: None,
         global: Schedule {
             max_iterations: 1,
             ..Schedule::default()
@@ -375,6 +376,51 @@ fn route_writes_what_the_library_writes() {
     let again = flow::route(&design, &library, &options).expect("one iteration routes");
     assert_eq!(read(&with_options), written(&again.design));
     assert_eq!(run.stdout, format!("{}\n", again.report.to_json()));
+}
+
+#[test]
+fn route_derives_the_grid_of_a_def_without_one_at_the_given_size() {
+    let dir = scratch("route-gcell-size");
+    let bare = dir.join("bare.def");
+    let text: String = read(Path::new(ROUTED_DESIGN))
+        .lines()
+        .filter(|line| !line.starts_with("GCELLGRID"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&bare, text).expect("the DEF writes");
+    let def_out = dir.join("routed.def");
+    let sized = |width: &str, height: &str| {
+        CommandLine::route(&bare)
+            .flag("--gcell-size", width)
+            .arg(height)
+            .outputs(&def_out, None)
+            .run()
+    };
+    let run = sized("0", "700");
+    assert_eq!(run.status, 1, "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("ariadne-route: the GCell grid yields no capacity grid: the GCell size along X is not positive"),
+        "{}",
+        run.stderr
+    );
+    assert!(!def_out.exists());
+    let run = sized("700", "1050");
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    let written = read(&def_out);
+    assert!(
+        written.contains("GCELLGRID X 0 DO 13 STEP 700 ;"),
+        "{written}"
+    );
+    assert!(
+        written.contains("GCELLGRID Y 0 DO 7 STEP 1050 ;"),
+        "{written}"
+    );
+    assert!(
+        run.stdout.contains("\"source\":\"derived\""),
+        "{}",
+        run.stdout
+    );
 }
 
 #[test]
