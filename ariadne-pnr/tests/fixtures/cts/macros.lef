@@ -3,8 +3,8 @@ UNITS
   DATABASE MICRONS 1000 ;
 END UNITS
 
-# Original abstracts on the 0.5 x 2.0 site for the clock-tree tests: a clock
-# buffer, two flip-flop-like sinks with a clock pin, a clock driver and a
+# Original abstracts on the 0.5 x 2.0 site for the clock-tree tests: two clock
+# buffers, two flip-flop-like sinks with a clock pin, a clock driver and a
 # filler. Every signal pin is a 0.15 x 0.15 square on M1 whose centre is a
 # round number of DBU at 1000 DBU per micron. No cell comes from a PDK.
 MACRO CtsBuf
@@ -46,6 +46,46 @@ MACRO CtsBuf
     END
   END VGND
 END CtsBuf
+
+MACRO CtsBufStrong
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY X Y ;
+  SITE CtsSite ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 0.175 0.925 0.325 1.075 ;
+    END
+  END A
+  PIN Z
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 0.675 0.925 0.825 1.075 ;
+    END
+  END Z
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.85 1.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 1.0 0.15 ;
+    END
+  END VGND
+END CtsBufStrong
 
 MACRO CtsFF
   CLASS CORE ;

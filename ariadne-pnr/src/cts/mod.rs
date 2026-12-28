@@ -69,11 +69,10 @@
 //! electrical length may exceed the distance between its ends; the excess is
 //! detour wire, which is not given a shape here.
 //!
-//! Where no split of `D` is preferred, because `r` is zero or nothing on either
-//! side has capacitance, each side gets `D / 2` (with `r = 0` every delay is
-//! zero and no wire is lengthened). One input has no zero-skew tree: with
-//! `r > 0` and `c = 0`, a subtree without any capacitance cannot be slowed to
-//! match a slower sibling. That returns [`CtsError::Unbalanceable`].
+//! If `r` is zero, each side gets `D / 2` and wire adds no delay. Equal
+//! subtrees also split `D` in half when no split adds delay. With `r > 0`
+//! and `c = 0`, a subtree without capacitance cannot be slowed to match a
+//! slower sibling. That returns [`CtsError::Unbalanceable`].
 //!
 //! # Accuracy and determinism
 //!
@@ -376,16 +375,22 @@ fn balance(a: Cluster, b: Cluster, wire: Wire, merge: usize) -> Result<(f64, f64
     let r = wire.resistance;
     let c = wire.capacitance;
     let total = finite(a.capacitance + b.capacitance + c * distance)?;
-    if total == 0.0 {
-        return Ok(half);
-    }
-    let first = finite(
-        ((b.delay - a.delay) / r + distance * (b.capacitance + c * distance / 2.0)) / total,
-    )?;
     let detour = |delay: f64, load: f64| {
         let length = lengthened(delay, r, c, load).ok_or(CtsError::Unbalanceable { merge })?;
         Ok::<_, CtsError>(finite(length)?.max(distance))
     };
+    if total == 0.0 {
+        return if a.delay > b.delay {
+            Ok((0.0, detour(a.delay - b.delay, b.capacitance)?))
+        } else if b.delay > a.delay {
+            Ok((detour(b.delay - a.delay, a.capacitance)?, 0.0))
+        } else {
+            Ok(half)
+        };
+    }
+    let first = finite(
+        ((b.delay - a.delay) / r + distance * (b.capacitance + c * distance / 2.0)) / total,
+    )?;
     // A side is lengthened only if it is in fact the faster one; otherwise
     // `first` left the range by rounding.
     if first < 0.0 && a.delay > b.delay {

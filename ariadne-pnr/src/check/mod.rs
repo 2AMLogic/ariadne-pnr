@@ -111,6 +111,8 @@ mod tools;
 mod unused_ports;
 mod wiring;
 
+pub(crate) use wiring::placement_metal;
+
 use gates::Sides;
 use json::Value;
 pub use layout::{Conductor, Deck, Stack, StackVia};

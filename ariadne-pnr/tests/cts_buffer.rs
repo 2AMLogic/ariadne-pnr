@@ -9,8 +9,11 @@
 mod common;
 
 use ariadne_pnr::cts::buffer::{insert, BufferError, Kind, Request, SCHEMA, SKEW_BOUND};
-use ariadne_pnr::cts::Wire;
-use ariadne_pnr::def::{self, Design, Placement, Route, RoutePoint, RouteSegment, RouteStatus};
+use ariadne_pnr::cts::{CtsError, Wire};
+use ariadne_pnr::def::{
+    self, Design, NetKind, NonDefaultRule, PinShape, Placement, Route, RoutePoint, RouteSegment,
+    RouteStatus, RuleLayer, Taper,
+};
 use ariadne_pnr::legalize;
 use common::*;
 use std::collections::HashMap;
@@ -158,7 +161,10 @@ fn grid_case() -> (Design, Request, Vec<f64>) {
     let request = Request {
         net: "clk".to_owned(),
         wire: THIN,
-        buffers: vec![buffer(6.0, 1.0, 1.0, 10.0), buffer(20.0, 2.0, 0.5, 8.0)],
+        buffers: vec![
+            buffer(6.0, 1.0, 1.0, 10.0),
+            strong_buffer(20.0, 2.0, 0.5, 8.0),
+        ],
         pin_capacitance_ff: pin_capacitance,
         port_capacitance_ff: HashMap::new(),
     };
@@ -299,7 +305,7 @@ fn sixteen_sinks_of_unequal_loads_balance_with_two_buffer_cells() {
         .iter()
         .map(|buffer| buffer.cell.as_str())
         .collect();
-    assert!(cells.contains(&"CtsBuf"));
+    assert!(cells.contains(&"CtsBufStrong"));
     assert_eq!(buffered.report.sinks.total(), 16);
 }
 
@@ -661,7 +667,9 @@ fn a_top_level_port_can_drive_the_net_and_be_a_sink() {
         cell("s0", "CtsFF", (5000, 0)),
         cell("s1", "CtsFF", (9000, 0)),
     ];
-    let pins = vec![input("clk", (1750, 1000)), output("clk_out", (13250, 1000))];
+    let mut port = output("clk_out", (13250, 1000));
+    port.net = "clk".into();
+    let pins = vec![input("clk", (1750, 1000)), port];
     let nets = vec![net(
         "clk",
         vec![
@@ -822,4 +830,245 @@ fn a_port_spelled_like_a_component_pin_moves_to_one_net() {
             .count();
         assert_eq!(stages, 1, "{terminal:?}");
     }
+}
+
+#[test]
+fn clock_stages_cover_all_physical_endpoints_and_reserve_pin_only_net_names() {
+    let mut design = hand_case();
+    let moved = design.nets[0].connections.pop().unwrap();
+    design.nets.push(net("clk", vec![moved, comp("s0", "CK")]));
+    design.net_order = vec![
+        NetKind::Regular,
+        NetKind::Special,
+        NetKind::Regular,
+        NetKind::Special,
+    ];
+    let mut clock_port = output("clock_port", (38000, 1000));
+    clock_port.net = "clk".into();
+    let reserved = input("clk_buf1_out", (1500, 1000));
+    design.pins.extend([clock_port, reserved.clone()]);
+
+    let technology = library();
+    def::validate(&def::write(&design).unwrap(), &technology).unwrap();
+    let mut request = hand_request(UNIT);
+    request.port_capacitance_ff.insert("clock_port".into(), 5.0);
+    let buffered = insert(&design, &technology, &request).unwrap();
+    verify(&buffered, &request, &[5.0; 5]);
+
+    let read = def::validate(&def::write(&buffered.design).unwrap(), &technology).unwrap();
+    assert_eq!(read.nets.iter().filter(|net| net.name == "clk").count(), 1);
+    assert_eq!(
+        read.pins.iter().find(|port| port.name == reserved.name),
+        Some(&reserved)
+    );
+    assert!(!read.nets.iter().any(|net| net.name == reserved.net));
+    assert!(buffered.report.summary.buffers > 0);
+    for stage in &buffered.report.stages.kept {
+        let net = read.nets.iter().find(|net| net.name == stage.net).unwrap();
+        let drivers = net
+            .connections
+            .iter()
+            .filter(|connection| {
+                let def::Connection::Component { component, pin } = connection else {
+                    return false;
+                };
+                let instance = read
+                    .components
+                    .iter()
+                    .find(|entry| entry.name == *component)
+                    .unwrap();
+                let cell = technology.macro_by_name(&instance.model).unwrap();
+                cell.pins.iter().any(|port| {
+                    port.name == *pin && port.direction == ariadne_pnr::lef::PinDirection::Output
+                })
+            })
+            .count();
+        assert_eq!(drivers, 1, "{}", stage.net);
+    }
+    for terminal in design
+        .nets
+        .iter()
+        .flat_map(|net| &net.connections)
+        .cloned()
+        .chain([pin("clock_port")])
+    {
+        let stages: Vec<_> = read
+            .nets
+            .iter()
+            .filter(|net| net.connections.contains(&terminal))
+            .collect();
+        assert_eq!(stages.len(), 1, "{terminal:?}");
+        if terminal == pin("clock_port") {
+            let port = read
+                .pins
+                .iter()
+                .find(|port| port.name == "clock_port")
+                .unwrap();
+            assert_eq!(port.net, stages[0].name);
+            let sink = buffered
+                .report
+                .sinks
+                .kept
+                .iter()
+                .find(|sink| sink.pin == port.name)
+                .unwrap();
+            assert_eq!(sink.net, port.net);
+        }
+    }
+
+    let mut routed = design;
+    routed.nets[1].routes.push(data_wire());
+    assert_eq!(
+        insert(&routed, &technology, &request),
+        Err(BufferError::RoutedNet { net: "clk".into() })
+    );
+}
+
+#[test]
+fn a_clock_net_can_be_declared_entirely_in_pins() {
+    let mut clock_out = output("clock_out", (15000, 1000));
+    clock_out.net = "clk".into();
+    let design = design(
+        "ports_only",
+        1,
+        vec![],
+        vec![input("clk", (1750, 1000)), clock_out],
+        vec![],
+    );
+    let mut request = hand_request(UNIT);
+    request.port_capacitance_ff.insert("clock_out".into(), 5.0);
+    let buffered = insert(&design, &library(), &request).unwrap();
+    assert_eq!(buffered.report.sinks.total(), 1);
+    assert_eq!(
+        buffered.design.nets[0].connections,
+        [pin("clk"), pin("clock_out")]
+    );
+}
+
+fn data_wire() -> Route {
+    Route {
+        status: RouteStatus::Routed,
+        segments: vec![RouteSegment {
+            layer: "M1".into(),
+            width: None,
+            taper: None,
+            shape: None,
+            points: [(8000, 500), (8000, 1500)]
+                .map(|location| RoutePoint {
+                    location,
+                    extension: None,
+                    vias: vec![],
+                    patches: vec![],
+                })
+                .to_vec(),
+        }],
+    }
+}
+
+#[test]
+fn placement_checks_effective_wire_width_and_port_metal() {
+    let technology = library();
+    let request = hand_request(UNIT);
+    let mut design = hand_case();
+    let mut port = input("data", (8000, 1000));
+    let shape = |half_width: i64| PinShape::Rect {
+        layer: "M1".into(),
+        rule: None,
+        corners: [(-half_width, -50), (half_width, 50)],
+    };
+    port.ports[0].shapes = vec![shape(50)];
+    design.pins.push(port);
+    let mut data = net("data", vec![pin("data")]);
+    data.routes.push(data_wire());
+    design.nets.push(data);
+    let run = |design: &Design| {
+        let design = def::validate(&def::write(design).unwrap(), &technology).unwrap();
+        insert(&design, &technology, &request)
+    };
+    let clear = run(&design).unwrap();
+    assert_eq!(at(&clear.design, "clk_buf1"), (8000, 0));
+
+    design.non_default_rules.push(NonDefaultRule {
+        name: "wide".into(),
+        layers: vec![RuleLayer {
+            layer: "M1".into(),
+            width: 500,
+            diag_width: None,
+            spacing: None,
+            wire_extension: None,
+        }],
+        ..Default::default()
+    });
+    let short = Err(BufferError::RoutingShort {
+        component: "clk_buf1".into(),
+    });
+    design.nets[1].non_default_rule = Some("wide".into());
+    assert_eq!(run(&design), short);
+    design.nets[1].routes[0].segments[0].taper = Some(Taper::Default);
+    run(&design).unwrap();
+    design.nets[1].non_default_rule = None;
+    design.nets[1].routes[0].segments[0].taper = Some(Taper::Rule("wide".into()));
+    assert_eq!(run(&design), short);
+    design.nets[1].routes[0].segments[0].taper = None;
+    design.pins[0].ports[0].shapes = vec![shape(250)];
+    assert_eq!(run(&design), short);
+
+    design.nets[1].routes[0].segments[0].taper = Some(Taper::Rule("missing".into()));
+    assert!(matches!(
+        insert(&design, &technology, &request),
+        Err(BufferError::RoutingUnverified { net, .. }) if net == "data"
+    ));
+    design.nets.pop();
+    assert_eq!(run(&design), short);
+}
+
+#[test]
+fn a_capacitance_free_merge_requires_equal_child_delays_without_wire_capacitance() {
+    let mut design = hand_case();
+    for sink in &mut design.components[3..] {
+        sink.model = "CtsFFL".into();
+    }
+    let mut request = hand_request(UNIT);
+    request.buffers = vec![
+        buffer(2.0, 0.0, 1.0, 10.0),
+        strong_buffer(20.0, 0.0, 1.0, 10.0),
+    ];
+    request
+        .pin_capacitance_ff
+        .insert(("CtsFFL".into(), "CK".into()), 3.0);
+    assert!(matches!(
+        insert(&design, &library(), &request),
+        Err(BufferError::Tree(CtsError::Unbalanceable { .. }))
+    ));
+
+    let buffered = insert(&hand_case(), &library(), &request).unwrap();
+    verify(&buffered, &request, &[5.0; 4]);
+    assert_eq!(buffered.report.summary.buffers, 2);
+    assert_eq!(buffered.report.summary.designed.skew, 0.0);
+    assert_eq!(buffered.report.summary.rebalanced.skew, 0.0);
+}
+
+#[test]
+fn a_buffer_master_must_identify_a_usable_cell_and_one_model() {
+    let mut request = hand_request(UNIT);
+    let valid = request.buffers[0].clone();
+    request.buffers[0].cell = "CtsFF".into();
+    request.buffers[0].input = "D".into();
+    request.buffers[0].output = "Q".into();
+    assert_eq!(
+        insert(&hand_case(), &library(), &request),
+        Err(BufferError::NotABuffer {
+            cell: "CtsFF".into()
+        })
+    );
+
+    request.buffers = vec![valid.clone(), buffer(20.0, 1.0, 1.0, 10.0)];
+    assert_eq!(
+        insert(&hand_case(), &library(), &request),
+        Err(BufferError::ConflictingBufferModel {
+            cell: "CtsBuf".into()
+        })
+    );
+    request.buffers[1] = valid;
+    insert(&hand_case(), &library(), &request).unwrap();
 }

@@ -43,8 +43,10 @@ pub fn fixture() -> Design {
 /// from the rectangles of the library.
 pub fn pin_center(cell: &str, pin: &str, at: (i64, i64)) -> (i64, i64) {
     let (x, y) = match (cell, pin) {
-        ("CtsBuf", "A") | ("CtsFF", "CK") | ("CtsFFL", "CK") | ("CtsDrv", "A") => (250, 1000),
-        ("CtsBuf", "Z") | ("CtsDrv", "CK") => (750, 1000),
+        ("CtsBuf" | "CtsBufStrong", "A") | ("CtsFF", "CK") | ("CtsFFL", "CK") | ("CtsDrv", "A") => {
+            (250, 1000)
+        }
+        ("CtsBuf" | "CtsBufStrong", "Z") | ("CtsDrv", "CK") => (750, 1000),
         ("CtsFF", "D") => (1000, 1500),
         ("CtsFFL", "D") => (1500, 1500),
         ("CtsFF", "Q") => (1750, 1000),
@@ -65,6 +67,14 @@ pub fn buffer(limit: f64, capacitance: f64, resistance: f64, delay: f64) -> Buff
         drive_resistance_ohm: resistance,
         intrinsic_delay_fs: delay,
         max_load_ff: limit,
+    }
+}
+
+/// A separate LEF master for the stronger drive model.
+pub fn strong_buffer(limit: f64, capacitance: f64, resistance: f64, delay: f64) -> BufferCell {
+    BufferCell {
+        cell: "CtsBufStrong".to_owned(),
+        ..buffer(limit, capacitance, resistance, delay)
     }
 }
 

@@ -291,14 +291,17 @@ sinks, inserts buffers bottom-up where a load exceeds a limit, places each
 buffer on a legal site near its merging point with `legalize::legalize`,
 splits the net so that the source and every buffer drive their own stage,
 and verifies the result with `legalize::verify`; an error returns no design.
+The split includes terminals from every regular net record and from `PINS`.
 Instances on routed signal wiring stay where they are, as in
-`ariadne_pnr::repair`. Every buffer of a returned design holds its limit
+`ariadne_pnr::repair`. Placement checks existing routes and top-level pin
+metal for shorts. Every buffer of a returned design holds its limit
 after placement: an excess is planned around by reserving it under the
 limits, and if it remains the result is an error naming the stage.
 It takes the wire's resistance and capacitance per DBU, the capacitance of
 every sink pin by `(cell, pin)`, and the buffer cells that may be inserted,
 each with its pins, input capacitance, drive resistance, intrinsic delay and
-largest load. Capacitance is in fF, resistance in ohms and delay in fs, the
+largest load. Each LEF buffer master supplies one input, one output and
+one electrical model. Capacitance is in fF, resistance in ohms and delay in fs, the
 units of the kernel. The delay model counts, below every driver, the wire
 and the pin capacitances down to the next buffer inputs, and adds to every
 sink below a buffer its intrinsic delay and its drive resistance times its
@@ -311,14 +314,15 @@ figure: *designed*, before legalization, when the balance of the kernel
 holds; *legalized*, the designed wire with every pin where the final
 placement puts it, each edge lengthened to the distance between its final
 ends; and *rebalanced*, the embedding run again from the final pin
-positions, the faster side of each merge taking detour wire. The skew of
-the designed and of the rebalanced tree is zero within
-`cts::buffer::SKEW_BOUND`, relative to the largest arrival.
+positions, the faster side of each merge taking detour wire. With
+positive wire resistance, the designed and rebalanced skew is zero within
+`cts::buffer::SKEW_BOUND`, relative to the largest arrival. If wire delay
+cannot equalize two branches, the pass returns `CtsError::Unbalanceable`.
 
 `tests/fixtures/cts` is a placed design written for this pass: a clock
 driver, sixteen flip-flop-like sinks in two rows, eight unrelated data nets
-and wildcard supply nets, on an original cell library of a clock buffer, two
-sinks, a driver and a filler. With a wire of 1 ohm and 1e-4 fF per DBU,
+and wildcard supply nets, on an original cell library of two clock buffers,
+two sinks, a driver and a filler. With a wire of 1 ohm and 1e-4 fF per DBU,
 clock pins of 2 fF and two buffer cells (1 fF input, 1 ohm, 10 fs and a 6 fF
 limit; 2 fF, 0.5 ohm, 8 fs and 20 fF), the pass inserts five buffers, all
 the larger cell since every merge loads it with more than 6 fF: the source

@@ -30,7 +30,10 @@ fn fixture_request() -> Request {
             resistance: 1.0,
             capacitance: 1e-4,
         },
-        vec![buffer(6.0, 1.0, 1.0, 10.0), buffer(20.0, 2.0, 0.5, 8.0)],
+        vec![
+            buffer(6.0, 1.0, 1.0, 10.0),
+            strong_buffer(20.0, 2.0, 0.5, 8.0),
+        ],
         2.0,
     )
 }
@@ -191,8 +194,13 @@ fn recompute(read: &Design, request: &Request, report: &Report) {
         let pin = match &edge.pin {
             Some(pin) if pin.starts_with("clk_buf") => {
                 let name = &pin[..pin.find('/').expect("a pin spelling")];
-                let cell_index = buffers[name].cell_index;
                 let (at, model) = placed(read, name);
+                let cell_index = request
+                    .buffers
+                    .iter()
+                    .position(|cell| cell.cell == model)
+                    .expect("the DEF master identifies the electrical model");
+                assert_eq!(buffers[name].cell_index, cell_index);
                 (
                     pin.clone(),
                     placed_pin(&model, "A", at),
@@ -500,7 +508,7 @@ fn the_fixture_reads_back_legal_connected_and_imports() {
     assert_eq!(source.cell, None);
     assert!(stages[1..]
         .iter()
-        .all(|stage| stage.cell.as_deref() == Some("CtsBuf")));
+        .all(|stage| stage.cell.as_deref() == Some("CtsBufStrong")));
     assert!(stages[1..].iter().all(|stage| stage.component.is_some()));
 
     // The figures, recomputed from the final placement.

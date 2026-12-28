@@ -71,21 +71,24 @@
 //!   were designed, and each edge lengthened to the Manhattan distance
 //!   between its final ends. *Rebalanced*: the embedding run again with
 //!   every buffer pinned at its final pins; at a pinned merge the output
-//!   point is fixed and the faster side is lengthened. The rebalanced tree
-//!   is the one whose wire the report lists. Its skew is zero up to the
-//!   rounding of the balance, [`SKEW_BOUND`] relative to the largest arrival.
+//!   point is fixed and the faster side is lengthened. The report lists the
+//!   rebalanced wire. With positive wire resistance, the designed and
+//!   rebalanced skew is zero within [`SKEW_BOUND`] relative to the largest
+//!   arrival, or the balance returns [`CtsError::Unbalanceable`].
 //! - **Detour.** An edge's electrical length is never shorter than the
 //!   Manhattan distance between its ends; the excess is detour wire, which
 //!   gets no shape, as in the kernel. Routing is out of scope.
 //!
 //! # Policies
 //!
-//! - **The net.** A record of `NETS` without wiring and without a `( * pin )`
-//!   connection, which no `SPECIALNETS` record repeats the name of, and with
+//! - **The net.** A physical net includes all of its `NETS` records and
+//!   top-level `PINS` assignments. It must have no wiring, no `( * pin )`
+//!   connection, no `SPECIALNETS` record, and
 //!   at least one sink: [`BufferError::RoutedNet`],
 //!   [`BufferError::WildcardConnection`], [`BufferError::SpecialNet`] and
 //!   [`BufferError::NoSinks`] otherwise. An edit would leave wiring stale,
-//!   and a wildcard may stand for sinks the tree cannot place.
+//!   and a wildcard may stand for sinks the tree cannot place. Every clock
+//!   terminal belongs only to this physical net ([`BufferError::SharedTerminal`]).
 //! - **Driver and sinks.** Exactly one connection drives the net by LEF
 //!   direction, an `OUTPUT` pin of an instance or an `INPUT` top-level pin:
 //!   [`BufferError::NoDriver`] and [`BufferError::TwoDrivers`] otherwise.
@@ -100,8 +103,9 @@
 //!   [`BufferError::UnknownPin`]).
 //! - **Buffer cells.** Each is declared once in LEF
 //!   ([`BufferError::UnknownCell`]), with the named pins
-//!   ([`BufferError::UnknownPin`]), the input an `INPUT` and the output an
-//!   `OUTPUT` signal pin ([`BufferError::NotABuffer`]). Each supply pin of
+//!   ([`BufferError::UnknownPin`]), exactly one `INPUT` and one `OUTPUT`
+//!   signal pin ([`BufferError::NotABuffer`]). Each master has one electrical
+//!   model ([`BufferError::ConflictingBufferModel`]). Each supply pin of
 //!   the cell is reached by a `( * pin )` connection, or the design connects
 //!   no supply pin of that kind at all
 //!   ([`BufferError::UnconnectedSupply`]): a new instance would otherwise
@@ -119,11 +123,12 @@
 //!   largest excess reserved under every limit. An overload that remains, or
 //!   a headroom no tree can keep, is [`BufferError::StageOverload`], without
 //!   a design.
-//! - **Routed wiring.** As in [`crate::repair`], a `PLACED` instance with a
-//!   signal pin on a wired net stays where it is, as does one whose move
-//!   would take a supply pin off its wiring or bring metal onto another
-//!   net's; a buffer that would touch another net's wiring is
-//!   [`BufferError::RoutingShort`].
+//! - **Existing metal.** As in [`crate::repair`], a `PLACED` instance with a
+//!   signal pin on a wired net stays where it is. The legalizer also holds
+//!   instances whose moves would lose supply contact or make a short to
+//!   an existing route or top-level port. A new buffer that would touch
+//!   another net's metal returns [`BufferError::RoutingShort`]. Metal the
+//!   checker cannot draw returns [`BufferError::RoutingUnverified`].
 //! - **Out of scope.** Liberty parsing, slew, useful skew, clock gates,
 //!   routing and the drive resistance of the source.
 //!
@@ -152,13 +157,16 @@
 //! byte-identical JSON.
 
 use super::{balance, lengthened, topology, Cluster, CtsError, Region, Sink, Wire};
-use crate::def::{Component, Connection, Design, Net, NetKind, Orientation, Placement, Position};
+use crate::def::{
+    Component, Connection, Design, Net, NetKind, Orientation, PhysicalNet, PinName, Placement,
+    Position, Use,
+};
 use crate::geometry::DbuScale;
 use crate::lef::{Macro, PinDirection, PinUse, Technology};
 use crate::legalize::{self, LegalizeError, Stats, Verification};
 use crate::metrics::geometry::{Library, Scale};
 use crate::metrics::{macro_library, pin_bounds, MetricsError};
-use crate::repair::electrical::Geometry;
+use crate::repair::electrical::{buffer_pins, Geometry};
 use crate::repair::{RepairError, RepairOptions};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -167,9 +175,8 @@ use std::fmt;
 pub const SCHEMA: &str = "ariadne-pnr/cts/1";
 /// The most items each list of a report keeps; the counts stay exact.
 pub const MAX_ITEMS: usize = 256;
-/// The relative bound on the skew of the designed and the rebalanced tree,
-/// to the largest arrival, that the balance keeps within floating-point
-/// rounding.
+/// The relative bound on skew in the designed and rebalanced trees with
+/// positive wire resistance, measured against the largest arrival.
 pub const SKEW_BOUND: f64 = 1e-9;
 /// How many times a tree is planned before an overload after placement is
 /// the result.
@@ -196,7 +203,7 @@ pub struct BufferCell {
 /// What [`insert`] needs beyond the design and its library.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
-    /// The name of the clock net: a record of `NETS`.
+    /// The name of the physical clock net.
     pub net: String,
     /// The wire's resistance and capacitance per DBU.
     pub wire: Wire,
@@ -476,9 +483,10 @@ pub enum BufferError {
     UnknownCell { cell: String },
     /// The macro does not declare the pin with a shape.
     UnknownPin { cell: String, pin: String },
-    /// The cell's input is no `INPUT` signal pin or its output no `OUTPUT`
-    /// one, or they are the same pin.
+    /// The cell lacks the requested pair of signal pins or has extra signal pins.
     NotABuffer { cell: String },
+    /// Entries for this LEF master disagree on its pins or electrical values.
+    ConflictingBufferModel { cell: String },
     /// A new instance of the cell would leave this supply pin unconnected.
     UnconnectedSupply { cell: String, pin: String },
     /// The net has a `( * pin )` connection.
@@ -493,6 +501,8 @@ pub enum BufferError {
     NoDriver { net: String },
     /// The net has several output pins.
     TwoDrivers { net: String },
+    /// A clock terminal also belongs to another physical net.
+    SharedTerminal { pin: String, net: String },
     /// The connection names no placed pin with a shape.
     UnknownConnection { pin: String },
     /// The component has no location.
@@ -513,9 +523,10 @@ pub enum BufferError {
         load_ff: f64,
         limit_ff: f64,
     },
-    /// An inserted buffer could only be placed on routed wiring of another
-    /// net.
+    /// An inserted buffer would touch existing metal of another net.
     RoutingShort { component: String },
+    /// Existing metal could not be drawn to check the placement safely.
+    RoutingUnverified { net: String, reason: String },
     /// The zero-skew tree could not be built.
     Tree(CtsError),
     /// A macro the pins come from could not be converted.
@@ -547,8 +558,11 @@ impl fmt::Display for BufferError {
             }
             Self::NotABuffer { cell } => write!(
                 f,
-                "the pins of {cell} are not one INPUT and one OUTPUT signal pin"
+                "{cell} must have exactly the requested INPUT and OUTPUT signal pins"
             ),
+            Self::ConflictingBufferModel { cell } => {
+                write!(f, "more than one buffer model was supplied for {cell}")
+            }
             Self::UnconnectedSupply { cell, pin } => write!(
                 f,
                 "a new instance of {cell} would leave its supply pin {pin} unconnected"
@@ -574,6 +588,9 @@ impl fmt::Display for BufferError {
             ),
             Self::NoDriver { net } => write!(f, "net {net} has no output pin"),
             Self::TwoDrivers { net } => write!(f, "net {net} has several output pins"),
+            Self::SharedTerminal { pin, net } => {
+                write!(f, "clock terminal {pin} also belongs to net {net}")
+            }
             Self::UnknownConnection { pin } => {
                 write!(f, "connection {pin} names no placed pin with a shape")
             }
@@ -604,8 +621,11 @@ impl fmt::Display for BufferError {
             ),
             Self::RoutingShort { component } => write!(
                 f,
-                "buffer {component} would touch routed wiring of another net"
+                "buffer {component} would touch existing metal of another net"
             ),
+            Self::RoutingUnverified { net, reason } => {
+                write!(f, "cannot check placement against net {net}: {reason}")
+            }
             Self::Tree(error) => error.fmt(f),
             Self::Library(error) => error.fmt(f),
             Self::Legalize(error) => error.fmt(f),
@@ -671,6 +691,7 @@ impl<'a> Cells<'a> {
         let macros = technology.macro_index();
         let scale = Scale::new(scale, technology.scale);
         let mut all = Vec::with_capacity(request.buffers.len());
+        let mut models = HashMap::new();
         for (index, candidate) in request.buffers.iter().enumerate() {
             let cell = candidate.cell.as_str();
             for (field, value, above_zero) in [
@@ -708,27 +729,23 @@ impl<'a> Cells<'a> {
                     })
                 }
             };
-            let pin = |name: &str, direction: PinDirection| -> Result<(), BufferError> {
-                let declared = macro_
-                    .pins
-                    .iter()
-                    .find(|declared| declared.name == name)
-                    .ok_or_else(|| BufferError::UnknownPin {
+            if models
+                .insert(cell, candidate)
+                .is_some_and(|model| model != candidate)
+            {
+                return Err(BufferError::ConflictingBufferModel {
+                    cell: cell.to_owned(),
+                });
+            }
+            for name in [&candidate.input, &candidate.output] {
+                if !macro_.pins.iter().any(|declared| declared.name == *name) {
+                    return Err(BufferError::UnknownPin {
                         cell: cell.to_owned(),
-                        pin: name.to_owned(),
-                    })?;
-                if declared.direction != direction
-                    || matches!(declared.purpose, PinUse::Power | PinUse::Ground)
-                {
-                    return Err(BufferError::NotABuffer {
-                        cell: cell.to_owned(),
+                        pin: name.clone(),
                     });
                 }
-                Ok(())
-            };
-            pin(&candidate.input, PinDirection::Input)?;
-            pin(&candidate.output, PinDirection::Output)?;
-            if candidate.input == candidate.output {
+            }
+            if buffer_pins(macro_) != Some((&candidate.input, &candidate.output)) {
                 return Err(BufferError::NotABuffer {
                     cell: cell.to_owned(),
                 });
@@ -739,26 +756,29 @@ impl<'a> Cells<'a> {
                     pin,
                 });
             }
-            let geometry = scale
-                .macro_geometry(macro_)
-                .map_err(|diagnostic| {
-                    BufferError::Library(MetricsError::single(
-                        diagnostic.code,
-                        diagnostic.subject,
-                        diagnostic.message,
-                    ))
-                })?
-                .pin_center(
-                    &candidate.input,
-                    Position {
-                        location: (0, 0),
-                        orientation: Orientation::N,
-                    },
-                )
-                .map_err(|_| BufferError::UnknownPin {
-                    cell: cell.to_owned(),
-                    pin: candidate.input.clone(),
-                })?;
+            let geometry = scale.macro_geometry(macro_).map_err(|diagnostic| {
+                BufferError::Library(MetricsError::single(
+                    diagnostic.code,
+                    diagnostic.subject,
+                    diagnostic.message,
+                ))
+            })?;
+            let offset = |name: &String| {
+                geometry
+                    .pin_center(
+                        name,
+                        Position {
+                            location: (0, 0),
+                            orientation: Orientation::N,
+                        },
+                    )
+                    .map_err(|_| BufferError::UnknownPin {
+                        cell: cell.to_owned(),
+                        pin: name.clone(),
+                    })
+            };
+            let input_offset = offset(&candidate.input)?;
+            offset(&candidate.output)?;
             all.push(Cell {
                 index,
                 cell,
@@ -768,7 +788,7 @@ impl<'a> Cells<'a> {
                 resistance: candidate.drive_resistance_ohm,
                 delay: candidate.intrinsic_delay_fs,
                 limit: candidate.max_load_ff,
-                input_offset: geometry,
+                input_offset,
             });
         }
         let mut by_limit: Vec<usize> = (0..all.len()).collect();
@@ -868,9 +888,11 @@ struct Terminal {
 
 /// The resolved clock net.
 struct Resolved {
-    /// The index of the net into `Design::nets`.
-    index: usize,
+    name: String,
+    purpose: Option<Use>,
+    non_default_rule: Option<String>,
     driver: Terminal,
+    driver_index: usize,
     /// The sinks, in the order of the net's connections.
     sinks: Vec<Terminal>,
 }
@@ -1010,34 +1032,52 @@ impl<'a> Pins<'a> {
 }
 
 /// Finds the net of the request and resolves its driver and sinks.
-fn resolve(design: &Design, pins: &Pins<'_>, request: &Request) -> Result<Resolved, BufferError> {
-    let index = design
-        .nets
+fn resolve(
+    physical_nets: &[PhysicalNet<'_>],
+    pins: &Pins<'_>,
+    request: &Request,
+) -> Result<Resolved, BufferError> {
+    let named = |error: fn(String) -> BufferError| error(request.net.clone());
+    let net = physical_nets
         .iter()
-        .position(|net| net.name == request.net)
-        .ok_or_else(|| BufferError::UnknownNet {
-            net: request.net.clone(),
-        })?;
-    let net = &design.nets[index];
-    let named = |error: fn(String) -> BufferError| error(net.name.clone());
-    if net.names_every_component() {
-        return Err(named(|net| BufferError::WildcardConnection { net }));
-    }
-    if !net.routes.is_empty() {
-        return Err(named(|net| BufferError::RoutedNet { net }));
-    }
-    if design
-        .special_nets
+        .find(|net| net.name == request.net)
+        .ok_or_else(|| named(|net| BufferError::UnknownNet { net }))?;
+    if net
+        .records
         .iter()
-        .any(|other| other.name == net.name)
+        .any(|(_, kind)| *kind == NetKind::Special)
     {
         return Err(named(|net| BufferError::SpecialNet { net }));
     }
+    if net
+        .records
+        .iter()
+        .any(|(record, _)| !record.routes.is_empty())
+    {
+        return Err(named(|net| BufferError::RoutedNet { net }));
+    }
+    if net
+        .records
+        .iter()
+        .any(|(record, _)| record.names_every_component())
+    {
+        return Err(named(|net| BufferError::WildcardConnection { net }));
+    }
+    let identity: HashSet<_> = net.connections().collect();
+    for other in physical_nets.iter().filter(|other| other.name != net.name) {
+        if let Some(shared) = other.connections().find(|pin| identity.contains(pin)) {
+            return Err(BufferError::SharedTerminal {
+                pin: Pins::spelling(&connection(shared)),
+                net: other.name.to_owned(),
+            });
+        }
+    }
     let mut driver = None;
     let mut sinks = Vec::new();
-    for connection in &net.connections {
-        let spelling = Pins::spelling(connection);
-        let Some((position, drives)) = pins.terminal(connection) else {
+    for (index, endpoint) in net.connections().enumerate() {
+        let connection = connection(endpoint);
+        let spelling = Pins::spelling(&connection);
+        let Some((position, drives)) = pins.terminal(&connection) else {
             return Err(BufferError::UnknownConnection { pin: spelling });
         };
         let Some(drives) = drives else {
@@ -1047,35 +1087,60 @@ fn resolve(design: &Design, pins: &Pins<'_>, request: &Request) -> Result<Resolv
             if driver.is_some() {
                 return Err(named(|net| BufferError::TwoDrivers { net }));
             }
-            driver = Some(Terminal {
-                connection: connection.clone(),
-                spelling,
-                position,
-                capacitance: 0.0,
-            });
+            driver = Some((
+                index,
+                Terminal {
+                    connection,
+                    spelling,
+                    position,
+                    capacitance: 0.0,
+                },
+            ));
         } else {
-            let capacitance =
-                pins.capacitance(connection)
-                    .ok_or_else(|| BufferError::UndeclaredCapacitance {
-                        pin: spelling.clone(),
-                    })?;
+            let capacitance = pins.capacitance(&connection).ok_or_else(|| {
+                BufferError::UndeclaredCapacitance {
+                    pin: spelling.clone(),
+                }
+            })?;
             sinks.push(Terminal {
-                connection: connection.clone(),
+                connection,
                 spelling,
                 position,
                 capacitance,
             });
         }
     }
-    let driver = driver.ok_or_else(|| named(|net| BufferError::NoDriver { net }))?;
+    let (driver_index, driver) =
+        driver.ok_or_else(|| named(|net| BufferError::NoDriver { net }))?;
     if sinks.is_empty() {
         return Err(named(|net| BufferError::NoSinks { net }));
     }
     Ok(Resolved {
-        index,
+        name: net.name.to_owned(),
+        purpose: net
+            .records
+            .iter()
+            .rev()
+            .find_map(|(record, _)| record.purpose),
+        non_default_rule: net
+            .records
+            .iter()
+            .rev()
+            .find_map(|(record, _)| record.non_default_rule.clone()),
         driver,
+        driver_index,
         sinks,
     })
+}
+
+fn connection(pin: PinName<'_>) -> Connection {
+    match pin {
+        PinName::Top(name) => Connection::Pin(name.to_owned()),
+        PinName::Component(component, pin) => Connection::Component {
+            component: component.to_owned(),
+            pin: pin.to_owned(),
+        },
+    }
 }
 
 /// The sinks of a resolved net as the kernel takes them.
@@ -1144,16 +1209,14 @@ fn edges(
             .ok_or(BufferError::Tree(CtsError::Unbalanceable { merge }))?;
         Ok(finite(length)?.max(least))
     };
-    if a.delay + ta < b.delay + tb {
-        Ok((
-            lengthen(finite(b.delay + tb - a.delay)?, a.capacitance, da)?,
-            db,
-        ))
+    let first = finite(a.delay + ta)?;
+    let second = finite(b.delay + tb)?;
+    if first == second {
+        Ok((da, db))
+    } else if first < second {
+        Ok((lengthen(second - a.delay, a.capacitance, da)?, db))
     } else {
-        Ok((
-            da,
-            lengthen(finite(a.delay + ta - b.delay)?, b.capacitance, db)?,
-        ))
+        Ok((da, lengthen(first - b.delay, b.capacitance, db)?))
     }
 }
 
@@ -1591,19 +1654,13 @@ fn edit(
     net: &Resolved,
     designed: &Tree,
     cells: &Cells<'_>,
-) -> Result<(Design, Vec<Inserted>), BufferError> {
+    net_names: &HashSet<&str>,
+) -> (Design, Vec<Inserted>) {
     let mut edited = design.clone();
-    let original = &design.nets[net.index];
     let component_names: HashSet<&str> = design
         .components
         .iter()
         .map(|component| component.name.as_str())
-        .collect();
-    let net_names: HashSet<&str> = design
-        .nets
-        .iter()
-        .chain(&design.special_nets)
-        .map(|net| net.name.as_str())
         .collect();
     let mut taken = HashSet::new();
     let mut inserted: Vec<Inserted> = Vec::new();
@@ -1613,7 +1670,7 @@ fn edit(
         let Kind::Buffer { cell } = node.kind else {
             continue;
         };
-        let (name, out) = fresh(&original.name, &component_names, &net_names, &mut taken);
+        let (name, out) = fresh(&net.name, &component_names, net_names, &mut taken);
         let offset = cells.get(cell).input_offset;
         buffer_of[index] = Some(inserted.len());
         inserted.push(Inserted {
@@ -1634,81 +1691,103 @@ fn edit(
     // one its input edge is on; `None` is the source's. The loads of each
     // net are gathered on the way.
     let mut driven: Vec<Option<usize>> = vec![None; designed.nodes.len()];
-    let mut original_sinks: Vec<Connection> = Vec::new();
-    let mut original_inputs: Vec<Connection> = Vec::new();
-    let mut buffer_loads: Vec<Vec<Connection>> = vec![Vec::new(); inserted.len()];
+    let mut original_sinks = vec![false; net.sinks.len()];
+    let mut original_inputs = Vec::new();
+    let mut buffer_loads = vec![Vec::new(); inserted.len()];
     for index in 1..designed.nodes.len() {
         let node = &designed.nodes[index];
         let parent = node.parent.expect("not the source");
-        let above = driven[parent];
-        let load = match node.kind {
+        let above: Option<usize> = driven[parent];
+        driven[index] = above;
+        match node.kind {
             Kind::Buffer { .. } => {
                 let k = buffer_of[index].expect("a buffer node has its buffer");
                 driven[index] = Some(k);
-                Connection::Component {
+                let input = Connection::Component {
                     component: inserted[k].name.clone(),
                     pin: cells.get(inserted[k].cell).input.to_owned(),
+                };
+                match above {
+                    Some(stage) => buffer_loads[stage].push(input),
+                    None => original_inputs.push(input),
                 }
             }
-            Kind::Sink { sink } => {
-                driven[index] = above;
-                net.sinks[sink].connection.clone()
-            }
-            Kind::Source | Kind::Junction => {
-                driven[index] = above;
-                continue;
-            }
-        };
-        match above {
-            None if matches!(node.kind, Kind::Buffer { .. }) => original_inputs.push(load),
-            None => original_sinks.push(load),
-            Some(above) => buffer_loads[above].push(load),
+            Kind::Sink { sink } => match above {
+                Some(stage) => buffer_loads[stage].push(net.sinks[sink].connection.clone()),
+                None => original_sinks[sink] = true,
+            },
+            Kind::Source | Kind::Junction => {}
         }
     }
     // The original net keeps its driver and its remaining loads in their
     // order, then takes the inputs of the buffers the source drives.
-    // Connections are told apart by identity: a port may be spelled like a
-    // component pin.
-    let identity = |connection: &Connection| match connection {
-        Connection::Component { component, pin } => (Some(component.clone()), pin.clone()),
-        Connection::Pin(name) => (None, name.clone()),
-    };
-    let mut kept: HashSet<_> = original_sinks.iter().map(identity).collect();
-    kept.insert(identity(&net.driver.connection));
-    let mut connections: Vec<Connection> = original
-        .connections
+    let driver_index = original_sinks[..net.driver_index]
         .iter()
-        .filter(|connection| kept.contains(&identity(connection)))
-        .cloned()
+        .filter(|&&stays| stays)
+        .count();
+    let mut connections: Vec<Connection> = net
+        .sinks
+        .iter()
+        .zip(original_sinks)
+        .filter(|(_, stays)| *stays)
+        .map(|(sink, _)| sink.connection.clone())
         .collect();
+    connections.insert(driver_index, net.driver.connection.clone());
     connections.extend(original_inputs);
-    edited.nets[net.index].connections = connections;
-    for (k, buffer) in inserted.iter().enumerate() {
+    let source = Net {
+        name: net.name.clone(),
+        connections,
+        purpose: net.purpose,
+        non_default_rule: net.non_default_rule.clone(),
+        routes: Vec::new(),
+    };
+    // Consolidate the source records while retaining the order of other nets.
+    let mut source = Some(source);
+    let mut regular = design.nets.iter();
+    let mut seen_source = false;
+    edited.net_order.retain(|&kind| {
+        if kind == NetKind::Special || regular.next().is_none_or(|record| record.name != net.name) {
+            return true;
+        }
+        !std::mem::replace(&mut seen_source, true)
+    });
+    edited.nets.retain_mut(|record| {
+        if record.name != net.name {
+            return true;
+        }
+        if let Some(source) = source.take() {
+            *record = source;
+            true
+        } else {
+            false
+        }
+    });
+    if let Some(source) = source {
+        push_net(&mut edited, source);
+    }
+    let mut port_nets = HashMap::new();
+    for (buffer, loads) in inserted.iter().zip(buffer_loads) {
         let cell = cells.get(buffer.cell);
         let mut wires = vec![Connection::Component {
             component: buffer.name.clone(),
             pin: cell.output.to_owned(),
         }];
-        wires.extend(buffer_loads[k].iter().cloned());
-        for connection in &wires {
-            if let Connection::Pin(name) = connection {
-                for port in &mut edited.pins {
-                    if port.name == *name {
-                        port.net = buffer.net.clone();
-                    }
-                }
+        for load in loads {
+            if let Connection::Pin(name) = &load {
+                port_nets.insert(name.clone(), buffer.net.as_str());
             }
+            wires.push(load);
         }
-        if !edited.net_order.is_empty() {
-            edited.net_order.push(NetKind::Regular);
-        }
-        edited.nets.push(Net {
-            name: buffer.net.clone(),
-            connections: wires,
-            purpose: original.purpose,
-            non_default_rule: original.non_default_rule.clone(),
-            routes: Vec::new(),
-        });
+        push_net(
+            &mut edited,
+            Net {
+                name: buffer.net.clone(),
+                connections: wires,
+                purpose: net.purpose,
+                non_default_rule: net.non_default_rule.clone(),
+                routes: Vec::new(),
+            },
+        );
         edited.components.push(Component {
             name: buffer.name.clone(),
             model: cell.cell.to_owned(),
@@ -1716,7 +1795,19 @@ fn edit(
             options: Default::default(),
         });
     }
-    Ok((edited, inserted))
+    for port in &mut edited.pins {
+        if let Some(&net) = port_nets.get(port.name.as_str()) {
+            port.net = net.to_owned();
+        }
+    }
+    (edited, inserted)
+}
+
+fn push_net(design: &mut Design, net: Net) {
+    if !design.net_order.is_empty() {
+        design.net_order.push(NetKind::Regular);
+    }
+    design.nets.push(net);
 }
 
 impl Report {
@@ -1731,7 +1822,7 @@ impl Report {
         legalization: Stats,
     ) -> Self {
         let (designed, rebalanced) = (trees[0], trees[2]);
-        let name = &design.nets[net.index].name;
+        let name = &net.name;
         let count = rebalanced.nodes.len();
         let mut buffer_of = vec![None; count];
         let mut node_of_sink = vec![None; net.sinks.len()];
@@ -1938,7 +2029,9 @@ pub fn insert(
     let cells = Cells::build(design, technology, request, scale)?;
     let library = macro_library(design, technology, scale).map_err(BufferError::Library)?;
     let pins = Pins::new(design, technology, request, library);
-    let net = resolve(design, &pins, request)?;
+    let physical_nets = design.physical_nets();
+    let net = resolve(&physical_nets, &pins, request)?;
+    let net_names = physical_nets.iter().map(|net| net.name).collect();
     let spellings: Vec<String> = net.sinks.iter().map(|sink| sink.spelling.clone()).collect();
     let sinks = kernel_sinks(&net.sinks);
     let merges = topology(&sinks)?;
@@ -1947,6 +2040,8 @@ pub fn insert(
     let mut headroom = 0.0;
     let mut overload = None;
     let mut attempts = 0;
+    let options = RepairOptions::default();
+    let routing = routing_geometry(design, technology, &options)?;
     let (inserted, legalized, designed, legalized_tree, rebalanced) = loop {
         let assignment = match assign(&sinks, &spellings, &merges, request.wire, &cells, headroom) {
             Ok(assignment) => assignment,
@@ -1963,13 +2058,11 @@ pub fn insert(
             &assignment,
             None,
         )?;
-        let (edited, mut inserted) = edit(design, &net, &designed, &cells)?;
+        let (edited, mut inserted) = edit(design, &net, &designed, &cells, &net_names);
         let targets: HashMap<String, (f64, f64)> = inserted
             .iter()
             .map(|buffer| (buffer.name.clone(), buffer.target))
             .collect();
-        let options = RepairOptions::default();
-        let routing = Geometry::build(design, technology, &options).map_err(routing_error)?;
         let legalized = routing.legalize_holding(design, edited, &HashMap::new(), |edited| {
             legalize::legalize(edited, technology, &targets)
         })?;
@@ -1978,8 +2071,7 @@ pub fn insert(
             return Err(BufferError::Verify(verification));
         }
         // The geometry of the edited design also knows the buffer cells.
-        let placed_routing =
-            Geometry::build(&legalized.design, technology, &options).map_err(routing_error)?;
+        let placed_routing = routing_geometry(&legalized.design, technology, &options)?;
         for buffer in &mut inserted {
             let component = legalized
                 .design
@@ -2097,12 +2189,20 @@ pub fn insert(
     })
 }
 
-fn routing_error(error: RepairError) -> BufferError {
-    match error {
-        RepairError::Legalize(error) => BufferError::Legalize(error),
-        RepairError::Library(error) => BufferError::Library(error),
-        other => unreachable!("reading routed geometry cannot fail with {other}"),
-    }
+fn routing_geometry<'a>(
+    design: &'a Design,
+    technology: &'a Technology,
+    options: &'a RepairOptions,
+) -> Result<Geometry<'a>, BufferError> {
+    let geometry =
+        Geometry::build_pins(design, technology, options).map_err(|error| match error {
+            RepairError::Legalize(error) => BufferError::Legalize(error),
+            RepairError::Library(error) => BufferError::Library(error),
+            other => unreachable!("reading macro geometry cannot fail with {other}"),
+        })?;
+    geometry
+        .with_def_metal(technology)
+        .map_err(|(net, reason)| BufferError::RoutingUnverified { net, reason })
 }
 
 /// The range checks on a request that the pass does not repeat on the way.

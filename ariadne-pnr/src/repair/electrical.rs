@@ -2,6 +2,7 @@
 //! which of them drive it, and the wire a net needs. The documentation of
 //! [`super`] gives the units and the load model.
 use super::{RepairError, RepairOptions};
+use crate::check::placement_metal;
 use crate::def::PinDirection as PortDirection;
 use crate::def::Use;
 use crate::def::{Connection, Design, Placement, Position};
@@ -222,12 +223,22 @@ pub(crate) struct Geometry<'a> {
     ports: HashMap<&'a str, usize>,
     pin_capacitance: HashMap<&'a str, HashMap<&'a str, f64>>,
     port_capacitance: HashMap<&'a str, f64>,
-    wires: Vec<Piece<'a>>,
+    obstacles: Vec<Piece<'a>>,
 }
 
 impl<'a> Geometry<'a> {
     /// Converts the macros `design` instantiates.
     pub(crate) fn build(
+        design: &'a Design,
+        technology: &'a Technology,
+        options: &'a RepairOptions,
+    ) -> Result<Self, RepairError> {
+        let mut geometry = Self::build_pins(design, technology, options)?;
+        geometry.obstacles = wire_pieces(design, technology, technology.scale, geometry.def_scale);
+        Ok(geometry)
+    }
+
+    pub(crate) fn build_pins(
         design: &'a Design,
         technology: &'a Technology,
         options: &'a RepairOptions,
@@ -266,8 +277,26 @@ impl<'a> Geometry<'a> {
             ports,
             pin_capacitance,
             port_capacitance,
-            wires: wire_pieces(design, technology, technology.scale, def_scale),
+            obstacles: Vec::new(),
         })
+    }
+
+    /// Checks placement against drawn DEF metal, including ports and
+    /// nondefault routes. A drawing failure makes the edit unverifiable.
+    pub(crate) fn with_def_metal(
+        mut self,
+        technology: &'a Technology,
+    ) -> Result<Self, (String, String)> {
+        self.obstacles = placement_metal(self.design, technology)?
+            .into_iter()
+            .map(|metal| Piece {
+                net: metal.net,
+                layer: Some(metal.layer),
+                solid: metal.rect,
+                may: metal.rect,
+            })
+            .collect();
+        Ok(self)
     }
 
     /// How the guidance spells a connection: `instance/pin`, or the name of
@@ -318,7 +347,7 @@ impl<'a> Geometry<'a> {
         before: Option<(&str, Position)>,
         after: (&str, Position),
     ) -> Option<RoutingObjection> {
-        if self.wires.is_empty() {
+        if self.obstacles.is_empty() {
             return None;
         }
         let old = before.map_or_else(Vec::new, |(cell, at)| self.metal(cell, at));
@@ -343,7 +372,7 @@ impl<'a> Geometry<'a> {
                 .chain(&new)
                 .any(|shape| shape.pin == owner && shape.supply);
             let nets = owner.map_or_else(HashSet::new, |pin| self.nets_of(instance, after.0, pin));
-            for wire in &self.wires {
+            for wire in &self.obstacles {
                 let touches = |metal: &[(&str, [i128; 4])], rect: &[i128; 4]| {
                     metal.iter().any(|(on, shape)| {
                         wire.layer.is_none_or(|layer| layer == *on)
@@ -606,8 +635,8 @@ impl<'a> Geometry<'a> {
             .collect()
     }
 
-    /// Whether a new instance of `cell` at `position` would touch routed
-    /// wiring of a net it is not on.
+    /// Whether a new instance of `cell` at `position` would touch existing
+    /// metal of a net it is not on.
     pub(crate) fn shorts(&self, instance: &str, cell: &str, position: Position) -> bool {
         self.routing_objection(instance, None, (cell, position))
             .is_some()
@@ -644,21 +673,7 @@ impl<'a> Geometry<'a> {
     /// no other signal pin.
     pub(super) fn buffer_pins(&self, cell: &str) -> Option<(&'a str, &'a str)> {
         let macro_ = self.macros.get(cell).copied().flatten()?;
-        let signal = |pin: &crate::lef::Pin| !matches!(pin.purpose, PinUse::Power | PinUse::Ground);
-        let mut pins = macro_.pins.iter().filter(|pin| signal(pin));
-        let (first, second) = (pins.next()?, pins.next()?);
-        if pins.next().is_some() {
-            return None;
-        }
-        match (first.direction, second.direction) {
-            (PinDirection::Input, PinDirection::Output) => {
-                Some((first.name.as_str(), second.name.as_str()))
-            }
-            (PinDirection::Output, PinDirection::Input) => {
-                Some((second.name.as_str(), first.name.as_str()))
-            }
-            _ => None,
-        }
+        buffer_pins(macro_)
     }
 
     /// Twice the representative point of `pin` of `cell` placed with `N`
@@ -827,4 +842,23 @@ pub(super) fn wire(points: &[(i128, i128)], root: (i128, i128)) -> Result<Wire, 
         length_dbu: tree.length as f64 / 2.0,
         longest_path_dbu: longest as f64 / 2.0,
     })
+}
+
+/// The input and output of a macro with exactly two signal pins.
+pub(crate) fn buffer_pins(macro_: &Macro) -> Option<(&str, &str)> {
+    let signal = |pin: &crate::lef::Pin| !matches!(pin.purpose, PinUse::Power | PinUse::Ground);
+    let mut pins = macro_.pins.iter().filter(|pin| signal(pin));
+    let (first, second) = (pins.next()?, pins.next()?);
+    if pins.next().is_some() {
+        return None;
+    }
+    match (first.direction, second.direction) {
+        (PinDirection::Input, PinDirection::Output) => {
+            Some((first.name.as_str(), second.name.as_str()))
+        }
+        (PinDirection::Output, PinDirection::Input) => {
+            Some((second.name.as_str(), first.name.as_str()))
+        }
+        _ => None,
+    }
 }

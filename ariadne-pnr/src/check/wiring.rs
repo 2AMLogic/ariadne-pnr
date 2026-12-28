@@ -163,6 +163,56 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
+    fn new(
+        design: &'a Design,
+        technology: &'a Technology,
+        stack: Option<&'a Stack>,
+        limit: usize,
+        bare_ends: bool,
+    ) -> Self {
+        Self {
+            design,
+            technology,
+            stack,
+            limit,
+            bare_ends,
+            layers: technology
+                .layers
+                .iter()
+                .enumerate()
+                .map(|(at, layer)| (layer.name.as_str(), at))
+                .collect(),
+            macros: technology
+                .macros
+                .iter()
+                .map(|m| (m.name.as_str(), m))
+                .collect(),
+            components: design
+                .components
+                .iter()
+                .map(|c| (c.name.as_str(), c))
+                .collect(),
+            pins: design.pins.iter().map(|p| (p.name.as_str(), p)).collect(),
+            vias: HashMap::new(),
+            sets: Sets::default(),
+            shapes: Vec::new(),
+            seen: HashMap::new(),
+        }
+    }
+
+    fn lef_dbu(&self, value: i64) -> Result<i64, Unbuilt> {
+        self.design
+            .scale
+            .and_then(|scale| self.technology.scale.convert_to(scale, i128::from(value)))
+            .and_then(|value| i64::try_from(value).ok())
+            .ok_or_else(|| {
+                (
+                    "inexact_lef_geometry",
+                    format!("{value} LEF database units do not convert to DEF database units"),
+                )
+            })
+    }
+
     fn layer(&self, name: &str) -> Result<usize, Unbuilt> {
         self.layers
             .get(name)
@@ -497,15 +547,20 @@ impl<'a> Builder<'a> {
                 }
             }
         } else if let Some(via) = self.technology.vias.iter().find(|via| via.name == name) {
+            let convert = |(x, y)| Ok(double((self.lef_dbu(x)?, self.lef_dbu(y)?)));
             for entry in &via.layers {
                 let layer = self.layer(&entry.name)?;
                 for shape in &entry.shapes {
                     match shape {
                         crate::lef::ViaShape::Rect { corners, .. } => {
-                            shapes.push((layer, rect(double(corners[0]), double(corners[1]))));
+                            shapes.push((layer, rect(convert(corners[0])?, convert(corners[1])?)));
                         }
                         crate::lef::ViaShape::Polygon { points, .. } => {
-                            let points: Vec<_> = points.iter().map(|p| double(*p)).collect();
+                            let points = points.iter().copied().map(convert).collect::<Result<
+                                Vec<_>,
+                                Unbuilt,
+                            >>(
+                            )?;
                             let parts = slabs(&points).ok_or_else(polygon_error)?;
                             shapes.extend(parts.into_iter().map(|part| (layer, part)));
                         }
@@ -616,7 +671,7 @@ impl<'a> Builder<'a> {
                 (found.width, found.wire_extension)
             }
             None => match &self.technology.layers[layer].kind {
-                LayerKind::Routing(routing) => (routing.width, None),
+                LayerKind::Routing(routing) => (self.lef_dbu(routing.width)?, None),
                 _ => {
                     return Err((
                         "wire_width_unknown",
@@ -721,6 +776,66 @@ impl<'a> Builder<'a> {
             }
         }
     }
+}
+
+/// Existing DEF metal that can obstruct a placement, in twice DEF units:
+/// routes (including via pads and patches) and placed top-level pin shapes.
+pub(crate) struct PlacementMetal<'a> {
+    pub net: &'a str,
+    pub layer: &'a str,
+    pub rect: Rect,
+}
+
+/// Draws the existing metal using the same rules as the DEF geometry check.
+pub(crate) fn placement_metal<'a>(
+    design: &'a Design,
+    technology: &'a Technology,
+) -> Result<Vec<PlacementMetal<'a>>, (String, String)> {
+    let mut builder = Builder::new(design, technology, None, 1, false);
+    let nets = design.physical_nets();
+    for (at, physical) in nets.iter().enumerate() {
+        let mut net = Judged {
+            name: physical.name,
+            ..Judged::default()
+        };
+        builder.wiring(at, &mut net, physical);
+        if let Some(finding) = net.unbuilt.pop() {
+            return Err((physical.name.to_owned(), finding.message));
+        }
+        for pin in physical.connections().filter_map(|pin| match pin {
+            PinName::Top(name) => Some(name),
+            PinName::Component(..) => None,
+        }) {
+            if builder
+                .pins
+                .get(pin)
+                .is_some_and(|pin| pin.ports.iter().all(|port| port.shapes.is_empty()))
+            {
+                continue;
+            }
+            builder
+                .top_pin(at, &mut net, pin)
+                .map_err(|(_, reason)| (physical.name.to_owned(), reason))?;
+            if builder.shapes.len() > MAX_SHAPES {
+                break;
+            }
+        }
+        if builder.shapes.len() > MAX_SHAPES {
+            return Err((
+                physical.name.to_owned(),
+                format!("the design has more than {MAX_SHAPES} shapes"),
+            ));
+        }
+    }
+    Ok(builder
+        .shapes
+        .into_iter()
+        .map(|shape| PlacementMetal {
+            net: nets[shape.net].name,
+            layer: technology.layers[shape.layer].name.as_str(),
+            rect: shape.rect,
+        })
+        .collect())
 }
 
 /// A packed tree of rectangles, searched for those that meet a given one.
@@ -830,34 +945,7 @@ fn draw<'a>(
     limit: usize,
     bare_ends: bool,
 ) -> Result<Drawing<'a>, Unbuilt> {
-    let mut builder = Builder {
-        design,
-        technology,
-        stack,
-        limit,
-        bare_ends,
-        layers: technology
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(at, layer)| (layer.name.as_str(), at))
-            .collect(),
-        macros: technology
-            .macros
-            .iter()
-            .map(|m| (m.name.as_str(), m))
-            .collect(),
-        components: design
-            .components
-            .iter()
-            .map(|c| (c.name.as_str(), c))
-            .collect(),
-        pins: design.pins.iter().map(|p| (p.name.as_str(), p)).collect(),
-        vias: HashMap::new(),
-        sets: Sets::default(),
-        shapes: Vec::new(),
-        seen: HashMap::new(),
-    };
+    let mut builder = Builder::new(design, technology, stack, limit, bare_ends);
     let mut nets = Vec::new();
     for (at, physical) in design.physical_nets().into_iter().enumerate() {
         let mut net = Judged {
