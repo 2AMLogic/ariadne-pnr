@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-27T19:07:44Z (snapshot; compare against live labels)_
+_Generated: 2026-12-28T01:37:14Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -43,13 +43,13 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-_None._
+- **#245**: Insert clock buffers in the zero-skew tree and write the tree into the placed DEF
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#234**: Bump Repo Skills 0.29.29 -> 0.31.2 *(held)*
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -64,13 +64,11 @@ Issues carrying `loom:curated`.
 - **#79**: Trial: one agent builds an end-to-end place-and-route flow against the independent checker *(curated)* *(held)*
 - **#192**: Add track assignment and DRC-aware A* detailed router writing DEF 5.8 + ROUTED wiring *(curated)* *(held)*
 - **#193**: Add timing-driven placement net weighting and gate buffering/sizing from chronos timing JSON *(curated)*
+- **#245**: Insert clock buffers in the zero-skew tree and write the tree into the placed DEF *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#231**: Remove temporary vertex vectors from pin measurement and electrical repair *(hermit)*
-- **#232**: Remove per-net record copies when deriving detailed routing terminals *(hermit)*
-- **#236**: Drop two orphaned region APIs from legalize before the first crates.io release *(hermit)*
-- **#237**: Reuse the validated Chronos JSON document in electrical repair *(hermit)*
+_None._
 
 ## Epics
 
@@ -84,11 +82,11 @@ _None._
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 0 |
+| In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 1 |
-| PRs awaiting review | 1 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 3 |
-| Architect / Hermit proposals | 4 |
+| Curated | 4 |
+| Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

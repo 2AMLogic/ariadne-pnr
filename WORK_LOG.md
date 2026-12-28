@@ -10,8 +10,45 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-27
+
+- **PR #244**: test(check): refuse a fixture name allocated twice in one process
+- **PR #243**: refactor(legalize): drop orphaned region APIs before the first release
+- **PR #242**: checker: fail a change after a register and record the SERV gate changes klt equiv cannot reproduce
+- **PR #240**: Iterate pin shape vertices without temporary vectors
+- **PR #239**: Reuse the validated Chronos JSON document in electrical repair
+- **PR #230**: feat(route): emit routed DEF from GCell guides and verify it independently
+- **PR #235**: chore(release): set ariadne-pnr to 0.1.0 and check it packages with a downstream consumer
+- **PR #226**: refactor(place): build the legalizer input model once per global placement
+- **PR #229**: refactor(geometry): define the oriented macro-point transform once
+- **PR #228**: refactor(def): own the DIEAREA bounds and the rectangular-ring rule
+- **Issue #241** (closed): Two tests in tests/check.rs share the fixture name supply-short, so one reads the other's unedited DEF
+- **Issue #236** (closed): Drop two orphaned region APIs from legalize before the first crates.io release
+- **Issue #165** (closed): Checker: klt equiv rarely confirms a changed logic function on a real design, so equivalence is unverified rather than fail
+- **Issue #231** (closed): Remove temporary vertex vectors from pin measurement and electrical repair
+- **Issue #237** (closed): Reuse the validated Chronos JSON document in electrical repair
+- **Issue #232** (closed): Remove per-net record copies when deriving detailed routing terminals
+- **Issue #196** (closed): Emit and independently verify routed DEF from physical GCell guides
+- **Issue #233** (closed): Publish the LEF/DEF reader to crates.io for pex
+- **Issue #225** (closed): Reuse the legalizer input model during global placement
+- **Issue #223** (closed): Simplify: one definition of the oriented macro-point transform (three on_component copies and a wasm variant)
+- **Issue #224** (closed): Centralize DIEAREA bounds and rectangular-ring checks
+
 ### 2026-12-26
 
+- **PR #222**: feat(repair): upsizing and repeater insertion for electrical violations
+- **PR #220**: feat(place): enforce DEF partial placement blockage density limits
+- **PR #221**: trials: confine the agent, meter it at the proxy, and run the one-hour pilot
+- **PR #219**: feat(floorplan): place hard macros and fence soft modules before placement
+- **PR #217**: feat(place): weight global placement by Chronos net criticality
+- **PR #205**: Derive detailed tracks, pin access and obstacle checks from placed LEF/DEF
+- **PR #185**: trials: protocol, harness and pilot of the agent place-and-route trial
+- **Issue #215** (closed): Repair placement electrical violations with sizing and repeaters
+- **Issue #191** (closed): Honor DEF BLOCKAGES (PLACEMENT and ROUTING) and component + HALO in place, legalize, and route
+- **Issue #198** (closed): Enforce DEF partial placement blockage density limits
+- **Issue #189** (closed): Add a soft-block and macro+fence rectilinear floorplan packer (sequence-pair + Stockmeyer shape curves)
+- **Issue #214** (closed): Weight global placement by Chronos net criticality
+- **Issue #195** (closed): Derive detailed tracks, pin access and obstacle checks from placed LEF/DEF
 - **PR #213**: refactor(geometry): share the exact LEF-to-DEF DBU conversion
 - **PR #212**: refactor(check): drain the tool pipes without boxing the readers
 - **PR #210**: refactor(metrics): resolve DEF groups once per metrics report
