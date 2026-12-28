@@ -1,0 +1,45 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+
+# An original two-level signal stack for the clock-tree fixture: a vertical
+# and a horizontal metal, and the cut between them.
+LAYER M1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.28 ;
+  WIDTH 0.14 ;
+  SPACING 0.07 ;
+END M1
+
+LAYER CUT1
+  TYPE CUT ;
+  WIDTH 0.026 ;
+  SPACING 0.04 ;
+END CUT1
+
+LAYER M2
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.56 ;
+  WIDTH 0.14 ;
+  SPACING 0.07 ;
+END M2
+
+VIA M1_CUT1_M2 DEFAULT
+  LAYER M1 ;
+    RECT ( -0.085 -0.085 ) ( 0.085 0.085 ) ;
+  LAYER CUT1 ;
+    RECT ( -0.013 -0.013 ) ( 0.013 0.013 ) ;
+  LAYER M2 ;
+    RECT ( -0.085 -0.085 ) ( 0.085 0.085 ) ;
+END M1_CUT1_M2
+
+SITE CtsSite
+  CLASS CORE ;
+  SYMMETRY X Y ;
+  SIZE 0.5 BY 2.0 ;
+END CtsSite
+
+END LIBRARY

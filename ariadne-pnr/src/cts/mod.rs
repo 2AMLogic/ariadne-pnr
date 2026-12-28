@@ -1,8 +1,11 @@
 //! Zero-skew clock-tree kernel: topology and deferred-merge embedding under
-//! the Elmore delay model.
+//! the Elmore delay model, and the buffer insertion built on it.
 //!
-//! The kernel works on plain data. It inserts no buffers, reads no Liberty
-//! limits, knows no blockages and writes no DEF.
+//! The kernel ([`topology`], [`embed`], [`synthesize`]) works on plain data:
+//! points, wire parasitics and pin capacitances. It inserts no buffers, reads
+//! no Liberty limits, knows no blockages and writes no DEF. [`buffer`] adds
+//! bottom-up buffer insertion against load limits, legalization of the
+//! inserted cells and the split of a placed design's clock net.
 //!
 //! # Units
 //!
@@ -83,6 +86,9 @@
 use std::fmt;
 
 use crate::geometry::Dbu;
+
+pub mod buffer;
+mod report;
 
 /// A clock sink: a pin position and its capacitance.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -345,34 +351,39 @@ impl Region {
 struct Cluster {
     region: Region,
     capacitance: f64,
-    /// Delay to every sink below, divided by the wire resistance, so that the
-    /// balance does not depend on the resistance's magnitude.
+    /// Delay from the subtree's root to every sink below it, buffers of
+    /// [`super::buffer`] included, so the balance works on actual delays.
     delay: f64,
 }
 
-/// The `e` that solves `e * (c * e / 2 + load) = delay`, written to lose no
-/// precision to cancellation. `None` if no length adds any delay.
-fn lengthened(delay: f64, c: f64, load: f64) -> Option<f64> {
+/// The `e` that solves `r * e * (c * e / 2 + load) = delay`, written to lose
+/// no precision to cancellation, for wire resistance `r` above zero. `None`
+/// if no length adds any delay.
+fn lengthened(delay: f64, resistance: f64, c: f64, load: f64) -> Option<f64> {
+    let delay = delay / resistance;
     let denominator = load + load.hypot((2.0 * c).sqrt() * delay.sqrt());
     (denominator > 0.0).then_some(2.0 * (delay / denominator))
 }
 
-/// The edge lengths from a merge point to the subtrees `a` and `b`.
+/// The edge lengths from a merge point to the subtrees `a` and `b`, whose
+/// delays are actual delays as [`Cluster::delay`] states them.
 fn balance(a: Cluster, b: Cluster, wire: Wire, merge: usize) -> Result<(f64, f64), CtsError> {
     let distance = finite(a.region.distance(b.region))?;
     let half = (distance / 2.0, distance / 2.0);
     if wire.resistance == 0.0 {
         return Ok(half);
     }
+    let r = wire.resistance;
     let c = wire.capacitance;
     let total = finite(a.capacitance + b.capacitance + c * distance)?;
     if total == 0.0 {
         return Ok(half);
     }
-    let first =
-        finite((b.delay - a.delay + distance * (b.capacitance + c * distance / 2.0)) / total)?;
+    let first = finite(
+        ((b.delay - a.delay) / r + distance * (b.capacitance + c * distance / 2.0)) / total,
+    )?;
     let detour = |delay: f64, load: f64| {
-        let length = lengthened(delay, c, load).ok_or(CtsError::Unbalanceable { merge })?;
+        let length = lengthened(delay, r, c, load).ok_or(CtsError::Unbalanceable { merge })?;
         Ok::<_, CtsError>(finite(length)?.max(distance))
     };
     // A side is lengthened only if it is in fact the faster one; otherwise
@@ -447,7 +458,8 @@ pub fn embed(
         let (ea, eb) = balance(first, second, wire, merge)?;
         (lengths[a], lengths[b]) = (ea, eb);
         let c = wire.capacitance;
-        let through = |s: Cluster, e: f64| s.delay + e * (c * e / 2.0 + s.capacitance);
+        let through =
+            |s: Cluster, e: f64| s.delay + wire.resistance * e * (c * e / 2.0 + s.capacitance);
         clusters.push(Cluster {
             region: first.region.merge(ea, second.region, eb)?,
             capacitance: finite(first.capacitance + c * ea + second.capacitance + c * eb)?,

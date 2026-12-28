@@ -1,0 +1,211 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+
+# Original abstracts on the 0.5 x 2.0 site for the clock-tree tests: a clock
+# buffer, two flip-flop-like sinks with a clock pin, a clock driver and a
+# filler. Every signal pin is a 0.15 x 0.15 square on M1 whose centre is a
+# round number of DBU at 1000 DBU per micron. No cell comes from a PDK.
+MACRO CtsBuf
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY X Y ;
+  SITE CtsSite ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 0.175 0.925 0.325 1.075 ;
+    END
+  END A
+  PIN Z
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 0.675 0.925 0.825 1.075 ;
+    END
+  END Z
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.85 1.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 1.0 0.15 ;
+    END
+  END VGND
+END CtsBuf
+
+MACRO CtsFF
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.0 BY 2.0 ;
+  SYMMETRY X Y ;
+  SITE CtsSite ;
+  PIN CK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT
+      LAYER M1 ;
+        RECT 0.175 0.925 0.325 1.075 ;
+    END
+  END CK
+  PIN D
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 0.925 1.425 1.075 1.575 ;
+    END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 1.675 0.925 1.825 1.075 ;
+    END
+  END Q
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.85 2.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 2.0 0.15 ;
+    END
+  END VGND
+END CtsFF
+
+MACRO CtsDrv
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.0 BY 2.0 ;
+  SYMMETRY X Y ;
+  SITE CtsSite ;
+  PIN A
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT
+      LAYER M1 ;
+        RECT 0.175 0.925 0.325 1.075 ;
+    END
+  END A
+  PIN CK
+    DIRECTION OUTPUT ;
+    USE CLOCK ;
+    PORT
+      LAYER M1 ;
+        RECT 0.675 0.925 0.825 1.075 ;
+    END
+  END CK
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.85 1.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 1.0 0.15 ;
+    END
+  END VGND
+END CtsDrv
+
+# A wider flip-flop-like sink, for a load that differs from CtsFF's.
+MACRO CtsFFL
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.0 BY 2.0 ;
+  SYMMETRY X Y ;
+  SITE CtsSite ;
+  PIN CK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT
+      LAYER M1 ;
+        RECT 0.175 0.925 0.325 1.075 ;
+    END
+  END CK
+  PIN D
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 1.425 1.425 1.575 1.575 ;
+    END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER M1 ;
+        RECT 2.675 0.925 2.825 1.075 ;
+    END
+  END Q
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.85 3.0 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 3.0 0.15 ;
+    END
+  END VGND
+END CtsFFL
+
+MACRO CtsFill
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 0.5 BY 2.0 ;
+  SYMMETRY X Y ;
+  SITE CtsSite ;
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER M2 ;
+        RECT 0 1.85 0.5 2.0 ;
+    END
+  END VPWR
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER M2 ;
+        RECT 0 0 0.5 0.15 ;
+    END
+  END VGND
+END CtsFill
+
+END LIBRARY

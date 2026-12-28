@@ -1,0 +1,713 @@
+//! Bottom-up clock buffer insertion on the cell library of `cts/common.rs`:
+//! hand-checkable four- and sixteen-sink cases whose path delays are summed
+//! here independently and balance before legalization, the legalization of
+//! the inserted cells and the rebalancing after it, every refusal, the
+//! determinism of the DEF and the JSON, and the bound of the report. Every
+//! figure the tests assert is computed here by hand from the fixture, never
+//! read back from the pass, except where a test says it compares the two.
+#[path = "cts/common.rs"]
+mod common;
+
+use ariadne_pnr::cts::buffer::{insert, BufferError, Kind, Request, SCHEMA, SKEW_BOUND};
+use ariadne_pnr::cts::Wire;
+use ariadne_pnr::def::{self, Design, Placement, Route, RoutePoint, RouteSegment, RouteStatus};
+use ariadne_pnr::legalize;
+use common::*;
+use std::collections::HashMap;
+
+/// Ohms and femtofarads per DBU: a unit wire for the hand cases.
+const UNIT: Wire = Wire {
+    resistance: 1.0,
+    capacitance: 0.0,
+};
+const THIN: Wire = Wire {
+    resistance: 1.0,
+    capacitance: 1e-4,
+};
+
+fn close(actual: f64, expected: f64) {
+    assert!(
+        (actual - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+        "{actual} != {expected}"
+    );
+}
+
+/// The relative skew of a set of arrival times.
+fn relative_skew(arrivals: &[f64]) -> f64 {
+    let largest = arrivals.iter().copied().fold(0.0, f64::max);
+    let smallest = arrivals.iter().copied().fold(largest, f64::min);
+    (largest - smallest) / largest.max(f64::MIN_POSITIVE)
+}
+
+/// The arrival time of every sink of `tree`, summed independently of the
+/// module from its nodes by the documented model: an edge drives its own
+/// wire and everything below it down to the buffer inputs, and a buffer adds
+/// its intrinsic delay and its drive resistance times the load on its
+/// output. `caps` gives the capacitance of each sink in the net's order.
+fn arrivals(tree: &ariadne_pnr::cts::buffer::Tree, request: &Request, caps: &[f64]) -> Vec<f64> {
+    let (r, c) = (request.wire.resistance, request.wire.capacitance);
+    let count = tree.nodes.len();
+    let mut seen = vec![0.0; count];
+    let mut stage = vec![0.0; count];
+    for index in (0..count).rev() {
+        let node = &tree.nodes[index];
+        seen[index] = match node.kind {
+            Kind::Sink { sink } => caps[sink],
+            Kind::Buffer { cell } => request.buffers[cell].input_capacitance_ff,
+            Kind::Source | Kind::Junction => stage[index],
+        };
+        if let Some(parent) = node.parent {
+            stage[parent] += seen[index] + c * node.edge_length;
+        }
+    }
+    let mut arrival = vec![0.0; count];
+    for index in 0..count {
+        let node = &tree.nodes[index];
+        let mut at = 0.0;
+        if let Some(parent) = node.parent {
+            at =
+                arrival[parent] + r * node.edge_length * (c * node.edge_length / 2.0 + seen[index]);
+        }
+        if let Kind::Buffer { cell } = node.kind {
+            at += request.buffers[cell].intrinsic_delay_fs
+                + request.buffers[cell].drive_resistance_ohm * stage[index];
+        }
+        arrival[index] = at;
+    }
+    let mut sinks = vec![0.0; caps.len()];
+    for (index, node) in tree.nodes.iter().enumerate() {
+        if let Kind::Sink { sink } = node.kind {
+            sinks[sink] = arrival[index];
+        }
+    }
+    sinks
+}
+
+/// The depths of the sinks: the buffers on each path from the source.
+fn depths(tree: &ariadne_pnr::cts::buffer::Tree) -> Vec<usize> {
+    let mut depth = vec![0; tree.nodes.len()];
+    let mut sinks = vec![0; tree.arrivals.len()];
+    for (index, node) in tree.nodes.iter().enumerate() {
+        if let Some(parent) = node.parent {
+            depth[index] = depth[parent] + usize::from(matches!(node.kind, Kind::Buffer { .. }));
+        }
+        if let Kind::Sink { sink } = node.kind {
+            sinks[sink] = depth[index];
+        }
+    }
+    sinks
+}
+
+/// The hand case: four sinks of 5 fF on one line, two pairs 4000 DBU apart
+/// with 8000 DBU between the pairs, driven by `u_clk` at the left, and one
+/// buffer cell of 1 fF input, 1 ohm, 10 fs and an 8 fF limit over a wire
+/// without capacitance.
+fn hand_case() -> Design {
+    let components = vec![
+        cell("u_clk", "CtsDrv", (1000, 0)),
+        cell("s0", "CtsFF", (5000, 0)),
+        cell("s1", "CtsFF", (9000, 0)),
+        cell("s2", "CtsFF", (17000, 0)),
+        cell("s3", "CtsFF", (21000, 0)),
+    ];
+    let nets = vec![net(
+        "clk",
+        vec![
+            comp("u_clk", "CK"),
+            comp("s0", "CK"),
+            comp("s1", "CK"),
+            comp("s2", "CK"),
+            comp("s3", "CK"),
+        ],
+    )];
+    design("hand", 1, components, vec![], nets)
+}
+
+fn hand_request(wire: Wire) -> Request {
+    request("clk", wire, vec![buffer(8.0, 1.0, 1.0, 10.0)], 5.0)
+}
+
+/// The sixteen-sink case: a 4 by 4 grid of sinks 4000 DBU apart, the four
+/// of the last column 3 fF and the others 2 fF, so the branches differ in
+/// load; two buffer cells.
+fn grid_case() -> (Design, Request, Vec<f64>) {
+    let mut components = vec![cell("u_clk", "CtsDrv", (1000, 12000))];
+    let mut clk = vec![comp("u_clk", "CK")];
+    let mut caps = Vec::new();
+    for row in 0..4 {
+        for column in 0..4 {
+            let index = 4 * row + column;
+            let (model, cap) = if column == 3 {
+                ("CtsFFL", 3.0)
+            } else {
+                ("CtsFF", 2.0)
+            };
+            components.push(cell(
+                &format!("s{index}"),
+                model,
+                (5000 + 4000 * column, 2000 * row),
+            ));
+            clk.push(comp(&format!("s{index}"), "CK"));
+            caps.push(cap);
+        }
+    }
+    let nets = vec![net("clk", clk)];
+    let mut pin_capacitance = HashMap::new();
+    pin_capacitance.insert(("CtsFF".to_owned(), "CK".to_owned()), 2.0);
+    pin_capacitance.insert(("CtsFFL".to_owned(), "CK".to_owned()), 3.0);
+    let request = Request {
+        net: "clk".to_owned(),
+        wire: THIN,
+        buffers: vec![buffer(6.0, 1.0, 1.0, 10.0), buffer(20.0, 2.0, 0.5, 8.0)],
+        pin_capacitance_ff: pin_capacitance,
+        port_capacitance_ff: HashMap::new(),
+    };
+    (design("grid", 8, components, vec![], nets), request, caps)
+}
+
+/// What every phase of a pass must satisfy: the designed and the rebalanced
+/// tree balance within the bound, the arrivals agree with the independent
+/// sums, every buffer meets its limit, and the figures agree.
+fn verify(buffered: &ariadne_pnr::cts::buffer::Buffered, request: &Request, caps: &[f64]) {
+    let report = &buffered.report;
+    for (phase, tree) in buffered.trees.iter().enumerate() {
+        let found = arrivals(tree, request, caps);
+        for (&a, &b) in tree.arrivals.iter().zip(&found) {
+            close(a, b);
+        }
+        let latency = found.iter().copied().fold(0.0, f64::max);
+        close(tree.latency, latency);
+        close(
+            tree.skew,
+            latency - found.iter().copied().fold(latency, f64::min),
+        );
+        let phase_report = match phase {
+            0 => report.summary.designed,
+            1 => report.summary.legalized,
+            _ => report.summary.rebalanced,
+        };
+        close(phase_report.latency, latency);
+        close(phase_report.skew, tree.skew);
+        close(phase_report.wirelength, tree.wirelength);
+        if phase != 1 {
+            assert!(
+                relative_skew(&found) <= SKEW_BOUND,
+                "phase {phase}: relative skew {} of {found:?}",
+                relative_skew(&found)
+            );
+        }
+    }
+    for (index, node) in buffered.trees[2].nodes.iter().enumerate() {
+        if let Kind::Buffer { cell } = node.kind {
+            assert!(
+                buffered.trees[2].load[index] <= request.buffers[cell].max_load_ff,
+                "buffer {index} loads {} over {}",
+                buffered.trees[2].load[index],
+                request.buffers[cell].max_load_ff
+            );
+        }
+    }
+    let largest = buffered.trees[2]
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| matches!(node.kind, Kind::Buffer { .. }))
+        .map(|(index, _)| buffered.trees[2].load[index])
+        .fold(f64::NEG_INFINITY, f64::max);
+    if report.summary.buffers > 0 {
+        let (value, _, _) = report.summary.largest_load.clone().unwrap();
+        close(value, largest);
+    } else {
+        assert!(report.summary.largest_load.is_none());
+    }
+    assert_eq!(report.summary.sinks, caps.len());
+    assert_eq!(
+        report.summary.buffers,
+        buffered.trees[0]
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.kind, Kind::Buffer { .. }))
+            .count()
+    );
+    assert_eq!(report.summary.stages, report.summary.buffers + 1);
+    assert!(
+        report.diagnostics.kept.is_empty(),
+        "{:?}",
+        report.diagnostics.kept
+    );
+}
+
+#[test]
+fn four_sinks_of_unequal_depths_balance_by_hand() {
+    let hand = hand_case();
+    let request = hand_request(UNIT);
+    let buffered = insert(&hand, &library(), &request).unwrap();
+    let caps = [5.0; 4];
+    let designed = &buffered.trees[0];
+    verify(&buffered, &request, &caps);
+    // s0 and s2 take a buffer beside the pin: their pairs exceed the limit,
+    // and the buffer beside s0 and beside s2 is the heavier side on a tie.
+    // The pair of s0 and s1 then exceeds it again, and takes a buffer at
+    // its merging point: three buffers, at depths 2, 1, 1 and 0.
+    assert_eq!(buffered.report.summary.buffers, 3);
+    let depths = depths(designed);
+    assert_eq!(depths, [2, 1, 1, 0]);
+    // By hand, in fs over the unit wire without capacitance. The buffer
+    // beside s0: 10 + 1 * 5 = 15. The pair of s0 and s1 is balanced with
+    // wires of 19985 / 6 and 2415 / 6 DBU, delay 20075 / 6 to either; the
+    // buffer at its merging point adds 10 + 1 * 6 = 16. The top merge
+    // balances 20171 / 6 against 20075 / 6 with wires of 71984 / 7 and
+    // 12016 / 7 DBU: 573101 / 42 from the merging point to every sink, and
+    // the source wire of 718799 / 42 DBU drives 7 fF.
+    for &arrival in &designed.arrivals {
+        close(arrival, 573101.0 / 42.0 + 7.0 * 718799.0 / 42.0);
+    }
+    let buffers: Vec<(f64, f64)> = designed
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| matches!(node.kind, Kind::Buffer { .. }))
+        .map(|(index, node)| (node.input.0, buffered.trees[0].load[index]))
+        .collect();
+    assert_eq!(
+        buffers,
+        vec![(8580.833333333334, 6.0), (5250.0, 5.0), (17250.0, 5.0)]
+    );
+    // The buffers beside the pins and the pair's buffer land on sites the
+    // sinks hold: the legalizer moves all three, the designed wire is no
+    // longer balanced, and the rebalancing balances it again.
+    assert!(buffered
+        .report
+        .buffers
+        .kept
+        .iter()
+        .all(|b| b.displacement > 0.0));
+    assert!(buffered.report.summary.legalized.skew > 0.0);
+    assert_eq!(buffered.report.buffers.kept[0].cell, "CtsBuf");
+}
+
+#[test]
+fn sixteen_sinks_of_unequal_loads_balance_with_two_buffer_cells() {
+    let (design, request, caps) = grid_case();
+    let buffered = insert(&design, &library(), &request).unwrap();
+    verify(&buffered, &request, &caps);
+    assert!(buffered.report.summary.buffers >= 4);
+    let depths = depths(&buffered.trees[0]);
+    assert!(
+        depths.iter().copied().max() > depths.iter().copied().min(),
+        "{depths:?}"
+    );
+    let cells: Vec<&str> = buffered
+        .report
+        .buffers
+        .kept
+        .iter()
+        .map(|buffer| buffer.cell.as_str())
+        .collect();
+    assert!(cells.contains(&"CtsBuf"));
+    assert_eq!(buffered.report.sinks.total(), 16);
+}
+
+#[test]
+fn a_sink_no_buffer_can_drive_is_a_named_error_only_when_a_buffer_is_required() {
+    let hand = hand_case();
+    let mut heavy = hand_request(UNIT);
+    heavy
+        .pin_capacitance_ff
+        .insert(("CtsFF".to_owned(), "CK".to_owned()), 50.0);
+    // Four heavy sinks: their pairs exceed every limit and no buffer holds
+    // a sink of 50 fF alone.
+    assert_eq!(
+        insert(&hand, &library(), &heavy),
+        Err(BufferError::SinkTooHeavy {
+            pin: "s0/CK".to_owned()
+        })
+    );
+    // One heavy sink alone needs no buffer: the source drives it.
+    let components = vec![
+        cell("u_clk", "CtsDrv", (1000, 0)),
+        cell("s0", "CtsFF", (5000, 0)),
+    ];
+    let nets = vec![net("clk", vec![comp("u_clk", "CK"), comp("s0", "CK")])];
+    let one = design("one", 1, components, vec![], nets);
+    let mut request = request("clk", UNIT, vec![buffer(8.0, 1.0, 1.0, 10.0)], 50.0);
+    request.pin_capacitance_ff.clear();
+    request
+        .pin_capacitance_ff
+        .insert(("CtsFF".to_owned(), "CK".to_owned()), 50.0);
+    let buffered = insert(&one, &library(), &request).unwrap();
+    assert_eq!(buffered.report.summary.buffers, 0);
+    assert_eq!(buffered.report.stages.kept.len(), 1);
+    assert_eq!(buffered.report.wire.total(), 1);
+    assert_eq!(buffered.design.nets[0].connections, one.nets[0].connections);
+}
+
+#[test]
+fn a_merge_whose_wire_alone_exceeds_every_limit_is_a_named_error() {
+    let components = vec![
+        cell("u_clk", "CtsDrv", (1000, 0)),
+        cell("s0", "CtsFF", (5000, 0)),
+        cell("s1", "CtsFF", (35000, 0)),
+    ];
+    let nets = vec![net(
+        "clk",
+        vec![comp("u_clk", "CK"), comp("s0", "CK"), comp("s1", "CK")],
+    )];
+    let design = design("far", 1, components, vec![], nets);
+    // 30000 DBU of wire at 1e-3 fF per DBU is 30 fF, over the 20 fF limit
+    // of the only cell, with both sinks buffered.
+    let request = request(
+        "clk",
+        Wire {
+            resistance: 1.0,
+            capacitance: 1e-3,
+        },
+        vec![buffer(20.0, 2.0, 1.0, 10.0)],
+        15.0,
+    );
+    assert_eq!(
+        insert(&design, &library(), &request),
+        Err(BufferError::LoadExceeded { merge: 0 })
+    );
+}
+
+#[test]
+fn every_refusal_is_a_typed_error() {
+    let good = hand_case();
+    let technology = library();
+    let hand = hand_request(UNIT);
+    let run = |design: &Design, request: &Request| insert(design, &technology, request);
+    let mut request = hand.clone();
+    request.net = "nclk".to_owned();
+    assert_eq!(
+        run(&good, &request),
+        Err(BufferError::UnknownNet {
+            net: "nclk".to_owned()
+        })
+    );
+    let mut request = hand.clone();
+    request.buffers.clear();
+    assert_eq!(
+        run(&good, &request),
+        Err(BufferError::InvalidOption("buffers"))
+    );
+    let mut request = hand.clone();
+    request.wire.resistance = -1.0;
+    assert_eq!(
+        run(&good, &request),
+        Err(BufferError::InvalidOption("wire.resistance"))
+    );
+    let mut request = hand.clone();
+    request.buffers[0].max_load_ff = 0.0;
+    assert_eq!(
+        run(&good, &request),
+        Err(BufferError::InvalidBuffer {
+            cell: "CtsBuf".to_owned(),
+            field: "max_load_ff"
+        })
+    );
+    let mut request = hand.clone();
+    request.buffers[0].cell = "NoBuf".to_owned();
+    assert_eq!(
+        run(&good, &request),
+        Err(BufferError::UnknownCell {
+            cell: "NoBuf".to_owned()
+        })
+    );
+    let mut request = hand.clone();
+    request.buffers[0].input = "Y".to_owned();
+    assert_eq!(
+        run(&good, &request),
+        Err(BufferError::UnknownPin {
+            cell: "CtsBuf".to_owned(),
+            pin: "Y".to_owned()
+        })
+    );
+    let mut request = hand.clone();
+    request.buffers[0].input = "VPWR".to_owned();
+    assert_eq!(
+        run(&good, &request),
+        Err(BufferError::NotABuffer {
+            cell: "CtsBuf".to_owned()
+        })
+    );
+    let mut request = hand.clone();
+    request.buffers[0].output = "A".to_owned();
+    assert_eq!(
+        run(&good, &request),
+        Err(BufferError::NotABuffer {
+            cell: "CtsBuf".to_owned()
+        })
+    );
+    let mut request = hand.clone();
+    request.pin_capacitance_ff.clear();
+    assert_eq!(
+        run(&good, &request),
+        Err(BufferError::UndeclaredCapacitance {
+            pin: "s0/CK".to_owned()
+        })
+    );
+    // The net's policies.
+    let mut wild = good.clone();
+    wild.nets[0].connections.push(wildcard("VPWR"));
+    assert_eq!(
+        run(&wild, &hand),
+        Err(BufferError::WildcardConnection {
+            net: "clk".to_owned()
+        })
+    );
+    let mut routed = good.clone();
+    routed.nets[0].routes.push(Route {
+        status: RouteStatus::Routed,
+        segments: vec![RouteSegment {
+            layer: "M1".to_owned(),
+            width: None,
+            taper: None,
+            shape: None,
+            points: vec![RoutePoint {
+                location: (1750, 1000),
+                extension: None,
+                vias: vec![],
+                patches: vec![],
+            }],
+        }],
+    });
+    assert_eq!(
+        run(&routed, &hand),
+        Err(BufferError::RoutedNet {
+            net: "clk".to_owned()
+        })
+    );
+    let mut special = good.clone();
+    special
+        .special_nets
+        .push(net("clk", vec![comp("s0", "VPWR")]));
+    assert_eq!(
+        run(&special, &hand),
+        Err(BufferError::SpecialNet {
+            net: "clk".to_owned()
+        })
+    );
+    let mut unplaced = good.clone();
+    unplaced.components[1].placement = Placement::Unplaced;
+    assert_eq!(
+        run(&unplaced, &hand),
+        Err(BufferError::UnplacedComponent {
+            component: "s0".to_owned()
+        })
+    );
+    let mut unknown = good.clone();
+    unknown.nets[0].connections.push(comp("nobody", "CK"));
+    assert_eq!(
+        run(&unknown, &hand),
+        Err(BufferError::UnknownConnection {
+            pin: "nobody/CK".to_owned()
+        })
+    );
+    let mut nodriver = good.clone();
+    nodriver.nets[0].connections.remove(0);
+    assert_eq!(
+        run(&nodriver, &hand),
+        Err(BufferError::NoDriver {
+            net: "clk".to_owned()
+        })
+    );
+    let mut two = good.clone();
+    two.components.push(cell("u_clk2", "CtsDrv", (2500, 0)));
+    two.nets[0].connections.push(comp("u_clk2", "CK"));
+    assert_eq!(
+        run(&two, &hand),
+        Err(BufferError::TwoDrivers {
+            net: "clk".to_owned()
+        })
+    );
+    let mut undirected = good.clone();
+    undirected.nets[0].connections.push(comp("s0", "VPWR"));
+    assert_eq!(
+        run(&undirected, &hand),
+        Err(BufferError::UndirectedPin {
+            pin: "s0/VPWR".to_owned()
+        })
+    );
+    let mut none = good.clone();
+    none.nets[0].connections.truncate(1);
+    assert_eq!(
+        run(&none, &hand),
+        Err(BufferError::NoSinks {
+            net: "clk".to_owned()
+        })
+    );
+    // A supply pin of the buffer that no wildcard reaches, in a design
+    // that connects supply pins by name.
+    let mut named = good.clone();
+    named.special_nets = vec![net("vdd", vec![comp("u_clk", "VPWR"), comp("s0", "VPWR")])];
+    assert_eq!(
+        run(&named, &hand),
+        Err(BufferError::UnconnectedSupply {
+            cell: "CtsBuf".to_owned(),
+            pin: "VPWR".to_owned()
+        })
+    );
+    // Without any supply connection in the design, none is modelled.
+    let mut none = good.clone();
+    none.special_nets.clear();
+    assert!(run(&none, &hand).is_ok());
+}
+
+#[test]
+fn identical_requests_give_identical_def_and_json() {
+    let (design, request, caps) = grid_case();
+    let first = insert(&design, &library(), &request).unwrap();
+    let second = insert(&design, &library(), &request).unwrap();
+    assert_eq!(
+        def::write(&first.design).unwrap(),
+        def::write(&second.design).unwrap()
+    );
+    assert_eq!(first.report.to_json(), second.report.to_json());
+    assert_eq!(first, second);
+    assert!(caps.iter().sum::<f64>() > 0.0);
+    let json = first.report.to_json();
+    for member in [
+        "\"schema\":\"ariadne-pnr/cts/1\"",
+        "\"phases\":{\"designed\"",
+        "\"largest_load_ff\":{\"value_ff\"",
+        "\"omitted\":0",
+        "\"orientation\":\"N\"",
+        &format!("\"schema\":\"{SCHEMA}\""),
+    ] {
+        assert!(json.contains(member), "{member} not in {json}");
+    }
+    // The DEF reads back, is legal and keeps the tree connected.
+    let text = def::write(&first.design).unwrap();
+    let read = def::validate(&text, &library()).unwrap();
+    assert_eq!(read, first.design);
+    assert!(legalize::verify(&read, &library()).unwrap().is_legal());
+    assert_eq!(
+        first.design.nets.len(),
+        design.nets.len() + first.report.summary.buffers
+    );
+    assert_eq!(
+        first.design.components.len(),
+        design.components.len() + first.report.summary.buffers
+    );
+}
+
+#[test]
+fn a_truncated_report_still_summarizes_the_whole_tree() {
+    // 600 sinks in 20 rows of 30 on a die of 200 sites per row: more
+    // edges, buffers and sinks than a report lists.
+    let rows: usize = 20;
+    let per_row: usize = 30;
+    let mut components = vec![cell("u_clk", "CtsDrv", (1000, ROW * (rows / 2) as i64))];
+    let mut clk = vec![comp("u_clk", "CK")];
+    let mut caps = Vec::new();
+    for row in 0..rows {
+        for column in 0..per_row {
+            let index = per_row * row + column;
+            components.push(cell(
+                &format!("s{index}"),
+                "CtsFF",
+                (2000 * column as i64 + 500, 2000 * row as i64),
+            ));
+            clk.push(comp(&format!("s{index}"), "CK"));
+            caps.push(2.0);
+        }
+    }
+    let nets = vec![net("clk", clk)];
+    let design = sized("many", rows, 200, components, vec![], nets);
+    let request = request("clk", THIN, vec![buffer(6.0, 1.0, 1.0, 10.0)], 2.0);
+    let buffered = insert(&design, &library(), &request).unwrap();
+    let report = &buffered.report;
+    assert!(
+        report.summary.buffers > ariadne_pnr::cts::buffer::MAX_ITEMS,
+        "{}",
+        report.summary.buffers
+    );
+    assert_eq!(report.sinks.total(), 600);
+    assert_eq!(report.sinks.kept.len(), ariadne_pnr::cts::buffer::MAX_ITEMS);
+    assert_eq!(
+        report.sinks.omitted,
+        600 - ariadne_pnr::cts::buffer::MAX_ITEMS
+    );
+    assert_eq!(
+        report.buffers.omitted,
+        report.summary.buffers - ariadne_pnr::cts::buffer::MAX_ITEMS
+    );
+    assert_eq!(
+        report.stages.omitted,
+        report.summary.stages - ariadne_pnr::cts::buffer::MAX_ITEMS
+    );
+    assert_eq!(
+        report.wire.omitted,
+        report.wire.total() - ariadne_pnr::cts::buffer::MAX_ITEMS
+    );
+    let found = arrivals(&buffered.trees[2], &request, &caps);
+    assert!(relative_skew(&found) <= SKEW_BOUND);
+    close(
+        report.summary.rebalanced.skew,
+        found.iter().copied().fold(0.0, f64::max)
+            - found.iter().copied().fold(f64::INFINITY, f64::min),
+    );
+    close(
+        report.summary.rebalanced.latency,
+        found.iter().copied().fold(0.0, f64::max),
+    );
+    let json = report.to_json();
+    assert!(
+        json.contains("\"omitted\":344"),
+        "the sink list names its truncation"
+    );
+    assert!(json.contains(&format!("\"sinks\":{}", 600)));
+}
+
+#[test]
+fn a_top_level_port_can_drive_the_net_and_be_a_sink() {
+    let components = vec![
+        cell("s0", "CtsFF", (5000, 0)),
+        cell("s1", "CtsFF", (9000, 0)),
+    ];
+    let pins = vec![input("clk", (1750, 1000)), output("clk_out", (13250, 1000))];
+    let nets = vec![net(
+        "clk",
+        vec![
+            pin("clk"),
+            comp("s0", "CK"),
+            comp("s1", "CK"),
+            pin("clk_out"),
+        ],
+    )];
+    let design = design("ports", 1, components, pins, nets);
+    let mut request = request("clk", UNIT, vec![buffer(8.0, 1.0, 1.0, 10.0)], 5.0);
+    request
+        .port_capacitance_ff
+        .insert("clk_out".to_owned(), 7.0);
+    let buffered = insert(&design, &library(), &request).unwrap();
+    verify(&buffered, &request, &[5.0, 5.0, 7.0]);
+    // The pair of s0 and s1 takes a buffer beside s0 and meets clk_out at
+    // a merge of 6 and 7 fF, over the limit: the heavier side without a
+    // buffer, the port, takes one beside it, and the port moves to the
+    // buffer's net.
+    assert_eq!(buffered.report.summary.buffers, 2);
+    let buffer = &buffered.report.buffers.kept[1];
+    assert_eq!(buffer.input_net, "clk");
+    assert_eq!(buffer.net, "clk_buf2_out");
+    let port = buffered
+        .design
+        .pins
+        .iter()
+        .find(|port| port.name == "clk_out")
+        .unwrap();
+    assert_eq!(port.net, "clk_buf2_out");
+    assert_eq!(
+        connections(&buffered.design, "clk"),
+        ["clk", "clk_buf1/A", "clk_buf2/A", "s1/CK"]
+    );
+    assert_eq!(
+        connections(&buffered.design, "clk_buf1_out"),
+        ["clk_buf1/Z", "s0/CK"]
+    );
+    assert_eq!(
+        connections(&buffered.design, "clk_buf2_out"),
+        ["clk_buf2/Z", "clk_out"]
+    );
+}

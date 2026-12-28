@@ -22,10 +22,13 @@ Chronos timing guidance.
 
 The floorplanner packs hard macros and fences soft modules. Post-placement
 electrical repair can upsize gates or insert repeaters, then legalizes and
-verifies the edited placement. The routing library provides global and
-detailed routing kernels, derives capacities, tracks and pin access from
-placed LEF/DEF, and runs a placed design from coarse GCell routes through
-their guides to `+ ROUTED` wiring in the DEF, with a bounded JSON report
+verifies the edited placement. Clock-tree synthesis builds a zero-skew tree
+under the Elmore delay model, inserts clock buffers into it bottom-up
+against load limits, legalizes them and splits the clock net in the DEF.
+The routing library provides global and detailed routing kernels, derives
+capacities, tracks and pin access from placed LEF/DEF, and runs a placed
+design from coarse GCell routes through their guides to `+ ROUTED` wiring
+in the DEF, with a bounded JSON report
 ([`ariadne-pnr/README.md`](ariadne-pnr/README.md)).
 
 The `ariadne-check` command judges a finished place-and-route submission
