@@ -41,6 +41,12 @@ the DEF and LEF and timing, power and electrical limit checks from `klt sta`
 on the submission with its SPEF, each metric `measured` with its basis or `unverified` with
 the reason ([`docs/checker.md`](docs/checker.md)).
 
+The `ariadne-place`, `ariadne-cts` and `ariadne-route` commands run
+placement, clock-tree buffering and routing from LEF and DEF files, each
+writing the DEF of its stage and the stage's JSON report, so a design goes
+through the flow from a script
+([`ariadne-pnr/README.md`](ariadne-pnr/README.md)).
+
 ## Why build this
 
 With [chronos](https://github.com/2AMLogic/chronos) handling static timing analysis, [pex](https://github.com/2AMLogic/pex) extracting parasitic RC networks, and [klayout-tools](https://github.com/2AMLogic/klayout-tools) running physical DRC/LVS, place-and-route is the remaining opaque C++/Tcl bottleneck in the RTL-to-GDS loop. `ariadne-pnr` builds a clean-room, multi-threaded Rust physical implementation engine whose placement density, RUDY congestion, wirelength, timing slack, and DRC violations are inspectable and steerable as structured JSON at every stage.
