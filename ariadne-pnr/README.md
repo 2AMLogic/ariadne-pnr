@@ -47,7 +47,8 @@ library and returns the design with the `+ ROUTED` wiring of every signal
 net added and a report of the schema `ariadne-pnr/route/1`. Each terminal of
 a net is one GCell of the DEF's `GCELLGRID`, `route::global` routes the
 cells on the capacity grid `route::supply` derives from the tracks, the
-blockages and the fixed macros, `route::flow::guides` turns each net's tree
+blockages, the obstructions of the placed components and the wiring of
+`SPECIALNETS`, `route::flow::guides` turns each net's tree
 of grid edges into closed rectangles in database units, and `route::inputs`
 routes each net inside its guide on its track graph, each layer held to its
 own guide cells grown by one GCell. The module
@@ -72,7 +73,7 @@ cargo test -p ariadne-pnr --test route_flow -- --nocapture
 ```
 
 - **The flow.** Repeated runs produce byte-identical DEF and JSON. The
-  three-terminal net `n1` changes layer through `S1_Cut1_S2` and has 27
+  three-terminal net `n1` changes layer through `S1_Cut1_S2` and has 29
   distinct (layer, column, row) guide cells before expansion. A top-level pin assigned only in `PINS` is a terminal,
   including on a net that has no connectivity record. The route for
   `n4` uses 770 DBU on S1 and 4,200 DBU on S2. In `tight.def`, two nets
@@ -82,13 +83,27 @@ cargo test -p ariadne-pnr --test route_flow -- --nocapture
   across its GCells, the coarse tree of `n1` reaches the columns right of
   it, and no rectangle of the emitted route geometry meets it; a wire of
   `n5` seeded through it fails the same check.
+- **The straps and the cells.** `route::supply` counts, each by hand in
+  `the_supply_counts_placed_cell_obstructions_and_the_rails`: the `OBS` of
+  the placed cells, which takes both `S1` tracks of a cell's column from
+  the edges below row 2 and nothing without `PlacedObstructions::Included`;
+  the `S2` rails of `vdd` and `vss`, one track of rows 0, 3 and 7; and the
+  `S3` drops. Via edges stay unlimited. In
+  `a_strap_that_takes_the_last_track_of_an_edge_forces_a_detour`, a strap
+  over the only `S2` track between two pins takes that track from both
+  direct edges, and the coarse route goes over `S1` and the next row's
+  track instead: 4 vias and 4 wire edges for 0 and 2 without it, the
+  guide opening 4 `S1` and 5 `S2` cells for 5 `S2` cells, while the pins
+  stay reachable beside the strap. `tests/route_supply.rs` hand-counts
+  parallel and transverse straps, bends, coincident points, fixed, LEF and
+  generated via metal on both routing layers and each refusal.
 - **`ariadne-check`** on the written DEF, with the tools named as absent so
   that only the DEF checks judge: the **`nets_routed`** gate passes both of
   its checks, `wired` and `def_geometry`, and `power_connected` passes too;
   the other gates are `unverified` for want of a netlist and tools, which is
   not a verdict on them. With every via of `n3` left out, so that its
   metals meet at nothing, `def_geometry` fails `net_open`; with a wire of
-  `n3` laid over `n1`'s S1 wire it fails `net_short`.
+  `n5` laid over `n3`'s S1 wire it fails `net_short`.
 - **OpenROAD** reads `technology.lef`, `macros.lef` and the written DEF with
   `tests/routed-import.tcl` and prints `ARIADNE IMPORT OK
   regular_nets=5 special_nets=2 connections=28`, with no warning or error
@@ -119,7 +134,7 @@ cargo test -p ariadne-pnr --test route_flow -- --nocapture
   passes all 13 rules with zero violations and no skipped rules. The report
   records the satisfied coverage assertion, the passed negative control
   and the deck hash in `provenance.deck`. In `fault.gds`, two coincident S1
-  points of `n5` draw a 140-DBU square 10 DBU from `n1`. The deck reports
+  points of `n5` draw a 140-DBU square 10 DBU from `n3`. The deck reports
   one `s1.space.1` violation against the 70-DBU spacing rule. Moving a cut
   of `n3` by (+400, +300) DBU while keeping its pads in place triggers
   both `s1.cut1.enclosure.1` and `s2.cut1.enclosure.1`. The same rules

@@ -210,7 +210,13 @@ fn through_obstacle(stream: &Stream) -> Vec<(String, i16)> {
 
 #[test]
 fn guides_are_the_dbu_cells_of_each_coarse_edge() {
-    let supply = supply::supply(&design(DEF), &library(), 1).expect("the supply derives");
+    let supply = supply::supply(
+        &design(DEF),
+        &library(),
+        1,
+        supply::PlacedObstructions::Included,
+    )
+    .expect("the supply derives");
     assert_eq!(supply.layers(), ["Lok", "S1", "S2", "S3"]);
     assert_eq!((supply.x_lines()[1], supply.y_lines()[1]), (700, 700));
     let cell = |x, y, layer| Node { x, y, layer };
@@ -280,7 +286,7 @@ fn guide_handoffs_require_one_guide_per_net() {
     let design = design(DEF);
     let lib = library();
     let inputs = inputs::derive(&design, &lib).unwrap();
-    let supply = supply::supply(&design, &lib, 1).unwrap();
+    let supply = supply::supply(&design, &lib, 1, supply::PlacedObstructions::Included).unwrap();
     let routed = flow::route(&design, &lib, &Options::default()).unwrap();
     let regions = routed.guides.layered(&inputs, &supply).unwrap();
     let options = Options::default().detailed;
@@ -322,7 +328,7 @@ fn guides_reject_cells_and_edges_outside_the_supplied_grid() {
     let routed = routed();
     let mut coarse = routed.coarse;
     let changed = design(&DEF.replace("X 0 DO 13 STEP 700", "X 0 DO 7 STEP 1400"));
-    let supply = supply::supply(&changed, &lib, 1).unwrap();
+    let supply = supply::supply(&changed, &lib, 1, supply::PlacedObstructions::Included).unwrap();
     let inputs = inputs::derive(&changed, &lib).unwrap();
     let mut candidates: Vec<BTreeSet<Node>> = inputs
         .nets
@@ -401,7 +407,13 @@ fn guides_reject_cells_and_edges_outside_the_supplied_grid() {
 /// has no `TRACKS` statement and no capacity anywhere.
 #[test]
 fn the_obstacle_leaves_no_capacity_on_its_layers() {
-    let supply = supply::supply(&design(DEF), &library(), 1).expect("the supply derives");
+    let supply = supply::supply(
+        &design(DEF),
+        &library(),
+        1,
+        supply::PlacedObstructions::Included,
+    )
+    .expect("the supply derives");
     for (_, name) in SIGNAL_LAYERS {
         let layer = supply.layer(name).expect("the layer is in the stack");
         let vertical = supply.grid().direction(layer) == Some(global::Direction::Vertical);
@@ -425,6 +437,201 @@ fn the_obstacle_leaves_no_capacity_on_its_layers() {
             assert!(capacity > 0, "{name}");
         }
     }
+}
+
+/// The supply counts the `OBS` of the placed cells and the metal of `vdd`
+/// and `vss`, each by hand: u0's `OBS` covers the two `S1` tracks of
+/// column 0, x = 210 and 630, over y in [280, 1120], which meets the spans
+/// of the column's edges from rows 0 and 1 and not from row 2; the `OBS`
+/// of u1 and u2 together cover both tracks of column 2. The `S2`
+/// rail of `vss` at y = 70 runs along track 140 of row 0, the rail of
+/// `vdd` at y = 2730 along track 2660 of row 3 and the second rail of
+/// `vss` at y = 5530 along track 5460 of row 7. The `S3` drop of `vss` at
+/// x = 210 takes track 210 of column 0 from every edge below row 8, and
+/// the short drop of `vdd` at x = 8190 takes track 8190 of column 11 from
+/// the edges whose spans meet y in [2730, 3010]. Without the option a
+/// placed cell's `OBS` counts for nothing, and a via edge stays unlimited.
+#[test]
+fn the_supply_counts_placed_cell_obstructions_and_the_rails() {
+    let (design, lib) = (design(DEF), library());
+    let included = supply::supply(&design, &lib, 1, supply::PlacedObstructions::Included).unwrap();
+    let excluded = supply::supply(&design, &lib, 1, supply::PlacedObstructions::Excluded).unwrap();
+    let (s1, s2, s3) = (1, 2, 3);
+    let wire = |x, y, layer| Edge {
+        from: Node { x, y, layer },
+        kind: EdgeKind::Wire,
+    };
+    let via = |x, y, layer| Edge {
+        from: Node { x, y, layer },
+        kind: EdgeKind::Via,
+    };
+    let (counted, plain) = (included.grid(), excluded.grid());
+    assert_eq!(
+        [
+            counted.capacity(wire(0, 0, s1)),
+            counted.capacity(wire(0, 1, s1)),
+            counted.capacity(wire(0, 2, s1)),
+            counted.capacity(wire(2, 0, s1)),
+        ],
+        [Some(0), Some(0), Some(2), Some(0)],
+        "u0 takes both tracks of column 0, u1 with u2 those of column 2, below row 2"
+    );
+    assert_eq!(
+        [
+            plain.capacity(wire(0, 0, s1)),
+            plain.capacity(wire(0, 1, s1)),
+            plain.capacity(wire(0, 2, s1)),
+        ],
+        [Some(2), Some(2), Some(2)],
+        "without the option the placed cells' OBS count for nothing"
+    );
+    assert_eq!(
+        [
+            counted.capacity(wire(0, 0, s2)),
+            counted.capacity(wire(0, 3, s2)),
+            counted.capacity(wire(0, 7, s2)),
+            counted.capacity(wire(0, 1, s2)),
+        ],
+        [Some(1), Some(2), Some(2), Some(3)],
+        "a rail takes one track of rows 0, 3 and 7, and none of row 1"
+    );
+    for (x, y) in [(0, 0), (5, 3), (11, 7)] {
+        assert_eq!(
+            plain.capacity(wire(x, y, s2)),
+            counted.capacity(wire(x, y, s2)),
+            "the rails are no placed cells, at ({x}, {y})"
+        );
+    }
+    assert_eq!(
+        [
+            counted.capacity(wire(0, 0, s3)),
+            counted.capacity(wire(0, 7, s3)),
+            counted.capacity(wire(2, 0, s3)),
+            counted.capacity(wire(11, 2, s3)),
+            counted.capacity(wire(11, 4, s3)),
+            counted.capacity(wire(11, 5, s3)),
+        ],
+        [Some(1), Some(1), Some(2), Some(1), Some(1), Some(2)],
+        "the long drop takes the first track of column 0 below row 8, the short one that of column 11 over rows 2 to 4"
+    );
+    assert_eq!(counted.capacity(via(0, 0, s2)), Some(global::UNLIMITED));
+}
+
+/// Two pins on the only `S2` track of row 0, three columns apart, and a
+/// `SPECIALNETS` strap between them on that track. Without the strap the
+/// coarse route takes the two direct edges; with it, the strap has taken
+/// the last track of both, and the coarse route detours over `S1`, the
+/// `S2` track of row 1 and `S1` again. The detailed route inside that
+/// guide reaches the track of row 1 from the pins by its jogs, stays clear
+/// of the strap, and the checker's own reader passes it: the pins stay
+/// reachable beside the strap.
+#[test]
+fn a_strap_that_takes_the_last_track_of_an_edge_forces_a_detour() {
+    let text = |special: &str| {
+        def::validate(
+            &format!(
+                "VERSION 5.8 ; DESIGN strap ; UNITS DISTANCE MICRONS 1000 ;
+                DIEAREA ( 0 0 ) ( 2800 2100 ) ;
+                GCELLGRID X 0 DO 4 STEP 700 ;
+                GCELLGRID Y 0 DO 3 STEP 700 ;
+                TRACKS X 210 DO 3 STEP 700 LAYER S1 ;
+                TRACKS Y 350 DO 2 STEP 700 LAYER S2 ;
+                PINS 2 ;
+                - a + NET n + LAYER S2 ( -70 -70 ) ( 70 70 ) + PLACED ( 210 350 ) N ;
+                - b + NET n + LAYER S2 ( -70 -70 ) ( 70 70 ) + PLACED ( 1610 350 ) N ;
+                END PINS
+                NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS
+                SPECIALNETS 1 ;
+                - vdd + USE POWER {special} ;
+                END SPECIALNETS END DESIGN"
+            ),
+            &library(),
+        )
+        .expect("the DEF reads")
+    };
+    let lib = library();
+    let (clear, strapped) = ((text("")), text("+ ROUTED S2 140 ( 700 350 ) ( 1400 350 )"));
+    let (s1, s2) = (1, 2);
+    let wire = |x, y, layer| Edge {
+        from: Node { x, y, layer },
+        kind: EdgeKind::Wire,
+    };
+    let derived = |design: &def::Design| {
+        supply::supply(design, &lib, 1, supply::PlacedObstructions::Included).unwrap()
+    };
+    let capacity = |design: &def::Design, edge| derived(design).grid().capacity(edge);
+    assert_eq!(capacity(&clear, wire(0, 0, s2)), Some(1));
+    assert_eq!(capacity(&clear, wire(1, 0, s2)), Some(1));
+    assert_eq!(
+        capacity(&strapped, wire(0, 0, s2)),
+        Some(0),
+        "the strap reaches x in [700, 1400], inside the span [0, 1400) of edge (0, 0)"
+    );
+    assert_eq!(
+        capacity(&strapped, wire(1, 0, s2)),
+        Some(0),
+        "and inside the span [700, 2100) of edge (1, 0)"
+    );
+    assert_eq!(capacity(&strapped, wire(0, 1, s2)), Some(1));
+    let used = |coarse: &Coarse, edge| {
+        coarse
+            .edge_use
+            .iter()
+            .find(|used| used.edge == edge)
+            .map_or(0, |used| used.usage)
+    };
+    let options = Options::default();
+    let direct = flow::route(&clear, &lib, &options).expect("the net routes");
+    assert_eq!(
+        (direct.coarse.vias, direct.coarse.wirelength),
+        (0, 2),
+        "{:?}",
+        direct.coarse.routes
+    );
+    assert_eq!(used(&direct.coarse, wire(0, 0, s2)), 1);
+    assert_eq!(used(&direct.coarse, wire(1, 0, s2)), 1);
+    assert_eq!(
+        direct.guides.cells_by_layer(derived(&clear).layers()),
+        [("S2".to_owned(), 5)]
+    );
+    let detour = flow::route(&strapped, &lib, &options).expect("the net routes around the strap");
+    assert_eq!(
+        (detour.coarse.vias, detour.coarse.wirelength),
+        (4, 4),
+        "{:?}",
+        detour.coarse.routes
+    );
+    for x in [0, 1] {
+        assert_eq!(used(&detour.coarse, wire(x, 0, s2)), 0);
+    }
+    for edge in [
+        wire(0, 1, s2),
+        wire(1, 1, s2),
+        wire(0, 0, s1),
+        wire(2, 0, s1),
+    ] {
+        assert_eq!(used(&detour.coarse, edge), 1, "{edge:?}");
+    }
+    // The guide opens the detour's cells: column 0 and column 2 on S1, and row 1 on S2.
+    assert_eq!(
+        detour.guides.cells_by_layer(derived(&strapped).layers()),
+        [("S1".to_owned(), 4), ("S2".to_owned(), 5)]
+    );
+    assert_eq!(detour.report.violations, 0);
+    assert_eq!(detour.report.nets[0].terminals, 2);
+    // The strap is [700, 280] to [1400, 420] on S2; no metal of the net meets it.
+    let shapes = stream(&written(&detour.design));
+    assert!(shapes.of_net("n").count() >= 2);
+    assert!(shapes.of_net("n").all(|shape| {
+        let [x0, y0, x1, y1] = shape.rect;
+        shape.layer != 5 || x1 <= 700 || 1400 <= x0 || y1 <= 280 || 420 <= y0
+    }));
+    let dir = temp("strap-detour");
+    assert_eq!(
+        nets_routed(&dir, &written(&detour.design)).status(),
+        Status::Pass
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -459,7 +666,7 @@ fn the_flow_routes_the_fixture_and_its_report_is_deterministic() {
         [("S1".to_owned(), 770), ("S2".to_owned(), 4200)]
     );
     let n1 = &report.nets[0];
-    assert_eq!(n1.guide_cells, 27);
+    assert_eq!(n1.guide_cells, 29);
     assert_eq!(n1.terminals, 3, "the multi-pin net");
     assert!(
         n1.by_layer.len() >= 2,
@@ -521,10 +728,15 @@ fn the_flow_routes_the_fixture_and_its_report_is_deterministic() {
 #[test]
 fn the_detour_stays_clear_of_the_obstacle_and_a_seeded_wire_through_it_fails() {
     let first = routed();
-    let lines = supply::supply(&design(DEF), &library(), 1)
-        .expect("the supply derives")
-        .x_lines()
-        .to_vec();
+    let lines = supply::supply(
+        &design(DEF),
+        &library(),
+        1,
+        supply::PlacedObstructions::Included,
+    )
+    .expect("the supply derives")
+    .x_lines()
+    .to_vec();
     // The coarse tree of n1 reaches the columns right of the obstacle, which
     // it can only cross by leaving rows 1 to 2.
     assert!(
@@ -616,9 +828,10 @@ fn the_checker_passes_nets_routed_and_finds_a_dropped_via_and_a_short() {
         "{:?}",
         open.checks
     );
+    // A wire of n5 on n3's S1 track, over n3's wire from u2.Y up to its via.
     let short = nets_routed(
         &dir,
-        &add_wire(&text, "n3", "S1", (1890, 2000), (1890, 2200)),
+        &add_wire(&text, "n5", "S1", (2310, 2000), (2310, 2200)),
     );
     assert_eq!(short.status(), Status::Fail);
     assert!(
@@ -726,11 +939,11 @@ fn klt_drc_passes_the_routed_stream_and_fails_a_seeded_fault() {
         clean.gdsii().expect("the stream writes"),
     )
     .expect("the file writes");
-    // Coincident points draw a width square. Its left edge at 1970 is 10
-    // DBU from the right edge of n1's S1 wire at 1960 (required gap 70).
+    // Coincident points draw a width square. Its left edge at 2390 is 10
+    // DBU from the right edge of n3's S1 wire at 2380 (required gap 70).
     let fault = stream(&text.replace(
         "- n5 ( u0 A ) ;",
-        "- n5 ( u0 A ) + ROUTED S1 ( 2040 2200 ) ( 2040 2200 ) ;",
+        "- n5 ( u0 A ) + ROUTED S1 ( 2460 2200 ) ( 2460 2200 ) ;",
     ));
     assert_eq!(clean.of_net("n5").count() + 1, fault.of_net("n5").count());
     std::fs::write(
@@ -800,7 +1013,7 @@ fn klt_drc_passes_the_routed_stream_and_fails_a_seeded_fault() {
     ] {
         let patch = stream(&text.replace(
             "- n5 ( u0 A ) ;",
-            &format!("- n5 ( u0 A ) + ROUTED S1 ( 2040 2200 0 ) RECT ( {rect} ) ;"),
+            &format!("- n5 ( u0 A ) + ROUTED S1 ( 2460 2200 0 ) RECT ( {rect} ) ;"),
         ));
         std::fs::write(dir.join(file), patch.gdsii().expect("the stream writes"))
             .expect("the file writes");
@@ -852,9 +1065,9 @@ fn klt_drc_passes_the_routed_stream_and_fails_a_seeded_fault() {
         );
         let layout = text
             .replace("NETS 5 ;", &format!("{via}\nNETS 5 ;"))
-            .replace("( 3150 1820 0 ) S1_Cut1_S2", "( 3150 1820 0 ) shifted");
+            .replace("( 3150 4060 0 ) S1_Cut1_S2", "( 3150 4060 0 ) shifted");
         let stream = stream(&layout);
-        let cut = [3137 + dx, 1807 + dy, 3163 + dx, 1833 + dy];
+        let cut = [3137 + dx, 4047 + dy, 3163 + dx, 4073 + dy];
         assert!(stream
             .of_net("n3")
             .any(|shape| shape.layer == 4 && shape.rect == cut));
@@ -1077,7 +1290,13 @@ impl Json {
 #[test]
 fn emitted_metal_stays_in_the_union_of_its_layers_guide_cells() {
     let first = routed();
-    let supply = supply::supply(&design(DEF), &library(), 1).unwrap();
+    let supply = supply::supply(
+        &design(DEF),
+        &library(),
+        1,
+        supply::PlacedObstructions::Included,
+    )
+    .unwrap();
     let inputs = inputs::derive(&design(DEF), &library()).unwrap();
     let guides = first.guides.layered(&inputs, &supply).unwrap();
     let geometry = stream(&written(&first.design));
@@ -1346,16 +1565,18 @@ fn via_wire_ends_match_the_checked_route_and_the_independent_def_reader() {
         "RECT ( -0.040 -0.070 ) ( 0.040 0.070 ) ;\nEND S1_Cut1_S2",
     );
     let lib = library_with_tech(&tech);
-    let input = add_wire(DEF, "n5", "S2", (2035, 1820), (2175, 1820));
+    // n3 drops from u2.Y on S1 to its via at (2310, 4060) and runs on S2
+    // beside the wire of n5, which ends at x = 2175.
+    let input = add_wire(DEF, "n5", "S2", (2035, 4060), (2175, 4060));
     let routed = flow::route(&design(&input), &lib, &Options::default()).unwrap();
     let text = written(&routed.design);
-    let explicit = "NEW S2 ( 2310 1820 0 )";
+    let explicit = "NEW S2 ( 2310 4060 0 )";
     assert!(text.contains(explicit), "{text}");
 
     // Join the paths again. Varying the incoming extension on S1 must
     // leave the implicit half-width extension on S2 alone.
     let implicit = text.replacen(explicit, "", 1);
-    let extended = implicit.replace("( 2310 1820 0 ) S1_Cut1_S2", "( 2310 1820 110 ) S1_Cut1_S2");
+    let extended = implicit.replace("( 2310 4060 0 ) S1_Cut1_S2", "( 2310 4060 110 ) S1_Cut1_S2");
     let dir = temp("via-ends");
     std::fs::write(dir.join("technology.lef"), tech).unwrap();
     std::fs::write(dir.join("macros.lef"), CELLS).unwrap();
@@ -1370,14 +1591,14 @@ fn via_wire_ends_match_the_checked_route_and_the_independent_def_reader() {
         eprintln!("SKIPPED: comparing DEF and GDS requires klayout on PATH");
     }
     for (text, s1_end, s2_start, clearance) in [
-        (text, 1820, 2310, 95),
-        (implicit, 1820, 2240, 65),
-        (extended, 1930, 2240, 65),
+        (text, 4060, 2310, 95),
+        (implicit, 4060, 2240, 65),
+        (extended, 4170, 2240, 65),
     ] {
         let design = design(&text);
         let stream = gds::route_geometry(&design, &lib, &map()).unwrap();
         let incoming = [2240, 1530, 2380, s1_end];
-        let outgoing = [s2_start, 1750, 3150, 1890];
+        let outgoing = [s2_start, 3990, 3150, 4130];
         assert!(stream
             .of_net("n3")
             .any(|s| s.layer == 3 && s.rect == incoming));

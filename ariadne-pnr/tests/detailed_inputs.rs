@@ -971,6 +971,13 @@ fn a_wide_power_stripe_blocks_a_signal_wire_at_its_table_spacing() {
         "a short stripe still has its declared width"
     );
     assert!(!stripe(500, 280, 2000), "exact clearance is legal");
+    // Coincident points with 5 DBU extensions draw two short bars.
+    // One reaches x=690, 200 DBU from the signal, at the stated width 500.
+    let coincident = format!(
+        "{HEADER}{TRACKS}SPECIALNETS 1 ; - vdd + USE POWER + ROUTED M1 500 \
+         ( 940 850 5 ) ( 940 850 5 ) ; END SPECIALNETS END DESIGN"
+    );
+    assert!(blocked(&derive_from(&coincident, &tech).unwrap(), signal));
 }
 
 #[test]

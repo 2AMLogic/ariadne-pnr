@@ -3555,34 +3555,20 @@ impl<'a> Derive<'a> {
         &mut self,
         record: &'a DefNet,
         special: bool,
-        (width, rule_extension): (i64, Option<i64>),
+        size: (i64, Option<i64>),
         layer: usize,
         ends: [&RoutePoint; 2],
         net: Option<&'a str>,
     ) -> Result<(), Error> {
-        let half = i128::from(width);
-        let [from, to] = ends;
-        let [a, b] = [from.outgoing_extension(), to.extension]
-            .map(|extension| end_reach(extension, width, special, rule_extension));
-        let reach = a.max(b);
-        if reach <= 0 {
-            return Ok(());
-        }
-        let (x, y) = doubled(ends[0].location);
-        let along_x = [x - reach, y - half, x + reach, y + half];
-        self.push(
-            LayerRect::new(layer, along_x).with_width(2 * i128::from(width)),
-            Source::Wiring,
-            net,
-        )?;
-        // With both extensions at half the width the metal is that square.
-        if a != half || b != half {
-            let along_y = [x - half, y - reach, x + half, y + reach];
+        let (rects, undirected) = coincident_metal(ends[0], ends[1], size, special);
+        for rect in rects {
             self.push(
-                LayerRect::new(layer, along_y).with_width(2 * i128::from(width)),
+                LayerRect::new(layer, rect).with_width(2 * i128::from(size.0)),
                 Source::Wiring,
                 net,
             )?;
+        }
+        if undirected {
             self.add(
                 Status::Unverified,
                 "zero_length_wire_unverified",
@@ -4308,12 +4294,14 @@ fn pin_contact(pin: &Rect, (x, y): (i128, i128), half: i128) -> Option<Rect> {
     Some(contact)
 }
 
-struct Stroke {
-    body: Rect,
+/// The metal of one DEF stroke, in doubled DBU, as [`existing_wire`] draws
+/// it: the shared model of the detailed inputs and the coarse supply.
+pub(super) struct Stroke {
+    pub(super) body: Rect,
     /// Bounds of a right-angle bend and whether an arm is shorter than half the width.
-    bend: Option<(Rect, bool)>,
+    pub(super) bend: Option<(Rect, bool)>,
     /// Signed displacement in doubled DBU, used at the next vertex.
-    delta: (i128, i128),
+    pub(super) delta: (i128, i128),
 }
 
 /// How far wire metal reaches beyond a path point, in doubled DBU: the
@@ -4333,8 +4321,34 @@ pub(crate) fn end_reach(
     extension.map_or(default, |v| 2 * i128::from(v))
 }
 
+/// The metal of two coincident path points, in doubled DBU. They give the
+/// extensions no direction, so the longer reach of the two ends is blocked
+/// both ways along both axes; with both ends at half the width, the metal
+/// is that square alone. The flag says the points gave no direction.
+pub(super) fn coincident_metal(
+    from: &RoutePoint,
+    to: &RoutePoint,
+    (width, rule_extension): (i64, Option<i64>),
+    special: bool,
+) -> (Vec<Rect>, bool) {
+    let half = i128::from(width);
+    let [a, b] = [from.outgoing_extension(), to.extension]
+        .map(|extension| end_reach(extension, width, special, rule_extension));
+    let reach = a.max(b);
+    if reach <= 0 {
+        return (Vec::new(), false);
+    }
+    let (x, y) = doubled(from.location);
+    let mut rects = vec![[x - reach, y - half, x + reach, y + half]];
+    let undirected = a != half || b != half;
+    if undirected {
+        rects.push([x - half, y - reach, x + half, y + reach]);
+    }
+    (rects, undirected)
+}
+
 /// Rectangles for one nonzero Manhattan stroke, including its path join.
-fn existing_wire(
+pub(super) fn existing_wire(
     from: &RoutePoint,
     to: &RoutePoint,
     (width, rule_extension): (i64, Option<i64>),
