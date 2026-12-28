@@ -166,7 +166,11 @@ fn buffer_cell(value: &Value) -> Result<BufferCell, String> {
 }
 
 /// The object `value`, whose keys are all in `allowed` and distinct.
-fn object<'a>(value: &'a Value, role: &str, allowed: &[&str]) -> Result<&'a Value, String> {
+pub(crate) fn object<'a>(
+    value: &'a Value,
+    role: &str,
+    allowed: &[&str],
+) -> Result<&'a Value, String> {
     let entries = value
         .as_object()
         .ok_or_else(|| format!("{role} must be an object"))?;
@@ -182,7 +186,7 @@ fn object<'a>(value: &'a Value, role: &str, allowed: &[&str]) -> Result<&'a Valu
 }
 
 /// The value of `key`; `None` when absent or `null`.
-fn optional<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+pub(crate) fn optional<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
     match value.get(key) {
         None | Some(Value::Null) => None,
         Some(found) => Some(found),
@@ -195,7 +199,7 @@ fn required<'a>(value: &'a Value, role: &str, key: &str) -> Result<&'a Value, St
         .ok_or_else(|| format!("{role}: {key} is required"))
 }
 
-fn text<'a>(value: &'a Value, role: &str, key: &str) -> Result<&'a str, String> {
+pub(crate) fn text<'a>(value: &'a Value, role: &str, key: &str) -> Result<&'a str, String> {
     value
         .get(key)
         .and_then(Value::as_str)
@@ -203,7 +207,7 @@ fn text<'a>(value: &'a Value, role: &str, key: &str) -> Result<&'a str, String> 
 }
 
 /// The finite number `key`.
-fn number(value: &Value, role: &str, key: &str) -> Result<f64, String> {
+pub(crate) fn number(value: &Value, role: &str, key: &str) -> Result<f64, String> {
     value
         .get(key)
         .and_then(Value::as_f64)
@@ -211,7 +215,7 @@ fn number(value: &Value, role: &str, key: &str) -> Result<f64, String> {
 }
 
 /// The array `key`, empty when absent.
-fn list<'a>(value: &'a Value, role: &str, key: &str) -> Result<&'a [Value], String> {
+pub(crate) fn list<'a>(value: &'a Value, role: &str, key: &str) -> Result<&'a [Value], String> {
     match optional(value, key) {
         Some(found) => found
             .as_array()

@@ -1,0 +1,6 @@
+{
+  "design": "AriadneFlow",
+  "summary": { "nets_truncated": false },
+  "nets": [],
+  "buffer_cells": [ { "name": "CellA", "drive_ps_per_ff": 20.0, "footprint": null } ]
+}

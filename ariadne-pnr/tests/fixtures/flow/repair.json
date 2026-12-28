@@ -1,0 +1,8 @@
+{
+  "schema": "ariadne-pnr/repair-request/1",
+  "wire_capacitance_ff_per_dbu": 0.0001,
+  "pin_capacitance_ff": [ { "cell": "CellA", "pin": "A", "capacitance_ff": 2.0 } ],
+  "port_capacitance_ff": [ { "pin": "out", "capacitance_ff": 2.0 } ],
+  "max_capacitance_ff": [ { "cell": "CellA", "capacitance_ff": 40.0 } ],
+  "max_wire_length_dbu": 9000
+}

@@ -1,0 +1,50 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN AriadneFlow ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 16800 8400 ) ;
+
+# The fixture of the four-stage command test: placement, repair, clock tree
+# and routing, on the cells of ../routed/macros.lef and the technology of
+# ../sky130_like. The fixed u_drv drives the fixed u_far across the die, the
+# net repair splits; the fixed flip-flop stand-ins s0 to s3 are the sinks of
+# the clock net.
+ROW ROW_0 LokRow 0 0 N DO 40 BY 1 STEP 420 0 ;
+ROW ROW_1 LokRow 0 2800 S DO 40 BY 1 STEP 420 0 ;
+ROW ROW_2 LokRow 0 5600 N DO 40 BY 1 STEP 420 0 ;
+TRACKS X 210 DO 40 STEP 420 LAYER S1 ;
+TRACKS X 210 DO 40 STEP 420 LAYER S3 ;
+TRACKS Y 140 DO 30 STEP 280 LAYER S2 ;
+GCELLGRID X 0 DO 25 STEP 700 ;
+GCELLGRID Y 0 DO 13 STEP 700 ;
+
+COMPONENTS 7 ;
+    - u_drv CellA + FIXED ( 0 2800 ) S ;
+    - u_far CellA + FIXED ( 15960 2800 ) S ;
+    - u_in CellA + PLACED ( 840 0 ) N ;
+    - s0 CellA + FIXED ( 5880 0 ) N ;
+    - s1 CellA + FIXED ( 10080 0 ) N ;
+    - s2 CellA + FIXED ( 5880 5600 ) N ;
+    - s3 CellA + FIXED ( 10080 5600 ) N ;
+END COMPONENTS
+
+PINS 3 ;
+    - in + NET in + DIRECTION INPUT + USE SIGNAL
+      + LAYER S2 ( -70 -70 ) ( 70 70 )
+      + PLACED ( 70 1540 ) N ;
+    - out + NET out + DIRECTION OUTPUT + USE SIGNAL
+      + LAYER S2 ( -70 -70 ) ( 70 70 )
+      + PLACED ( 16730 4340 ) N ;
+    - clk + NET clk + DIRECTION INPUT + USE SIGNAL
+      + LAYER S1 ( -70 -70 ) ( 70 70 )
+      + PLACED ( 7350 4200 ) N ;
+END PINS
+NETS 5 ;
+    - in ( PIN in ) ( u_in A ) ;
+    - n1 ( u_in Y ) ( u_drv A ) ;
+    - long ( u_drv Y ) ( u_far A ) ;
+    - out ( u_far Y ) ( PIN out ) ;
+    - clk ( PIN clk ) ( s0 A ) ( s1 A ) ( s2 A ) ( s3 A ) ;
+END NETS
+END DESIGN
