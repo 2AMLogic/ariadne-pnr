@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Build the pinned OpenROAD baselines, check them and seed faults into them.
+"""Build the pinned OpenROAD baselines, check them, seed faults into them,
+and run one design through this engine.
 
     run.py baseline DESIGN --work DIR
     run.py check    DESIGN --work DIR --checker PATH
     run.py faults   DESIGN --work DIR --checker PATH
+    run.py engine   DESIGN --work DIR --engine PATH [--checker PATH]
 
-`manifest.json` pins the upstream RTL by commit and SHA-256, the PDK files by
-SHA-256 and the tools by version. `docs/checker-baselines.md` records the
-results. Standard library only; the tools are run as programs.
+`manifest.json` pins the upstream RTL by commit and SHA-256, a design kept in
+this repository by SHA-256 alone, the PDK files by SHA-256 and the tools by
+version. `docs/checker-baselines.md` records the baseline results and
+`docs/sky130-block.md` the engine run. Standard library only; the tools are
+run as programs.
 """
 
 import argparse
@@ -118,13 +122,19 @@ def measured(name, command, cwd, work, allowed=(0,)):
 
 
 def fetch(design, directory):
+    """Bring the design's pinned files into `directory`: downloaded from its
+    repository at its commit, or copied from `committed` under this directory
+    when the repository is this one."""
     spec = MANIFEST["designs"][design]
-    repository = spec["repository"].replace("github.com", "raw.githubusercontent.com")
+    repository = spec.get("repository", "").replace("github.com", "raw.githubusercontent.com")
     directory.mkdir(parents=True, exist_ok=True)
     for name, digest in spec["files"].items():
         target = directory / Path(name).name
         if not target.exists():
-            urllib.request.urlretrieve(f"{repository}/{spec['commit']}/{name}", target)
+            if repository:
+                urllib.request.urlretrieve(f"{repository}/{spec['commit']}/{name}", target)
+            else:
+                shutil.copyfile(HERE / spec["committed"] / name, target)
         pinned(target, digest)
 
 
@@ -192,9 +202,11 @@ def only(pattern, directory):
     return found[-1]
 
 
-def baseline(design, work):
+def prepare(design, work):
+    """The files every step reads: the pinned RTL, the PDK files copied into
+    the submission directory outside the repository, `physical.lib`, the
+    requests and the scripts. Returns the build and submission directories."""
     spec = MANIFEST["designs"][design]
-    top = spec["top"]
     run = work / design / "build"
     fetch(design, run)
     submission = work / design / "submission"
@@ -210,11 +222,17 @@ def baseline(design, work):
     )
     for name in ("synth.json", "floorplan.json", "place-and-route.json"):
         shutil.copyfile(HERE / "designs" / design / name, run / name)
-    for name in ("place-pins.tcl", "extract-spef.tcl"):
+    for name in ("place-pins.tcl", "extract-spef.tcl", "extract-spef-def.tcl", "import-def.tcl"):
         shutil.copyfile(HERE / name, run / name)
+    return run, submission
 
-    steps = {}
+
+def synthesize(run, submission, work, steps):
+    """`klt synthesize` on the request, then a Yosys `flatten` to one module
+    the checker reads. Records the two steps and returns the synthesis report."""
     shutil.rmtree(run / ".klt", ignore_errors=True)
+    spec = json.loads((run / "synth.json").read_text())
+    top = spec["hdl_toplevel"]
     steps["synthesize"], out = measured(
         "synthesize", ["klt", "synthesize", "synth.json", "--format", "json"], run, work
     )
@@ -227,7 +245,20 @@ def baseline(design, work):
         "write_verilog -noattr -noexpr -nohex -nodec netlist.v\n"
     )
     steps["flatten"], _ = measured("flatten", ["yosys", "-q", "-s", "flatten.ys"], run, work)
+    return synthesized
 
+
+def floorplan(design, work):
+    """The four steps to the reference floorplan DEF: synthesize, flatten,
+    `klt place-and-route` to the floorplan stage and `place-pins.tcl`. Returns
+    the build directory, the steps with their measurements and the synthesis
+    report."""
+    run, submission = prepare(design, work)
+    steps = {}
+    synthesized = synthesize(run, submission, work, steps)
+    top = MANIFEST["designs"][design]["top"]
+    # `klt place-and-route` to the floorplan stage, then `place-pins.tcl` on
+    # its checkpoint: `floorplan.def`, with every port placed.
     par = ["klt", "place-and-route", "--backend", "local", "--threads", str(THREADS), "--format", "json"]
     steps["floorplan"], _ = measured("floorplan", [*par, "floorplan.json"], run, work)
     os.environ["OPENROAD_CHECKER_DB"] = str(run / f".klt/place-and-route/{top}_floorplan.odb")
@@ -235,7 +266,16 @@ def baseline(design, work):
     steps["place_pins"], _ = measured(
         "place_pins", ["openroad", "-no_init", "-exit", "place-pins.tcl"], run, work
     )
+    return run, steps, synthesized
+
+
+def baseline(design, work):
+    spec = MANIFEST["designs"][design]
+    top = spec["top"]
+    run, steps, synthesized = floorplan(design, work)
+    submission = work / design / "submission"
     shutil.rmtree(run / ".klt/place-and-route")
+    par = ["klt", "place-and-route", "--backend", "local", "--threads", str(THREADS), "--format", "json"]
     steps["place_and_route"], out = measured(
         "place_and_route", [*par, "place-and-route.json"], run, work
     )
@@ -310,15 +350,20 @@ def check(design, work, checker):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=["baseline", "check", "faults"])
+    parser.add_argument("command", choices=["baseline", "check", "faults", "engine"])
     parser.add_argument("design", choices=sorted(MANIFEST["designs"]))
     parser.add_argument("--work", type=Path, required=True, help="directory for every output")
     parser.add_argument("--checker", type=Path, help="the ariadne-check binary")
+    parser.add_argument("--engine", type=Path, help="the place_route example binary")
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     if args.command == "baseline":
         return baseline(args.design, work)
+    if args.command == "engine":
+        if not args.engine:
+            parser.error("engine needs --engine")
+        return engine(args.design, work, args.engine, args.checker)
     if not args.checker:
         parser.error(f"{args.command} needs --checker")
     checker = args.checker.resolve()
@@ -327,6 +372,165 @@ def main():
     import faults
 
     return faults.run(args.design, work, checker)
+
+
+
+
+def gcell_grid(text, x_step, y_step):
+    """`text` with a `GCELLGRID` on each axis added before the first
+    component, if it declares none. The grid starts at the die's origin and
+    its lines lie inside the die."""
+    if "GCELLGRID" in text:
+        return text
+    match = re.search(r"^DIEAREA \( (-?\d+) (-?\d+) \) \( (-?\d+) (-?\d+) \) ;", text, re.M)
+    if not match:
+        sys.exit("the floorplan DEF declares no DIEAREA")
+    (x0, y0, x1, y1) = map(int, match.groups())
+    lines = []
+    for axis, start, end, step in (("X", x0, x1, x_step), ("Y", y0, y1, y_step)):
+        count = (end - start) // step + 1
+        lines.append(f"GCELLGRID {axis} {start} DO {count} STEP {step} ;")
+    grid = "\n".join(lines) + "\n"
+    at = text.index("COMPONENTS ")
+    return text[:at] + grid + text[at:]
+
+
+def engine(design, work, engine_binary, checker):
+    """The checker's floorplan steps, then this engine's placement and
+    routing of that DEF, judged like a submission when it routes. Every
+    outcome is written to `<work>/<design>/engine.json`; a typed error of
+    the engine is a result, not a failure of the script."""
+    spec = MANIFEST["designs"][design]
+    top = spec["top"]
+    run, steps, synthesized = floorplan(design, work)
+    submission = work / design / "submission"
+    gcell = [round(um * 1000) for um in spec["gcell_um"]]
+    floor = (run / "floorplan.def").read_text()
+    (run / "routable.def").write_text(gcell_grid(floor, *gcell))
+    engine_binary = engine_binary.resolve()
+
+    command = [
+        str(engine_binary),
+        "--technology",
+        str(submission / "tech.lef"),
+        "--cells",
+        str(submission / "cells.lef"),
+        "--def",
+        str(run / "routable.def"),
+        "--placed",
+        str(run / "placed.def"),
+        "--routed",
+        str(run / "routed.def"),
+        "--place-report",
+        str(run / "place.json"),
+        "--route-report",
+        str(run / "route.json"),
+    ]
+    logs = run / "logs"
+    logs.mkdir(exist_ok=True)
+    with open(logs / "engine.out", "wb") as out, open(logs / "engine.err", "wb") as err:
+        status = subprocess.run(command, cwd=run, env=environment(work), stdout=out, stderr=err).returncode
+    steps["engine"] = {"exit": status}
+    if status == 2:
+        sys.exit(f"the engine refused its arguments; see {logs}/engine.err")
+    summary = {
+        "design": design,
+        "top": top,
+        "synthesized_cells": synthesized["instance_count"],
+        "gcell_um": list(gcell),
+        "steps": steps,
+        "engine_exit": status,
+    }
+    error = (logs / "engine.err").read_text()
+    if status != 0:
+        summary["outcome"] = "stopped"
+        summary["error"] = error.strip().splitlines()
+        (work / design / "engine.json").write_text(json.dumps(summary, indent=2) + "\n")
+        print(json.dumps(summary, indent=2))
+        return
+
+    summary["outcome"] = "routed"
+    placement = json.loads((run / "place.json").read_text())
+    routing = json.loads((run / "route.json").read_text())
+    summary["placement"] = {k: v for k, v in placement.items() if k != "records"}
+    summary["routing"] = {k: v for k, v in routing.items() if k not in ("nets", "detailed", "coarse")}
+    for name, source in (
+        ("input.v", run / "netlist.v"),
+        ("floorplan.def", run / "floorplan.def"),
+        ("routed.def", run / "routed.def"),
+        ("output.v", run / "netlist.v"),
+    ):
+        shutil.copyfile(source, submission / name)
+
+    # The layout: klt merges the routed DEF with the cells' GDS views.
+    merge = run / "merge.json"
+    merge.write_text(
+        json.dumps(
+            {
+                "schema": "klt.place-and-route.request/1",
+                "engine": "openroad",
+                "hdl_toplevel": top,
+                "pdk": {"cell_library": "sky130_fd_sc_hd", "corner": "tt_025C_1v80"},
+            }
+        )
+    )
+    with open(logs / "merge.out", "wb") as out, open(logs / "merge.err", "wb") as err:
+        status = subprocess.run(
+            ["klt", "place-and-route", "--format", "json", "merge.json", "--from-def", "routed.def"],
+            cwd=run,
+            env=environment(work),
+            stdout=out,
+            stderr=err,
+        ).returncode
+    if status:
+        sys.exit(f"the DEF to GDS merge exited {status}; see {logs}/merge.out and .err")
+    merged = json.loads((logs / "merge.out").read_text())
+    shutil.copyfile(Path(merged["gds_path"]), submission / "output.gds")
+    summary["merge"] = {k: merged.get(k) for k in ("from_def", "min_area_repair", "via_pad_trim", "power_stack_repair")}
+
+    # The parasitics: OpenRCX on the routed DEF.
+    os.environ["OPENROAD_CHECKER_TECH_LEF"] = str(submission / "tech.lef")
+    os.environ["OPENROAD_CHECKER_CELL_LEF"] = str(submission / "cells.lef")
+    os.environ["OPENROAD_CHECKER_DEF"] = str(run / "routed.def")
+    os.environ["OPENROAD_CHECKER_OUT"] = str(run / "rcx.spef")
+    os.environ["OPENROAD_CHECKER_RULES"] = TOOLS["rcx_rules"]
+    steps["extract_spef"], _ = measured(
+        "extract_spef", ["openroad", "-no_init", "-exit", "extract-spef-def.tcl"], run, work
+    )
+    shutil.copyfile(run / "rcx.spef", submission / "output.spef")
+    (submission / "request.json").write_text(json.dumps(request(top), indent=2) + "\n")
+
+    # OpenROAD reads the routed DEF: no warning or error line is accepted.
+    os.environ["OPENROAD_CHECKER_TECH_LEF"] = str(submission / "tech.lef")
+    os.environ["OPENROAD_CHECKER_CELL_LEF"] = str(submission / "cells.lef")
+    os.environ["OPENROAD_CHECKER_DEF"] = str(run / "routed.def")
+    with open(logs / "import.out", "wb") as out, open(logs / "import.err", "wb") as err:
+        status = subprocess.run(
+            ["openroad", "-no_init", "-exit", "import-def.tcl"], cwd=run, env=environment(work), stdout=out, stderr=err
+        ).returncode
+    text = (logs / "import.out").read_text() + (logs / "import.err").read_text()
+    summary["openroad_import"] = {
+        "exit": status,
+        "diagnostic_lines": [line for line in text.splitlines() if "[WARNING" in line or "[ERROR" in line],
+    }
+
+    if checker:
+        checker = checker.resolve()
+        first, one = verdict("engine-check-1", submission, checker, work)
+        second, two = verdict("engine-check-2", submission, checker, work)
+        report = json.loads(one)
+        summary["check"] = {
+            "verdict": report["verdict"],
+            "identical": one == two,
+            "gates": statuses(report),
+            "metrics": [
+                {k: m.get(k) for k in ("name", "status", "value", "reason")} for m in report["metrics"]
+            ],
+        }
+        (submission / "report.json").write_text(one)
+    summary["steps"] = steps
+    (work / design / "engine.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":

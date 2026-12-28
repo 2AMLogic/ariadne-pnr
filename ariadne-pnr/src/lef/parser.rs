@@ -221,6 +221,52 @@ impl<'a> Parser<'a> {
         ahead.peek().text == ";"
     }
 
+    /// “SPACINGTABLE PARALLELRUNLENGTH lengths WIDTH rows ;”: at least one
+    /// run length, then one `WIDTH` row or more, each of a least width, an
+    /// optional greatest width and one spacing per run length. The optional
+    /// greatest width is the one number more than the run lengths before
+    /// the row ends.
+    fn spacing_table(&mut self) -> Result<SpacingTable> {
+        self.tokens.expect("PARALLELRUNLENGTH")?;
+        let mut run_lengths = Vec::new();
+        while !self.tokens.peek().is_keyword("WIDTH") {
+            run_lengths.push(self.distance()?);
+        }
+        if run_lengths.is_empty() {
+            return Err(self.tokens.peek().span.error("no parallel run length"));
+        }
+        let number = |text: &str| {
+            text.as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+        };
+        let mut rows = Vec::new();
+        while self.tokens.eat("WIDTH") {
+            let min_width = self.distance()?;
+            let mut ahead = self.tokens.clone();
+            let mut numbers = 0;
+            while number(ahead.peek().text) {
+                ahead.next();
+                numbers += 1;
+            }
+            let max_width = if numbers == run_lengths.len() + 1 {
+                Some(self.distance()?)
+            } else {
+                None
+            };
+            let mut spacings = Vec::with_capacity(run_lengths.len());
+            for _ in 0..run_lengths.len() {
+                spacings.push(self.distance()?);
+            }
+            rows.push(SpacingRow {
+                min_width,
+                max_width,
+                spacings,
+            });
+        }
+        Ok(SpacingTable { run_lengths, rows })
+    }
+
     /// “Units”: the entries in any order. DATABASE MICRONS sets the scale. The other units
     /// have fixed convert factors, which the model does not hold.
     fn units(&mut self) -> Result<()> {
@@ -666,7 +712,7 @@ impl<'a> Parser<'a> {
 
     fn routing(&mut self) -> Result<RoutingLayer> {
         let (mut direction, mut pitch, mut width, mut offset) = (None, None, None, None);
-        let mut spacing = Vec::new();
+        let (mut spacing, mut spacing_table) = (Vec::new(), None);
         loop {
             let key = self.tokens.peek();
             if key.is_keyword("END") {
@@ -676,6 +722,7 @@ impl<'a> Parser<'a> {
                     width: required(width, "WIDTH", key)?,
                     offset,
                     spacing,
+                    spacing_table,
                 });
             }
             self.tokens.next();
@@ -695,6 +742,10 @@ impl<'a> Parser<'a> {
                 "WIDTH" => set_once(&mut width, key, self.distance()?)?,
                 "OFFSET" => set_once(&mut offset, key, self.axes()?)?,
                 "SPACING" if self.modelled_spacing(&[]) => spacing.push(self.distance()?),
+                "SPACINGTABLE" if self.tokens.peek().is_keyword("PARALLELRUNLENGTH") => {
+                    let table = self.spacing_table()?;
+                    set_once(&mut spacing_table, key, table)?
+                }
                 _ => {
                     let unknown = "expected a routing property or END";
                     self.omit(OmissionContext::RoutingLayer, key, unknown)?;

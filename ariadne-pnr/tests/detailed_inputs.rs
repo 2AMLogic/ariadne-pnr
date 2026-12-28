@@ -1107,10 +1107,10 @@ END LIBRARY",
 }
 
 #[test]
-fn a_layer_without_plain_spacing_a_diagonal_layer_and_omitted_rules_are_reported() {
+fn a_layer_without_any_spacing_a_diagonal_layer_and_omitted_rules_are_reported() {
     let table = TECH
-        .replace("WIDTH 0.28 ; SPACING 0.28 ;", "WIDTH 0.28 ; SPACINGTABLE PARALLELRUNLENGTH 0 WIDTH 0 0.28 ;")
-        .replace("END LIBRARY", "LAYER M3 TYPE ROUTING ; DIRECTION DIAG45 ; PITCH 0.68 ; WIDTH 0.28 ; SPACING 0.28 ; END M3\nEND LIBRARY");
+        .replace("WIDTH 0.28 ; SPACING 0.28 ;", "WIDTH 0.28 ;")
+        .replace("END LIBRARY", "LAYER M3 TYPE ROUTING ; DIRECTION DIAG45 ; PITCH 0.68 ; WIDTH 0.28 ; SPACING 0.28 ; SPACINGTABLE INFLUENCE WIDTH 0.5 WITHIN 0.1 SPACING 0.1 ; END M3\nEND LIBRARY");
     let inputs = derive_from(&format!("{HEADER}{TRACKS}END DESIGN"), &table).unwrap();
     assert_eq!(
         findings(&inputs, Status::Unverified, "spacing_unverified"),
@@ -1159,13 +1159,46 @@ fn a_layer_without_plain_spacing_a_diagonal_layer_and_omitted_rules_are_reported
     assert_eq!(inputs.layers.len(), 3);
 }
 
+/// A routing layer whose spacing is a `SPACINGTABLE` of parallel run
+/// lengths is in the graph with the table's spacing for its own width, as
+/// sky130 declares every routing layer (#252). The table holds two run
+/// lengths and two widths: the layer's width of 0.01 takes the first row
+/// and its longest run, 0.03, and a wire of 0.05 takes the second, 0.04.
 #[test]
-fn a_spacingtable_only_layer_is_named_when_the_grid_loses_its_stops() {
+fn a_spacingtable_of_parallel_run_lengths_is_the_layer_spacing() {
+    let design = format!("{HEADER}{ONE_CROSSING}{HV_PINS}");
+    for layer in ["H", "V"] {
+        let tech = SPARSE.replace(
+            &format!("SPACING 0.010 ; END {layer}"),
+            &format!("SPACINGTABLE PARALLELRUNLENGTH 0.1 0.4 WIDTH 0.01 0.02 0.03 WIDTH 0.05 0.03 0.04 ; END {layer}"),
+        );
+        let library = lef::parse(&tech).unwrap();
+        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
+        assert_eq!(inputs.layers.len(), 2, "{layer} is in the graph");
+        assert!(findings(&inputs, Status::Unverified, "spacing_unverified").is_empty());
+        let names: Vec<&str> = inputs.vias.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, vec!["HV"]);
+        let routing = library
+            .layers
+            .iter()
+            .find(|l| l.name == layer)
+            .expect("the layer");
+        let lef::LayerKind::Routing(routing) = &routing.kind else {
+            panic!("a routing layer");
+        };
+        let table = routing.spacing_table.as_ref().expect("the table");
+        assert_eq!(table.spacing(routing.width), Some(30));
+        assert_eq!(table.spacing(50), Some(40));
+    }
+}
+
+#[test]
+fn a_layer_without_spacing_is_named_when_the_grid_loses_its_stops() {
     let design = format!("{HEADER}{ONE_CROSSING}END DESIGN");
     for layer in ["H", "V"] {
         let tech = SPARSE.replace(
             &format!("SPACING 0.010 ; END {layer}"),
-            &format!("SPACINGTABLE PARALLELRUNLENGTH 0.1 WIDTH 0.01 0.02 ; END {layer}"),
+            &format!("END {layer}"),
         );
         let library = lef::parse(&tech).unwrap();
         let error = derive(&def::validate(&design, &library).unwrap(), &library).unwrap_err();

@@ -127,6 +127,21 @@ cargo test -p ariadne-pnr --test route_flow -- --nocapture
   contains route geometry only. The deck checks the enclosures declared
   for Cut1. Kontakt and Cut2 declare none.
 
+## A SKY130 block
+
+`examples/place_route.rs` is a harness, not a command: it reads a technology
+LEF and a cell LEF, places a DEF with `place::global::place`, writes the
+placed DEF, routes it with `route::flow::route` and writes the routed DEF and
+both reports, each stage at its default options. A stage that fails prints
+its typed error to standard error and exits 1.
+`scripts/checker/run.py engine counter` runs it on a committed 50-cell
+counter that the checker's own SKY130 steps synthesize and floorplan, and
+records every outcome in `engine.json`. The engine places the block and
+stops at routing with `Inputs(WorkLimit("conflict comparisons"))`;
+[`docs/sky130-block.md`](../docs/sky130-block.md) gives the two defects
+found on the way, the one fixed here, the one filed (#255), the versions,
+the settings and the reproducing command.
+
 ## Checker
 
 `ariadne-check REQUEST` judges a finished place-and-route submission against

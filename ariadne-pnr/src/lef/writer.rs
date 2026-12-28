@@ -246,6 +246,27 @@ fn routing(
     for &spacing in &wire.spacing {
         lines.push(format!("  SPACING {} ;", scale.format_microns(spacing)?));
     }
+    if let Some(table) = &wire.spacing_table {
+        let lengths = table
+            .run_lengths
+            .iter()
+            .map(|&n| scale.format_microns(n))
+            .collect::<Result<Vec<_>, _>>()?
+            .join(" ");
+        lines.push(format!("  SPACINGTABLE PARALLELRUNLENGTH {lengths}"));
+        let decimal = |n| scale.format_microns(n);
+        let last = table.rows.len() - 1;
+        for (i, row) in table.rows.iter().enumerate() {
+            let mut text = format!("    WIDTH {}", decimal(row.min_width)?);
+            if let Some(max) = row.max_width {
+                text.push_str(&format!(" {}", decimal(max)?));
+            }
+            for &spacing in &row.spacings {
+                text.push_str(&format!(" {}", decimal(spacing)?));
+            }
+            lines.push(if i == last { format!("{text} ;") } else { text });
+        }
+    }
     Ok(())
 }
 

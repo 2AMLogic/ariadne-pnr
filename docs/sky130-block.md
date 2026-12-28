@@ -1,0 +1,209 @@
+# A small SKY130 block through the engine
+
+The first exercise of the placement and routing code on a real PDK
+(#252). A 50-cell counter is synthesized and floorplanned on
+`sky130_fd_sc_hd` by the checker's own steps, placed and routed by this
+engine, and judged by `ariadne-check` if it routes. **The engine places
+the block and stops at routing with a typed error**, recorded below with its
+cause. Two engine defects found on the way are fixed, each with a
+regression test; the one that remains is filed as its own issue.
+
+Recorded on 2026-12-28 on `main` at `23e127d`, on an 8-vCPU AWS dispatch
+worker shared with other work, so the times below are not a performance
+claim about any tool.
+
+## Result
+
+| Stage | Outcome |
+|---|---|
+| `klt synthesize` | 50 cells of 23 types on `sky130_fd_sc_hd`: 8 `dfxtp_1`, 42 combinational; 407.8912 um², of which 160.1536 um² sequential |
+| `klt place-and-route` to `floorplan` | a 41.935 um square die, 11 rows of `unithd` sites (0.46 by 2.72 um) from y = 5.44 um, tracks on `li1` and `met1` to `met5`, 21 ports, no `GCELLGRID`, no `SPECIALNETS`, no fixed cell |
+| `place-pins.tcl` | 21 ports placed on `met3`, 142 slots, I/O HPWL 590.13 um |
+| `GCELLGRID` added by the script | `X 0 DO 23 STEP 1840`, `Y 0 DO 16 STEP 2720` |
+| this engine, `place::global::place` | `overflow_reached` after 293 iterations, final overflow 0.09892, HPWL 645 135 DBU, 50 movable cells, 66 fillers, 62 nets, 16 bins |
+| this engine, `route::flow::route` | **stopped**: `Inputs(WorkLimit("conflict comparisons"))` |
+| `ariadne-check`, OpenROAD read, GDS, SPEF | not reached: there is no routed DEF |
+
+The placement is written before routing starts (`placed.def`, 71 placed
+records: 50 cells and 21 ports). It was not checked by OpenROAD here; that
+is the subject of #251.
+
+## Reproducing
+
+Needs `klt`, `yosys`, `docker` with the pinned OpenROAD image,
+`/usr/bin/time` and an installed sky130A (`PDK_ROOT`, `~/.ciel` by default),
+as the [baselines](checker-baselines.md#reproducing) do. The work directory
+takes the PDK copies and must be outside the repository.
+
+```
+cargo build --release -p ariadne-pnr --example place_route
+python3 scripts/checker/run.py engine counter --work /tmp/ariadne-block \
+    --engine target/release/examples/place_route
+```
+
+The command runs the checker's floorplan steps (`synthesize`, `flatten`,
+`floorplan`, `place_pins`), adds the `GCELLGRID` and runs the example
+program `ariadne-pnr/examples/place_route.rs`, which reads the LEF pair
+with `lef::parse` and `lef::load_cells`, places and routes with both
+stages' default options, and exits 1 with the stage's typed error on
+standard error in its `Display` and `Debug` forms. Everything is recorded
+in `/tmp/ariadne-block/counter/engine.json`; a typed error of the engine is
+an outcome of the run, so the script exits 0.
+
+`place_route` is a harness, not a command: no command places or routes a
+DEF yet (#250). Had the design routed, the same command would have merged
+the routed DEF with the cells' GDS views (`klt place-and-route --from-def`),
+extracted its SPEF with OpenRCX (`extract-spef-def.tcl`), read it back with
+OpenROAD (`import-def.tcl`), and judged it with `ariadne-check` when
+`--checker` is given. Those steps were not reached from the engine's DEF.
+Each was run by hand on OpenROAD's routed DEF of the same block, where it
+does what it says: the merge writes `counter_from_def.gds` in 4.8 s and
+reports `min_area_repair` clean and the other repairs skipped; OpenRCX
+writes a SPEF of 59 554 bytes; the import prints `ARIADNE IMPORT OK
+regular_nets=73 special_nets=2 connections=869`. The one warning line of
+that import is `[WARNING ODB-0220] NOWIREEXTENSIONATPIN statement is
+obsolete`, which the SKY130 cell LEF itself draws when OpenROAD reads it,
+before the DEF; it is not a finding against the DEF. The script records
+every warning and error line of its import under `openroad_import`, and
+leaves judging them to the reader of `engine.json`.
+
+## The design
+
+[`scripts/checker/designs/counter/counter.v`](../scripts/checker/designs/counter/counter.v)
+is an original 8-bit counter with synchronous reset, enable and parallel
+load, and a zero flag. It is committed here under the repository's MIT
+licence, pinned by SHA-256 in [`manifest.json`](../scripts/checker/manifest.json)
+like the fetched designs, and listed there with no repository: `fetch`
+copies it from `committed` instead of downloading it. Its `synth.json`,
+`floorplan.json` and `place-and-route.json` are the SERV requests with
+another top module, so `run.py baseline counter` builds an OpenROAD
+reference of the same block.
+
+## Versions and hardware
+
+| | |
+|---|---|
+| Host | 8 vCPU, shared dispatch worker |
+| `ariadne-pnr` | release build, rustc 1.101.0 (4fe8d837 2026-12-22) |
+| `klt` | `0.10.15.dev183+ge5995b9c21b3` for the engine run, then `0.10.15.dev437+g99c35f732e61` after the host reprovisioned it; the manifest pins `0.10.14` |
+| Yosys | `0.67+post` (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159) |
+| OpenROAD | `26Q3-1510-g6cb3f2b704`, through the image `openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b` |
+| PDK | sky130A of `open_pdks f6eeac7dad085ffcc829ccfd721f7b4ce39edcf7`, its three files at the SHA-256 the manifest pins |
+
+## Run time and memory
+
+One run of each step, from `/usr/bin/time` and the container's cgroup peak
+as [`run.py`](../scripts/checker/run.py) measures them for the baselines.
+
+| Step | Time | Host peak / OpenROAD peak |
+|---|---|---|
+| `klt synthesize` | 4.14 s | 216 MiB / - |
+| Yosys `flatten` | 0.21 s | 47 MiB / - |
+| floorplan | 3.01 s | 142 MiB / 66 MiB |
+| `place-pins.tcl` | 0.74 s | 31 MiB / 45 MiB |
+| `place_route` (place, then stop at route) | about 2 s | not measured |
+
+## What stopped the router, in order
+
+Each stop is a typed error of the engine on the same DEF, each found by
+running the flow again after the one before was fixed.
+
+### 1. No routing layer had a spacing (fixed)
+
+`Inputs(IncompleteGrid { cause: EmptyGraph, findings: [spacing_unverified on li1, met1, met2, met3, met4, met5] })`.
+
+Every routing layer of the SKY130 technology LEF declares its spacing as a
+`SPACINGTABLE` of parallel run lengths, with the plain `SPACING` rules it
+replaces left in comments; the reader kept plain `SPACING` alone and counted
+the table as omitted, so `route::inputs` left every routing layer out of the
+graph. The reader now keeps a `SPACINGTABLE PARALLELRUNLENGTH` with its
+run lengths and `WIDTH` rows ([`lef::SpacingTable`]), writes it back, and
+`route::inputs` takes from it the spacing of the layer's own width at the
+longest run: 0.17 um on `li1`, 0.14 um on `met1` and `met2`, 0.3 um on
+`met3` and `met4`, 1.6 um on `met5`. The `INFLUENCE`, `TWOWIDTHS` and
+`ORTHOGONAL` tables stay omitted. Tests: `a_spacingtable_of_parallel_run_lengths_is_kept_and_written_back`
+in `tests/lef_omissions.rs`, `a_spacingtable_of_parallel_run_lengths_is_the_layer_spacing`
+in `tests/detailed_inputs.rs`, and the installed pair check of
+`tests/lef_installed_pair.rs` on the SKY130 pair.
+
+### 2. The conflict build exceeds its budget of probes (remains)
+
+`Inputs(WorkLimit("conflict comparisons"))`.
+
+`route::inputs::derive` builds every move of the detailed graph over the
+whole die and finds the pairs of moves that would conflict, through a
+spatial index of cells. The build is bounded by `MAX_SHAPE_PROBES`,
+8 × 2²² = 33 554 432 probes, each probe being one index entry a shape's
+clearance box meets. On this design the graph holds 537 716 shapes in
+225 097 moves, and the build needs:
+
+| Index | Probes |
+|---|---|
+| one cell size for every layer, the coarsest track step (`met5`, 3.4 um) as its floor, as before | 401 079 756 |
+| a cell size per layer, floored at that layer's own track step | 70 025 525 |
+
+The second row is the fix made here: `Bins` sizes the cells of each layer
+alone, so a coarse layer's step no longer puts every shape of a fine layer
+beside hundreds of others. On this stack it removes 83 percent of the
+probes; it is a regression test in `src/route/inputs.rs`
+(`bins_floor_the_cells_of_each_layer_by_its_own_step`). The first row is
+what the same DEF cost before it.
+
+What remains is filed as #255: the budget admits 62 probes per shape here,
+and the per-layer index needs 130. The shapes are dense because every
+crossing of two routable layers carries a via move and every wire segment
+between two crossings a wire move of two or three shapes, over six routing
+layers at pitches of 0.34 to 0.46 um: on `met1`, 128 535 shapes over a
+1 760 um² die. Whether the budget grows, or the broad phase is made
+cheaper, is a decision for that issue; nothing was loosened here.
+
+Later stops, in pin access, via rules or congestion, are unknown: the flow
+never reached them.
+
+## The OpenROAD reference
+
+`run.py baseline counter` routes the same floorplan with OpenROAD, and
+`run.py check counter` judges it. On this host the verdict is `unverified`:
+`inputs_unchanged`, `def_netlist_agree` and `placement_legal` pass, and
+`equivalence`, `nets_routed`, `power_connected` and `drc_clean` are
+`tool_version_mismatch`, since the manifest pins `klt 0.10.14` and the host
+has a later development build. With the request's `klt` pin set to the
+installed build, the same submission is **`pass`**: all seven gates pass,
+each through `klt`, and all nine metrics are measured, the first design
+here for which `klt sta` lists enough to settle the parasitics
+([why the others stay unverified](checker-baselines.md#why-the-metrics-are-unverified)).
+
+| | OpenROAD, `counter` |
+|---|---|
+| `klt place-and-route` to `route` | 74.13 s, 170 MiB host / 590 MiB container, 0 route DRC violations |
+| `ariadne-check` | 4.9 s and 4.5 s, two identical reports |
+| `cell_area_um2` | 510.4896 |
+| `routed_wirelength_um` | 1357.85 |
+| `setup_wns_s`, `setup_tns_s` | 1.82464e-08, 0 |
+| `hold_wns_s`, `hold_tns_s` | 6.78e-12, 0 |
+| `power_w` | 3.58e-05 |
+| `max_capacitance_violations`, `max_transition_violations` | 0, 0 |
+
+The check ran with `klt 0.10.15.dev437+g99c35f732e61`, the build the host
+provisioned during this session; the engine run above had
+`klt 0.10.15.dev183+ge5995b9c21b3`. Yosys and OpenROAD are as in the table
+of versions. This reference shows the checker's machinery judges this
+block completely, so the engine's routed DEF will get a full verdict when
+there is one.
+
+## Choices recorded
+
+- **The `GCELLGRID` is the script's.** `route::supply` requires one on each
+  axis and the floorplan DEF has none. The script adds two statements
+  before `COMPONENTS`, 1.84 by 2.72 um, four sites by one row, the lines
+  from the die's origin and inside the die as supply requires. The
+  reference DEF of the checker stays `floorplan.def` as OpenROAD wrote it;
+  `routable.def` is the engine's input.
+- **No power.** The floorplan has no supply wiring and no `SPECIALNETS`,
+  and the engine routes signal nets alone, so a routed DEF would have
+  carried no supply. `power_connected` would have been judged as found.
+- **The checker's pins.** `request()` writes the manifest's `klt 0.10.14`,
+  so a check run on this host holds every gate that needs `klt`
+  `unverified` as `tool_version_mismatch`, as the OpenROAD reference shows.
+  The `pass` above is from a copy of that request with the installed build
+  pinned; no gate was loosened. No check ran on the engine's DEF.
