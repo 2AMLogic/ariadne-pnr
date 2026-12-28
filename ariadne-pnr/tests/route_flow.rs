@@ -10,6 +10,7 @@ use ariadne_pnr::check::{self, Gate, Status};
 use ariadne_pnr::def::{self, Route, RoutePoint, RouteSegment, RouteStatus};
 use ariadne_pnr::gds::{self, LayerMap, Stream};
 use ariadne_pnr::lef;
+use ariadne_pnr::route::detailed::DetailedError;
 use ariadne_pnr::route::flow::{self, Error, Options, Routed};
 use ariadne_pnr::route::global::{self, Edge, EdgeKind, Node, Routing as Coarse, Schedule};
 use ariadne_pnr::route::{inputs, supply};
@@ -2010,4 +2011,71 @@ fn a_design_no_grid_derives_from_is_a_typed_error() {
             global::RouteError::GridTooLarge
         )))
     );
+}
+
+/// The fixture on a die `by` times as wide and as tall: the same nets and
+/// placement, with its tracks and GCells run out to the new edges.
+fn enlarged(by: u32) -> def::Design {
+    let mut text = DEF.to_owned();
+    for (old, new) in [
+        ("( 8400 6300 )", format!("( {} {} )", 8400 * by, 6300 * by)),
+        ("210 DO 20 STEP", format!("210 DO {} STEP", 20 * by)),
+        ("140 DO 22 STEP", format!("140 DO {} STEP", 45 * by / 2)),
+        ("X 0 DO 13 STEP", format!("X 0 DO {} STEP", 12 * by + 1)),
+        ("Y 0 DO 10 STEP", format!("Y 0 DO {} STEP", 9 * by + 1)),
+    ] {
+        assert!(text.contains(old), "{old}");
+        text = text.replace(old, &new);
+    }
+    design(&text)
+}
+
+/// A pin access region reaches 6,720 DBU from a pin, past the fixture's own
+/// die, so the dies compared are five and twenty times its size.
+#[test]
+fn the_guided_graph_does_not_grow_with_the_die() {
+    let (library, options) = (library(), Options::default());
+    let [small, large] = [5, 20]
+        .map(|by| flow::guided_inputs(&enlarged(by), &library, &options).expect("guides derive"));
+    assert_eq!(small.inputs.counts, large.inputs.counts);
+    // The whole die's graph grows past the kernel's node limit over the same
+    // range, and holds more moves at the smaller size already.
+    let whole = inputs::derive(&enlarged(5), &library).expect("inputs derive");
+    assert!(small.inputs.counts.moves < whole.counts.moves);
+    assert_eq!(
+        inputs::derive(&enlarged(20), &library),
+        Err(inputs::Error::Kernel(DetailedError::TooManyNodes))
+    );
+    let wiring = |design: &def::Design| {
+        let routed = flow::route(design, &library, &options).expect("the fixture routes");
+        routed
+            .design
+            .nets
+            .iter()
+            .map(|net| net.routes.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(wiring(&design(DEF)), wiring(&enlarged(20)));
+}
+
+/// Building only inside the guides and near pins changes no route: the graph
+/// of the whole die, searched inside the same guides, takes the same moves.
+#[test]
+fn the_guided_graph_routes_as_the_whole_die_graph_does() {
+    let (design, library, options) = (design(DEF), library(), Options::default());
+    let prepared = flow::guided_inputs(&design, &library, &options).expect("guides derive");
+    let whole = inputs::derive(&design, &library).expect("inputs derive");
+    let route = |inputs: &inputs::Inputs| {
+        inputs
+            .route_guided(&prepared.regions, &options.detailed)
+            .expect("the guides route")
+    };
+    let (built, dense) = (route(&prepared.inputs), route(&whole));
+    assert!(built.success);
+    assert_eq!(built, dense);
+    assert!(prepared.inputs.counts.moves < whole.counts.moves);
+    assert!(prepared.inputs.counts.conflicts < whole.counts.conflicts);
+    // The graph the inputs hand out holds the built moves alone.
+    let graph = prepared.inputs.graph().expect("a graph");
+    assert_eq!(graph.move_count(), prepared.inputs.counts.moves);
 }

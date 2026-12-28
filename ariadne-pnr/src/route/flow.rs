@@ -8,9 +8,9 @@
 //! returns the design with the wiring of every signal net added, and a
 //! bounded report of each stage.
 //!
-//! 1. [`super::inputs::derive`] names the signal nets to route, their
-//!    terminals and the access candidates of each terminal on the track
-//!    graph.
+//! 1. [`super::inputs`] names the signal nets to route, their terminals and
+//!    the access candidates of each terminal on the track graph, building
+//!    moves near pins alone.
 //! 2. A DEF without a `GCELLGRID` on either axis gets the one of
 //!    [`super::supply::derived_gcell_grids`], of the size
 //!    [`Options::gcell_size`] sets, and the routed design keeps it. A grid
@@ -26,8 +26,11 @@
 //!    converge is [`Error::NotConverged`] and nothing is written.
 //! 4. [`guides`] turns each net's tree of grid edges into closed
 //!    rectangles in database units, and the cell of every access candidate
-//!    joins them. [`Inputs::route_guided`] routes each net inside its guide.
-//!    A terminal left unjoined or a conflict left is [`Error::Unrouted`].
+//!    joins them. The inputs are derived again with moves built in the guides
+//!    and near pins alone ([regions](super::inputs#regions)), and
+//!    [`Inputs::route_guided`] routes each net inside its guide. A terminal
+//!    left unjoined or a conflict left is [`Error::Unrouted`]; no net is
+//!    retried with a wider guide, and none is dropped.
 //! 5. [`wiring`] writes the moves of each net as regular-net `+ ROUTED`
 //!    wires, which [`crate::def::write`] emits.
 //!
@@ -419,25 +422,44 @@ pub struct Routed {
     pub report: Report,
 }
 
-/// Route every signal net of a placed design, or say why none of it is
-/// written. See the [module documentation](self) for the stages.
-pub fn route(design: &Design, technology: &Technology, options: &Options) -> Result<Routed, Error> {
-    if let Some(size) = options.gcell_size {
-        supply::check_gcell_size(size).map_err(Error::Supply)?;
-    }
-    let inputs = inputs::derive(design, technology).map_err(Error::Inputs)?;
-    check_retained_vias(design, &inputs.illegal_vias)?;
-    if !inputs.omitted.nets.is_empty() {
-        let missing = inputs.omitted;
-        return Err(Error::Unrouted {
-            iterations: 0,
-            dropped_findings: missing.dropped
-                + missing.nets.len().saturating_sub(MAX_ERROR_ITEMS)
-                + missing.terminals.len().saturating_sub(MAX_ERROR_ITEMS),
-            left_out: bounded(missing.nets),
-            findings: bounded(missing.terminals),
-        });
-    }
+/// The guided detailed inputs of a placed design, before any detailed
+/// search.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    /// The input design, with the derived `GCELLGRID` if it had none.
+    pub design: Design,
+    /// Whether the `GCELLGRID` was derived.
+    derived: bool,
+    /// The capacity grid.
+    pub supply: Supply,
+    /// The coarse route, per net of [`Self::inputs`].
+    pub coarse: Coarse,
+    /// The guide of each net.
+    pub guides: Guides,
+    /// [`Guides::layered`], what each net is routed inside.
+    pub regions: Vec<Vec<(usize, Rect)>>,
+    /// The inputs, with moves built in the regions and near pins alone.
+    pub inputs: Inputs,
+}
+
+/// Run the stages of [`route`] up to the detailed search. A net the inputs
+/// leave out, which [`route`] refuses, is left out here too: this measures
+/// the graph of the others.
+pub fn guided_inputs(
+    design: &Design,
+    technology: &Technology,
+    options: &Options,
+) -> Result<Prepared, Error> {
+    let access = inputs::derive_access(design, technology).map_err(Error::Inputs)?;
+    prepare(design, technology, options, &access)
+}
+
+fn prepare(
+    design: &Design,
+    technology: &Technology,
+    options: &Options,
+    near: &Inputs,
+) -> Result<Prepared, Error> {
     let mut design = design.clone();
     let derived = design.gcell_grids.is_empty();
     if derived {
@@ -451,9 +473,9 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
         supply::PlacedObstructions::Included,
     )
     .map_err(Error::Supply)?;
-    let mut pins = Vec::with_capacity(inputs.nets.len());
-    let mut candidates = Vec::with_capacity(inputs.nets.len());
-    for net in &inputs.nets {
+    let mut pins = Vec::with_capacity(near.nets.len());
+    let mut candidates = Vec::with_capacity(near.nets.len());
+    for net in &near.nets {
         let mut cells = BTreeSet::new();
         let mut terminals = Vec::with_capacity(net.terminals.len());
         for terminal in &net.terminals {
@@ -465,12 +487,13 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
                             net: net.name.clone(),
                             terminal: terminal.label.clone(),
                         })?;
-                let layer = supply.layer(inputs.layer_name(access.node.layer)).ok_or(
-                    Error::PinOffGrid {
-                        net: net.name.clone(),
-                        terminal: terminal.label.clone(),
-                    },
-                )?;
+                let layer =
+                    supply
+                        .layer(near.layer_name(access.node.layer))
+                        .ok_or(Error::PinOffGrid {
+                            net: net.name.clone(),
+                            terminal: terminal.label.clone(),
+                        })?;
                 Ok(Cell { x, y, layer })
             });
             let first = places.next().ok_or(Error::PinOffGrid {
@@ -501,7 +524,62 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
         });
     }
     let guides = guides(&supply, &candidates, &coarse)?;
-    let regions = guides.layered(&inputs, &supply).map_err(Error::Detailed)?;
+    let regions = guides.layered(near, &supply).map_err(Error::Detailed)?;
+    // The union of the guides, each distinct rectangle once, with the margin
+    // the detailed search adds. An out-of-range margin is its error to give.
+    let margin = options
+        .detailed
+        .expansion
+        .clamp(0, detailed::MAX_COORDINATE);
+    let union: BTreeSet<(usize, [i64; 4])> = regions
+        .iter()
+        .flatten()
+        .map(|&(layer, r)| (layer, [r.x0, r.y0, r.x1, r.y1]))
+        .collect();
+    let union: Vec<_> = union
+        .into_iter()
+        .map(|(layer, [x0, y0, x1, y1])| (layer, Rect { x0, y0, x1, y1 }.grown(margin)))
+        .collect();
+    let inputs = inputs::derive_within(&design, technology, &union).map_err(Error::Inputs)?;
+    Ok(Prepared {
+        design,
+        derived,
+        supply,
+        coarse,
+        guides,
+        regions,
+        inputs,
+    })
+}
+
+/// Route every signal net of a placed design, or say why none of it is
+/// written. See the [module documentation](self) for the stages.
+pub fn route(design: &Design, technology: &Technology, options: &Options) -> Result<Routed, Error> {
+    if let Some(size) = options.gcell_size {
+        supply::check_gcell_size(size).map_err(Error::Supply)?;
+    }
+    let access = inputs::derive_access(design, technology).map_err(Error::Inputs)?;
+    check_retained_vias(design, &access.illegal_vias)?;
+    if !access.omitted.nets.is_empty() {
+        let missing = access.omitted;
+        return Err(Error::Unrouted {
+            iterations: 0,
+            dropped_findings: missing.dropped
+                + missing.nets.len().saturating_sub(MAX_ERROR_ITEMS)
+                + missing.terminals.len().saturating_sub(MAX_ERROR_ITEMS),
+            left_out: bounded(missing.nets),
+            findings: bounded(missing.terminals),
+        });
+    }
+    let Prepared {
+        mut design,
+        derived,
+        supply,
+        coarse,
+        guides,
+        regions,
+        inputs,
+    } = prepare(design, technology, options, &access)?;
     let routing = inputs
         .route_guided(&regions, &options.detailed)
         .map_err(Error::Detailed)?;

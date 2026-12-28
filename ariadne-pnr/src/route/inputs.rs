@@ -108,6 +108,23 @@
 //! spacing or an unconditional enclosure, and the spacing statements the
 //! reader omits are [`Status::Unverified`].
 //!
+//! # Regions
+//!
+//! [`derive`] builds every move of the die. The guided flow
+//! ([`super::flow`]) instead builds them in two places alone: the union of
+//! the nets' guides, each already one GCell wider than the coarse route and
+//! widened by [`Options::expansion`], and the pin access regions, the metal
+//! of each signal port grown by [`ACCESS_REACH`] track steps of its layer.
+//! A move is built if every node it occupies is in the union of the guides on
+//! its layer, or any node is in an access region of its layer, or it is a via
+//! the design already draws. The router still requires a net's metal to lie
+//! in that net's own guide. Stubs stop at the access reach. Each layer's
+//! tracks are cut to the bounding box of those regions, keeping the nearest
+//! track of a layer that has none inside, so node and move counts follow the
+//! routes and not the die. What still grows with the die is the list of
+//! track positions expanded before the cut, and two far-apart regions keep
+//! the nodes, but not the moves, between them.
+//!
 //! # Obstacles
 //!
 //! Obstacles include macro `OBS`, macro and top-level pin shapes on routing
@@ -263,6 +280,26 @@ const MAX_CONFLICT_PROBES: usize = 16 * detailed::MAX_CONFLICTS;
 
 /// `[x0, y0, x1, y1]` in twice the DEF database units, edges included.
 type Rect = [i128; 4];
+/// The reach of a pin access region beyond the pin, in track steps of the
+/// pin's layer.
+pub const ACCESS_REACH: u32 = 16;
+
+/// The size of a built graph: what the kernel limits count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GraphCounts {
+    /// Track-by-stop positions of the built window, against
+    /// [`detailed::MAX_NODES`].
+    pub nodes: usize,
+    /// Built wire, via and access moves, against [`detailed::MAX_MOVES`].
+    pub moves: usize,
+    /// The rectangles those moves draw.
+    pub shapes: usize,
+    /// Different-net conflict pairs of built moves. With
+    /// [`Self::same_net_conflicts`] against [`detailed::MAX_CONFLICTS`].
+    pub conflicts: usize,
+    /// Same-net conflict pairs of built moves.
+    pub same_net_conflicts: usize,
+}
 /// Total slab-edge visits allowed when slicing rectilinear polygons in one derivation.
 const MAX_POLYGON_WORK: usize = 4_000_000;
 /// Total rectangle comparisons in via pad connectivity and enclosure checks.
@@ -540,6 +577,10 @@ pub struct Inputs {
     pub reserved: Vec<(Move, usize)>,
     /// Already drawn transitions, used by the search and omitted from its output.
     reused_vias: Vec<Move>,
+    /// The moves of the graph when the build was limited to regions.
+    built: Option<Built>,
+    /// The size of the built graph.
+    pub counts: GraphCounts,
     /// Every obstacle, in the order the design declares them.
     pub obstacles: Vec<Obstacle>,
     /// The nets to route, in first-declaration order across `NETS` then
@@ -578,6 +619,7 @@ impl Inputs {
             &self.conflicts,
             landings(&self.nets, &self.layers)?,
             &self.reserved,
+            &|m| self.built.as_ref().is_none_or(|built| built.holds(m)),
         )?;
         graph.wire_widths.clone_from(&self.contacts.widths);
         graph.via_pads.clone_from(&self.contacts.via_pads);
@@ -1297,6 +1339,122 @@ struct MissingPorts {
     count: Option<usize>,
 }
 
+/// Where [`Derive::run`] builds moves.
+#[derive(Clone, Copy)]
+enum Extent<'r> {
+    /// Over the whole die.
+    Die,
+    /// In the pin access regions, without conflict pairs.
+    Access,
+    /// In these regions and the pin access regions.
+    Regions(&'r [(usize, detailed::Rect)]),
+}
+
+/// The moves a build limited to regions holds. A node is marked by its
+/// index in graph order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Built {
+    layers: Vec<Layer>,
+    node_base: Vec<usize>,
+    /// The nodes inside the union of the regions of their layer.
+    region: Vec<bool>,
+    /// The nodes inside a pin access region of their layer.
+    access: Vec<bool>,
+    /// The bottom and top layer of each via.
+    stacks: Vec<(usize, usize)>,
+    /// The positions of already drawn vias, by via definition.
+    drawn: BTreeSet<(usize, i64, i64)>,
+}
+
+impl Built {
+    fn new(layers: &[Layer], vias: &[Via]) -> Self {
+        let mut node_base = vec![0];
+        for layer in layers {
+            node_base.push(node_base[node_base.len() - 1] + layer.tracks.len() * layer.stops.len());
+        }
+        let nodes = node_base[layers.len()];
+        Self {
+            layers: layers.to_vec(),
+            node_base,
+            region: vec![false; nodes],
+            access: vec![false; nodes],
+            stacks: vias.iter().map(|via| (via.bottom, via.top)).collect(),
+            drawn: BTreeSet::new(),
+        }
+    }
+
+    /// Mark the nodes of `layer` inside a rectangle in doubled DBU.
+    fn mark(&mut self, layer: usize, [x0, y0, x1, y1]: Rect, access: bool) {
+        let grid = &self.layers[layer];
+        let (across, along) = match grid.direction {
+            Direction::Horizontal => ((y0, y1), (x0, x1)),
+            Direction::Vertical => ((x0, x1), (y0, y1)),
+        };
+        let stops = coordinate_range(&grid.stops, along.0, along.1);
+        let marks = if access {
+            &mut self.access
+        } else {
+            &mut self.region
+        };
+        for track in coordinate_range(&grid.tracks, across.0, across.1) {
+            let first = self.node_base[layer] + track * grid.stops.len();
+            marks[first + stops.start..first + stops.end.max(stops.start)].fill(true);
+        }
+    }
+
+    fn node(&self, layer: usize, x: i64, y: i64) -> Option<usize> {
+        let grid = &self.layers[layer];
+        let (track, stop) = match grid.direction {
+            Direction::Horizontal => (y, x),
+            Direction::Vertical => (x, y),
+        };
+        let track = grid.tracks.binary_search(&track).ok()?;
+        let stop = grid.stops.binary_search(&stop).ok()?;
+        Some(self.node_base[layer] + track * grid.stops.len() + stop)
+    }
+
+    /// Whether every node of the move is in a region, or any node in a pin
+    /// access region, or the move is an already drawn via.
+    fn holds(&self, m: Move) -> bool {
+        let inside = |nodes: &mut dyn Iterator<Item = Option<usize>>| {
+            let (mut all, mut any) = (true, false);
+            for node in nodes.flatten() {
+                all &= self.region[node];
+                any |= self.access[node];
+            }
+            all || any
+        };
+        match m {
+            Move::Access(_) => true,
+            Move::Wire { from, to } => {
+                inside(&mut [from, to].into_iter().map(|n| self.node(n.layer, n.x, n.y)))
+            }
+            Move::Via { via, x, y } => {
+                let (bottom, top) = self.stacks[via];
+                self.drawn.contains(&(via, x, y))
+                    || inside(&mut (bottom..=top).map(|layer| self.node(layer, x, y)))
+            }
+        }
+    }
+}
+
+/// Keep the tracks of each grid inside `bounds`, in doubled DBU, and the
+/// nearest one of a grid with none there.
+fn crop(grids: &mut [Grid], [x0, y0, x1, y1]: Rect) {
+    for grid in grids {
+        let (lo, hi) = match grid.direction {
+            Direction::Horizontal => (y0, y1),
+            Direction::Vertical => (x0, x1),
+        };
+        let mut kept = coordinate_range(&grid.tracks, lo, hi);
+        if kept.is_empty() && !grid.tracks.is_empty() {
+            let at = kept.start.min(grid.tracks.len() - 1);
+            kept = at..at + 1;
+        }
+        grid.tracks = grid.tracks[kept].to_vec();
+    }
+}
+
 /// What the access of a terminal is computed against.
 struct Ctx<'c> {
     graph: &'c Graph,
@@ -1309,6 +1467,8 @@ struct Ctx<'c> {
     bins: &'c Bins,
     /// The shapes of each move, in graph order.
     shapes: &'c [MoveShapes],
+    /// Whether moves are built near pins alone, which bounds a stub.
+    bounded: bool,
 }
 
 impl Ctx<'_> {
@@ -1422,12 +1582,30 @@ pub fn derive(design: &Design, technology: &Technology) -> Result<Inputs, Error>
     derive_with_obstacle_limit(design, technology, MAX_OBSTACLE_SHAPES)
 }
 
+/// [`derive`] with moves built in the pin access regions alone, and no
+/// conflict pairs: the terminals and access candidates a global route needs.
+/// The result does not route.
+pub(super) fn derive_access(design: &Design, technology: &Technology) -> Result<Inputs, Error> {
+    prepare(design, technology, MAX_OBSTACLE_SHAPES)?.run(Extent::Access)
+}
+
+/// [`derive`] with moves built in `regions`, closed `(graph layer,
+/// rectangle)` pairs in DBU, and in the pin access regions. See
+/// [Regions](self#regions).
+pub(super) fn derive_within(
+    design: &Design,
+    technology: &Technology,
+    regions: &[(usize, detailed::Rect)],
+) -> Result<Inputs, Error> {
+    prepare(design, technology, MAX_OBSTACLE_SHAPES)?.run(Extent::Regions(regions))
+}
+
 fn derive_with_obstacle_limit(
     design: &Design,
     technology: &Technology,
     obstacle_limit: usize,
 ) -> Result<Inputs, Error> {
-    prepare(design, technology, obstacle_limit)?.run()
+    prepare(design, technology, obstacle_limit)?.run(Extent::Die)
 }
 
 /// One rectangle of placed metal, in doubled DBU.
@@ -2085,17 +2263,71 @@ impl<'a> Derive<'a> {
         self.macro_geometry(label, &entries, place)
     }
 
-    fn run(mut self) -> Result<Inputs, Error> {
+    /// The metal of every port of a signal net on a graph layer, grown by
+    /// [`ACCESS_REACH`] track steps of that layer, in doubled DBU.
+    fn access_regions(&self, grids: &[Grid], pins: &PlacedPins<'a>) -> Vec<(usize, Rect)> {
+        let mut found = Vec::new();
+        let mut done = BTreeSet::new();
+        for net in &self.signal_nets {
+            for connection in net.connections() {
+                let targets = pin_names(self.design, &self.macros, connection).unwrap_or_default();
+                for target in targets.into_iter().filter(|target| done.insert(*target)) {
+                    let Ok(ports) = self.ports(pins, target, net.name) else {
+                        continue;
+                    };
+                    for shape in ports.iter().flatten().cloned().flatten() {
+                        let shape = &self.shapes[shape].geometry;
+                        let Some(layer) = self.routing(shape.layer) else {
+                            continue;
+                        };
+                        let reach = access_reach(&grids[layer]);
+                        let [x0, y0, x1, y1] = shape.rect;
+                        found.push((layer, [x0 - reach, y0 - reach, x1 + reach, y1 + reach]));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn run(mut self, extent: Extent) -> Result<Inputs, Error> {
         self.omitted_rules();
         let die = self.die_box();
         self.die = die.map(|(lo, hi)| rect(doubled(lo), doubled(hi)));
-        let grids = self.grids(die)?;
-        let layers = track_layers(&grids)?;
+        let mut grids = self.grids(die)?;
         self.via_defs()?;
         let pins = self.pins()?;
         self.group_placed_cuts()?;
         self.blockages()?;
         self.wiring()?;
+        let access = match extent {
+            Extent::Die => Vec::new(),
+            _ => self.access_regions(&grids, &pins),
+        };
+        let regions: Vec<(usize, Rect)> = match extent {
+            Extent::Regions(regions) => regions
+                .iter()
+                .map(|&(layer, r)| {
+                    let lo = doubled((r.x0, r.y0));
+                    (layer, rect(lo, doubled((r.x1, r.y1))))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !matches!(extent, Extent::Die) {
+            let drawn = self.existing_vias.iter().map(|via| {
+                let at = doubled(via.location);
+                rect(at, at)
+            });
+            let bounds = access
+                .iter()
+                .chain(&regions)
+                .map(|&(_, r)| r)
+                .chain(drawn)
+                .reduce(union_bounds);
+            crop(&mut grids, bounds.unwrap_or_default());
+        }
+        let layers = track_layers(&grids)?;
         // A cell of each layer is at least that layer's own track step.
         let mut least = vec![0; self.info.len()];
         for grid in &grids {
@@ -2136,7 +2368,31 @@ impl<'a> Derive<'a> {
                 cost: via_cost(def, &grids),
             })
             .collect();
-        let graph = match Graph::new(&layers, &vias, &[], &[]) {
+        let built = (!matches!(extent, Extent::Die)).then(|| {
+            let mut built = Built::new(&layers, &vias);
+            for &(layer, r) in &regions {
+                built.mark(layer, r, false);
+            }
+            for &(layer, r) in &access {
+                built.mark(layer, r, true);
+            }
+            let by_name: HashMap<_, _> = vias
+                .iter()
+                .enumerate()
+                .map(|(index, via)| (via.name.as_str(), index))
+                .collect();
+            built.drawn = self
+                .existing_vias
+                .iter()
+                .filter_map(|via| {
+                    let (x, y) = via.location;
+                    Some((*by_name.get(via.name)?, x, y))
+                })
+                .collect();
+            built
+        });
+        let holds = |m| built.as_ref().is_none_or(|built| built.holds(m));
+        let graph = match Graph::with_access(&layers, &vias, &[], &[], Vec::new(), &[], &holds) {
             Ok(graph) => graph,
             Err(cause @ (DetailedError::EmptyGraph | DetailedError::EmptyLayer { .. }))
                 if !self.findings.items.is_empty() =>
@@ -2161,6 +2417,7 @@ impl<'a> Derive<'a> {
             reusable_vias: &reusable_vias,
             bins: &bins,
             shapes: &move_shapes,
+            bounded: built.is_some(),
         };
         let (nets, opened) = self.terminals(&ctx, &pins)?;
         let indices: BTreeMap<_, _> = nets
@@ -2200,17 +2457,29 @@ impl<'a> Derive<'a> {
             let layer = grids[a.node.layer].tech;
             move_shapes.push(a.layer_rects(layer, grids[a.node.layer].width).collect());
         }
-        let mut graph = Graph::with_access(&layers, &vias, &blocked, &[], landings, &reserved)
-            .map_err(Error::Kernel)?;
+        let mut graph =
+            Graph::with_access(&layers, &vias, &blocked, &[], landings, &reserved, &holds)
+                .map_err(Error::Kernel)?;
         contacts.install(&mut graph, &nets).map_err(Error::Kernel)?;
-        let conflicts = conflicts(
-            &self.info,
-            &graph,
-            &move_shapes,
-            &least,
-            detailed::MAX_CONFLICTS,
-            MAX_CONFLICT_PROBES,
-        )?;
+        let conflicts = if matches!(extent, Extent::Access) {
+            MoveConflicts::default()
+        } else {
+            conflicts(
+                &self.info,
+                &graph,
+                &move_shapes,
+                &least,
+                detailed::MAX_CONFLICTS,
+                MAX_CONFLICT_PROBES,
+            )?
+        };
+        let counts = GraphCounts {
+            nodes: graph.node_count(),
+            moves: graph.move_count(),
+            shapes: move_shapes.iter().map(Vec::len).sum(),
+            conflicts: conflicts.different_net.len(),
+            same_net_conflicts: conflicts.same_net.len(),
+        };
         Ok(Inputs {
             obstacles: self
                 .shapes
@@ -2241,6 +2510,8 @@ impl<'a> Derive<'a> {
             excluded,
             reserved,
             reused_vias,
+            built,
+            counts,
             nets,
             omitted: self.omitted,
             illegal_vias: self.findings.illegal_vias,
@@ -4016,6 +4287,10 @@ impl<'a> Derive<'a> {
                 for i in 0..stops.len() {
                     let stop = stops[if reverse { stops.len() - 1 - i } else { i }];
                     let s = 2 * i128::from(stop);
+                    // Moves beyond the pin access region may not be built.
+                    if ctx.bounded && s.abs_diff(edge) > access_reach(grid).unsigned_abs() {
+                        break;
+                    }
                     let node = node(track, stop);
                     let walked = previous.replace(node).is_some_and(|p| joined(p, node));
                     let redundant = walked && left;
@@ -4475,6 +4750,11 @@ pub(super) fn existing_wire(
         bend,
         delta: (x1 - x0, y1 - y0),
     })
+}
+
+/// The reach of a pin access region beyond the pin, in doubled DBU.
+fn access_reach(grid: &Grid) -> i128 {
+    2 * i128::from(ACCESS_REACH) * i128::from(grid.step)
 }
 
 /// Sorted DBU coordinates in a closed interval given in doubled DBU.
