@@ -5,12 +5,13 @@ The first exercise of the placement and routing code on a real PDK
 `sky130_fd_sc_hd` by the checker's own steps, placed and routed by this
 engine, and judged by `ariadne-check` if it routes. **The engine places
 the block and stops at routing with a typed error**, recorded below with its
-cause. Two engine defects found on the way are fixed, each with a
-regression test; the one that remains is filed as its own issue.
+cause as far as it is known. Three engine defects found on the way are fixed,
+each with a regression test; the stop that remains is filed as its own issue.
 
 Recorded on 2026-12-28 with the experiment at `01551cf` (base `23e127d`), on an 8-vCPU AWS dispatch
 worker shared with other work, so the times below are not a performance
-claim about any tool.
+claim about any tool. The router's stops were measured again for #255 (stops
+2 and 3 below); the other rows are from the first run.
 
 ## Result
 
@@ -21,7 +22,7 @@ claim about any tool.
 | `place-pins.tcl` | 21 ports placed on `met3`, 142 slots, I/O HPWL 590.13 um |
 | `GCELLGRID` added by the script | `X 0 DO 23 STEP 1840`, `Y 0 DO 16 STEP 2720` |
 | this engine, `place::global::place` | `overflow_reached` after 293 iterations, final overflow 0.09892, HPWL 645 135 DBU, 50 movable cells, 66 fillers, 62 nets, 16 bins |
-| this engine, `route::flow::route` | **stopped**: `Inputs(WorkLimit("conflict comparisons"))` |
+| this engine, `route::flow::route` | **stopped**: `Unrouted`, 0 iterations, 15 pins without access (#267) |
 | `ariadne-check`, OpenROAD read, GDS, SPEF | not reached: there is no routed DEF |
 
 The placement is written before routing starts (`placed.def`, 71 placed
@@ -87,7 +88,7 @@ reference of the same block.
 | | |
 |---|---|
 | Host | 8 vCPU, shared dispatch worker |
-| `ariadne-pnr` | release build, rustc 1.101.0 (4fe8d837 2026-12-22) |
+| `ariadne-pnr` | release build, rustc 1.101.0 (4fe83d837 2026-12-22) |
 | `klt` | `0.10.15.dev183+ge5995b9c21b3` for the engine run, then `0.10.15.dev437+g99c35f732e61` after the host reprovisioned it; the manifest pins `0.10.14` |
 | Yosys | `0.67+post` (git sha1 b8e7da6f40ae8f552c116bf6c359b07c6533e159) |
 | OpenROAD | `26Q3-1510-g6cb3f2b704`, through the image `openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b` |
@@ -97,6 +98,47 @@ reference of the same block.
 
 One run of each step, from `/usr/bin/time` and the container's cgroup peak
 as [`run.py`](../scripts/checker/run.py) measures them for the baselines.
+The last row is instead one run of the release `place_route` on the first
+run's `routable.def` under `/usr/bin/time`, built at `8d759e8` with rustc
+1.101.0 (4fe83d837 2026-12-22), on another host than the other rows: a
+16-vCPU Intel Xeon Platinum 8488C dispatch worker shared with other work, at
+a load average of about 17.
+
+To repeat that measurement, build the engine and generate its inputs from the
+same revision. Its runner adds the explicit GCell grid to `routable.def`.
+The current runner passes `floorplan.def` directly to the engine, which derives
+its own grid. From the repository root, with the prerequisites under
+[Reproducing](#reproducing), run
+
+```sh
+revision=8d759e837754081d7534eb1522f6a43b0f5413f5
+git fetch origin "$revision"
+src=$(mktemp -d ../ariadne-255.XXXXXX)
+git worktree add --detach "$src" "$revision"
+cd "$src"
+cargo build --release --locked -p ariadne-pnr --example place_route --target-dir target
+block=$(mktemp -d /tmp/ariadne-255.XXXXXX)
+python3 scripts/checker/run.py engine counter --work "$block" \
+    --engine target/release/examples/place_route
+
+attempt=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["run_directory"])' < "$block/counter/engine.json")
+run="$block/counter/$attempt"
+/usr/bin/time -f '%es %MKiB' target/release/examples/place_route \
+    --technology "$run/submission/tech.lef" --cells "$run/submission/cells.lef" \
+    --def "$run/build/routable.def" --placed "$block/placed.def" --routed "$block/routed.def" \
+    --place-report "$block/place.json" --route-report "$block/route.json"
+```
+
+The timed command writes `placed.def`, then exits 1 with the `Unrouted` stop
+in [step 3](#3-fifteen-input-pins-have-no-access-remains). The timer reports
+elapsed seconds and peak resident memory in KiB. Check that the replay used
+the recorded grid and reproduced the setup run's placement with
+
+```sh
+grep -Fx 'GCELLGRID X 0 DO 23 STEP 1840 ;' "$run/build/routable.def" &&
+grep -Fx 'GCELLGRID Y 0 DO 16 STEP 2720 ;' "$run/build/routable.def" &&
+cmp "$run/build/placed.def" "$block/placed.def"
+```
 
 | Step | Time | Host peak / OpenROAD peak |
 |---|---|---|
@@ -104,7 +146,8 @@ as [`run.py`](../scripts/checker/run.py) measures them for the baselines.
 | Yosys `flatten` | 0.21 s | 47 MiB / - |
 | floorplan | 3.01 s | 142 MiB / 66 MiB |
 | `place-pins.tcl` | 0.74 s | 31 MiB / 45 MiB |
-| `place_route` (place, then stop at route) | about 2 s | not measured |
+| `place_route` (place, then stop at route), first run | about 2 s | not measured |
+| `place_route` (place, derive inputs, then stop), for #255 | 3.10 s | 538 MiB / - |
 
 ## What stopped the router, in order
 
@@ -132,38 +175,58 @@ in `tests/lef_omissions.rs`, `a_spacingtable_of_parallel_run_lengths_is_the_laye
 in `tests/detailed_inputs.rs`, and the installed pair check of
 `tests/lef_installed_pair.rs` on the SKY130 pair.
 
-### 2. The conflict build exceeds its budget of probes (remains)
+### 2. The conflict build exceeded its budget of probes (fixed)
 
 `Inputs(WorkLimit("conflict comparisons"))`.
 
 `route::inputs::derive` builds every move of the detailed graph over the
 whole die and finds the pairs of moves that would conflict, through a
-spatial index of cells. The build is bounded by `MAX_SHAPE_PROBES`,
-8 × 2²² = 33 554 432 probes, each probe being one index entry a shape's
-clearance box meets. The measurements below are from `01551cf`, which used
-the default wire width for that search. On that revision the graph held 537 716 shapes in
-225 097 moves. The build needed the following probe counts.
+spatial index of cells. A probe is one index entry a shape's clearance box
+meets. The build was bounded by 8 × 2²² = 33 554 432 probes.
 
-| Index | Probes |
-|---|---|
-| one cell size for every layer, the coarsest track step (`met5`, 3.4 um) as its floor, as before | 401 079 756 |
-| a cell size per layer, floored at that layer's own track step | 70 025 525 |
+The graph holds 537 716 shapes in 225 097 moves. The shapes are dense because
+every crossing of two routable layers carries a via move and every wire
+segment between two crossings a wire move, over six routing layers at pitches
+of 0.34 to 0.46 um. Sizing the index's cells per layer (#252,
+`bins_floor_the_cells_of_each_layer_by_its_own_step`) was not enough. Measured
+for #255 on `a4e618d`, which searches to the largest spacing of each layer,
+with the limits lifted:
 
-On that run, sizing bins per layer reduced the probe count by 83 percent.
-A coarse layer's track step had previously put hundreds of shapes in each
-fine-layer bin. The regression test is
-`bins_floor_the_cells_of_each_layer_by_its_own_step` in `src/route/inputs.rs`.
+| Conflict build | Count | Budget |
+|---|---|---|
+| probes as charged then | 94 215 240 | 33 554 432 |
+| probes of entries of later moves alone | 47 134 897 | 67 108 864 |
+| conflict pairs, different-net and same-net | 2 953 959 + 602 970 | 4 194 304 |
 
-Issue #255 tracks the remaining work. At the recorded revision the budget
-admitted 62 probes per shape and the per-layer index needed 130. The shapes are dense because every
-crossing of two routable layers carries a via move and every wire segment
-between two crossings a wire move of two or three shapes, over six routing
-layers at pitches of 0.34 to 0.46 um: on `met1`, 128 535 shapes over a
-1 760 um² die. Whether the budget grows, or the broad phase is made
-cheaper, is a decision for that issue; nothing was loosened here.
+Two changes, since neither is enough alone:
 
-Later stops, in pin access, via rules or congestion, are unknown: the flow
-never reached them.
+- **A cheaper broad phase.** Half the probes met a move's own entries or
+  those of earlier moves and were then discarded. Each index cell lists its
+  entries in move order, so the build now starts at the first entry of a
+  later move. The pairs found are the same: on this block, the same lists in
+  the same order as the old build with its limit lifted.
+- **A larger budget for this build alone**, 16 × 2²² = 2²⁶ probes, about 1.4
+  times what this block needs. The other comparisons of `route::inputs`
+  keep 2²⁵.
+
+The build stays bounded by a count, and the pair limit of 2²² is unchanged.
+This block uses 85 percent of it, so a somewhat larger block would be expected
+to stop at `TooManyConflicts`; none has been tried. Tests:
+`conflict_probes_are_charged_for_later_moves_alone` and
+`a_dense_conflict_build_exceeds_the_shape_budget_and_completes` in
+`src/route/inputs.rs`.
+
+### 3. Fifteen input pins have no access (remains)
+
+`Unrouted { iterations: 0, .. }`, with 14 nets left out.
+
+The inputs derive, and no track, via or jog candidate reaches these pins
+(`pin_inaccessible`): `_90_/D`, `_89_/D`, `_88_/D`, `_87_/D`, `_85_/D`,
+`_86_/D`, `_84_/D`, `_83_/D`, `_67_/A2`, `_58_/A1`, `_58_/B1`, `_58_/B2`,
+`_53_/A2`, `_58_/C2` and `_64_/C`. The cause has not been investigated; #267
+tracks it.
+
+Later stops, in via rules or congestion, are unknown: the search has not run.
 
 ## The OpenROAD reference
 
