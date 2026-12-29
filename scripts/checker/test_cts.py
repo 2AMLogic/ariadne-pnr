@@ -14,6 +14,9 @@ import cts
 
 LIBERTY = """
 library ("l") {
+    slew_derate_from_library : 1.0;
+    slew_lower_threshold_pct_rise : 20.0;
+    slew_upper_threshold_pct_rise : 80.0;
     cell ("buf") {
         pin ("A") {
             direction : "input";
@@ -145,6 +148,9 @@ cell ("ff") {
         summary = json.loads(passing)
         self.assertEqual(summary["engine-matched"]["connectivity"]["verdict"], "passed")
         self.assertEqual(summary["transition_matched_limits"]["exit"], 0)
+        self.assertEqual(summary["slew_bounded"]["exit"], 0)
+        self.assertEqual(summary["engine-slew"]["connectivity"]["verdict"], "passed")
+        self.assertAlmostEqual(summary["engine-slew"]["timing"]["largest_clock_slew_10_90_ps"], 400 / 3)
 
         fail_matched = True
         with self.assertRaisesRegex(SystemExit, "exit 101.*matched engine failure"):
@@ -173,6 +179,14 @@ class Model(unittest.TestCase):
     def test_limit_matched_to_the_input_transition(self):
         entry, _ = cts.buffer_model(LIBERTY, "buf", matched=True, slew=0.1)
         self.assertAlmostEqual(entry["max_load_ff"], 50.0)
+
+    def test_line_through_the_transition_table_at_10_90(self):
+        pair, _ = cts.slew_model(LIBERTY, "buf", slew=0.2)
+        # The 20-80 % table rises 2 ns/pF from about zero; 10-90 % is 4/3 of it.
+        loads, transitions = [0.01, 0.05, 0.1], [0.02, 0.10, 0.20]
+        intercept, slope = cts.fit(list(zip(loads, transitions)))
+        self.assertAlmostEqual(pair["slew_ps_per_ff"], slope * 4 / 3)
+        self.assertAlmostEqual(pair["intrinsic_slew_ps"], max(intercept, 0.0) * 4000 / 3)
 
     def test_layer_rc_units(self):
         setup = "set_layer_rc -layer met3 -capacitance 2e-04 -resistance 1.5e-04\n"

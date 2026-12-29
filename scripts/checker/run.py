@@ -383,6 +383,10 @@ def main():
             parser.error("cts needs --cts")
         import cts
 
+        missing = cts.missing_prerequisite()
+        if missing:
+            print(f"SKIPPED: {missing}; no clock tree was compared")
+            return None
         return cts.run(args.design, work, args.cts.resolve())
     if not args.checker:
         parser.error(f"{args.command} needs --checker")

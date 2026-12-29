@@ -927,6 +927,16 @@ the LEF state what the request names, is for `cts::buffer::insert` to judge.
 above, with the `clk` port's capacitance as well, which that tree does not
 read and which changes nothing; the report is `ariadne-pnr/cts/1`.
 
+An optional `max_transition_ps` also bounds the modeled 10–90 % transition at
+every clock sink and buffer input, before routing. It needs
+`intrinsic_slew_ps` and `slew_ps_per_ff` on each buffer cell that may be
+inserted, and takes the same pair as `source_driver` to judge the source's own
+stage; without it the report says that stage is unmodeled. The report then
+adds `summary.transition` with the worst modeled transition of each phase.
+The estimate, how a tree is planned under it and its errors are in the
+`cts::buffer` module documentation. Without the limit the DEF and the report
+are unchanged.
+
 ```
 cargo run -p ariadne-pnr --bin ariadne-cts -- \
     --lef tests/fixtures/cts/technology.lef --lef tests/fixtures/cts/macros.lef \
