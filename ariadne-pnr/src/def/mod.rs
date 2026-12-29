@@ -61,7 +61,7 @@
 //! statement that is not read. `validate` reads a design and checks it
 //! against its LEF library.
 
-use crate::geometry::{Dbu, DbuScale};
+use crate::geometry::{first_invalid_edge, Dbu, DbuScale};
 use std::collections::{HashMap, HashSet};
 
 mod constraints;
@@ -403,12 +403,8 @@ pub(crate) fn validate_polygon(points: &[(Dbu, Dbu)]) -> Result<(), WriteError> 
     if points.len() < 3 {
         return Err(WriteError::TooFewPolygonPoints);
     }
-    for (index, (a, b)) in points.iter().zip(points.iter().cycle().skip(1)).enumerate() {
-        let dx = a.0.abs_diff(b.0);
-        let dy = a.1.abs_diff(b.1);
-        if dx != 0 && dy != 0 && dx != dy {
-            return Err(WriteError::InvalidPolygonEdge { point: index + 1 });
-        }
+    if let Some(index) = first_invalid_edge(points) {
+        return Err(WriteError::InvalidPolygonEdge { point: index + 1 });
     }
     Ok(())
 }

@@ -248,6 +248,22 @@ pub(crate) fn on_component(
     (x + doubled(location.0), y + doubled(location.1))
 }
 
+/// Whether the edge from `(x1, y1)` to `(x2, y2)` is horizontal, vertical or
+/// at 45 degrees. A repeated vertex is accepted.
+pub(crate) fn valid_polygon_edge((x1, y1): (Dbu, Dbu), (x2, y2): (Dbu, Dbu)) -> bool {
+    x1 == x2 || y1 == y2 || x1.abs_diff(x2) == y1.abs_diff(y2)
+}
+
+/// The zero-based index of the first edge of the closed ring `points` that is
+/// not a [`valid_polygon_edge`]. Edge `i` starts at point `i`, and the last
+/// edge returns to the first point.
+pub(crate) fn first_invalid_edge(points: &[(Dbu, Dbu)]) -> Option<usize> {
+    points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .position(|(&a, &b)| !valid_polygon_edge(a, b))
+}
+
 /// Whether a simple octilinear polygon shares positive length with the span
 /// from `a` to `b` at coordinate `t`. All coordinates use the same units.
 /// A vertical span fixes x at `t` and a horizontal span fixes y.
