@@ -279,7 +279,7 @@ diagnostics, not results of the flow:
   iterations. OpenROAD `drt::check_drc` on those two DEFs reports only
   `Metal Spacing` on `met1` and `met2`, each naming a single net: notches
   between via pads on adjacent tracks, which the engine already lists as
-  unverified same-net spacing.
+  unverified same-net spacing. Since #285 such a gap fails the run.
 
 So routing the block still needs the guide-check limit (#287) and the
 convergence of the detailed route. Via rules and timing on a

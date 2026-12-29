@@ -244,8 +244,8 @@
 //! 2²⁰ placed obstacle rectangles, 2²² graph wire/via rectangles,
 //! 2²² candidate access rectangles, 2²⁴ spatial index entries per index,
 //! 2²⁶ index probes to find conflicts, and 2²⁵ shape comparisons each for
-//! same-net cut exclusions, endpoint contacts and reporting potential
-//! same-net spacing gaps. A conflict probe is one index entry of a later move
+//! same-net cut exclusions, endpoint contacts and, in each routing
+//! iteration, potential same-net spacing gaps. A conflict probe is one index entry of a later move
 //! met by a shape's clearance box. A move's own entries and those of earlier
 //! moves are skipped, so only the earlier move of a pair queries the later one;
 //! a shape indexed in several of the queried cells costs a probe for each.
@@ -673,8 +673,9 @@ impl Inputs {
         Ok(graph)
     }
 
-    /// Route every net and report potential same-net conductor gaps in the
-    /// selected geometry, including where it meets existing metal.
+    /// Route every net. A potential same-net conductor gap in the selected
+    /// geometry, including where it meets existing metal, is negotiated away
+    /// or fails the run.
     pub fn route(&self, options: &Options) -> Result<Routing, DetailedError> {
         let nets: Vec<_> = self.nets.iter().map(NetInput::net).collect();
         self.route_nets(&nets, options)
@@ -712,12 +713,106 @@ impl Inputs {
     }
 
     fn route_nets(&self, nets: &[Net], options: &Options) -> Result<Routing, DetailedError> {
-        let mut routing = detailed::route(&self.graph()?, nets, options)?;
+        let graph = self.graph()?;
+        let layers: HashMap<_, _> = self
+            .routing_spacing
+            .iter()
+            .enumerate()
+            .map(|(layer, (name, _))| (name.as_str(), layer))
+            .collect();
+        let mut existing = HashMap::<&str, MoveShapes>::new();
+        for obstacle in &self.obstacles {
+            if let (Some(net), Some(&layer)) =
+                (obstacle.net.as_deref(), layers.get(obstacle.layer.as_str()))
+            {
+                existing
+                    .entry(net)
+                    .or_default()
+                    .push(LayerRect::new(layer, obstacle.rect).with_width(obstacle.rule_width));
+            }
+        }
+        let mut probes = MAX_SHAPE_PROBES;
+        let mut previous = 0;
+        let mut routing = detailed::route_checked(&graph, nets, options, &mut |net, route| {
+            // The probe budget covers one iteration over the nets.
+            if net <= previous {
+                probes = MAX_SHAPE_PROBES;
+            }
+            previous = net;
+            let fixed = existing
+                .get(self.nets[net].name.as_str())
+                .map_or(&[][..], |shapes| shapes);
+            self.route_gaps(&graph, fixed, route, &mut probes)
+        })?;
         for route in &routing.routes {
             routing.vias += self.offset_vias(route).len() as u64;
         }
-        self.report_same_net_spacing(&mut routing)?;
         Ok(routing)
+    }
+
+    /// The same-net gaps of one net's selected moves, beside each other and
+    /// beside its `fixed` metal.
+    fn route_gaps(
+        &self,
+        graph: &Graph,
+        fixed: &[LayerRect],
+        route: &[usize],
+        probes: &mut usize,
+    ) -> Result<Vec<detailed::Gap>, DetailedError> {
+        let mut metal = fixed.to_vec();
+        // The move that draws each shape after the fixed ones.
+        let mut owners = Vec::new();
+        for &index in route {
+            let m = graph.get(index).expect("a move of the graph");
+            match m {
+                Move::Wire { from, to } => {
+                    let layer = from.layer;
+                    let shape = wire_rect(
+                        from,
+                        to,
+                        self.layers[layer].direction,
+                        self.contacts.widths[layer],
+                    );
+                    metal.push(
+                        LayerRect::new(layer, shape)
+                            .with_width(2 * i128::from(self.contacts.widths[layer])),
+                    );
+                }
+                // A reused via is fixed metal already.
+                Move::Via { .. } if graph.cost(index) == 0 => {}
+                Move::Via { via, x, y } => {
+                    let via_layers = [self.vias[via].bottom, self.vias[via].top];
+                    for (layer, pads) in via_layers.into_iter().zip(&self.contacts.via_pads[via]) {
+                        let (x, y) = doubled((x, y));
+                        let width = pad_width(pads);
+                        metal.extend(pads.iter().map(|&[x0, y0, x1, y1]| {
+                            LayerRect::new(layer, [x + x0, y + y0, x + x1, y + y1])
+                                .with_width(width)
+                        }));
+                    }
+                }
+                Move::Access(id) => {
+                    let access = self.access(id).ok_or(DetailedError::NoSuchMove(m))?;
+                    metal.extend(
+                        access.layer_rects(
+                            access.node.layer,
+                            self.contacts.widths[access.node.layer],
+                        ),
+                    );
+                }
+            }
+            owners.resize(metal.len() - fixed.len(), index);
+        }
+        let gaps = same_net_gaps(&metal, fixed.len(), &self.routing_spacing, probes)?;
+        let moves: BTreeSet<_> = gaps
+            .into_iter()
+            .map(|(i, j)| {
+                let a = owners[i - fixed.len()];
+                let b = j.checked_sub(fixed.len()).map_or(a, |j| owners[j]);
+                (metal[i].layer, a.min(b), a.max(b))
+            })
+            .collect();
+        Ok(moves.into_iter().collect())
     }
 
     /// The off-track vias drawn for the moves of one net, as `(node layer, x,
@@ -741,86 +836,6 @@ impl Inputs {
     /// The LEF name of routing layer `layer` of the graph.
     pub fn layer_name(&self, layer: usize) -> &str {
         self.routing_spacing[layer].0.as_str()
-    }
-
-    fn report_same_net_spacing(&self, routing: &mut Routing) -> Result<(), DetailedError> {
-        let layers: HashMap<_, _> = self
-            .routing_spacing
-            .iter()
-            .enumerate()
-            .map(|(layer, (name, _))| (name.as_str(), layer))
-            .collect();
-        let mut existing = HashMap::<&str, MoveShapes>::new();
-        for obstacle in &self.obstacles {
-            if let (Some(net), Some(&layer)) =
-                (obstacle.net.as_deref(), layers.get(obstacle.layer.as_str()))
-            {
-                existing
-                    .entry(net)
-                    .or_default()
-                    .push(LayerRect::new(layer, obstacle.rect).with_width(obstacle.rule_width));
-            }
-        }
-        let mut probes = MAX_SHAPE_PROBES;
-        for (net, route) in routing
-            .routes
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| !r.is_empty())
-        {
-            let mut metal = existing
-                .remove(self.nets[net].name.as_str())
-                .unwrap_or_default();
-            let old = metal.len();
-            for &m in route {
-                match m {
-                    Move::Wire { from, to } => {
-                        let layer = from.layer;
-                        let shape = wire_rect(
-                            from,
-                            to,
-                            self.layers[layer].direction,
-                            self.contacts.widths[layer],
-                        );
-                        metal.push(
-                            LayerRect::new(layer, shape)
-                                .with_width(2 * i128::from(self.contacts.widths[layer])),
-                        );
-                    }
-                    Move::Via { via, x, y } => {
-                        let via_layers = [self.vias[via].bottom, self.vias[via].top];
-                        for (layer, pads) in
-                            via_layers.into_iter().zip(&self.contacts.via_pads[via])
-                        {
-                            let (x, y) = doubled((x, y));
-                            let width = pad_width(pads);
-                            metal.extend(pads.iter().map(|&[x0, y0, x1, y1]| {
-                                LayerRect::new(layer, [x + x0, y + y0, x + x1, y + y1])
-                                    .with_width(width)
-                            }));
-                        }
-                    }
-                    Move::Access(id) => {
-                        let access = self.access(id).ok_or(DetailedError::NoSuchMove(m))?;
-                        metal.extend(access.layer_rects(
-                            access.node.layer,
-                            self.contacts.widths[access.node.layer],
-                        ));
-                    }
-                }
-            }
-            let unverified = same_net_gaps(&metal, old, &self.routing_spacing, &mut probes)?;
-            for layer in unverified {
-                if routing.findings.len() < detailed::MAX_FINDINGS {
-                    routing
-                        .findings
-                        .push(detailed::Finding::SameNetSpacingUnverified { net, layer });
-                } else {
-                    routing.dropped_findings += 1;
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -920,7 +935,8 @@ fn centres_close(a: &LayerRect, b: &LayerRect, spacing: i128) -> bool {
     (a.0 - b.0).abs() < 2 * spacing && (a.1 - b.1).abs() < 2 * spacing
 }
 
-/// Flag each layer with an uncovered gap involving a selected rectangle.
+/// Find the pairs `(i, j)`, `j < i`, of a selected rectangle `i` and another
+/// with an uncovered gap between them.
 /// A rectangle pair alone cannot establish a notch: other pieces of the
 /// same net can fill its gap, including a continuation of either shape.
 fn same_net_gaps(
@@ -928,14 +944,14 @@ fn same_net_gaps(
     old: usize,
     layers: &[(String, RoutingSpacing)],
     remaining: &mut usize,
-) -> Result<BTreeSet<usize>, DetailedError> {
+) -> Result<Vec<(usize, usize)>, DetailedError> {
     let bins = Bins::new(metal.iter().map(LayerRect::extent), &[])
         .map_err(|_| DetailedError::TooManySpacingChecks)?;
-    let mut unverified = BTreeSet::new();
+    let mut gaps = Vec::new();
     let mut seen = BTreeSet::new();
     for (i, shape) in metal.iter().enumerate().skip(old) {
         let rule = &layers[shape.layer].1;
-        if rule.radius() == 0 || unverified.contains(&shape.layer) {
+        if rule.radius() == 0 {
             continue;
         }
         seen.clear();
@@ -964,16 +980,21 @@ fn same_net_gaps(
                     .ok_or(DetailedError::TooManySpacingChecks)?;
                 neighbors.insert(near);
             }
-            let pads: Vec<_> = neighbors.into_iter().map(|k| metal[k].rect).collect();
+            // Wiring alone must be free of a gap between two of its own
+            // shapes: a stream of it holds no pin to fill one.
+            let pads: Vec<_> = neighbors
+                .into_iter()
+                .filter(|&k| j < old || k >= old)
+                .map(|k| metal[k].rect)
+                .collect();
             if !covered(&pads, opening, remaining)
                 .map_err(|_| DetailedError::TooManySpacingChecks)?
             {
-                unverified.insert(shape.layer);
-                break;
+                gaps.push((i, j));
             }
         }
     }
-    Ok(unverified)
+    Ok(gaps)
 }
 
 fn doubled((x, y): (i64, i64)) -> (i128, i128) {

@@ -45,18 +45,15 @@ the `nets_routed` and `power_connected` gates of `ariadne-check` to pass.
 
 - **OpenROAD** `26Q3-1510-g6cb3f2b704` reads the committed set
   (`regular_nets=15 special_nets=2 connections=63`) and the routed DEF
-  (`regular_nets=16 special_nets=2 connections=139`) with
+  (`regular_nets=16 special_nets=2 connections=141`) with
   `tests/routed-import.tcl`, with no warning or error line.
-- **`klt drc`** (`klt 0.10.14.dev872+gb24345ab1309`, KLayout `0.30.12`) on the
+- **`klt drc`** (`klt 0.10.15.dev961+ged0128f4ade4`, KLayout `0.30.12`) on the
   `gds::route_geometry` stream, which has shapes on all 13 layers, reports
   zero violations and no skipped rules with `route.drc`. A second
   `TopMetal2` strap 1 micron from the first is flagged `topmetal2.space.1`.
 
 Limits of this result:
 
-- The test places with seed 3. The router can leave same-net spacing gaps on
-  a multi-sink clock net, which it reports as unverified; of seeds 1 to 8,
-  only seed 3 routes without one (#285).
 - No `TRACKS` statement names `Metal1`, so signals are planned from `Metal2`
   up. With `Metal1` in the coarse grid the flow does not route the set (#286).
 - Minimum area is in neither the fixture LEF nor the deck: the crate does not

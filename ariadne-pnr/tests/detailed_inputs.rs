@@ -2291,7 +2291,9 @@ fn opposite_pad_corners_need_a_drawn_bridge_or_positive_length_contact() {
         - a + NET n + LAYER H ( -2 3 ) ( 2 7 ) + FIXED ( 100 100 ) N ;
         - b + NET n + LAYER H ( -2 -7 ) ( 2 -3 ) + FIXED ( 100 100 ) N ; END PINS
         NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN");
-    let tech = sparse_without_via();
+    // The pins stand 2 DBU off the pads. A wider rule would make that a
+    // same-net gap, which fails the run whatever the corners conduct.
+    let tech = sparse_without_via().replace("SPACING 0.010 ; END H", "SPACING 0.002 ; END H");
     for (design, vias) in [
         (design.clone(), None),
         (
@@ -4296,7 +4298,7 @@ fn the_flow_holds_via_pads_to_the_layer_guide() {
 }
 
 #[test]
-fn the_flow_reports_unverified_spacing_as_unverified_not_violated() {
+fn the_flow_fails_a_net_whose_same_net_gap_it_cannot_avoid() {
     let tech = SPARSE.replace(
         "RECT ( -0.030 -0.030 ) ( 0.030 0.030 )",
         "RECT ( -0.010 -0.010 ) ( 0.010 0.010 )",
@@ -4308,29 +4310,21 @@ fn the_flow_reports_unverified_spacing_as_unverified_not_violated() {
     );
     let design = format!("{HEADER}{}{ONE_CROSSING}{pins}", gcells(100));
     let design = def::validate(&design, &library).unwrap();
-    let report = flow::route(&design, &library, &flow::Options::default())
-        .unwrap()
-        .report;
-    assert_eq!(
-        report.findings,
-        ["unverified net n layer H: possible same-net spacing gap"]
-    );
-    assert_eq!((report.violations, report.dropped_findings), (0, 0));
-    let json = report.to_json();
-    assert!(
-        json.contains("\"violations\":0,\"unrouted\":0,\"unverified\":1"),
-        "{json}"
-    );
+    let error = flow::route(&design, &library, &flow::Options::default()).unwrap_err();
+    let flow::Error::Unrouted { findings, .. } = error else {
+        panic!("not unrouted: {error:?}");
+    };
+    assert_eq!(findings, ["SameNetSpacingUnverified { net: 0, layer: 0 }"]);
 }
 
 #[test]
-fn a_gap_against_own_wiring_reports_unverified_spacing_at_the_notch() {
+fn a_gap_against_own_wiring_that_cannot_be_avoided_fails_the_run() {
     let tech = SPARSE.replace(
         "RECT ( -0.030 -0.030 ) ( 0.030 0.030 )",
         "RECT ( -0.010 -0.010 ) ( 0.010 0.010 )",
     );
     let library = lef::parse(&tech).unwrap();
-    for (y, unverified) in [(119, true), (120, false)] {
+    for (y, gap) in [(119, true), (120, false)] {
         let pins = HV_PINS.replace(
             "( PIN b ) ;",
             &format!("( PIN b ) + ROUTED H ( 70 {y} 0 ) ( 90 {y} ) ( 90 100 0 ) ;"),
@@ -4338,9 +4332,10 @@ fn a_gap_against_own_wiring_reports_unverified_spacing_at_the_notch() {
         let design = format!("{HEADER}{ONE_CROSSING}{pins}");
         let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
         let routed = inputs.route(&Options::default()).unwrap();
-        assert!(routed.success, "{:?}", routed.findings);
+        // The one track of each layer offers no way round the wiring.
+        assert_eq!(routed.success, !gap, "{:?}", routed.findings);
         use ariadne_pnr::route::detailed::Finding::SameNetSpacingUnverified;
-        if unverified {
+        if gap {
             assert_eq!(
                 routed.findings,
                 [SameNetSpacingUnverified { net: 0, layer: 0 }]
