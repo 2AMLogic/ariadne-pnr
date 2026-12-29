@@ -118,7 +118,7 @@
 //! the same JSON byte for byte.
 
 use super::area;
-use super::detailed::{self, Finding, Move, Options as DetailedOptions, Rect, Routing as Detailed};
+use super::detailed::{self, Move, Options as DetailedOptions, Rect, Routing as Detailed};
 use super::global::{self, Edge, Node as Cell, RouteError, Routing as Coarse, Schedule};
 use super::inputs::{self, AccessKind, Inputs};
 use super::supply::{self, Supply, SupplyError};
@@ -786,18 +786,6 @@ fn add_regular(design: &mut Design, name: &str) {
     }
 }
 
-/// A finding a successful detailed route still carries, in the report's form.
-fn unverified(finding: &Finding, inputs: &Inputs) -> String {
-    match *finding {
-        Finding::SameNetSpacingUnverified { net, layer } => format!(
-            "unverified net {} layer {}: possible same-net spacing gap",
-            inputs.nets[net].name,
-            inputs.layer_name(layer)
-        ),
-        ref other => format!("unverified detailed route: {other:?}"),
-    }
-}
-
 /// The error of a detailed route that did not succeed: its first findings and
 /// the number of all the others.
 fn unrouted(routing: &Detailed) -> Error {
@@ -1246,13 +1234,11 @@ impl Report {
                 .findings
                 .iter()
                 .map(|f| format!("{} {}: {}", f.status.as_str(), f.subject, f.message))
-                .chain(routing.findings.iter().map(|f| unverified(f, inputs)))
                 .collect(),
-            // A successful route has no violations: all that the detailed
-            // stage still reports, listed or dropped, is unverified.
-            dropped_findings: inputs.dropped_findings + routing.dropped_findings,
+            // A successful detailed route carries no finding of its own.
+            dropped_findings: inputs.dropped_findings,
             violations: 0,
-            unverified: inputs.unverified + routing.findings.len() + routing.dropped_findings,
+            unverified: inputs.unverified,
             unused_illegal_vias: inputs.illegal_vias.len(),
             nets,
             nets_omitted: 0,

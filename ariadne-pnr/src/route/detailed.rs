@@ -98,6 +98,14 @@
 //! participates in the same cost and history updates.
 //! A zero-cost pad still incurs a unit base penalty for contention.
 //!
+//! The LEF/DEF inputs router also checks each net's selected metal, with any
+//! fixed metal of the net, for gaps narrower than the layer spacing that the
+//! net does not fill. Such a gap depends on the whole tree and not on a pair of
+//! moves alone, so it is found after each iteration. It counts as a same-net
+//! violation of the moves that bound it, and a run that ends with one fails.
+//! No present-use factor prices a gap, so the history of the move grows by
+//! [`Options::history_increment`] times its own cost.
+//!
 //! # Schedule
 //!
 //! Every iteration rips up every net and reroutes them in input order, each
@@ -156,7 +164,13 @@ pub const MAX_MOVES: usize = 1 << 20;
 /// The most conflict pairs a graph may have, among the moves it holds:
 /// different-net and same-net pairs together.
 pub const MAX_CONFLICTS: usize = 1 << 22;
-/// Maximum rectangle comparisons for explicit wire and access guide coverage per run.
+/// Maximum rectangle comparisons for explicit wire and access guide coverage
+/// per run. A net's guide does not change during a run, so a move's coverage
+/// is compared once per net and the answer is reused by later searches and
+/// negotiation iterations. The count therefore grows with the moves the nets'
+/// searches reach and with the size of their guides, not with the number of
+/// iterations. Only answers that cost a comparison are kept, so this also
+/// bounds how many are held.
 pub const MAX_GUIDE_CHECKS: usize = 8 * MAX_CONFLICTS;
 /// The most nets one run accepts.
 pub const MAX_NETS: usize = 100_000;
@@ -1258,8 +1272,9 @@ pub enum Finding {
         /// The moves, in graph order.
         moves: [Move; 2],
     },
-    /// Selected metal leaves a potential plain spacing gap in its own net.
-    /// Emitted by the LEF/DEF inputs router after the search.
+    /// Selected metal leaves a potential plain spacing gap in its own net
+    /// that the negotiation could not remove, so the run failed. Emitted by
+    /// the LEF/DEF inputs router, once per net and layer.
     SameNetSpacingUnverified {
         /// Index of the net.
         net: usize,
@@ -1290,8 +1305,9 @@ pub struct Iteration {
 /// The result of a run. Each route is ascending in graph order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Routing {
-    /// Whether every terminal is joined, no two nets share a node and no
-    /// conflicting pair is used. If false, [`Routing::findings`] or
+    /// Whether every terminal is joined, no two nets share a node, no
+    /// conflicting pair is used and, from the LEF/DEF inputs router, no net
+    /// has a same-net spacing gap. If false, [`Routing::findings`] or
     /// [`Routing::dropped_findings`] says what is wrong. An unverified rule
     /// does not change the search result.
     pub success: bool,
@@ -1308,8 +1324,8 @@ pub struct Routing {
     /// failed keeps the moves that join its other terminals.
     pub routes: Vec<Vec<Move>>,
     /// At most [`MAX_FINDINGS`]: first every terminal that failed, in net
-    /// and terminal order, then every conflict, in move order. Physical
-    /// checks by the LEF/DEF inputs router may append unverified rules.
+    /// and terminal order, then every conflict, in move order, then, from
+    /// the LEF/DEF inputs router, every same-net spacing gap, in net order.
     pub findings: Vec<Finding>,
     /// The findings beyond [`MAX_FINDINGS`].
     pub dropped_findings: usize,
@@ -1326,6 +1342,10 @@ struct NetData {
     terminals: Vec<Vec<Tip>>,
     guide: Region,
 }
+
+/// Which moves one net's explicit guide admits, for the moves whose check
+/// cost a comparison. Only looked up, so its order never reaches the output.
+type Admitted = HashMap<usize, bool>;
 
 /// The implicit guide bounds track nodes. An explicit guide constrains the
 /// whole wire and each emitted terminal patch on its layer.
@@ -1500,14 +1520,38 @@ struct Violation {
     node: Option<usize>,
     /// The nets, ascending.
     nets: [usize; 2],
+    /// The routing layer of a same-net spacing gap, `None` for a conflict.
+    gap: Option<usize>,
 }
 
 /// Route every net. A bad graph, net or option is an error; a net that
 /// cannot be joined is a [`Finding`] in the result.
 pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, DetailedError> {
+    route_checked(graph, nets, options, &mut |_, _| Ok(Vec::new()))
+}
+
+/// A spacing gap one net's metal leaves against itself: the routing layer and
+/// the two moves whose shapes bound it, in graph order. Where only one side is
+/// a move of the route, the other being fixed metal, the two are equal.
+pub(super) type Gap = (usize, usize, usize);
+
+/// The same-net gaps of one net's moves. It is called for every routed net in
+/// input order at the end of each iteration.
+pub(super) type GapCheck<'a> = dyn FnMut(usize, &[usize]) -> Result<Vec<Gap>, DetailedError> + 'a;
+
+/// [`route`], with the gaps `gaps` finds counted as violations: they are
+/// negotiated away like conflicts, and a run that ends with one fails.
+pub(super) fn route_checked(
+    graph: &Graph,
+    nets: &[Net],
+    options: &Options,
+    gaps: &mut GapCheck<'_>,
+) -> Result<Routing, DetailedError> {
     options.validate()?;
     let mut guide_budget = MAX_GUIDE_CHECKS;
     let nets = prepare(graph, nets, options.expansion, &mut guide_budget)?;
+    // Per net, the moves its explicit guide has already been compared with.
+    let mut admitted: Vec<Admitted> = nets.iter().map(|_| Admitted::new()).collect();
     let moves = graph.move_count();
     let mut users: Vec<Vec<usize>> = vec![Vec::new(); moves];
     let mut history = vec![0u128; moves];
@@ -1544,6 +1588,7 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
                 present,
                 guide: &nets[net].guide,
                 guide_budget: &mut guide_budget,
+                admitted: &mut admitted[net],
                 net,
                 min_wire,
                 max_expansions: options.max_expansions,
@@ -1560,7 +1605,19 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
                 users[m].push(net);
             }
         }
-        let violations = find_violations(graph, &users);
+        let mut violations = find_violations(graph, &users);
+        for (net, route) in routes.iter().enumerate().filter(|(_, r)| !r.is_empty()) {
+            violations.extend(
+                gaps(net, route)?
+                    .into_iter()
+                    .map(|(layer, a, b)| Violation {
+                        moves: [a, b],
+                        node: None,
+                        nets: [net, net],
+                        gap: Some(layer),
+                    }),
+            );
+        }
         if trace.len() == MAX_FINDINGS {
             history_dropped += 1;
         } else {
@@ -1577,7 +1634,13 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
         for violation in &violations {
             if violation.nets[0] == violation.nets[1] {
                 let side = (iterations % 2) as usize;
-                history[violation.moves[side]] += increment;
+                let m = violation.moves[side];
+                // No present-use factor prices a gap, so its history counts
+                // in the cost of the move itself.
+                let scale = violation
+                    .gap
+                    .map_or(1, |_| u128::from(graph.cost(m)).max(1));
+                history[m] += increment * scale;
             } else {
                 history[violation.moves[0]] += increment;
                 history[violation.moves[1]] += increment;
@@ -1587,11 +1650,14 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
             .saturating_mul(u128::from(options.present_growth))
             .min(u128::from(options.present_max));
     };
+    // Many pairs of moves can bound gaps of one net on one layer.
+    let mut gapped = HashSet::new();
     let findings: Vec<Finding> = failures
         .into_iter()
         .chain(
             violations
                 .iter()
+                .filter(|v| v.gap.is_none_or(|layer| gapped.insert((v.nets[0], layer))))
                 .map(|violation| finding_of(graph, violation)),
         )
         .collect();
@@ -1729,6 +1795,7 @@ fn find_violations(graph: &Graph, users: &[Vec<usize>]) -> Vec<Violation> {
                 moves: [m, m],
                 node: Some(graph.nodes_of(m)[0]),
                 nets: [*low, *next],
+                gap: None,
             });
         }
         let mut pairs: Vec<(usize, u8, usize)> = Vec::new();
@@ -1751,6 +1818,7 @@ fn find_violations(graph: &Graph, users: &[Vec<usize>]) -> Vec<Violation> {
                 moves: [m, other],
                 node: (kind == 0).then_some(node),
                 nets: nets_of(a, &users[other]),
+                gap: None,
             });
         }
         for &other in graph.same_net_conflicts_of(m) {
@@ -1761,6 +1829,7 @@ fn find_violations(graph: &Graph, users: &[Vec<usize>]) -> Vec<Violation> {
                         moves: [m, other],
                         node: None,
                         nets: [net, net],
+                        gap: None,
                     });
                 }
             }
@@ -1818,6 +1887,10 @@ fn report(
 
 /// The finding for a violation.
 fn finding_of(graph: &Graph, violation: &Violation) -> Finding {
+    if let Some(layer) = violation.gap {
+        let net = violation.nets[0];
+        return Finding::SameNetSpacingUnverified { net, layer };
+    }
     let [a, b] = violation
         .moves
         .map(|m| graph.get(m).expect("a move of the graph"));
@@ -1844,12 +1917,30 @@ struct Ctx<'a> {
     present: u128,
     guide: &'a Region,
     guide_budget: &'a mut usize,
+    admitted: &'a mut Admitted,
     net: usize,
     min_wire: u64,
     max_expansions: u32,
 }
 
 impl Ctx<'_> {
+    /// Whether the guide admits the move `m` towards the node `next`.
+    fn admits(&mut self, graph: &Graph, m: usize, next: usize) -> Result<bool, DetailedError> {
+        // Under explicit guides the answer is the same towards either end.
+        // Under bounds it depends on `next`, and costs no comparison.
+        if let Some(&answer) = self.admitted.get(&m) {
+            return Ok(answer);
+        }
+        let before = *self.guide_budget;
+        let answer = self
+            .guide
+            .contains_move(graph, m, next, self.guide_budget)?;
+        if *self.guide_budget < before {
+            self.admitted.insert(m, answer);
+        }
+        Ok(answer)
+    }
+
     /// The moves of other nets at the nodes of `m` and in conflict with it.
     fn contention(&self, graph: &Graph, m: usize) -> u128 {
         let at_nodes = graph
@@ -2079,7 +2170,7 @@ impl Search {
                     continue;
                 };
                 if graph.contacts.join(at, graph.contacts.at(m, node))
-                    && ctx.guide.contains_move(graph, m, next, ctx.guide_budget)?
+                    && ctx.admits(graph, m, next)?
                 {
                     let through = ctx.move_cost(graph, m, u128::from(graph.cost[m]));
                     self.enter(

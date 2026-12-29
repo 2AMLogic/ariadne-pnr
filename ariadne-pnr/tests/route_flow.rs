@@ -1540,6 +1540,22 @@ fn either_corner_order_of_a_rect_patch_streams_the_same_metal() {
 }
 
 #[test]
+fn a_regular_wire_with_a_nonpositive_lef_width_is_refused() {
+    let design = design(
+        "VERSION 5.8 ; DESIGN widths ; UNITS DISTANCE MICRONS 1000 ;
+         NETS 1 ; - signal + ROUTED S1 ( 100 100 ) ( 900 100 ) ; END NETS END DESIGN",
+    );
+    for width in ["0", "-0.14"] {
+        let tech = TECH.replacen("WIDTH 0.14 ;", &format!("WIDTH {width} ;"), 1);
+        let error = gds::route_geometry(&design, &library_with_tech(&tech), &map()).unwrap_err();
+        assert!(matches!(error, gds::StreamError::Unsupported(_, _)));
+        let message = error.to_string();
+        assert!(message.contains("net signal, layer S1"), "{message}");
+        assert!(message.contains("nonpositive width"), "{message}");
+    }
+}
+
+#[test]
 fn coincident_wire_points_stream_only_when_the_geometry_is_determined() {
     let path = |ends: &str| {
         DEF.replace(

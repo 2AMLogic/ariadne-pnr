@@ -43,10 +43,6 @@ const ROUTING: [&str; 7] = [
     "TopMetal2",
 ];
 const FILLERS: [&str; 3] = ["SgFill4", "SgFill2", "SgFill1"];
-/// The placement seed. It is not the default: the router can leave same-net
-/// spacing gaps on a multi-sink clock net (#285), and of seeds 1 to 8 this is
-/// the one whose routed wiring has none. It returns to the default with #285.
-const SEED: u64 = 3;
 
 /// The technology with the abstracts of the cell file appended.
 fn library() -> Technology {
@@ -71,10 +67,7 @@ fn routed() -> &'static Design {
             let found = legalize::verify(design, &library).expect("verification runs");
             assert!(found.is_legal(), "{stage}: {found:?}");
         };
-        let options = GlobalPlaceOptions {
-            seed: SEED,
-            ..GlobalPlaceOptions::default()
-        };
+        let options = GlobalPlaceOptions::default();
         let placed = global::place(&committed(), &library, &options)
             .expect("the design places")
             .legalized
@@ -94,8 +87,17 @@ fn routed() -> &'static Design {
         assert_eq!(filled.report.unbound_pins(), 0);
         legal(&filled.design, "filler insertion");
         let routed = flow::route(&filled.design, &library, &flow::Options::default())
-            .expect("the design routes")
-            .design;
+            .expect("the design routes");
+        // No net is left with a same-net spacing gap (#285). Unlike the deck,
+        // this needs no external tool.
+        let gaps: Vec<_> = routed
+            .report
+            .findings
+            .iter()
+            .filter(|finding| finding.contains("same-net spacing"))
+            .collect();
+        assert!(gaps.is_empty(), "{gaps:?}");
+        let routed = routed.design;
         legal(&routed, "routing");
         routed
     })
