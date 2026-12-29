@@ -110,7 +110,7 @@
 //!
 //! # Regions
 //!
-//! [`derive`] builds every move of the die. The guided flow
+//! [`derive()`] builds every move of the die. The guided flow
 //! ([`super::flow`]) instead builds them in two places alone: the union of
 //! the nets' guides, each already one GCell wider than the coarse route and
 //! widened by [`Options::expansion`], and the pin access regions, the metal
