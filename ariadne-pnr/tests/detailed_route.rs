@@ -1777,13 +1777,13 @@ fn bad_graphs_are_typed_errors() {
     let range = |n: i64| (0..n).collect::<Vec<i64>>();
     let wide = horizontal(&range(1025), &range(1025), 1);
     assert_eq!(new(&[wide], &[]), Err(DetailedError::TooManyNodes));
-    // 1024 by 512 nodes on each layer fill the node budget, and the two via
+    // 1024 by 512 nodes on each layer fill the node budget, and the three via
     // definitions stack a move on every one of the lower layer's nodes.
     let (low, high) = (
         horizontal(&range(1024), &range(512), 1),
         vertical(&range(512), &range(1024), 1),
     );
-    let vias = [via_def("A", 0, 1, 1), via_def("B", 0, 1, 1)];
+    let vias = ["A", "B", "C"].map(|name| via_def(name, 0, 1, 1));
     assert_eq!(new(&[low, high], &vias), Err(DetailedError::TooManyMoves));
 }
 
