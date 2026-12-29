@@ -2008,6 +2008,37 @@ fn a_coarse_tree_on_one_layer_opens_that_layers_via_neighbours() {
     assert_eq!(again.report.to_json(), routed.report.to_json());
 }
 
+/// [`Guides::layered`] is public and the via spans of [`inputs::Inputs`] are
+/// too: a span the graph rejects is rejected before it opens any layer.
+#[test]
+fn a_via_span_outside_the_graph_is_rejected_before_the_guide_opens_it() {
+    use ariadne_pnr::route::detailed::DetailedError;
+
+    let lib = library();
+    let design = def::validate(SINGLE_LAYER, &lib).unwrap();
+    let mut inputs = inputs::derive(&design, &lib).unwrap();
+    let routed = flow::route(&design, &lib, &Options::default()).unwrap();
+    let supply = supply::supply(&design, &lib, 1, supply::PlacedObstructions::Included).unwrap();
+    let via = inputs
+        .vias
+        .iter()
+        .position(|via| via.name == "S1_Cut1_S2")
+        .unwrap();
+    let (bottom, top) = (inputs.vias[via].bottom, inputs.vias[via].top);
+    let count = inputs.layers.len();
+    // The first index past the layers, a huge one, and an empty span.
+    for (bottom, top) in [(bottom, count), (bottom, usize::MAX), (top, top)] {
+        (inputs.vias[via].bottom, inputs.vias[via].top) = (bottom, top);
+        let expected = DetailedError::ViaLayers { via };
+        assert_eq!(inputs.graph().unwrap_err(), expected);
+        assert_eq!(
+            routed.guides.layered(&inputs, &supply).unwrap_err(),
+            expected,
+            "span {bottom}..={top}"
+        );
+    }
+}
+
 /// The fixture's DEF without its `GCELLGRID` statements.
 fn without_grid() -> def::Design {
     let mut design = design(DEF);

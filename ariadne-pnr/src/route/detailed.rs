@@ -260,6 +260,13 @@ pub struct Via {
     pub cost: u32,
 }
 
+impl Via {
+    /// Whether `bottom` is below `top` and both index one of `layers` layers.
+    pub(super) fn spans_layers(&self, layers: usize) -> bool {
+        self.bottom < self.top && self.top < layers
+    }
+}
+
 /// An axis-aligned rectangle in coordinate units, edges included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Rect {
@@ -762,7 +769,7 @@ impl Graph {
             if via.name.is_empty() {
                 return Err(EmptyViaName { via: v });
             }
-            if via.bottom >= via.top || via.top >= layers.len() {
+            if !via.spans_layers(layers.len()) {
                 return Err(ViaLayers { via: v });
             }
             if !(1..=MAX_FACTOR).contains(&via.cost) {

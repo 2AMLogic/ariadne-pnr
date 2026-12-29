@@ -57,7 +57,10 @@
 //! track while every other layer is closed. Its cells open that layer's
 //! via neighbours as well: every other layer a via from it occupies, over
 //! the same grown rectangles, so a track change stays within the net's own
-//! cells.
+//! cells. A neighbour is a layer of the detailed graph, whose tracks come
+//! from the LEF pitch when no DEF `TRACKS` statement names it
+//! ([`inputs`](super::inputs#tracks)), so the detour may run on a layer the
+//! coarse grid gives no wire capacity.
 //!
 //! # Wiring
 //!
@@ -322,6 +325,15 @@ impl Guides {
         supply: &Supply,
     ) -> Result<Vec<Vec<(usize, Rect)>>, detailed::DetailedError> {
         inputs.check_guide_count(self.nets.len())?;
+        // The via spans choose the layers to open below, and a caller may
+        // have changed them since `inputs` was derived.
+        if let Some(via) = inputs
+            .vias
+            .iter()
+            .position(|via| !via.spans_layers(inputs.layers.len()))
+        {
+            return Err(detailed::DetailedError::ViaLayers { via });
+        }
         let (xs, ys, layers) = (supply.x_lines(), supply.y_lines(), supply.layers());
         // Each unexpanded interval is one cell of this grid. Find its
         // immediate neighbours, clipping the expansion at the die boundary.
