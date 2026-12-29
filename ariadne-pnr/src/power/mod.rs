@@ -56,11 +56,16 @@
 //!   orientations the request picks one by name. The via is written to the
 //!   DEF `VIAS` section as `<rule>_<rows>x<columns>` with `+ VIARULE`. A rule
 //!   with a `WIDTH` range is an error. An array as many cuts each way as the
-//!   cut layer's `ARRAYSPACING` governs takes its wider spacing.
+//!   cut layer's `ARRAYSPACING` governs takes its wider spacing, and where
+//!   that differs from the rule's the name ends in `_<x>x<y>`, the spacing
+//!   in DBU.
 //! - **Shared crossings.** Where wires of different widths ask for different
 //!   arrays of one layer pair at one point, the array whose pads hold the
-//!   other's is placed alone. Arrays where neither does, and arrays at nearby
-//!   points whose cuts are closer than their spacing, are errors.
+//!   other's is placed alone. Arrays where neither does are errors. So are
+//!   arrays of one cut layer at nearby points whose cuts are closer than the
+//!   widest spacing of any array of that layer in the grid, or than the
+//!   widest `ARRAYSPACING` of the layer, since together they can make a
+//!   larger array. This refuses some placements the layer would allow.
 //!
 //! # Obstructions
 //!

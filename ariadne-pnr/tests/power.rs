@@ -1290,7 +1290,7 @@ fn an_array_the_cut_layer_governs_takes_the_array_spacing() {
     };
     // 4x4 at the rule's spacing is governed; at 0.08 um three fit each way.
     let text = written(&spaced(4));
-    for part in ["- Gen23_3x3", "+ CUTSPACING 80 80", "+ ROWCOL 3 3"] {
+    for part in ["- Gen23_3x3_80x80", "+ CUTSPACING 80 80", "+ ROWCOL 3 3"] {
         assert!(text.contains(part), "{part} in\n{text}");
     }
     assert!(written(&spaced(5)).contains("- Gen23_4x4"));
@@ -1299,8 +1299,13 @@ fn an_array_the_cut_layer_governs_takes_the_array_spacing() {
 /// The generating request with a second `VPWR` strap `shift` right of the
 /// first and `width` wide, on a new layer above it.
 fn two_straps(width: i64, shift: i64) -> Result<String, PowerError> {
+    two_straps_over(&generating(""), width, shift)
+}
+
+/// [`two_straps`] over a technology [`generating`] made.
+fn two_straps_over(technology: &str, width: i64, shift: i64) -> Result<String, PowerError> {
     let technology = replaced(
-        &generating(""),
+        technology,
         "END LIBRARY",
         "LAYER Cut3 TYPE CUT ; SPACING 0.04 ; END Cut3\n\
          LAYER S4 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.4 ; WIDTH 0.14 ; END S4\n\
@@ -1334,6 +1339,22 @@ fn straps_of_different_widths_share_one_array_at_a_point() {
 fn arrays_at_points_too_close_for_their_cuts_are_refused() {
     let error = two_straps(300, 10)
         .expect_err("the stage refuses")
+        .to_string();
+    assert!(error.contains("too close"), "{error}");
+}
+
+#[test]
+fn neighbouring_arrays_keep_the_spacing_of_the_array_they_would_make() {
+    // Two 4x4 arrays 80 DBU apart: more than their own 44, and neither is
+    // governed by an ARRAYSPACING that starts at 5 cuts.
+    two_straps(300, 316).expect("no rule asks for more");
+    let technology = replaced(
+        &generating(""),
+        "LAYER Cut2\n  TYPE CUT ;\n",
+        "LAYER Cut2\n  TYPE CUT ;\n  ARRAYSPACING CUTSPACING 0.08 ARRAYCUTS 5 SPACING 0.12 ;\n",
+    );
+    let error = two_straps_over(&technology, 300, 316)
+        .expect_err("together they are 4x8")
         .to_string();
     assert!(error.contains("too close"), "{error}");
 }

@@ -535,8 +535,14 @@ fn generated_via(
         ((columns, space_x), (rows, space_y)) = sides(least)?;
     }
     let layers = [&bottom.name, &rule.cut.name, &top.name];
+    // Every via of a rule has its cut size and enclosures, so rows, columns
+    // and any widened spacing tell two definitions apart.
+    let mut name = format!("{}_{rows}x{columns}", rule.name);
+    if (space_x, space_y) != (rule.cut.spacing.0 - cut.0, rule.cut.spacing.1 - cut.1) {
+        name = format!("{name}_{space_x}x{space_y}");
+    }
     let definition = def::Via {
-        name: format!("{}_{rows}x{columns}", rule.name),
+        name,
         definition: ViaDefinition::Generated(Box::new(def::GeneratedVia {
             rule: rule.name.clone(),
             cut_size: cut,
@@ -923,7 +929,12 @@ fn strap_wires(
 
 /// Place each required via stack after checking that its metal connects
 /// the two particular wires at this crossing.
-fn connect(wires: &[Wire], vias: &Vias, request: &Request) -> Result<Vec<Placed>> {
+fn connect(
+    wires: &[Wire],
+    vias: &Vias,
+    request: &Request,
+    technology: &Technology,
+) -> Result<Vec<Placed>> {
     let mut placed = Vec::new();
     // The via of each supply, layer pair and location, by its place in `placed`.
     let mut seen = HashMap::new();
@@ -988,7 +999,7 @@ fn connect(wires: &[Wire], vias: &Vias, request: &Request) -> Result<Vec<Placed>
             }
         }
     }
-    check_arrays(&placed, &vias.kinds)?;
+    check_arrays(&placed, &vias.kinds, technology)?;
     Ok(placed)
 }
 
@@ -1006,32 +1017,46 @@ fn covers(outer: &ViaKind, inner: &ViaKind) -> bool {
         })
 }
 
-/// Refuses generated arrays of one layer pair, at different crossings, whose
-/// cuts come closer than the spacing within either.
-fn check_arrays(placed: &[Placed], kinds: &[ViaKind]) -> Result<()> {
-    // Each array's cut extent, grown by its spacing on the high sides.
-    let mut arrays: Vec<_> = placed
-        .iter()
-        .filter_map(|via| {
-            let kind = &kinds[via.kind];
-            let ViaDefinition::Generated(made) = &kind.definition.as_ref()?.definition else {
-                return None;
-            };
-            let cuts = pads(via, kinds)
-                .filter(|&(layer, _)| layer != kind.conductors.0 && layer != kind.conductors.1);
-            let extent = bounding(cuts.flat_map(|(_, r)| [(r[0], r[1]), (r[2], r[3])]))?;
-            let space = made.cut_spacing;
-            let reach = (2 * i128::from(space.0), 2 * i128::from(space.1));
-            Some((kind.conductors, extent, reach, via))
-        })
-        .collect();
-    arrays.sort_unstable_by_key(|&(conductors, extent, ..)| (conductors, extent));
-    for (index, &(conductors, a, reach, first)) in arrays.iter().enumerate() {
-        for &(other, b, other_reach, second) in &arrays[index + 1..] {
-            let x = reach.0.max(other_reach.0);
-            let y = reach.1.max(other_reach.1);
+/// Refuses generated arrays of one cut layer, at different crossings, whose
+/// cuts come closer than the widest spacing of any of them, or than the
+/// layer's `ARRAYSPACING` asks of any array: neighbours can together make a
+/// larger array than either is.
+fn check_arrays(placed: &[Placed], kinds: &[ViaKind], technology: &Technology) -> Result<()> {
+    let mut arrays = Vec::new();
+    // The clearance along x and y of each cut layer, in doubled units.
+    let mut reaches = BTreeMap::new();
+    for via in placed {
+        let kind = &kinds[via.kind];
+        let Some(ViaDefinition::Generated(made)) =
+            kind.definition.as_ref().map(|via| &via.definition)
+        else {
+            continue;
+        };
+        let cuts = || {
+            pads(via, kinds)
+                .filter(|&(layer, _)| layer != kind.conductors.0 && layer != kind.conductors.1)
+        };
+        let Some(layer) = cuts().next().map(|(layer, _)| layer) else {
+            continue;
+        };
+        let Some(extent) = bounding(cuts().flat_map(|(_, r)| [(r[0], r[1]), (r[2], r[3])])) else {
+            continue;
+        };
+        let governed = array_spacing(&technology.layers[layer].kind, i64::MAX);
+        let own = |space: i64| 2 * i128::from(space.max(governed));
+        let reach = reaches.entry(layer).or_insert((0, 0));
+        *reach = (
+            own(made.cut_spacing.0).max(reach.0),
+            own(made.cut_spacing.1).max(reach.1),
+        );
+        arrays.push((layer, extent, via));
+    }
+    arrays.sort_unstable_by_key(|&(layer, extent, _)| (layer, extent));
+    for (index, &(layer, a, first)) in arrays.iter().enumerate() {
+        let (x, y) = reaches[&layer];
+        for &(other, b, second) in &arrays[index + 1..] {
             // Sorted by their left edges: none further on is nearer.
-            if other != conductors || b[0] >= a[2] + x {
+            if other != layer || b[0] >= a[2] + x {
                 break;
             }
             if b[1] < a[3] + y && a[1] < b[3] + y {
@@ -1874,7 +1899,7 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
         })
         .collect();
     let vias = Vias::new(&sources, &crossings, design, technology)?;
-    let placed = connect(&wires, &vias, request)?;
+    let placed = connect(&wires, &vias, request, technology)?;
     let foreign = foreign(design, technology, request)?;
     check_clear(&wires, &placed, &vias.kinds, &obstacles, &foreign, request)?;
     let patches = area_patches(
@@ -1927,4 +1952,61 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
         design: output,
         report,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two routing layers, a cut layer with `ARRAYSPACING` and a rule over it.
+    const TECH: &str = "VERSION 5.8 ;\nUNITS DATABASE MICRONS 1000 ; END UNITS\n\
+        LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.4 ; WIDTH 0.14 ; END M1\n\
+        LAYER V1 TYPE CUT ; SPACING 0.04 ;\n\
+        ARRAYSPACING CUTSPACING 0.08 ARRAYCUTS 4 SPACING 0.08 ; END V1\n\
+        LAYER M2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.4 ; WIDTH 0.14 ; END M2\n\
+        VIARULE G GENERATE\n LAYER M1 ; ENCLOSURE 0.02 0.005 ;\n\
+        LAYER M2 ; ENCLOSURE 0.01 0.005 ;\n\
+        LAYER V1 ; RECT ( -0.013 -0.013 ) ( 0.013 0.013 ) ; SPACING 0.07 BY 0.08 ;\n\
+        END G\nEND LIBRARY\n";
+
+    fn kind(technology: &Technology, size: (i64, i64)) -> ViaKind {
+        let (via, shapes) =
+            generated_via(&technology.via_rules[0], technology, size).expect("the array builds");
+        ViaKind {
+            name: via.name.clone(),
+            conductors: (0, 2),
+            shapes,
+            definition: Some(via),
+        }
+    }
+
+    #[test]
+    fn arrays_of_one_shape_and_different_spacing_have_different_names() {
+        let technology = crate::lef::parse(TECH).expect("the technology reads");
+        // 3x3 at the rule's spacing, and 4x4 widened to 3x3.
+        assert_eq!(kind(&technology, (240, 240)).name, "G_3x3");
+        assert_eq!(kind(&technology, (300, 280)).name, "G_3x3_80x80");
+    }
+
+    #[test]
+    fn an_array_between_two_does_not_hide_that_they_are_too_close() {
+        let technology = crate::lef::parse(TECH).expect("the technology reads");
+        // A small array and a widened one.
+        let kinds = [kind(&technology, (100, 100)), kind(&technology, (300, 280))];
+        let placed = |kind, at| Placed {
+            supply: 0,
+            kind,
+            at,
+        };
+        // The outer two have cuts 60 apart, under their 80. The middle one,
+        // far off in y, sorts between them and is further than its own 54.
+        let outer = [placed(1, (0, 0)), placed(1, (298, 0))];
+        assert!(check_arrays(&outer, &kinds, &technology).is_err());
+        let all = [
+            placed(1, (0, 0)),
+            placed(0, (180, 10_000)),
+            placed(1, (298, 0)),
+        ];
+        assert!(check_arrays(&all, &kinds, &technology).is_err());
+    }
 }
