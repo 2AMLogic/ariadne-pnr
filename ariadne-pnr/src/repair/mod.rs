@@ -33,6 +33,80 @@
 //!   resistance: how much its delay grows per fF of load. A smaller value is
 //!   a stronger cell.
 //!
+//! - [`RepairOptions::slew`]: the slew estimate, off by default.
+//!
+//! # Slew model
+//!
+//! With [`RepairOptions::slew`] the pass estimates the 10 % to 90 %
+//! transition at every pin of a net, before routing, from the placement
+//! alone. It is an estimate, not a timing analysis.
+//!
+//! - **Driver.** The output transition is
+//!   `S = intrinsic_slew_ps + slew_ps_per_ff * C`, `C` the loads' pin
+//!   capacitances plus the wire capacitance per DBU times the Steiner tree
+//!   length, in fF: the whole capacitance of the net, without the shielding
+//!   of wire resistance, which errs on the slow side.
+//! - **Wire.** Each edge of the Steiner tree, `l` DBU long, is a π segment
+//!   of resistance `r*l` Ω and capacitance `c*l` fF, half at each end. The
+//!   Elmore delay to a pin (Elmore, J. Appl. Phys. 19, 1948; Rubinstein,
+//!   Penfield and Horowitz, IEEE TCAD 2, 1983) is
+//!   `T = Σ r*l * (c*l/2 + D)` over the edges of its path from the driver,
+//!   `D` the pin and wire capacitance downstream of the edge. Pins that share
+//!   a point each add their capacitance there. 1 Ω·fF is 0.001 ps.
+//! - **Pin.** The wire's own step transition is taken as `ln 9 * T`, that of
+//!   a single pole (Bakoglu, *Circuits, Interconnections, and Packaging for
+//!   VLSI*, 1990), and combined with the driver's by
+//!   `sqrt(S² + (ln 9 * T)²)` (PERI: Kashyap et al., TAU 2002). Elmore
+//!   overstates the delay of near pins, and rise and fall are one value: give
+//!   the slower of the two.
+//!
+//! **Parameter sources.** `intrinsic_slew_ps` and `slew_ps_per_ff` are a
+//! line through a Liberty output transition table of the cell at the input
+//! slew and corner of interest, converted to 10 %–90 % (the library's
+//! `slew_*_threshold_pct`) when it measures otherwise; a port's are those of
+//! what drives it from outside. Wire resistance and capacitance come from the
+//! technology's per-length values at the same corner, divided by the DEF
+//! units. `drive_ps_per_ff` of the guidance is a delay coefficient and is not
+//! used as a slew: it only ranks cells.
+//!
+//! **Limits.** A pin's limit is the smaller of the configured one — its
+//! cell's [`SlewOptions::cell_max_transition_ps`], else
+//! [`SlewOptions::max_transition_ps`], which alone applies to a top-level
+//! port — and the `limit` of a `max_transition` violation of the guidance
+//! that names the pin. A violation is bound to the one pin of the design its
+//! spelling resolves to before any edit: a spelling that names none, or both
+//! a port and an instance pin, limits nothing and stays `unverified`. Of
+//! several violations on a pin, the tightest drives the edits and each one's
+//! outcome is judged against its own limit. A driving pin is checked like any other, its
+//! transition `S`, so a violation on a driver pin or a limit on a driver's
+//! cell is judged. A net is `fail` when a pin is above its limit, `pass`
+//! when a limit applies to a pin and every one that does holds, and
+//! `unverified` when no limit applies or the estimate lacks data: the
+//! driver's parameters, a load's capacitance or the whole set of pins.
+//!
+//! **Editing by slew.** A net with a pin above its limit is judged like an
+//! overloaded one, with or without a violation in the guidance. A net the
+//! guidance alone complains of, whose estimate passes, is listed and not
+//! edited. Upsizing takes the weakest stronger compatible cell that holds the
+//! capacitance limit and every transition limit, each candidate judged with
+//! its own parameters and pin geometry whether or not the driver it replaces
+//! has parameters; only when neither the net nor any stronger candidate can
+//! be evaluated do the capacitance limits alone decide. The guidance's
+//! `drive_ps_per_ff` still says which cells are stronger. When none does, the
+//! net is split, and each segment also ends
+//! before a pin of it would break its limit. The repeater is the buffer cell
+//! of least drive, those with slew parameters preferred. At most one repeater
+//! per load and one ahead of the first load are inserted, so a gap too long
+//! for one stage stays `remaining`. The split assumes its targets; the report
+//! measures the legalized design. A net upsized load can push an earlier
+//! net of `NETS` above a limit: the report says `fail`, and a second pass
+//! judges it. A net with an applicable limit that cannot be evaluated is
+//! listed as `unverified`; a net absent from the report was not judged.
+//!
+//! To check the edited design, extract or estimate its parasitics at the same
+//! corner and run a timing analysis on it; `tests/repair_slew_sta.rs` does so
+//! with OpenSTA.
+//!
 //! # Guidance
 //!
 //! [`Guidance::parse`] reads the document under the compatibility contract
@@ -132,9 +206,11 @@
 //!   driver, through the repeaters, and no net gains a second driver; the
 //!   pass checks this on the edited design and fails with
 //!   [`RepairError::Connectivity`] otherwise.
-//! - **Slew.** A `max_transition` violation is never judged here: its
-//!   outcome is `unverified` and [`Code::SlewUnverified`] names it, as
-//!   `slew` is for every judged net. Re-evaluate as the next section says.
+//! - **Slew.** Without [`RepairOptions::slew`] a `max_transition` violation
+//!   is never judged: its outcome is `unverified` and
+//!   [`Code::SlewUnverified`] names it, as `slew` is for every judged net.
+//!   With it, each violation is judged by the modeled transition and limit of
+//!   the pin it names, on the net that pin is on after the edits.
 //! - **Fanout.** A declared fanout limit is kept by every segment and
 //!   rechecked on every judged net; a net above it is
 //!   [`Code::FanoutExceeded`].
@@ -201,7 +277,10 @@
 //! figures. An edit is `{ kind: "upsizing", component, from_cell, to_cell,
 //! net }` or `{ kind: "repeater", component, cell, from_net, net }`. A net
 //! is `{ net, origin, capacitance: { load_ff, limit_ff, status }, wire: {
-//! max_path_dbu, status }, fanout: { sinks, status }, slew: { status } }`,
+//! max_path_dbu, status }, fanout: { sinks, status }, slew: { status } }`, where
+//! with [`RepairOptions::slew`] `slew` is `{ worst_ps, critical: { pin,
+//! slew_ps, limit_ps }, status }`, `worst_ps` and `critical` `null` where
+//! the model states none,
 //! its origin `untouched`, `resized`, `load_resized`, `split`, `inserted`
 //! or `displaced` (legalization moved a component of it), a status `pass`, `fail` or `unverified`, and a value the
 //! model does not state `null`. A violation is `{ pin, kind, net, status }`
@@ -211,7 +290,8 @@
 //! # Re-evaluation
 //!
 //! The report judges capacitance, wire and fanout from the declared pin and
-//! wire capacitances, which are a model, and slew not at all. To settle the
+//! wire capacitances, which are a model, and slew not at all or by the
+//! estimate of the slew model. To settle the
 //! edited nets, run the timing analysis again on the repaired design, write
 //! its guidance and either read its `violations`, or pass it to [`repair`]
 //! once more: a net the first pass left above its limit or without data is
@@ -231,8 +311,10 @@ pub(crate) mod electrical;
 mod guidance;
 mod report;
 pub mod request;
+mod slew;
 
 pub use guidance::{CellDrive, Guidance, NetRecord, Violation, ViolationKind};
+pub use slew::{SlewCheck, SlewDriver, SlewEstimate, SlewOptions};
 
 /// The compatibility contract of the reports, as the JSON spells it.
 pub const SCHEMA: &str = "ariadne-pnr/repair/1";
@@ -259,6 +341,8 @@ pub struct RepairOptions {
     pub max_wire_length_dbu: Option<f64>,
     /// The most loads a net may have: at least one.
     pub max_fanout: Option<usize>,
+    /// The pre-route slew estimate. `None` judges no slew.
+    pub slew: Option<SlewOptions>,
 }
 
 impl RepairOptions {
@@ -291,6 +375,9 @@ impl RepairOptions {
         }
         if self.max_fanout.is_some_and(|fanout| fanout == 0) {
             return Err(invalid("max_fanout"));
+        }
+        if let Some(name) = self.slew.as_ref().and_then(SlewOptions::invalid) {
+            return Err(invalid(name));
         }
         Ok(())
     }
@@ -418,7 +505,8 @@ pub enum Outcome {
     Repaired,
     /// The model of the edited design still breaks the limit.
     Remaining,
-    /// The model does not judge the limit: every slew limit.
+    /// The model does not judge the limit: every slew limit without
+    /// [`RepairOptions::slew`].
     Unverified,
 }
 
@@ -449,6 +537,8 @@ pub struct NetReport {
     pub fanout: usize,
     pub fanout_standing: Standing,
     pub slew: Standing,
+    /// The modeled transitions; `None` without [`RepairOptions::slew`].
+    pub slew_estimate: Option<SlewEstimate>,
 }
 
 /// A violation of the guidance and its standing after the repair.
@@ -508,8 +598,10 @@ pub enum Code {
     WireRemaining,
     /// The net has more loads than the fanout limit allows.
     FanoutExceeded,
-    /// A slew limit is not judged here.
+    /// A slew limit is not judged: there is no slew model, or it lacks data.
     SlewUnverified,
+    /// The modeled transition of a pin of the net breaks its limit.
+    SlewRemaining,
     /// A length leaves the range the Steiner estimate takes.
     Overflow,
 }
@@ -539,6 +631,7 @@ impl Code {
             Self::WireRemaining => "wire_remaining",
             Self::FanoutExceeded => "fanout_exceeded",
             Self::SlewUnverified => "slew_unverified",
+            Self::SlewRemaining => "slew_remaining",
             Self::Overflow => "overflow",
         }
     }

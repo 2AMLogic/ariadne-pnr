@@ -34,9 +34,10 @@ Usage: ariadne-repair --lef FILE [--lef FILE ...] --def FILE --request FILE --gu
   --lef FILE             LEF 5.8 files: the technology first, then the cells
   --def FILE             DEF 5.8 design to repair, placed
   --request FILE         an ariadne-pnr/repair-request/1 document: the wire,
-                         pin and port capacitances, the cells' load limits and
-                         the wire length and fanout limits; the schema is
-                         documented in the ariadne_pnr::repair::request module
+                         pin and port capacitances, the cells' load limits,
+                         the wire length and fanout limits and the optional
+                         slew model; the schema is documented in the
+                         ariadne_pnr::repair::request module
   --guidance FILE        the ariadne-pnr/chronos-guidance/1 timing guidance:
                          the net records, violations and cells to use
   --def-out FILE         write the repaired DEF here

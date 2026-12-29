@@ -11,7 +11,7 @@ use crate::lef::{LayerKind, Macro, PinDirection, PinUse, Shape, Technology};
 use crate::legalize::{LegalizeError, Legalized};
 use crate::metrics::geometry::Library;
 use crate::metrics::steiner::{self, SteinerError};
-use crate::metrics::{macro_library, pin_bounds};
+use crate::metrics::{geometry::Scale, macro_library, pin_bounds};
 use crate::route::inputs::end_reach;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -753,6 +753,26 @@ impl<'a> Geometry<'a> {
         })
     }
 
+    /// The point of `pin` of `instance` were it a `cell`, as
+    /// [`Geometry::endpoint`] gives it.
+    pub(super) fn pin_position(
+        &self,
+        instance: &str,
+        cell: &str,
+        pin: &str,
+    ) -> Option<(i128, i128)> {
+        let index = *self.components.get(instance)?;
+        let at = match self.design.components[index].placement {
+            Placement::Placed(at) | Placement::Fixed(at) | Placement::Cover(at) => at,
+            Placement::Unplaced => return None,
+        };
+        // `self.library` holds the macros the design instantiates, which a
+        // stronger cell need not be among.
+        let macro_ = self.macros.get(cell).copied().flatten()?;
+        let scale = Scale::new(self.def_scale, self.lef_scale);
+        scale.macro_geometry(macro_).ok()?.pin_center(pin, at).ok()
+    }
+
     /// The placed endpoint of a connection, or `None` when it names no pin
     /// of the design, a pin its cell does not draw, or one without a
     /// location. A pin that drives is no load, so it has no capacitance.
@@ -857,6 +877,68 @@ pub(super) fn wire(points: &[(i128, i128)], root: (i128, i128)) -> Result<Wire, 
         length_dbu: tree.length as f64 / 2.0,
         longest_path_dbu: longest as f64 / 2.0,
     })
+}
+
+/// The Elmore delay of the distributed RC tree from `root` to each of
+/// `points`, in Ω·fF, and the length of that tree in DBU. The tree is [`steiner::tree`] of the points; an edge
+/// of length `l` DBU is a π segment of resistance `r·l` and capacitance
+/// `c·l`, half at each end. `loads[i]` is the capacitance at `points[i]`, in
+/// fF; those of points that share a location add up.
+pub(super) fn elmore(
+    points: &[(i128, i128)],
+    loads: &[f64],
+    root: (i128, i128),
+    resistance_ohm_per_dbu: f64,
+    capacitance_ff_per_dbu: f64,
+) -> Result<(Vec<f64>, f64), SteinerError> {
+    let tree = steiner::tree(points)?;
+    let index: HashMap<(i128, i128), usize> = tree
+        .points
+        .iter()
+        .enumerate()
+        .map(|(at, &point)| (point, at))
+        .collect();
+    let mut adjacent: Vec<Vec<usize>> = vec![Vec::new(); tree.points.len()];
+    for &(a, b) in &tree.edges {
+        adjacent[a].push(b);
+        adjacent[b].push(a);
+    }
+    // Every point after its parent, from the root.
+    let start = index[&root];
+    let mut order = vec![start];
+    let mut parent = vec![usize::MAX; tree.points.len()];
+    parent[start] = start;
+    let mut next = 0;
+    while let Some(&at) = order.get(next) {
+        next += 1;
+        for &child in &adjacent[at] {
+            if parent[child] == usize::MAX {
+                parent[child] = at;
+                order.push(child);
+            }
+        }
+    }
+    // The length of the edge from the parent, in DBU: the tree's points are
+    // in twice DEF database units.
+    let length = |at: usize| {
+        let (a, b) = (tree.points[at], tree.points[parent[at]]);
+        ((a.0 - b.0).abs() + (a.1 - b.1).abs()) as f64 / 2.0
+    };
+    let mut downstream = vec![0.0; tree.points.len()];
+    for (point, load) in points.iter().zip(loads) {
+        downstream[index[point]] += load;
+    }
+    for &at in order.iter().skip(1).rev() {
+        downstream[parent[at]] += downstream[at] + capacitance_ff_per_dbu * length(at);
+    }
+    let mut delay = vec![0.0; tree.points.len()];
+    for &at in order.iter().skip(1) {
+        let wire = capacitance_ff_per_dbu * length(at);
+        delay[at] =
+            delay[parent[at]] + resistance_ohm_per_dbu * length(at) * (wire / 2.0 + downstream[at]);
+    }
+    let delays = points.iter().map(|point| delay[index[point]]).collect();
+    Ok((delays, tree.length as f64 / 2.0))
 }
 
 /// The input and output of a macro with exactly two signal pins.
