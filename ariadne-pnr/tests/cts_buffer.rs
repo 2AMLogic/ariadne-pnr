@@ -1456,3 +1456,94 @@ fn a_polygon_pin_is_judged_by_its_pieces_not_its_bounding_box() {
         })
     );
 }
+
+/// Sinks at `at` on a 146.5 by 146 micron die, over met3-like wire and two
+/// buffers whose delays are large against it, with limits far below the
+/// load of one stage over the die: the values of a SKY130 pair.
+fn slow_buffers(at: &[(i64, i64)]) -> (Design, Request) {
+    let mut components = vec![cell("u_clk", "CtsDrv", (0, 0))];
+    let mut clk = vec![comp("u_clk", "CK")];
+    for (index, &at) in at.iter().enumerate() {
+        components.push(cell(&format!("s{index}"), "CtsFF", at));
+        clk.push(comp(&format!("s{index}"), "CK"));
+    }
+    let wire = Wire {
+        resistance: 1.66281e-4,
+        capacitance: 2.14962e-4,
+    };
+    let buffers = vec![
+        buffer(36.906, 2.228, 2340.21, 135006.0),
+        strong_buffer(104.741, 7.894, 807.31, 135250.0),
+    ];
+    let request = request("clk", wire, buffers, 1.877);
+    let nets = vec![net("clk", clk)];
+    (sized("slow", 73, 293, components, vec![], nets), request)
+}
+
+/// [`slow_buffers`] builds: legal, every sink once and behind as many buffers
+/// as every other, the skew within the bound and every stage within its
+/// limit.
+fn slow_buffers_build(at: &[(i64, i64)]) {
+    let (design, request) = slow_buffers(at);
+    let buffered = insert(&design, &library(), &request).unwrap();
+    verify(&buffered, &request, &vec![1.877; at.len()]);
+    // One node numbering for the three phases, which the report relies on.
+    let kinds = |phase: usize| -> Vec<Kind> {
+        buffered.trees[phase].nodes.iter().map(|n| n.kind).collect()
+    };
+    assert_eq!(kinds(0), kinds(1));
+    assert_eq!(kinds(0), kinds(2));
+    assert!(legalize::verify(&buffered.design, &library())
+        .unwrap()
+        .is_legal());
+    let found = depths(&buffered.trees[0]);
+    assert!(
+        found[0] > 0 && found.iter().all(|&d| d == found[0]),
+        "{found:?}"
+    );
+    let reached = buffered.trees[2]
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.kind, Kind::Sink { .. }))
+        .count();
+    assert_eq!(reached, at.len());
+    let again = insert(&design, &library(), &request).unwrap();
+    assert_eq!(buffered.design, again.design);
+    assert_eq!(buffered.report.to_json(), again.report.to_json());
+}
+
+#[test]
+fn buffer_delay_large_against_wire_delay_is_balanced_by_equal_depths() {
+    slow_buffers_build(&[
+        (67000, 24000),
+        (82000, 98000),
+        (67000, 138000),
+        (25000, 132000),
+        (55000, 12000),
+        (110500, 44000),
+        (8500, 22000),
+        (40000, 86000),
+    ]);
+}
+
+#[test]
+fn many_scattered_sinks_build_within_tight_limits() {
+    // A multiplicative scatter over distinct sites, the same every run.
+    // At 24 and 32 sinks the slowest buffer of a level is not the same one
+    // before and after placement.
+    for (count, step) in [
+        (24, 3571),
+        (32, 15485863),
+        (64, 7919),
+        (163, 104729),
+        (200, 15485863),
+    ] {
+        let at: Vec<(i64, i64)> = (1..=count)
+            .map(|i: i64| {
+                let site = i * step % (72 * 280);
+                (500 * (8 + site % 280), 2000 * (site / 280))
+            })
+            .collect();
+        slow_buffers_build(&at);
+    }
+}

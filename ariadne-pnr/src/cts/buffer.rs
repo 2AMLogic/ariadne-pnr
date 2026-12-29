@@ -60,10 +60,30 @@
 //!   yet takes one at its own root, a sink pin included, with the buffer
 //!   beside the pin, and the merge is balanced again. With both sides
 //!   buffered and the merge still over every limit, that is
-//!   [`BufferError::LoadExceeded`]; wire longer than a buffer can drive
-//!   needs a repeater chain, which is out of scope. A sink whose own
-//!   capacitance exceeds every limit is [`BufferError::SinkTooHeavy`] when a
-//!   buffer is required beside it.
+//!   [`BufferError::LoadExceeded`], unless the levels below serve the net.
+//!   A sink whose own capacitance exceeds every limit is
+//!   [`BufferError::SinkTooHeavy`] when a buffer is required beside it.
+//! - **Levels.** Balancing a buffer's delay with wire in series takes far
+//!   more wire than any buffer drives: on 1.66e-4 ohm/DBU and 2.15e-4
+//!   fF/DBU, millimetres for one buffer of 135 ps. A net the insertion above
+//!   refuses as `LoadExceeded` is therefore planned again level by level.
+//!   Each level takes the zero-skew tree over the previous level's buffer
+//!   inputs (the sinks at first), cuts it at the smallest depth whose
+//!   subtrees have at least two leaves and can be given one delay within
+//!   the limits, and buffers the root of each. Levels end when the source can
+//!   drive what is left within the smallest limit. Every sink then has the
+//!   same number of buffers above it. A faster buffer of a level is slowed
+//!   by *load wire*: detour on its own output, ahead of the wire it drives,
+//!   whose capacitance the buffer's resistance turns into delay
+//!   (`R * c * p + r * p * (c * p / 2 + C)` for `p` DBU ahead of `C`). It
+//!   counts in the stage load. In the trees it is a junction at the
+//!   buffer's output, one for every buffer of a level, of no length for the
+//!   slowest; the report lists it as wire with `detour_dbu`. The rebalancing
+//!   equalizes each level again the same way. The smallest depth is a
+//!   greedy choice, not an optimum of buffers or wire. When no depth serves a
+//!   level, the result is the `LoadExceeded` of the first insertion, as for
+//!   two sinks farther apart than a buffer drives: wire longer than that
+//!   needs a repeater chain, which is out of scope.
 //! - **Balance.** Each merge balances the delays of its two sides by the
 //!   wire to each, buffer delays included, as the kernel balances wire
 //!   delays; the faster side takes detour wire where the merging segment
@@ -1389,6 +1409,275 @@ struct Pinned {
     output: Vec<(f64, f64)>,
 }
 
+/// Where buffers go on which tree.
+struct Plan {
+    /// The merges of the tree, as [`topology`] returns them.
+    merges: Vec<(usize, usize)>,
+    /// For each cluster, the cell of the buffer at its root, if any.
+    assignment: Vec<Option<usize>>,
+    /// The buffered clusters of each level of a level-by-level plan, in
+    /// ascending order: the buffers of a level are equalized in delay. Empty
+    /// for the plan of [`assign`].
+    levels: Vec<Vec<usize>>,
+}
+
+/// A buffered cluster before its buffer: the delay from the merging point to
+/// every sink below it, and the load there.
+#[derive(Debug, Clone, Copy)]
+struct Unpadded {
+    below: f64,
+    load: f64,
+}
+
+/// The delay through the buffer `cell` and `pad` DBU of load wire on its
+/// output to every sink below `stage`.
+fn driven_delay(
+    stage: Unpadded,
+    cell: &Cell<'_>,
+    wire: Wire,
+    pad: f64,
+) -> Result<f64, BufferError> {
+    finite(
+        stage.below
+            + cell.delay
+            + cell.resistance * (stage.load + wire.capacitance * pad)
+            + wire_delay(wire, pad, stage.load)?,
+    )
+}
+
+/// The load wire on the output of `cell` that slows `stage` to `target`:
+/// the `p` with `r * p * (c * p / 2 + load) + R * c * p` equal to the gap.
+fn pad_to(
+    stage: Unpadded,
+    cell: &Cell<'_>,
+    wire: Wire,
+    target: f64,
+    merge: usize,
+) -> Result<f64, BufferError> {
+    let gap = target - driven_delay(stage, cell, wire, 0.0)?;
+    if wire.resistance == 0.0 || gap <= 0.0 {
+        return Ok(0.0);
+    }
+    let load = stage.load + cell.resistance * wire.capacitance / wire.resistance;
+    let pad = lengthened(gap, wire.resistance, wire.capacitance, load)
+        .ok_or(BufferError::Tree(CtsError::Unbalanceable { merge }))?;
+    finite(pad)
+}
+
+/// The merges at `depth` below the root of a tree over `count` leaves, or
+/// `None` when one of them would be a leaf.
+fn subtrees(count: usize, merges: &[(usize, usize)], depth: usize) -> Option<Vec<usize>> {
+    let mut tops = vec![count + merges.len() - 1];
+    for _ in 0..depth {
+        tops = tops
+            .iter()
+            .flat_map(|&top| {
+                let (a, b) = merges[top - count];
+                [a, b]
+            })
+            .collect();
+        if tops.iter().any(|&top| top < count) {
+            return None;
+        }
+    }
+    Some(tops)
+}
+
+/// The merges of the subtree `top`, children first.
+fn below(count: usize, merges: &[(usize, usize)], top: usize, found: &mut Vec<usize>) {
+    if top >= count {
+        let (a, b) = merges[top - count];
+        below(count, merges, a, found);
+        below(count, merges, b, found);
+        found.push(top - count);
+    }
+}
+
+/// The zero-skew subtrees `tops` of the tree `local` over `nodes`, their
+/// merges appended to `merges` in the numbering of the `count` sinks: the
+/// root cluster of each, with its id.
+fn build_groups(
+    count: usize,
+    nodes: &[(usize, Cluster)],
+    local: &[(usize, usize)],
+    tops: &[usize],
+    merges: &mut Vec<(usize, usize)>,
+    wire: Wire,
+) -> Result<Vec<(usize, Cluster)>, BufferError> {
+    let mut made: Vec<Option<(usize, Cluster)>> = nodes.iter().copied().map(Some).collect();
+    made.resize(nodes.len() + local.len(), None);
+    let mut roots = Vec::with_capacity(tops.len());
+    for &top in tops {
+        let mut order = Vec::new();
+        below(nodes.len(), local, top, &mut order);
+        for k in order {
+            let (a, b) = local[k];
+            let (ida, a) = made[a].expect("children come first");
+            let (idb, b) = made[b].expect("children come first");
+            let lengths = edges(a, b, None, wire, merges.len())?;
+            let region = a.region.merge(lengths.0, b.region, lengths.1)?;
+            let cluster = merged(a, b, lengths, region, wire, None)?;
+            made[nodes.len() + k] = Some((count + merges.len(), cluster));
+            merges.push((ida, idb));
+        }
+        roots.push(made[top].expect("a root is made"));
+    }
+    Ok(roots)
+}
+
+/// The cell of each group of a level and the group as its parent level sees
+/// it, all with one delay to their sinks; `None` when no cells give the
+/// groups a common delay within their limits.
+fn choose(
+    groups: &[(usize, Cluster)],
+    wire: Wire,
+    cells: &Cells<'_>,
+    headroom: f64,
+) -> Result<Option<Vec<(usize, Cluster)>>, BufferError> {
+    let stage = |cluster: Cluster| Unpadded {
+        below: cluster.delay,
+        load: cluster.capacitance,
+    };
+    let holding = |load: f64| {
+        cells
+            .by_limit
+            .iter()
+            .map(|&index| cells.get(index))
+            .filter(move |cell| load + headroom <= cell.limit)
+    };
+    // The earliest delay every group can be slowed to.
+    let mut target = 0.0f64;
+    for &(_, cluster) in groups {
+        let mut earliest = f64::INFINITY;
+        for cell in holding(cluster.capacitance) {
+            earliest = earliest.min(driven_delay(stage(cluster), cell, wire, 0.0)?);
+        }
+        if earliest.is_infinite() {
+            return Ok(None);
+        }
+        target = target.max(earliest);
+    }
+    let mut chosen = Vec::with_capacity(groups.len());
+    for &(id, cluster) in groups {
+        let mut found = None;
+        for cell in holding(cluster.capacitance) {
+            let unpadded = stage(cluster);
+            let fastest = driven_delay(unpadded, cell, wire, 0.0)?;
+            // Without resistance no wire adds delay, and skew stays.
+            let reaches = wire.resistance == 0.0
+                || (fastest <= target
+                    && (wire.capacitance == 0.0 || {
+                        let room = (cell.limit - headroom - unpadded.load) / wire.capacitance;
+                        driven_delay(unpadded, cell, wire, room)? >= target
+                    }));
+            if reaches {
+                let pad = pad_to(unpadded, cell, wire, target, id)?;
+                found = Some((
+                    cell,
+                    Cluster {
+                        region: cluster.region,
+                        capacitance: cell.capacitance,
+                        delay: driven_delay(unpadded, cell, wire, pad)?,
+                    },
+                ));
+                break;
+            }
+        }
+        let Some((cell, buffered)) = found else {
+            return Ok(None);
+        };
+        chosen.push((cell.index, buffered));
+    }
+    Ok(Some(chosen))
+}
+
+/// A level-by-level plan, for a net [`assign`] cannot buffer. Every level
+/// cuts the zero-skew tree over the previous level's buffer inputs (the
+/// sinks at first) at the smallest depth whose subtrees the cells can drive
+/// with one delay, and buffers the root of each. Every sink then has the same
+/// number of buffers above it. `None` when no depth of a level serves.
+fn assign_levels(
+    sinks: &[Sink],
+    wire: Wire,
+    cells: &Cells<'_>,
+    headroom: f64,
+) -> Result<Option<Plan>, BufferError> {
+    let count = sinks.len();
+    let origin = sinks[0].position;
+    let mut nodes: Vec<(usize, Cluster)> = sinks
+        .iter()
+        .enumerate()
+        .map(|(id, sink)| {
+            Ok((
+                id,
+                Cluster {
+                    region: Region::point((
+                        sink.position.0 - origin.0,
+                        sink.position.1 - origin.1,
+                    ))?,
+                    capacitance: sink.capacitance,
+                    delay: 0.0,
+                },
+            ))
+        })
+        .collect::<Result<_, BufferError>>()?;
+    let mut merges = Vec::with_capacity(count - 1);
+    let mut buffered = Vec::new();
+    let mut levels = Vec::new();
+    while nodes.len() > 1 {
+        let points: Vec<Sink> = nodes
+            .iter()
+            .map(|(_, cluster)| {
+                let (u, v) = cluster.region.centre();
+                Sink {
+                    position: (u / 2.0 + v / 2.0, u / 2.0 - v / 2.0),
+                    capacitance: cluster.capacitance,
+                }
+            })
+            .collect();
+        let local = topology(&points)?;
+        // The source drives what is left when the smallest limit holds it.
+        let top = [points.len() + local.len() - 1];
+        let start = merges.len();
+        let whole = build_groups(count, &nodes, &local, &top, &mut merges, wire)?;
+        if whole[0].1.capacitance + headroom <= cells.threshold() {
+            break;
+        }
+        let mut depth = 0;
+        loop {
+            merges.truncate(start);
+            let Some(tops) = subtrees(points.len(), &local, depth) else {
+                return Ok(None);
+            };
+            let groups = build_groups(count, &nodes, &local, &tops, &mut merges, wire)?;
+            if let Some(chosen) = choose(&groups, wire, cells, headroom)? {
+                let mut level: Vec<usize> = groups.iter().map(|&(id, _)| id).collect();
+                level.sort_unstable();
+                levels.push(level);
+                nodes = groups
+                    .iter()
+                    .zip(chosen)
+                    .map(|(&(id, _), (cell, cluster))| {
+                        buffered.push((id, cell));
+                        (id, cluster)
+                    })
+                    .collect();
+                break;
+            }
+            depth += 1;
+        }
+    }
+    let mut assignment = vec![None; count + merges.len()];
+    for (id, cell) in buffered {
+        assignment[id] = Some(cell);
+    }
+    Ok(Some(Plan {
+        merges,
+        assignment,
+        levels,
+    }))
+}
+
 /// Embeds the buffered tree: the clusters and their edge lengths bottom-up,
 /// then the positions top-down, depth first with the first child first, and
 /// the figures from the resulting nodes. Without `pinned`, every buffer sits
@@ -1396,14 +1685,14 @@ struct Pinned {
 /// `pinned` and the merge above it balances around the fixed output.
 fn embed(
     sinks: &[Sink],
-    merges: &[(usize, usize)],
+    plan: &Plan,
     source: (f64, f64),
     wire: Wire,
     cells: &Cells<'_>,
-    assignment: &[Option<usize>],
     pinned: Option<&Pinned>,
 ) -> Result<Tree, BufferError> {
     let count = sinks.len();
+    let (merges, assignment) = (&plan.merges, &plan.assignment);
     let clusters_total = count + merges.len();
     let origin = sinks[0].position;
     let local = |point: (f64, f64)| (point.0 - origin.0, point.1 - origin.1);
@@ -1445,6 +1734,9 @@ fn embed(
         };
         clusters.push(cluster);
     }
+    // The load wire on each buffer's output, and the levels still to equalize.
+    let mut pads = vec![0.0; clusters_total];
+    let mut levels = plan.levels.iter().peekable();
     for (merge, &(a, b)) in merges.iter().enumerate() {
         let cell = assignment[count + merge].map(|cell| cells.get(cell));
         let from = match (pinned, cell) {
@@ -1463,8 +1755,32 @@ fn embed(
             (ea, eb),
             region,
             wire,
-            cell,
+            // A level's buffers are applied together, once all are made.
+            cell.filter(|_| plan.levels.is_empty()),
         )?);
+        let Some(level) = levels.next_if(|level| level.last() == Some(&(count + merge))) else {
+            continue;
+        };
+        let stages: Vec<(usize, Unpadded, &Cell<'_>)> = level
+            .iter()
+            .map(|&id| {
+                let stage = Unpadded {
+                    below: clusters[id].delay,
+                    load: clusters[id].capacitance,
+                };
+                let cell = assignment[id].expect("a level's cluster is buffered");
+                (id, stage, cells.get(cell))
+            })
+            .collect();
+        let mut target = 0.0f64;
+        for &(_, stage, cell) in &stages {
+            target = target.max(driven_delay(stage, cell, wire, 0.0)?);
+        }
+        for (id, stage, cell) in stages {
+            pads[id] = pad_to(stage, cell, wire, target, id - count)?;
+            clusters[id].capacitance = cell.capacitance;
+            clusters[id].delay = driven_delay(stage, cell, wire, pads[id])?;
+        }
     }
 
     let top = clusters_total - 1;
@@ -1510,6 +1826,19 @@ fn embed(
                     edge_length: lengths[id],
                 });
                 clusters_of.push(Some(id));
+                // The load wire is a detour from the output to itself. Every
+                // buffer of a level has its junction, of no length for the
+                // slowest: the phases then number their nodes alike.
+                if !plan.levels.is_empty() {
+                    nodes.push(Node {
+                        parent: Some(nodes.len() - 1),
+                        kind: Kind::Junction,
+                        input: output,
+                        output,
+                        edge_length: pads[id],
+                    });
+                    clusters_of.push(Some(id));
+                }
                 (nodes.len() - 1, output)
             }
             None => (parent, input),
@@ -2097,19 +2426,33 @@ pub fn insert(
     let options = RepairOptions::default();
     let routing = routing_geometry(design, technology, &options)?;
     let (inserted, legalized, designed, legalized_tree, rebalanced) = loop {
-        let assignment = match assign(&sinks, &spellings, &merges, request.wire, &cells, headroom) {
-            Ok(assignment) => assignment,
-            // No tree keeps that headroom: the overload that asked for it
-            // stands.
-            Err(error) => return Err(overload.unwrap_or(error)),
+        let plan = match assign(&sinks, &spellings, &merges, request.wire, &cells, headroom) {
+            Ok(assignment) => Plan {
+                merges: merges.clone(),
+                assignment,
+                levels: Vec::new(),
+            },
+            Err(error) => {
+                let levelled = match error {
+                    BufferError::LoadExceeded { .. } => {
+                        assign_levels(&sinks, request.wire, &cells, headroom)?
+                    }
+                    _ => None,
+                };
+                // No tree keeps that headroom: the overload that asked for it
+                // stands.
+                match levelled {
+                    Some(plan) => plan,
+                    None => return Err(overload.unwrap_or(error)),
+                }
+            }
         };
         let designed = embed(
             &sinks,
-            &merges,
+            &plan,
             net.driver.position,
             request.wire,
             &cells,
-            &assignment,
             None,
         )?;
         let (edited, mut inserted) = edit(design, &net, &designed, &cells, &net_names);
@@ -2198,11 +2541,10 @@ pub fn insert(
         )?;
         let rebalanced = embed(
             &final_sinks,
-            &merges,
+            &plan,
             source,
             request.wire,
             &cells,
-            &assignment,
             Some(&pinned),
         )?;
         let worst = inserted
