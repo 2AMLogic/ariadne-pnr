@@ -56,10 +56,20 @@
 //! # Tracks and capacity
 //!
 //! Supply requires an explicit `LAYER` list on each `TRACKS` statement.
-//! The axis is `Y` for a `HORIZONTAL` layer, whose tracks run along `x`,
-//! and `X` for a `VERTICAL` one. Its `DO` count coordinates are
-//! `start + k * step`, and a coordinate that several statements define is
-//! one track. Every track spans the whole grid.
+//! A layer's tracks are those of the statements that name it and run across
+//! its direction: `TRACKS Y` for a `HORIZONTAL` layer, whose tracks run
+//! along `x`, and `TRACKS X` for a `VERTICAL` one. A statement's `DO` count
+//! coordinates are `start + k * step`, and a coordinate that several
+//! statements define is one track. Every track spans the whole grid.
+//!
+//! A design may also declare tracks on the other axis of a layer, as an
+//! OpenROAD floorplan does for every routing layer. Those are not capacity:
+//! supply takes nothing from a statement for a layer it does not run across,
+//! while the statement's other layers still take its tracks. A layer named
+//! only by such statements has no tracks, so every wire edge of it has
+//! capacity zero. The checks of a statement do not depend on its axis: an
+//! ignored entry needs a routing layer of the stack, counts towards
+//! [`MAX_TRACKS`], and its statement's coordinates lie inside the grid.
 //!
 //! A wire edge joins two neighbouring cells along its layer's direction.
 //! Its capacity is the number of the layer's tracks that cross it and that
@@ -151,8 +161,8 @@
 //!   representable in signed 64-bit database units.
 //! - A `DIEAREA`, when present, needs a valid outline that contains the
 //!   GCell grid.
-//! - Each `TRACKS` statement needs explicit routing layers of the matching
-//!   direction, a positive count and step, and coordinates inside the grid.
+//! - Each `TRACKS` statement needs explicit routing layers, a positive count
+//!   and step, and coordinates inside the grid.
 //!   The total number of track coordinates is bounded by [`MAX_TRACKS`].
 //! - Supply reports diagonal routing layers, undeclared obstacle layers,
 //!   unsupported blockage options, routing halos on counted components,
@@ -332,13 +342,6 @@ pub enum SupplyError {
     },
     /// The `TRACKS` statement names a layer that is not in the stack.
     TrackLayer {
-        /// Index of the statement.
-        statement: usize,
-        /// The layer as written.
-        layer: String,
-    },
-    /// The `TRACKS` axis contradicts the direction of the layer it names.
-    TrackAxis {
         /// Index of the statement.
         statement: usize,
         /// The layer as written.
@@ -551,10 +554,6 @@ impl fmt::Display for SupplyError {
             Self::TrackLayer { statement, layer } => write!(
                 f,
                 "TRACKS statement {statement} names layer {layer}, which is not a routing layer of the stack"
-            ),
-            Self::TrackAxis { statement, layer } => write!(
-                f,
-                "TRACKS statement {statement} runs across the direction of layer {layer}"
             ),
             Self::TrackOutsideGrid { statement, axis, coordinate } => write!(
                 f,
@@ -1000,7 +999,8 @@ fn check_die(die: &DieArea, x_lines: &[Dbu], y_lines: &[Dbu]) -> Result<(), Supp
     Ok(())
 }
 
-/// Read the `TRACKS` statements into the tracks of their layers.
+/// Read the `TRACKS` statements into the tracks of the layers they run
+/// across.
 fn read_tracks(
     design: &Design,
     stack: &mut [StackLayer],
@@ -1050,10 +1050,7 @@ fn read_tracks(
                 Direction::Vertical => Axis::X,
             };
             if tracks.axis != expected {
-                return Err(SupplyError::TrackAxis {
-                    statement,
-                    layer: name.clone(),
-                });
+                continue; // Tracks along the other axis are not capacity.
             }
             let layer = &mut stack[layer];
             for k in 0..tracks.count {

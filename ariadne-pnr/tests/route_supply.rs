@@ -595,8 +595,32 @@ fn invalid_grids_are_refused() {
     assert_eq!(derive(&no_units, &library), Err(SupplyError::MissingUnits));
 }
 
-/// `TRACKS` statements must name a routing layer of the stack, run along
-/// its direction and step forward.
+/// An OpenROAD floorplan declares tracks on both axes of every routing
+/// layer. Only those across a layer's direction are its capacity.
+#[test]
+fn tracks_on_the_other_axis_supply_nothing() {
+    let library = library();
+    let both = design(
+        "TRACKS X 50 DO 40 STEP 100 LAYER M1 ; \
+         TRACKS Y 50 DO 20 STEP 100 LAYER M2 ; ",
+    );
+    let found = derive(&both, &library).expect("the supply derives");
+    assert_capacities(&found, BASELINE[0], BASELINE[1]);
+    assert_eq!(found, derive(&design(""), &library).unwrap());
+
+    // One statement may run across one of its layers and along another.
+    let shared = HEADER.replace("STEP 400 LAYER M1 ;", "STEP 400 LAYER M1 M2 ;");
+    let found = derive(&designed(&shared, ""), &library).expect("the supply derives");
+    assert_capacities(&found, BASELINE[0], BASELINE[1]);
+
+    // A layer named only along its direction has no tracks at all.
+    let along = HEADER.replace("TRACKS X 200 DO 4 STEP 1000", "TRACKS Y 200 DO 4 STEP 100");
+    let found = derive(&designed(&along, ""), &library).expect("the supply derives");
+    assert_capacities(&found, BASELINE[0], &[0; 4]);
+}
+
+/// `TRACKS` statements must name routing layers of the stack and step
+/// forward, whichever axis they run on.
 #[test]
 fn invalid_tracks_are_refused() {
     let library = library();
@@ -606,10 +630,22 @@ fn invalid_tracks_are_refused() {
             SupplyError::MissingTrackLayers { statement: 0 },
         ),
         (
-            "TRACKS X 100 DO 5 STEP 400 LAYER M1 ; ",
-            SupplyError::TrackAxis {
+            "TRACKS X 100 DO 5 STEP 0 LAYER M1 ; ",
+            SupplyError::TrackStep { statement: 0 },
+        ),
+        (
+            "TRACKS X 100 DO 5 STEP 1000 LAYER M1 ; ",
+            SupplyError::TrackOutsideGrid {
                 statement: 0,
-                layer: "M1".into(),
+                axis: Axis::X,
+                coordinate: 4100,
+            },
+        ),
+        (
+            "TRACKS X 100 DO 5 STEP 400 LAYER M1 M9 ; ",
+            SupplyError::TrackLayer {
+                statement: 0,
+                layer: "M9".into(),
             },
         ),
         (
