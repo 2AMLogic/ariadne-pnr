@@ -291,33 +291,22 @@ Since #271 the guided flow builds moves in the nets' guides and in pin
 access regions. These regions cover 16 track steps on each pin's layer
 (more where a via pad or a jog reaches farther) and the upper-layer stops of possible off-track vias
 (`route::inputs`, *Regions*). The kernel limits are unchanged and count
-what is built. Measured on 2026-12-28 at `1f8b83a` with rustc 1.100.0 on a
+what is built. Measured on 2026-12-29 at `77d1c93` with rustc 1.100.0 on a
 16-vCPU shared dispatch worker, on the engine's `placed.def`:
 
-| Counter, 48 nets | Whole die (before) | Guided (after) | Limit |
+| Counter, 62 nets | Whole die (before) | Guided (after) | Limit |
 |---|---|---|---|
-| nodes | 68,424 | 49,764 | 1,048,576 |
-| moves | 225,097 | 90,328 | 1,048,576 |
-| shapes | 537,716 | 221,477 | 4,194,304 |
-| conflict pairs, different-net | 2,953,959 | 835,469 | |
-| conflict pairs, same-net | 602,970 | 319,275 | |
-| conflict pairs, total | 3,556,929 | 1,154,744 | 4,194,304 |
+| nodes | 68,424 | 50,708 | 1,048,576 |
+| moves | 225,456 | 91,742 | 1,048,576 |
+| shapes | 538,446 | 224,902 | 4,194,304 |
+| conflict pairs, different-net | 2,963,110 | 859,305 | |
+| conflict pairs, same-net | 605,235 | 323,180 | |
+| conflict pairs, total | 3,568,345 | 1,182,485 | 4,194,304 |
 
-At the measured revision, 48 nets had access at every terminal. Both graphs'
-terminal lists and the guides excluded `_00_` to `_07_`, `_10_`, `_19_`, `_20_`,
-`d[2]`, `q[1]` and `q[6]`. The full flow refused the design at that revision.
-The off-track via fix in #267 restored access to those nets, as described above.
-
-Two things stand between these blocks and a routed DEF, and neither is the
-graph's size on the counter:
-
-- The floorplan DEF has `TRACKS` on both axes of each layer, which
-  `route::supply` refuses (`TrackAxis`, #277). The measurements here and
-  below remove the statements across each layer's preferred direction, which
-  `route::inputs` ignores anyway: the whole-die counts are the same with and
-  without them.
-- The guided detailed search over the counter's 48 nets then stops at
-  `TooManyGuideChecks`, on the whole-die graph and on the built one alike.
+All 62 nets have access at every terminal. The graph's size on the counter
+no longer stands between it and a routed DEF, but the guided detailed search
+over those nets stops at `TooManyGuideChecks`, on the whole-die graph and on
+the built one alike.
 
 **SERV does not fit yet.** On the placement of
 [SERV on SKY130](placement-serv-sky130.md) (591 cells, a 146.79 um die),
@@ -342,18 +331,13 @@ counter=$(echo "$work"/counter-run/counter/engine-runs/attempt-*)
 serv=$(echo "$work"/serv-run/serv/placement-runs/attempt-*)
 for pair in "$counter $counter/build/placed.def" "$serv $serv/placement/engine/placed.def"; do
     set -- $pair
-    awk '$1 == "TRACKS" {
-             vertical = $(NF - 1) ~ /^(li1|met2|met4)$/
-             if ($2 != (vertical ? "X" : "Y")) next
-         }
-         { print }' "$2" > "$work/preferred.def"
     target/release/examples/route_graph \
-        "$1/submission/tech.lef" "$1/submission/cells.lef" "$work/preferred.def"
+        "$1/submission/tech.lef" "$1/submission/cells.lef" "$2"
 done
 ```
 
 On the committed routing fixture the DEF and report of `ariadne-route` are
-byte for byte those of the whole-die build at `2f5a899`: no change in
+byte for byte those of the whole-die build at `01bd911`: no change in
 wirelength or via count.
 
 ## The OpenROAD reference
