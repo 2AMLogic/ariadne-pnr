@@ -95,7 +95,9 @@ fn read(value: &Value) -> Result<Request, RequestError> {
         ],
     )
     .map_err(RequestError::Format)?;
-    let schema = text(value, "the request", "schema").map_err(RequestError::Format)?;
+    let schema = value
+        .string("schema", "the request")
+        .map_err(RequestError::Format)?;
     if schema != REQUEST_SCHEMA {
         return Err(RequestError::Schema(schema.to_owned()));
     }
@@ -103,18 +105,18 @@ fn read(value: &Value) -> Result<Request, RequestError> {
 }
 
 fn body(value: &Value) -> Result<Request, String> {
-    let wire = required(value, "the request", "wire")?;
+    let wire = value.required("wire", "the request")?;
     object(
         wire,
         "wire",
         &["resistance_ohm_per_dbu", "capacitance_ff_per_dbu"],
     )?;
     let mut pin_capacitance_ff = HashMap::new();
-    for entry in list(value, "the request", "pin_capacitance_ff")? {
+    for entry in value.optional_array("pin_capacitance_ff", "the request")? {
         object(entry, "a pin capacitance", &PIN_KEYS)?;
         let key = (
-            text(entry, "a pin capacitance", "cell")?.to_owned(),
-            text(entry, "a pin capacitance", "pin")?.to_owned(),
+            entry.string("cell", "a pin capacitance")?.to_owned(),
+            entry.string("pin", "a pin capacitance")?.to_owned(),
         );
         let capacitance = number(entry, "a pin capacitance", "capacitance_ff")?;
         if pin_capacitance_ff.contains_key(&key) {
@@ -126,9 +128,9 @@ fn body(value: &Value) -> Result<Request, String> {
         pin_capacitance_ff.insert(key, capacitance);
     }
     let mut port_capacitance_ff = HashMap::new();
-    for entry in list(value, "the request", "port_capacitance_ff")? {
+    for entry in value.optional_array("port_capacitance_ff", "the request")? {
         object(entry, "a port capacitance", &PORT_KEYS)?;
-        let pin = text(entry, "a port capacitance", "pin")?.to_owned();
+        let pin = entry.string("pin", "a port capacitance")?.to_owned();
         let capacitance = number(entry, "a port capacitance", "capacitance_ff")?;
         if port_capacitance_ff.contains_key(&pin) {
             return Err(format!("a port capacitance: pin {pin} is named twice"));
@@ -136,12 +138,13 @@ fn body(value: &Value) -> Result<Request, String> {
         port_capacitance_ff.insert(pin, capacitance);
     }
     Ok(Request {
-        net: text(value, "the request", "net")?.to_owned(),
+        net: value.string("net", "the request")?.to_owned(),
         wire: Wire {
             resistance: number(wire, "wire", "resistance_ohm_per_dbu")?,
             capacitance: number(wire, "wire", "capacitance_ff_per_dbu")?,
         },
-        buffers: list(value, "the request", "buffers")?
+        buffers: value
+            .optional_array("buffers", "the request")?
             .iter()
             .map(buffer_cell)
             .collect::<Result<_, _>>()?,
@@ -155,9 +158,9 @@ fn buffer_cell(value: &Value) -> Result<BufferCell, String> {
     let role = "a buffer cell";
     let field = |name: &str| number(value, role, name);
     Ok(BufferCell {
-        cell: text(value, role, "cell")?.to_owned(),
-        input: text(value, role, "input")?.to_owned(),
-        output: text(value, role, "output")?.to_owned(),
+        cell: value.string("cell", role)?.to_owned(),
+        input: value.string("input", role)?.to_owned(),
+        output: value.string("output", role)?.to_owned(),
         input_capacitance_ff: field("input_capacitance_ff")?,
         drive_resistance_ohm: field("drive_resistance_ohm")?,
         intrinsic_delay_fs: field("intrinsic_delay_fs")?,
@@ -166,44 +169,8 @@ fn buffer_cell(value: &Value) -> Result<BufferCell, String> {
 }
 
 /// The object `value`, whose keys are all in `allowed` and distinct.
-pub(crate) fn object<'a>(
-    value: &'a Value,
-    role: &str,
-    allowed: &[&str],
-) -> Result<&'a Value, String> {
-    let entries = value
-        .as_object()
-        .ok_or_else(|| format!("{role} must be an object"))?;
-    for (index, (name, _)) in entries.iter().enumerate() {
-        if !allowed.contains(&name.as_str()) {
-            return Err(format!("{role}: unknown key {name}"));
-        }
-        if entries[..index].iter().any(|(before, _)| before == name) {
-            return Err(format!("{role}: key {name} appears twice"));
-        }
-    }
-    Ok(value)
-}
-
-/// The value of `key`; `None` when absent or `null`.
-pub(crate) fn optional<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-    match value.get(key) {
-        None | Some(Value::Null) => None,
-        Some(found) => Some(found),
-    }
-}
-
-fn required<'a>(value: &'a Value, role: &str, key: &str) -> Result<&'a Value, String> {
-    value
-        .get(key)
-        .ok_or_else(|| format!("{role}: {key} is required"))
-}
-
-pub(crate) fn text<'a>(value: &'a Value, role: &str, key: &str) -> Result<&'a str, String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("{role}: {key} must be a string"))
+pub(crate) fn object(value: &Value, role: &str, allowed: &[&str]) -> Result<(), String> {
+    value.keys(role, allowed, Some("appears twice"))
 }
 
 /// The finite number `key`.
@@ -212,14 +179,4 @@ pub(crate) fn number(value: &Value, role: &str, key: &str) -> Result<f64, String
         .get(key)
         .and_then(Value::as_f64)
         .ok_or_else(|| format!("{role}: {key} must be a finite number"))
-}
-
-/// The array `key`, empty when absent.
-pub(crate) fn list<'a>(value: &'a Value, role: &str, key: &str) -> Result<&'a [Value], String> {
-    match optional(value, key) {
-        Some(found) => found
-            .as_array()
-            .ok_or_else(|| format!("{role}: {key} must be an array")),
-        None => Ok(&[]),
-    }
 }

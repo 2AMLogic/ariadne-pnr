@@ -885,3 +885,38 @@ fn layers_further_apart_are_joined_by_a_stack_of_vias() {
     let (_, geometry) = judged("stacked", CELLS, &text);
     assert_eq!(geometry.status(), Status::Pass, "{:?}", geometry.findings);
 }
+
+#[test]
+fn a_repeated_missing_or_null_field_has_its_own_diagnostic() {
+    let start = "{\"schema\": \"ariadne-pnr/power-request/1\"";
+    for (rest, expected) in [
+        (
+            ", \"vias\": [], \"vias\": 1, \"zz\": 1}",
+            "the request: key vias is repeated",
+        ),
+        (
+            ", \"zz\": 1, \"vias\": [], \"vias\": 1}",
+            "the request: unknown key zz",
+        ),
+        ("}", "the request: supplies is required"),
+        (
+            ", \"supplies\": null}",
+            "the request: supplies must be an array",
+        ),
+        (
+            ", \"supplies\": [{\"net\": \"a\"}]}",
+            "a supply: use is required",
+        ),
+        (
+            ", \"supplies\": [{\"use\": null}]}",
+            "a supply: use must be a string",
+        ),
+    ] {
+        let text = format!("{start}{rest}");
+        assert_eq!(
+            Request::parse_json(&text).map(|_| ()),
+            Err(PowerError::Request(expected.to_owned())),
+            "{text}"
+        );
+    }
+}

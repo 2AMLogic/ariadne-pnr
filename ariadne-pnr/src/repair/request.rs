@@ -47,7 +47,7 @@
 //! exponent, of at most [`usize::MAX`].
 use super::{RepairOptions, SlewDriver, SlewOptions};
 use crate::check::json::{self, Value};
-use crate::cts::request::{list, number, object, optional, text};
+use crate::cts::request::{number, object};
 use std::collections::hash_map::{Entry, HashMap};
 use std::fmt;
 use std::hash::Hash;
@@ -108,7 +108,7 @@ fn read(value: &Value, source: &str) -> Result<RepairOptions, RequestError> {
         ],
     )
     .map_err(RequestError::Format)?;
-    let schema = text(value, ROLE, "schema").map_err(RequestError::Format)?;
+    let schema = value.string("schema", ROLE).map_err(RequestError::Format)?;
     if schema != REQUEST_SCHEMA {
         return Err(RequestError::Schema(schema.to_owned()));
     }
@@ -156,8 +156,8 @@ fn body(value: &Value, members: &Written) -> Result<RepairOptions, String> {
             &["cell", "pin"],
             |entry, role| {
                 Ok((
-                    text(entry, role, "cell")?.to_owned(),
-                    text(entry, role, "pin")?.to_owned(),
+                    entry.string("cell", role)?.to_owned(),
+                    entry.string("pin", role)?.to_owned(),
                 ))
             },
         )?,
@@ -166,19 +166,21 @@ fn body(value: &Value, members: &Written) -> Result<RepairOptions, String> {
             members,
             "port_capacitance_ff",
             &["pin"],
-            |entry, role| Ok(text(entry, role, "pin")?.to_owned()),
+            |entry, role| Ok(entry.string("pin", role)?.to_owned()),
         )?,
         max_capacitance_ff: capacitances(
             value,
             members,
             "max_capacitance_ff",
             &["cell"],
-            |entry, role| Ok(text(entry, role, "cell")?.to_owned()),
+            |entry, role| Ok(entry.string("cell", role)?.to_owned()),
         )?,
-        max_wire_length_dbu: optional(value, "max_wire_length_dbu")
+        max_wire_length_dbu: value
+            .non_null("max_wire_length_dbu")
             .map(|_| number(value, ROLE, "max_wire_length_dbu"))
             .transpose()?,
-        max_fanout: optional(value, "max_fanout")
+        max_fanout: value
+            .non_null("max_fanout")
             .map(|_| {
                 // Parsed from the text: `Value` holds no integer above `i64`.
                 written(members, "max_fanout")
@@ -186,7 +188,8 @@ fn body(value: &Value, members: &Written) -> Result<RepairOptions, String> {
                     .ok_or_else(|| format!("{ROLE}: max_fanout must be a whole number"))
             })
             .transpose()?,
-        slew: optional(value, "slew")
+        slew: value
+            .non_null("slew")
             .map(|found| slew(found, written(members, "slew").unwrap_or_default()))
             .transpose()?,
     })
@@ -216,7 +219,8 @@ fn slew(value: &Value, source: &str) -> Result<SlewOptions, String> {
         )?,
         cell_drivers: drivers(value, &members, "cell_drivers", "cell")?,
         port_drivers: drivers(value, &members, "port_drivers", "pin")?,
-        max_transition_ps: optional(value, "max_transition_ps")
+        max_transition_ps: value
+            .non_null("max_transition_ps")
             .map(|_| number(value, ROLE, "max_transition_ps"))
             .transpose()?,
         cell_max_transition_ps: entries(
@@ -227,7 +231,7 @@ fn slew(value: &Value, source: &str) -> Result<SlewOptions, String> {
             &["limit_ps"],
             |entry, _, role| {
                 Ok((
-                    text(entry, role, "cell")?.to_owned(),
+                    entry.string("cell", role)?.to_owned(),
                     number(entry, role, "limit_ps")?,
                 ))
             },
@@ -250,7 +254,7 @@ fn drivers(
         &["intrinsic_slew_ps", "slew_ps_per_ff"],
         |entry, members, role| {
             Ok((
-                text(entry, role, key)?.to_owned(),
+                entry.string(key, role)?.to_owned(),
                 SlewDriver {
                     intrinsic_slew_ps: capacitance(entry, members, role, "intrinsic_slew_ps")?,
                     slew_ps_per_ff: capacitance(entry, members, role, "slew_ps_per_ff")?,
@@ -273,7 +277,7 @@ fn entries<K: Eq + Hash, V>(
     let allowed: Vec<&str> = keys.iter().chain(values).copied().collect();
     let mut map = HashMap::new();
     let texts = written(members, name).map_or_else(Vec::new, json::elements);
-    for (index, entry) in list(value, ROLE, name)?.iter().enumerate() {
+    for (index, entry) in value.optional_array(name, ROLE)?.iter().enumerate() {
         let role = format!("{name}[{index}]");
         object(entry, &role, &allowed)?;
         let members = texts

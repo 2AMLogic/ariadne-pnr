@@ -1995,3 +1995,16 @@ fn cli_reports_an_invalid_module_name_as_json_without_emitting_def() {
         .contains(r#""class":"input","code":"invalid_identifier""#));
     assert!(!def_out.exists());
 }
+
+#[test]
+fn a_repeated_known_key_reads_as_its_first_value() {
+    let read = |text: &str| Request::parse_json(text);
+    let request = read(
+        "{\"schema\": \"ariadne-pnr/floorplan-request/1\", \
+         \"core\": {\"x0\": 0, \"y0\": 0, \"x1\": 7, \"y1\": 9, \"x1\": 8}, \
+         \"budget\": 5, \"budget\": \"x\", \"hard\": null}",
+    )
+    .unwrap();
+    assert_eq!((request.core.x1, request.budget), (7, 5));
+    assert!(request.hard.is_empty() && request.soft.is_empty());
+}
