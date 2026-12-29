@@ -608,8 +608,8 @@ Use `--die X0 Y0 X1 Y1 --core X0 Y0 X1 Y1` instead of `--utilization`,
 The `ariadne_pnr::init_floorplan` module documents the Verilog subset, row
 snapping, the track rule and the typed errors. The netlist reader is the
 engine's own; `ariadne-check` reads netlists through Yosys and shares no code
-with it. Supply wiring is added afterwards by `ariadne-power`, and well taps
-and `GCELLGRID` are not written.
+with it. Well taps and supply wiring are added afterwards by `ariadne-tap` and
+`ariadne-power`; no `GCELLGRID` is written.
 
 On the SKY130 counter of [`docs/sky130-block.md`](../docs/sky130-block.md)
 at 40 % utilization, aspect ratio 1 and a 5 um margin, the die, the 11 rows,
