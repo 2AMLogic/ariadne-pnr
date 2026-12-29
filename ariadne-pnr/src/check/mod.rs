@@ -103,7 +103,7 @@ use std::time::Duration;
 mod gates;
 pub(crate) mod json;
 mod layout;
-mod liberty;
+pub(crate) mod liberty;
 mod metrics;
 mod netlist;
 mod sha256;

@@ -3,8 +3,8 @@
 //! `def_netlist_agree` gate compares them with their DEF, and `klt equiv`
 //! (`yosys-sequential`) proves the netlist after placement, repair, clock-tree
 //! insertion and filling equivalent to the one before. The tests need `yosys`
-//! (the chain also `klt`) on `PATH`; without them they print `SKIPPED` and
-//! return, which is not evidence of a verdict. Reproduce with
+//! (the chain also `klt`) on `PATH`; where one is absent they print `SKIPPED`
+//! and return, which is not evidence of a verdict. Reproduce with
 //!
 //! ```text
 //! cargo test -p ariadne-pnr --test verilog_oracle -- --nocapture
@@ -15,20 +15,42 @@ mod common;
 use ariadne_pnr::check::{self, Status};
 use ariadne_pnr::def::{self, Design};
 use common::*;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Whether every tool is installed. A tool that is installed and fails its
+/// version probe fails the test.
 fn present(tools: &[(&str, &str)]) -> bool {
-    let ready = tools.iter().all(|(tool, flag)| {
-        Command::new(tool)
-            .arg(flag)
-            .output()
-            .is_ok_and(|output| output.status.success())
-    });
-    if !ready {
-        eprintln!("SKIPPED: this test needs yosys and klt on PATH and they are not installed");
-    }
-    ready
+    tools
+        .iter()
+        .all(|(tool, flag)| match Command::new(tool).arg(flag).output() {
+            Ok(output) => {
+                assert!(
+                    output.status.success(),
+                    "{tool} {flag} failed with {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                true
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                eprintln!("SKIPPED: this test needs {tool} on PATH and it is not installed");
+                false
+            }
+            Err(error) => panic!("cannot run {tool}: {error}"),
+        })
+}
+
+#[test]
+fn only_an_absent_tool_is_skipped() {
+    assert!(!present(&[("ariadne-no-such-tool", "-V")]));
+}
+
+#[test]
+#[should_panic(expected = "failed with")]
+fn a_tool_that_fails_its_probe_fails_the_test() {
+    present(&[("false", "-V")]);
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -464,4 +486,98 @@ fn the_netlist_after_every_netlist_editing_stage_is_equivalent() {
     .replace(".Z(", ".ZN(");
     std::fs::write(dir.join("broken.v"), netlist.replace(repeater, &inverter)).unwrap();
     assert_eq!(equivalence(&dir, "gold.v", "broken.v"), "counterexample");
+}
+
+/// Cell buses of both orders: the netlist agrees with its DEF, and one with a
+/// partly connected output bus still elaborates.
+#[test]
+fn cell_buses_of_either_order_elaborate_and_agree_with_their_def() {
+    if !present(&[("yosys", "-V")]) {
+        return;
+    }
+    let pin = |name: &str, direction: &str| {
+        format!(
+            "PIN {name} DIRECTION {direction} ; PORT LAYER M1 ; RECT 0.1 0.1 0.2 0.2 ; END END {name}\n"
+        )
+    };
+    let lef = format!(
+        "VERSION 5.8 ;\nUNITS DATABASE MICRONS 1000 ; END UNITS\n\
+         MACRO SRC CLASS CORE ; SIZE 1 BY 2 ;\n{}{}END SRC\n\
+         MACRO DST CLASS CORE ; SIZE 1 BY 2 ;\n{}{}END DST\nEND LIBRARY\n",
+        pin("D[0]", "OUTPUT"),
+        pin("D[1]", "OUTPUT"),
+        pin("A[0]", "INPUT"),
+        pin("A[1]", "INPUT"),
+    );
+    // `partial` adds `w`, whose `D[1]` is open.
+    let def = |partial: bool| {
+        let (count, component, port, net) = if partial {
+            (
+                3,
+                "- w SRC ;",
+                "- c + NET c + DIRECTION OUTPUT ;",
+                "- c ( PIN c ) ( w D[0] ) ;",
+            )
+        } else {
+            (2, "", "", "")
+        };
+        format!(
+            "VERSION 5.8 ;\nDESIGN top ;\nUNITS DISTANCE MICRONS 1000 ;\n\
+             COMPONENTS {count} ;\n- u SRC ;\n- v DST ;\n{component}\nEND COMPONENTS\n\
+             PINS {count} ;\n- a + NET a + DIRECTION OUTPUT ;\n\
+             - b + NET b + DIRECTION OUTPUT ;\n{port}\nEND PINS\n\
+             NETS {count} ;\n- a ( PIN a ) ( u D[0] ) ( v A[1] ) ;\n\
+             - b ( PIN b ) ( u D[1] ) ( v A[0] ) ;\n{net}\nEND NETS\nEND DESIGN\n"
+        )
+    };
+    for (from, to, order) in [(0, 1, "{a, b}"), (1, 0, "{b, a}")] {
+        for partial in [false, true] {
+            let dir = scratch(&format!("order-{from}-{partial}"));
+            let lib = liberty(&format!(
+                "type (T) {{ base_type : array; data_type : bit; bit_width : 2; bit_from : {from}; bit_to : {to}; downto : {}; }}\n\
+                 cell (SRC) {{ area : 1; bus (D) {{ bus_type : T; direction : output; }} }}\n\
+                 cell (DST) {{ area : 1; bus (A) {{ bus_type : T; direction : input; }} }}\n",
+                from > to
+            ));
+            for (name, text) in [
+                ("cells.lef", &lef),
+                ("cells.lib", &lib),
+                ("design.def", &def(partial)),
+            ] {
+                std::fs::write(dir.join(name), text).unwrap();
+            }
+            let file = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+            let netlist = {
+                stage(
+                    env!("CARGO_BIN_EXE_ariadne-verilog"),
+                    &[
+                        "--lef",
+                        &file("cells.lef"),
+                        "--liberty",
+                        &file("cells.lib"),
+                        "--def",
+                        &file("design.def"),
+                        "--verilog-out",
+                        &file("out.v"),
+                    ],
+                );
+                std::fs::read_to_string(dir.join("out.v")).unwrap()
+            };
+            assert!(
+                netlist.contains(&format!("SRC u (.D({order}));")),
+                "{netlist}"
+            );
+            let script = format!(
+                "read_liberty -lib {}; read_verilog {}; hierarchy -check -top top; proc; check -assert",
+                file("cells.lib"),
+                file("out.v")
+            );
+            stage("yosys", &["-q", "-p", &script]);
+            if !partial {
+                let (status, gate) =
+                    agreement(&dir, "top", r#"["cells.lef"]"#, "design.def", "out.v");
+                assert_eq!(status, Status::Pass, "{netlist}\n{gate}");
+            }
+        }
+    }
 }

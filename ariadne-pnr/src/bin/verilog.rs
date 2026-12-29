@@ -2,11 +2,13 @@
 //!
 //! ```text
 //! ariadne-verilog --lef FILE [--lef FILE ...] --def FILE --verilog-out FILE
-//!                 [--output FILE] [--include-physical] [--include-pg]
+//!                 [--liberty FILE ...] [--output FILE]
+//!                 [--include-physical] [--include-pg]
 //! ```
 //!
 //! The first `--lef` is the technology LEF and every other one a cell LEF.
-//! `--verilog-out` takes the netlist and the report, JSON of the schema
+//! Each `--liberty` gives the declared ranges of cell bus pins
+//! ([`CellBuses`]). `--verilog-out` takes the netlist and the report, JSON of the schema
 //! `ariadne-pnr/verilog/1`, goes to standard output or to `--output`. The
 //! writer is [`netlist`]. A design it refuses goes to standard error as its
 //! [`VerilogError`](ariadne_pnr::verilog::VerilogError), writes nothing and
@@ -17,7 +19,7 @@
 mod cli;
 
 use ariadne_pnr::def;
-use ariadne_pnr::verilog::{netlist, Options};
+use ariadne_pnr::verilog::{netlist, CellBuses, Options};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -25,10 +27,12 @@ const PROGRAM: &str = "ariadne-verilog";
 const USAGE: &str = "ariadne-verilog: write the structural Verilog netlist of a DEF design
 
 Usage: ariadne-verilog --lef FILE [--lef FILE ...] --def FILE --verilog-out FILE \\
-                       [--output FILE] [--include-physical] [--include-pg]
+                       [--liberty FILE ...] [--output FILE] \\
+                       [--include-physical] [--include-pg]
 
   --lef FILE          LEF 5.8 files: the technology first, then the cells
   --def FILE          DEF 5.8 design
+  --liberty FILE      Liberty of the cells, for the bit order of bus pins
   --verilog-out FILE  write the netlist here
   --output FILE       write the report here instead of standard output
   --include-physical  instantiate SOURCE DIST cells that have only supply pins
@@ -43,6 +47,7 @@ Exit status: 0 written, 1 the design is refused or an input does not read
 /// The parsed command line.
 struct Args {
     lefs: Vec<PathBuf>,
+    liberty: Vec<PathBuf>,
     def: PathBuf,
     verilog: PathBuf,
     output: Option<PathBuf>,
@@ -54,7 +59,13 @@ fn run(args: &Args) -> Result<(), cli::Failure> {
     let library = cli::library(&args.lefs)?;
     let design = def::validate(&cli::read(&args.def)?, &library)
         .map_err(|diagnostic| cli::unreadable(&args.def, &diagnostic.to_string()))?;
-    let written = netlist(&design, &library, &args.options).map_err(cli::stage)?;
+    let mut cells = CellBuses::default();
+    for path in &args.liberty {
+        cells
+            .add_liberty(&cli::read(path)?)
+            .map_err(|message| cli::unreadable(path, &message))?;
+    }
+    let written = netlist(&design, &library, &cells, &args.options).map_err(cli::stage)?;
     cli::emit_texts(
         vec![(args.verilog.clone(), written.verilog)],
         args.output.as_deref(),
@@ -65,12 +76,14 @@ fn run(args: &Args) -> Result<(), cli::Failure> {
 fn parse_args() -> Result<Args, String> {
     let (mut lefs, mut def, mut verilog, mut output) = (Vec::new(), None, None, None);
     let mut options = Options::default();
+    let mut liberty = Vec::new();
     let mut arguments = std::env::args_os().skip(1);
     while let Some(flag) = arguments.next() {
         let flag = flag.to_string_lossy().into_owned();
         let mut path = || cli::value(&flag, &mut arguments).map(PathBuf::from);
         match flag.as_str() {
             "--lef" => lefs.push(path()?),
+            "--liberty" => liberty.push(path()?),
             "--def" => def = Some(path()?),
             "--verilog-out" => verilog = Some(path()?),
             "--output" => output = Some(path()?),
@@ -91,6 +104,7 @@ fn parse_args() -> Result<Args, String> {
     )?;
     Ok(Args {
         lefs,
+        liberty,
         def,
         verilog,
         output,

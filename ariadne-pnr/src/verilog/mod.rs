@@ -25,18 +25,23 @@
 //! without `DIRECTION` are `inout` (`feedthru_as_inout`,
 //! `direction_missing`).
 //!
-//! A net is named by the port of its own name, else by its first `inout`
-//! port, else by a wire. Every other port on it is joined by an `assign`.
-//! `assign` is directional: joining two `inout` ports (`inout_alias`) or two
-//! `input` ports (`inputs_shorted`) is reported.
+//! A net is named by its `inout` port, else by the port of its own name, else
+//! by a wire. Every other port on it is joined by an `assign`. `assign` is
+//! directional: two `inout` ports on one net, `FEEDTHRU` pins included, would
+//! lose what drives one of them and are refused ([`VerilogError::InoutShort`]);
+//! two `input` ports are reported (`inputs_shorted`).
 //!
 //! # Instances
 //!
 //! Every component is an instance, whatever its placement, with named port
 //! connections in the order of its macro's pins. Macro pins `name[i]` with
-//! contiguous indices are one vector port, connected by a concatenation; an
-//! unconnected bit of a connected vector is `1'bz`
-//! (`bus_pin_partially_connected`). A `( * pin )` connection stands for that
+//! contiguous indices are one vector port, connected by a concatenation in the
+//! order of the range that [`CellBuses`] holds for it; a vector of two or more
+//! bits without that range is refused ([`VerilogError::BusRange`]). An
+//! unconnected bit of a connected vector is `1'bz` for an input pin, and for
+//! any other a wire of its own, which nothing else is on
+//! (`bus_pin_partially_connected`). The DEF has no net for such a bit, so
+//! `def_netlist_agree` of `ariadne-check` does not pass either spelling. A `( * pin )` connection stands for that
 //! pin of every component whose macro declares it and that no net names
 //! outright.
 //!
@@ -51,12 +56,14 @@
 use crate::def::{
     Component, ComponentSource, Connection, Design, Pin, PinDirection, Use, EVERY_COMPONENT,
 };
-use crate::lef::{Macro, PinUse, Technology};
+use crate::lef::{Macro, PinDirection as MacroDirection, PinUse, Technology};
 use crate::metrics::json::Writer;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+mod buses;
 mod names;
+pub use buses::CellBuses;
 use names::{bus_bit, identifier, writable};
 
 /// The schema of [`Report::to_json`].
@@ -91,6 +98,18 @@ pub enum VerilogError {
     UnknownPin { component: String, pin: String },
     /// A net names a top-level pin that `PINS` does not hold.
     UnknownTopPin { net: String, pin: String },
+    /// Two `inout` ports are on one net.
+    InoutShort {
+        net: String,
+        first: String,
+        second: String,
+    },
+    /// The order of a connected bus pin's bits is not established.
+    BusRange {
+        component: String,
+        model: String,
+        pin: String,
+    },
     /// One pin is on two nets.
     ConflictingConnection {
         endpoint: String,
@@ -122,6 +141,18 @@ impl fmt::Display for VerilogError {
             Self::UnknownTopPin { net, pin } => {
                 write!(f, "net {net} names the unknown top-level pin {pin}")
             }
+            Self::InoutShort { net, first, second } => write!(
+                f,
+                "net {net} joins the inout ports {first} and {second}, which assign cannot"
+            ),
+            Self::BusRange {
+                component,
+                model,
+                pin,
+            } => write!(
+                f,
+                "component {component} needs the Liberty range of the bus {pin} of {model}"
+            ),
             Self::ConflictingConnection {
                 endpoint,
                 first,
@@ -282,10 +313,12 @@ struct Declaration<'a> {
     bits: Vec<(&'a Pin, String)>,
 }
 
-/// The netlist of `design`, whose component macros are those of `library`.
+/// The netlist of `design`, whose component macros are those of `library` and
+/// whose cell bus ranges are those of `cells`.
 pub fn netlist(
     design: &Design,
     library: &Technology,
+    cells: &CellBuses,
     options: &Options,
 ) -> Result<Netlist, VerilogError> {
     let mut report = Report {
@@ -452,10 +485,16 @@ pub fn netlist(
             continue;
         }
         let ports = &on_net[n];
-        let base = ports
-            .iter()
-            .position(|(pin, _, _)| pin.name == net.name)
-            .or_else(|| ports.iter().position(|(_, _, keyword)| *keyword == "inout"));
+        let mut inouts = (0..ports.len()).filter(|&i| ports[i].2 == "inout");
+        let inout = inouts.next();
+        if let (Some(first), Some(second)) = (inout, inouts.next()) {
+            return Err(VerilogError::InoutShort {
+                net: net.name.to_owned(),
+                first: ports[first].0.name.clone(),
+                second: ports[second].0.name.clone(),
+            });
+        }
+        let base = inout.or_else(|| ports.iter().position(|(pin, _, _)| pin.name == net.name));
         signals[n] = match base {
             Some(base) => ports[base].1.to_owned(),
             None => {
@@ -493,13 +532,7 @@ pub fn netlist(
             } else {
                 format!("{expression} = {signal}")
             });
-            if *keyword == "inout" {
-                report.diagnose(
-                    "inout_alias",
-                    &pin.name,
-                    "an inout port is joined by a directional assign",
-                );
-            } else if *keyword == "input" {
+            if *keyword == "input" {
                 if driven {
                     report.diagnose(
                         "inputs_shorted",
@@ -534,14 +567,13 @@ pub fn netlist(
         report.buses += usize::from(port.range.is_some());
         report.port_bits += port.bits.len();
     }
-    report.wires = wires.len();
-    report.assigns = assigns.len();
-    for wire in wires {
-        text += &format!("  wire {wire};\n");
-    }
-    for assign in assigns {
-        text += &format!("  assign {assign};\n");
-    }
+    let mut open = OpenBits {
+        taken: &taken,
+        nets: &net_index,
+        used: renamed,
+        wires,
+    };
+    let mut body = String::new();
     for (component, instance) in design.components.iter().zip(&instances) {
         if !instance.emitted {
             report.skipped_physical += 1;
@@ -549,19 +581,63 @@ pub fn netlist(
         }
         report.instances += 1;
         check_name("macro", &component.model)?;
-        let connections = connections(&component.name, instance, &signals, options, &mut report)?;
-        text += &format!(
+        let connections = connections(
+            &component.name,
+            instance,
+            &signals,
+            cells,
+            options,
+            &mut open,
+            &mut report,
+        )?;
+        body += &format!(
             "  {} {} ({});\n",
             identifier(&component.model),
             identifier(&component.name),
             connections.join(", ")
         );
     }
+    report.wires = open.wires.len();
+    report.assigns = assigns.len();
+    for wire in open.wires {
+        text += &format!("  wire {wire};\n");
+    }
+    for assign in assigns {
+        text += &format!("  assign {assign};\n");
+    }
+    text += &body;
     text += "endmodule\n";
     Ok(Netlist {
         verilog: text,
         report,
     })
+}
+
+/// The wires of the module, and the names a new one must avoid.
+struct OpenBits<'a> {
+    taken: &'a HashSet<&'a str>,
+    nets: &'a HashMap<&'a str, usize>,
+    used: HashSet<String>,
+    wires: Vec<String>,
+}
+
+impl OpenBits<'_> {
+    /// Declares a wire that nothing else is on, for one open bit of a pin.
+    fn declare(&mut self, stem: &str) -> String {
+        let mut suffix = 0_u64;
+        let mut name = format!("{stem}$nc");
+        while self.taken.contains(name.as_str())
+            || self.nets.contains_key(name.as_str())
+            || self.used.contains(&name)
+        {
+            suffix += 1;
+            name = format!("{stem}$nc{suffix}");
+        }
+        let wire = identifier(&name).into_owned();
+        self.used.insert(name);
+        self.wires.push(wire.clone());
+        wire
+    }
 }
 
 fn check_name(kind: &'static str, name: &str) -> Result<(), VerilogError> {
@@ -730,7 +806,9 @@ fn connections(
     component: &str,
     instance: &Instance<'_>,
     signals: &[String],
+    cells: &CellBuses,
     options: &Options,
+    open: &mut OpenBits<'_>,
     report: &mut Report,
 ) -> Result<Vec<String>, VerilogError> {
     let (names, nets): (Vec<&str>, Vec<Option<usize>>) = instance
@@ -752,24 +830,48 @@ fn connections(
             if !done.insert(stem) || bits.iter().all(|&(_, member)| nets[member].is_none()) {
                 continue;
             }
+            let model = &instance.macro_.name;
+            let (high, low) = (bits[0].0, bits[bits.len() - 1].0);
+            let ascending = if high == low {
+                false
+            } else {
+                cells
+                    .ascending(model, stem, low, high)
+                    .ok_or_else(|| VerilogError::BusRange {
+                        component: component.to_owned(),
+                        model: model.clone(),
+                        pin: stem.to_owned(),
+                    })?
+            };
+            // Leftmost first: `bits` has the greatest index first.
+            let mut ordered = bits.clone();
+            if ascending {
+                ordered.reverse();
+            }
             let mut partial = false;
-            let values: Vec<&str> = bits
+            let values: Vec<String> = ordered
                 .iter()
-                .map(|&(_, member)| {
-                    nets[member].map_or_else(
-                        || {
-                            partial = true;
-                            "1'bz"
-                        },
-                        |net| signals[net].as_str(),
-                    )
+                .map(|&(index, member)| {
+                    if let Some(net) = nets[member] {
+                        return signals[net].clone();
+                    }
+                    partial = true;
+                    // A constant is legal on an input only.
+                    let input = instance.macro_.pins.iter().any(|pin| {
+                        pin.name == names[member] && pin.direction == MacroDirection::Input
+                    });
+                    if input {
+                        "1'bz".to_owned()
+                    } else {
+                        open.declare(&format!("{component}.{stem}[{index}]"))
+                    }
                 })
                 .collect();
             if partial {
                 report.diagnose(
                     "bus_pin_partially_connected",
                     &format!("{component} {stem}"),
-                    "the unconnected bits are written 1'bz",
+                    "an unconnected input bit is 1'bz, any other a wire of its own",
                 );
             }
             connections.push(format!(".{}({{{}}})", identifier(stem), values.join(", ")));

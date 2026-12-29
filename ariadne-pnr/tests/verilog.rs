@@ -4,7 +4,7 @@
 //! them.
 use ariadne_pnr::def::{self, Design};
 use ariadne_pnr::lef::{self, Technology};
-use ariadne_pnr::verilog::{netlist, Netlist, Options, VerilogError, MAX_DIAGNOSTICS};
+use ariadne_pnr::verilog::{netlist, CellBuses, Netlist, Options, VerilogError, MAX_DIAGNOSTICS};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -33,12 +33,25 @@ fn pin(name: &str, net: &str, direction: &str) -> String {
     format!("{name} + NET {net} + DIRECTION {direction}")
 }
 
+/// The bus `D` of `BUS2`, declared from `from` to `to`.
+fn buses(from: u32, to: u32) -> CellBuses {
+    let mut cells = CellBuses::default();
+    cells
+        .add_liberty(&format!(
+            "library (L) {{ type (T) {{ bit_from : {from}; bit_to : {to}; downto : {}; }}\n\
+             cell (BUS2) {{ bus (D) {{ bus_type : T; direction : input; }} }} }}\n",
+            from >= to
+        ))
+        .unwrap();
+    cells
+}
+
 fn write(design: &Design) -> Netlist {
-    netlist(design, &library(), &Options::default()).unwrap()
+    netlist(design, &library(), &buses(1, 0), &Options::default()).unwrap()
 }
 
 fn refused(design: &Design) -> VerilogError {
-    netlist(design, &library(), &Options::default()).unwrap_err()
+    netlist(design, &library(), &buses(1, 0), &Options::default()).unwrap_err()
 }
 
 fn codes(written: &Netlist) -> Vec<&'static str> {
@@ -166,6 +179,34 @@ fn a_bus_pin_of_a_cell_is_one_concatenation() {
 }
 
 #[test]
+fn an_open_bit_of_an_output_bus_is_a_wire_of_its_own() {
+    let lef = std::fs::read_to_string(format!("{DIR}/cells.lef")).unwrap();
+    for direction in ["OUTPUT", "INOUT"] {
+        let mut text = lef.clone();
+        for bit in ["D[0]", "D[1]"] {
+            text = text.replace(
+                &format!("PIN {bit} DIRECTION INPUT"),
+                &format!("PIN {bit} DIRECTION {direction}"),
+            );
+        }
+        // A net already has the name the open bit would take.
+        let design = design(
+            "",
+            &["v BUS2", "u INV"],
+            &[&pin("a", "a", "OUTPUT")],
+            &["a ( PIN a ) ( v D[0] )", "v.D[1]$nc ( u A )"],
+        );
+        let library = lef::parse(&text).unwrap();
+        let written = netlist(&design, &library, &buses(1, 0), &Options::default()).unwrap();
+        has(&written, r"  wire \v.D[1]$nc1 ;");
+        has(&written, r"  BUS2 v (.D({\v.D[1]$nc1 , a}));");
+        assert!(!written.verilog.contains("1'bz"));
+        assert_eq!(codes(&written), ["bus_pin_partially_connected"]);
+        assert_eq!(written.report.wires, 2);
+    }
+}
+
+#[test]
 fn a_port_on_a_net_of_another_name_is_assigned() {
     let written = write(&design(
         "",
@@ -194,38 +235,69 @@ fn a_port_on_a_net_of_another_name_is_assigned() {
 }
 
 #[test]
-fn inout_and_shorted_input_ports_are_reported() {
+fn an_inout_port_names_its_net_and_shorted_inputs_are_reported() {
     let written = write(&design(
         "",
         &["u INV"],
         &[
-            &pin("out", "n", "OUTPUT"),
+            // The output has the net's name; the inout still names the net.
+            &pin("n", "n", "OUTPUT"),
             &pin("io", "n", "INOUT"),
             &pin("p", "p", "INPUT"),
             &pin("q", "p", "INPUT"),
             &pin("f", "f", "FEEDTHRU"),
-            &pin("g", "f", "FEEDTHRU"),
             "h + NET h",
         ],
         &["n ( u A ) ( PIN io )"],
     ));
-    // The inout port names the net: a wire could not carry what drives it.
     has(&written, "  INV u (.A(io));");
-    has(&written, "  assign out = io;");
+    has(&written, "  assign n = io;");
     has(&written, "  assign p = q;");
-    has(&written, "  assign g = f;");
     has(&written, "  inout f;");
     has(&written, "  inout h;");
     assert_eq!(
         codes(&written),
-        [
-            "feedthru_as_inout",
-            "feedthru_as_inout",
-            "direction_missing",
-            "inputs_shorted",
-            "inout_alias"
-        ]
+        ["feedthru_as_inout", "direction_missing", "inputs_shorted"]
     );
+}
+
+#[test]
+fn two_inout_ports_on_one_net_are_refused() {
+    for direction in ["INOUT", "FEEDTHRU"] {
+        let pins = [pin("f", "f", direction), pin("g", "f", direction)];
+        let error = refused(&design("", &[], &[&pins[0], &pins[1]], &[]));
+        assert_eq!(
+            error.to_string(),
+            "net f joins the inout ports f and g, which assign cannot"
+        );
+    }
+}
+
+#[test]
+fn a_cell_bus_is_concatenated_in_its_declared_order() {
+    let design = design(
+        "",
+        &["u BUS2"],
+        &[&pin("a", "a", "INPUT"), &pin("b", "b", "INPUT")],
+        &["a ( PIN a ) ( u D[0] )", "b ( PIN b ) ( u D[1] )"],
+    );
+    let run = |cells: &CellBuses| netlist(&design, &library(), cells, &Options::default());
+    has(&run(&buses(1, 0)).unwrap(), "  BUS2 u (.D({b, a}));");
+    has(&run(&buses(0, 1)).unwrap(), "  BUS2 u (.D({a, b}));");
+    // No range, another range, and two that disagree establish no order.
+    let mut disagreeing = buses(0, 1);
+    disagreeing
+        .add_liberty(
+            "library (M) { type (T) { bit_from : 1; bit_to : 0; }\n\
+             cell (BUS2) { bus (D) { bus_type : T; } } }\n",
+        )
+        .unwrap();
+    for cells in [CellBuses::default(), buses(2, 1), disagreeing] {
+        assert_eq!(
+            run(&cells).unwrap_err().to_string(),
+            "component u needs the Liberty range of the bus D of BUS2"
+        );
+    }
 }
 
 #[test]
@@ -304,7 +376,7 @@ fn physical_cells_and_supplies_are_left_out_unless_asked_for() {
             include_physical,
             include_pg,
         };
-        netlist(&supplied(), &library(), &options).unwrap()
+        netlist(&supplied(), &library(), &CellBuses::default(), &options).unwrap()
     };
     let logic = run(false, false);
     assert_eq!(
@@ -429,7 +501,8 @@ fn the_command_writes_both_outputs_and_keeps_its_exit_statuses() {
     let done = run(&[&good[..], &["--output", report_text]].concat());
     assert_eq!(done.status.code(), Some(0), "{done:?}");
     assert!(done.stdout.is_empty());
-    let expected = netlist(&supplied(), &library(), &Options::default()).unwrap();
+    let cells = CellBuses::default();
+    let expected = netlist(&supplied(), &library(), &cells, &Options::default()).unwrap();
     assert_eq!(std::fs::read_to_string(&out).unwrap(), expected.verilog);
     let json = format!("{}\n", expected.report.to_json());
     assert_eq!(std::fs::read_to_string(&report).unwrap(), json);
