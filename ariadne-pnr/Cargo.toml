@@ -27,6 +27,10 @@ name = "ariadne-fill"
 path = "src/bin/fill.rs"
 
 [[bin]]
+name = "ariadne-tap"
+path = "src/bin/tap.rs"
+
+[[bin]]
 name = "ariadne-place"
 path = "src/bin/place.rs"
 

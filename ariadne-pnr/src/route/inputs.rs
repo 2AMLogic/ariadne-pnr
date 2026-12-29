@@ -167,6 +167,15 @@
 //!   the net's own metal. A stop reachable by ordinary wire can still
 //!   reserve a via for the net. The distance from the edge is the wire
 //!   length and cost.
+//! - *Off-track via*: only where the three kinds above give a port nothing,
+//!   as on a pin narrower than its track's wire. Put a via from the pin's
+//!   layer to the layer above on a track of that layer, move it along the
+//!   track until its lower pad lies inside one rectangle of the port, and
+//!   wire it on the upper layer to a stop at most two track intervals away.
+//!   The via's cut and upper pad and the wire clear the same obstacle check
+//!   as every other attachment. The node is on the upper layer; the length
+//!   and cost are the wire's. A via that must leave the track of the upper
+//!   layer, or the outline of one port rectangle, is not tried.
 //! - *Jog*: also try the nearest noncrossing track on either side within
 //!   one local track interval. Beyond the outermost track, use the adjacent
 //!   interval, or the stated step for a single track. Each stop on that track
@@ -426,6 +435,18 @@ pub enum AccessKind {
     /// Existing pin metal at the crossing, with landing fill if needed.
     /// Adds no wire length.
     Pin,
+    /// A via off the track of the terminal's metal, with its pad on that
+    /// layer inside the pin, and a wire on the layer above from the via to
+    /// the node. Generated only for a terminal shape set that no other kind
+    /// reaches.
+    Offset {
+        /// The definition, an index into [`Inputs::vias`].
+        via: usize,
+        /// The via's origin in DEF database units.
+        x: i64,
+        /// The via's origin in DEF database units.
+        y: i64,
+    },
 }
 
 /// A node at which a terminal is reached and the physical shape of its attachment.
@@ -437,19 +458,27 @@ pub struct Access {
     pub kind: AccessKind,
     /// Draw every rectangle on the node's layer, in twice the DEF database
     /// units. Strokes come first, followed by any corner or landing fill.
-    /// A via landing can require several connected pad rectangles.
+    /// A via landing can require several connected pad rectangles. An
+    /// [`AccessKind::Offset`] holds its wire and then its via's pads on the
+    /// node's layer; the via's other shapes are those of its definition.
     pub shapes: Vec<[i128; 4]>,
 }
 
 impl Access {
     fn layer_rects(&self, layer: usize, wire_width: i64) -> impl Iterator<Item = LayerRect> + '_ {
-        let width = match self.kind {
-            AccessKind::Via => pad_width(&self.shapes),
-            _ => 2 * i128::from(wire_width),
+        let wire = 2 * i128::from(wire_width);
+        // A split pad keeps the width of the whole pad.
+        let (first, rest) = match self.kind {
+            AccessKind::Via => {
+                let pad = pad_width(&self.shapes);
+                (pad, pad)
+            }
+            AccessKind::Offset { .. } => (wire, pad_width(self.shapes.get(1..).unwrap_or(&[]))),
+            _ => (wire, wire),
         };
-        self.shapes
-            .iter()
-            .map(move |&r| LayerRect::new(layer, r).with_width(width))
+        self.shapes.iter().enumerate().map(move |(i, &r)| {
+            LayerRect::new(layer, r).with_width(if i == 0 { first } else { rest })
+        })
     }
 }
 
@@ -576,7 +605,7 @@ impl Inputs {
             &self.vias,
             &self.blocked,
             &self.conflicts,
-            landings(&self.nets, &self.layers)?,
+            landings(&self.nets, &self.layers, &self.contacts.via_pads)?,
             &self.reserved,
         )?;
         graph.wire_widths.clone_from(&self.contacts.widths);
@@ -628,8 +657,29 @@ impl Inputs {
 
     fn route_nets(&self, nets: &[Net], options: &Options) -> Result<Routing, DetailedError> {
         let mut routing = detailed::route(&self.graph()?, nets, options)?;
+        for route in &routing.routes {
+            routing.vias += self.offset_vias(route).len() as u64;
+        }
         self.report_same_net_spacing(&mut routing)?;
         Ok(routing)
+    }
+
+    /// The off-track vias drawn for the moves of one net, as `(node layer, x,
+    /// y, via)`. Attachments sharing a via count it once, as it is written.
+    pub(super) fn offset_vias(&self, route: &[Move]) -> BTreeSet<(usize, i64, i64, usize)> {
+        route
+            .iter()
+            .filter_map(|&m| {
+                let Move::Access(id) = m else {
+                    return None;
+                };
+                let access = self.access(id)?;
+                match access.kind {
+                    AccessKind::Offset { via, x, y } => Some((access.node.layer, x, y, via)),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     /// The LEF name of routing layer `layer` of the graph.
@@ -727,7 +777,11 @@ fn access_length(doubled: u128, layer: usize) -> Result<u64, DetailedError> {
 }
 
 /// Access moves follow the wire and via moves, in input order.
-fn landings(nets: &[NetInput], layers: &[Layer]) -> Result<Vec<Landing>, DetailedError> {
+fn landings(
+    nets: &[NetInput],
+    layers: &[Layer],
+    via_pads: &[[Vec<Rect>; 2]],
+) -> Result<Vec<Landing>, DetailedError> {
     let mut out = Vec::new();
     for (net, input) in nets.iter().enumerate() {
         for (terminal, port) in input.terminals.iter().enumerate() {
@@ -750,14 +804,27 @@ fn landings(nets: &[NetInput], layers: &[Layer]) -> Result<Vec<Landing>, Detaile
                 };
                 let length = if matches!(access.kind, AccessKind::Via | AccessKind::Pin) {
                     0
+                } else if matches!(access.kind, AccessKind::Offset { .. }) {
+                    access.cost
                 } else {
                     let [wire, ..] = access.shapes.as_slice() else {
                         return Err(DetailedError::NoSuchMove(Move::Access(id)));
                     };
                     access_length(wire[axis + 2].abs_diff(wire[axis]), access.node.layer)?
                 };
+                let below = match access.kind {
+                    AccessKind::Offset { via, x, y } => {
+                        let (x, y) = doubled((x, y));
+                        via_pads[via][0]
+                            .iter()
+                            .map(|&[x0, y0, x1, y1]| [x + x0, y + y0, x + x1, y + y1])
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                };
                 out.push(Landing {
                     id,
+                    below,
                     node: access.node,
                     length,
                     shapes: access.shapes.clone(),
@@ -1307,6 +1374,8 @@ struct Ctx<'c> {
     excluded: &'c BTreeSet<(usize, &'c str)>,
     reusable_vias: &'c BTreeMap<usize, &'c str>,
     bins: &'c Bins,
+    /// The via definitions of the graph, in graph order.
+    defs: &'c [&'c ViaDef],
     /// The shapes of each move, in graph order.
     shapes: &'c [MoveShapes],
 }
@@ -2102,7 +2171,9 @@ impl<'a> Derive<'a> {
             least[grid.tech] = 2 * i128::from(grid.step);
         }
         let bins = Bins::new(self.shapes.iter().map(|s| s.geometry.extent()), &least)?;
-        let defs: Vec<&ViaDef> = self.vias.iter().filter(|def| def.stack.is_some()).collect();
+        // Taken out of `self`, which the terminals below borrow mutably.
+        let via_defs = std::mem::take(&mut self.vias);
+        let defs: Vec<&ViaDef> = via_defs.iter().filter(|def| def.stack.is_some()).collect();
         // Every admitted pad contains the origin. Expand that point to the
         // greatest reach of any pad on the layer to bound the crossing search.
         let mut pad_bounds = vec![[0; 4]; grids.len()];
@@ -2160,6 +2231,7 @@ impl<'a> Derive<'a> {
             excluded: &excluded,
             reusable_vias: &reusable_vias,
             bins: &bins,
+            defs: &defs,
             shapes: &move_shapes,
         };
         let (nets, opened) = self.terminals(&ctx, &pins)?;
@@ -2188,7 +2260,7 @@ impl<'a> Derive<'a> {
             .into_iter()
             .map(|(m, net)| (graph.get(m).expect("a move of the graph"), net))
             .collect();
-        let landings = landings(&nets, &layers).map_err(Error::Kernel)?;
+        let landings = landings(&nets, &layers, &contacts.via_pads).map_err(Error::Kernel)?;
         drop(graph);
         for landing in &landings {
             let AccessId {
@@ -2198,7 +2270,19 @@ impl<'a> Derive<'a> {
             } = landing.id;
             let a = &nets[net].terminals[terminal].access[candidate];
             let layer = grids[a.node.layer].tech;
-            move_shapes.push(a.layer_rects(layer, grids[a.node.layer].width).collect());
+            let mut shapes: MoveShapes = a.layer_rects(layer, grids[a.node.layer].width).collect();
+            if let AccessKind::Offset { via, x, y } = a.kind {
+                // The pads on the node's layer are among `a.shapes`.
+                let (x, y) = doubled((x, y));
+                shapes.extend(
+                    defs[via]
+                        .shapes
+                        .iter()
+                        .filter(|s| s.layer != layer && has_area(&s.rect))
+                        .map(|s| s.placed(|(px, py)| (px + x, py + y))),
+                );
+            }
+            move_shapes.push(shapes);
         }
         let mut graph = Graph::with_access(&layers, &vias, &blocked, &[], landings, &reserved)
             .map_err(Error::Kernel)?;
@@ -4099,7 +4183,7 @@ impl<'a> Derive<'a> {
         remaining: &mut usize,
     ) -> Result<Terminal, Error> {
         let mut access = Vec::new();
-        for shape in &self.shapes[shapes] {
+        for shape in &self.shapes[shapes.clone()] {
             let shape = &shape.geometry;
             if let Some(routing) = self.routing(shape.layer) {
                 self.access(
@@ -4113,11 +4197,149 @@ impl<'a> Derive<'a> {
                 )?;
             }
         }
+        if access.is_empty() {
+            for shape in &self.shapes[shapes] {
+                let shape = &shape.geometry;
+                if let Some(routing) = self.routing(shape.layer) {
+                    self.offset_access(
+                        ctx,
+                        net,
+                        routing,
+                        &shape.rect,
+                        &mut access,
+                        opened,
+                        remaining,
+                    )?;
+                }
+            }
+        }
         Ok(Terminal {
             label,
             access,
             dropped: 0,
         })
+    }
+
+    /// Candidates through a via up from the terminal's layer whose origin is
+    /// off that layer's track: on a track of the layer above, moved along it
+    /// until the lower pad lies inside the pin, and wired back to a stop at
+    /// most two track steps away. The lower pad adds no metal there. Per
+    /// node, the first definition in graph order that is clear is taken.
+    #[allow(clippy::too_many_arguments)]
+    fn offset_access(
+        &self,
+        ctx: &Ctx,
+        net: &str,
+        routing: usize,
+        rect: &Rect,
+        out: &mut Vec<Access>,
+        opened: &mut BTreeSet<usize>,
+        remaining: &mut usize,
+    ) -> Result<(), Error> {
+        let above = routing + 1;
+        let Some(grid) = ctx.grids.get(above) else {
+            return Ok(());
+        };
+        let (pin_layer, layer) = (ctx.grids[routing].tech, grid.tech);
+        let horizontal = grid.direction == Direction::Horizontal;
+        let (along, across) = if horizontal { (0, 1) } else { (1, 0) };
+        let half = i128::from(grid.width);
+        let stops = &ctx.graph.layers()[above].stops;
+        let mut taken = BTreeSet::new();
+        for (via, def) in ctx.defs.iter().enumerate() {
+            if def.stack != Some((routing, above)) {
+                continue;
+            }
+            let Some(pad) = def
+                .shapes
+                .iter()
+                .filter(|s| s.layer == pin_layer && has_area(&s.rect))
+                .map(|s| s.rect)
+                .reduce(union_bounds)
+            else {
+                continue;
+            };
+            // Where the via's origin keeps the lower pad inside the pin.
+            let lo = [rect[0] - pad[0], rect[1] - pad[1]];
+            let hi = [rect[2] - pad[2], rect[3] - pad[3]];
+            if lo[0] > hi[0] || lo[1] > hi[1] {
+                continue;
+            }
+            for i in coordinate_range(&grid.tracks, lo[across], hi[across]) {
+                let track = grid.tracks[i];
+                let reach = 4 * i128::from(grid.local_step(i));
+                for &stop in &stops[coordinate_range(stops, lo[along] - reach, hi[along] + reach)] {
+                    if taken.contains(&(track, stop)) {
+                        continue;
+                    }
+                    let s = 2 * i128::from(stop);
+                    // Toward the stop as far as the pin allows, on a whole
+                    // database unit. A tight fit may hold none.
+                    let (min, max) = (lo[along] + (lo[along] & 1), hi[along] - (hi[along] & 1));
+                    if min > max {
+                        continue;
+                    }
+                    let v = s.clamp(min, max);
+                    if s.abs_diff(v) > reach.unsigned_abs() {
+                        continue;
+                    }
+                    let t = 2 * i128::from(track);
+                    let mut origin = [0; 2];
+                    origin[along] = v;
+                    origin[across] = t;
+                    let placed: Vec<LayerRect> = def
+                        .shapes
+                        .iter()
+                        .filter(|s| has_area(&s.rect))
+                        .map(|s| s.placed(|(x, y)| (x + origin[0], y + origin[1])))
+                        .collect();
+                    let mut wire = [0; 4];
+                    wire[along] = s.min(v) - half;
+                    wire[along + 2] = s.max(v) + half;
+                    wire[across] = t - half;
+                    wire[across + 2] = t + half;
+                    if placed
+                        .iter()
+                        .copied()
+                        .chain([LayerRect::new(layer, wire).with_width(2 * half)])
+                        .any(|s| self.shape_blocked(ctx.bins, &s, Some(net)))
+                    {
+                        continue;
+                    }
+                    let node = if horizontal {
+                        Node {
+                            layer: above,
+                            x: stop,
+                            y: track,
+                        }
+                    } else {
+                        Node {
+                            layer: above,
+                            x: track,
+                            y: stop,
+                        }
+                    };
+                    let (Ok(x), Ok(y)) =
+                        (i64::try_from(origin[0] / 2), i64::try_from(origin[1] / 2))
+                    else {
+                        continue;
+                    };
+                    let shapes: Vec<Rect> = std::iter::once(wire)
+                        .chain(placed.iter().filter(|s| s.layer == layer).map(|s| s.rect))
+                        .collect();
+                    self.reserve_stub_vias(ctx, net, node, &shapes, opened);
+                    charge_access(remaining, placed.len() + 1)?;
+                    taken.insert((track, stop));
+                    out.push(Access {
+                        node,
+                        cost: access_length(s.abs_diff(v), above).map_err(Error::Kernel)?,
+                        kind: AccessKind::Offset { via, x, y },
+                        shapes,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn finish_terminals(

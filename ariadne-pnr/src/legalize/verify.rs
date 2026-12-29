@@ -3,7 +3,7 @@
 //! intervals and row assignment, and a footprint's keep-out hits by
 //! comparing rectangles rather than through the blocked sites.
 use super::regions::{contains, rects, Confinement};
-use super::{flipped, occupy, overlap_witnesses, LegalizeError, Model, Rect};
+use super::{occupy, orientation_fits_row, overlap_witnesses, LegalizeError, Model, Rect};
 use crate::def::{Design, Placement};
 use crate::lef::Technology;
 
@@ -242,11 +242,12 @@ pub(crate) fn verify_with(
         // The rails stay on the row's when the cell is upside down exactly
         // when the row is. Of the two orientations that do so, the one that
         // is not the row's own is its mirror image about the y axis.
-        let orientation = position.orientation;
-        let rails = flipped(orientation).is_some_and(|cell| Some(cell) == flipped(row.orientation));
-        let allowed = model.cells[index].allows(orientation)
-            && (orientation == row.orientation || site.symmetric_y);
-        if !(rails && allowed) {
+        if !orientation_fits_row(
+            row.orientation,
+            position.orientation,
+            model.cells[index].symmetry,
+            site.symmetric_y,
+        ) {
             result.record(ViolationKind::WrongOrientation, name, None);
         }
     }

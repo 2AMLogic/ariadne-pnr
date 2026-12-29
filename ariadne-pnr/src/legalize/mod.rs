@@ -10,6 +10,7 @@
 //! [`site_intervals`] lists the free sites of the rows, those no immutable
 //! footprint and no keep-out meets, and [`empty_site_intervals`] those no
 //! placed footprint occupies either, and [`fill`] puts filler cells on them.
+//! Before placement, [`tap`] adds the well-tap cells as `FIXED` components.
 //!
 //! # Sources
 //!
@@ -263,6 +264,7 @@ mod abacus;
 mod fill;
 mod partial;
 mod regions;
+mod tap;
 mod verify;
 
 use abacus::free_intervals;
@@ -278,6 +280,9 @@ pub(crate) use regions::{
 };
 pub use regions::{
     owned_site_intervals, region_compliance, OwnedInterval, RegionCompliance, Regions, MAX_REGIONS,
+};
+pub use tap::{
+    tap, TapError, TapReport, TapRow, Tapped, MAX_TAP_ROWS, MAX_TAP_ROW_SITES, TAP_SCHEMA,
 };
 pub(crate) use verify::verify_with;
 pub use verify::{verify, Verification, Violation, ViolationKind, MAX_VIOLATIONS};
@@ -770,14 +775,6 @@ struct Cell {
     symmetry: [bool; 3],
 }
 
-impl Cell {
-    /// Whether the macro's `SYMMETRY` allows the orientation: whether the
-    /// mirror images and the quarter turn it names generate it from `N`.
-    fn allows(&self, orientation: Orientation) -> bool {
-        orientation_allowed(self.symmetry, orientation)
-    }
-}
-
 /// Whether the `SYMMETRY` flags `[x, y, r90]` of a macro allow the
 /// orientation: whether the mirror images and the quarter turn they name
 /// generate it from `N`.
@@ -790,6 +787,19 @@ pub(crate) fn orientation_allowed([x, y, r90]: [bool; 3], orientation: Orientati
         Orientation::W | Orientation::E => r90,
         Orientation::FW | Orientation::FE => r90 && (x || y),
     }
+}
+
+/// Whether a placed orientation aligns the rails with a horizontal row
+/// and is allowed by both the macro and the site.
+fn orientation_fits_row(
+    row: Orientation,
+    orientation: Orientation,
+    symmetry: [bool; 3],
+    site_symmetric_y: bool,
+) -> bool {
+    flipped(orientation).is_some_and(|cell| Some(cell) == flipped(row))
+        && (orientation == row || site_symmetric_y)
+        && orientation_allowed(symmetry, orientation)
 }
 
 /// The orientation a cell of `SYMMETRY` flags `symmetry` takes in a row of

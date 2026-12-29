@@ -54,9 +54,10 @@ The `ariadne-place-pins`, `ariadne-place`, `ariadne-repair`, `ariadne-cts` and
 repair, clock-tree buffering and routing from LEF and DEF files, each
 writing the DEF of its stage and the stage's JSON report, so a design goes
 through the flow from a script
-([`ariadne-pnr/README.md`](ariadne-pnr/README.md)). `ariadne-fill` then fills
-the empty row sites of a placed design with filler cells, and `ariadne-gds`
-streams routed wiring to GDSII for an external DRC.
+([`ariadne-pnr/README.md`](ariadne-pnr/README.md)). `ariadne-tap` adds well-tap
+cells to a floorplan's rows before placement. `ariadne-fill` fills the empty
+row sites of a placed design with filler cells. `ariadne-gds` streams routed
+wiring to GDSII for an external DRC.
 
 ## Why build this
 

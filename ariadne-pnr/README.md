@@ -795,6 +795,53 @@ cargo run -p ariadne-pnr --bin ariadne-route -- \
     --def-out routed.def --output route.json
 ```
 
+**Well-tap insertion.** `ariadne-tap` takes a floorplanned DEF, a
+`CLASS CORE WELLTAP` macro and a maximum distance in DEF database units,
+and writes the DEF with taps appended to `COMPONENTS` as `+ SOURCE DIST + FIXED` entries
+(`legalize::tap`). Existing components and nets do not change. Run it before
+placement: placement, clock-tree buffering and filler insertion keep `FIXED`
+components where they are, and `ariadne-power` connects the taps' supply pins.
+The distance is an input; no process value is built in.
+
+```
+cargo run -p ariadne-pnr --bin ariadne-tap -- \
+    --lef tech.lef --lef cells.lef --def floorplan.def \
+    --tap TAPCELL --max-distance DBU \
+    --def-out tapped.def --output tap.json
+```
+
+The distance is defined as follows:
+
+- It is measured **along the row**. Only taps of the same `ROW` count, not
+  those of a row above, below or abutting.
+- It runs to the tap's **farther edge**, since LEF does not say where in the
+  cell the well contact is.
+- Coverage extends across the whole declared `ROW`, including points under
+  fixed components, blockages and halos. Each `ROW` fragment in a cut
+  floorplan gets its own coverage.
+
+A new tap fits on the row's site grid inside the die. It takes the row's
+orientation or its y mirror where the site and macro allow it. It overlaps no
+`FIXED` or `COVER` component, stays out of hard and `SOFT` placement
+blockages and halos, and does not straddle a `FENCE` boundary. Its name
+must resolve to a compatible region under any matching `GROUPS` membership.
+`PARTIAL` blockages constrain movable cells, which can be placed later
+around the fixed taps. Each row gets the fewest new taps that cover it. An
+existing fixed or cover instance of the tap macro counts if it fits on the
+grid inside the die and has a legal orientation. A second run adds no taps.
+If any row cannot be covered, the command names the row, exits 1 and writes
+nothing.
+
+The report is `ariadne-pnr/tap/1`: `macro`, `max_distance`, `taps`,
+`existing_taps`, `row_count` and the first 256 `rows` (name, one coverage
+segment per row, taps added). `tests/tap.rs` checks coverage independently,
+compares tap counts with an exhaustive search on small rows and runs
+OpenROAD's `check_placement` on a tapped design where OpenROAD is installed.
+
+```
+cargo test -p ariadne-pnr --test tap
+```
+
 **Filler insertion.** `ariadne-fill` takes a placed DEF and one `--filler
 MACRO` per filler cell, and writes the DEF with the empty row sites filled by
 `legalize::fill`. The fillers are appended to `COMPONENTS` as
