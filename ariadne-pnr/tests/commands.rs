@@ -14,6 +14,7 @@ use ariadne_pnr::cts::buffer::{insert, BufferError, Request};
 use ariadne_pnr::cts::request::{RequestError, REQUEST_SCHEMA};
 use ariadne_pnr::cts::Wire;
 use ariadne_pnr::def::{self, RouteStatus};
+use ariadne_pnr::gds::{self, LayerMap};
 use ariadne_pnr::lef;
 use ariadne_pnr::legalize;
 use ariadne_pnr::place::global::{place, GlobalPlaceOptions};
@@ -1662,5 +1663,514 @@ fn repair_reads_the_slew_model_of_a_request() {
             .unwrap_err()
             .to_string();
         assert!(error.contains(message), "{member}: {error}");
+    }
+}
+
+const ROUTED_MAP: &str = "tests/fixtures/routed/layer_map.json";
+
+/// Regular wiring of all three statuses and special wiring, with one via in
+/// each of `a`, `c` and `vdd`. Each via draws two conductors and one cut, so
+/// the thirteen rectangles are, by net: `a` 5, `b` 1, `c` 3 and `vdd` 4.
+const GDS_DESIGN: &str = "VERSION 5.8 ;
+DESIGN AriadneGds ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+NETS 3 ;
+    - a + ROUTED S1 ( 1000 1000 ) ( 2000 1000 ) S1_Cut1_S2 ( 2000 2000 ) ;
+    - b + FIXED S1 ( 3000 1000 ) ( 4000 1000 ) ;
+    - c + COVER S2 ( 5000 5000 ) S2_Cut2_S3 ;
+END NETS
+SPECIALNETS 1 ;
+    - vdd + USE POWER
+      + ROUTED S2 140 ( 100 100 ) ( 900 100 )
+      NEW S3 300 ( 500 100 ) S2_Cut2_S3 ;
+END SPECIALNETS
+END DESIGN
+";
+
+/// `ariadne-gds` on the routing fixture's LEFs, `def` and `map`.
+fn gds_command(def: &Path, map: &Path) -> CommandLine {
+    CommandLine {
+        binary: env!("CARGO_BIN_EXE_ariadne-gds"),
+        args: lef_def(&[ROUTED_TECH, ROUTED_CELLS], def),
+    }
+    .flag("--layer-map", map)
+}
+
+/// The fixture's DEF, written to `dir`.
+fn gds_design(dir: &Path, text: &str) -> PathBuf {
+    let path = dir.join("design.def");
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn gds_writes_the_library_stream_and_reports_it() {
+    let dir = scratch("gds");
+    let def = gds_design(&dir, GDS_DESIGN);
+    let (gds_out, output) = (dir.join("out.gds"), dir.join("report.json"));
+    let run = gds_command(&def, Path::new(ROUTED_MAP))
+        .flag("--gds", &gds_out)
+        .flag("--output", &output)
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert!(run.stdout.is_empty());
+
+    let library = library(ROUTED_TECH, ROUTED_CELLS);
+    let map = LayerMap::parse_json(&read(Path::new(ROUTED_MAP))).unwrap();
+    let stream = gds::route_geometry(&read_design(&def, &library), &library, &map).unwrap();
+    let expected = stream.gdsii().unwrap();
+    let bytes = std::fs::read(&gds_out).unwrap();
+    assert_eq!(bytes, expected);
+
+    // The digest is what `sha256sum` prints for these bytes.
+    let report = format!(
+        concat!(
+            r#"{{"schema":"ariadne-pnr/gds/1","gdsii_bytes":{},"#,
+            r#""gdsii_sha256":"{}","#,
+            r#""rectangles":13,"vias":3,"layer_limit":256,"layers_truncated":false,"#,
+            r#""layers":[{{"layer":3,"datatype":0,"rectangles":3}},"#,
+            r#"{{"layer":4,"datatype":0,"rectangles":1}},"#,
+            r#"{{"layer":5,"datatype":0,"rectangles":5}},"#,
+            r#"{{"layer":6,"datatype":0,"rectangles":2}},"#,
+            r#"{{"layer":7,"datatype":0,"rectangles":2}}]}}"#,
+            "\n"
+        ),
+        bytes.len(),
+        "9277c39ad562cf9a5d8bc703536e55363954cd471c87eee59f45ea8fb24062f4"
+    );
+    assert_eq!(read(&output), report);
+
+    // A second run, under the alias and to standard output, repeats both.
+    let again = dir.join("again.gds");
+    let run = gds_command(&def, Path::new(ROUTED_MAP))
+        .flag("--out-gds", &again)
+        .run();
+    assert_eq!((run.status, run.stderr.as_str()), (0, ""));
+    assert_eq!(run.stdout, report);
+    assert_eq!(std::fs::read(&again).unwrap(), bytes);
+}
+
+#[test]
+fn gds_refuses_generated_vias_with_nonpositive_cut_dimensions() {
+    let dir = scratch("gds-cutsize");
+    let gds = dir.join("out.gds");
+    let report = dir.join("report.json");
+    std::fs::write(&gds, "old GDS").unwrap();
+    std::fs::write(&report, "old report").unwrap();
+    let export = |cut_x, cut_y| {
+        let def = gds_design(
+            &dir,
+            &format!(
+                "VERSION 5.8 ; DESIGN cutsize ; UNITS DISTANCE MICRONS 1000 ;
+                 DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+                 VIAS 1 ;
+                   - V + VIARULE S1_Cut1_S2 + CUTSIZE {cut_x} {cut_y}
+                       + LAYERS S1 Cut1 S2 + CUTSPACING 14 14 + ENCLOSURE 5 5 8 8 ;
+                 END VIAS
+                 NETS 1 ; - a + FIXED S1 ( 200 200 ) V ; END NETS
+                 END DESIGN"
+            ),
+        );
+        gds_command(&def, Path::new(ROUTED_MAP))
+            .flag("--gds", &gds)
+            .flag("--output", &report)
+            .run()
+    };
+
+    for (cut_x, cut_y) in [(0, 26), (26, 0), (-26, 26), (26, -26)] {
+        let run = export(cut_x, cut_y);
+        assert_eq!(run.status, 1, "CUTSIZE {cut_x} {cut_y}: {}", run.stderr);
+        assert!(run.stdout.is_empty());
+        assert!(run
+            .stderr
+            .starts_with("ariadne-gds: unsupported_geometry: "));
+        assert!(run.stderr.contains("design.def: via V"), "{}", run.stderr);
+        let dimensions = format!("CUTSIZE {cut_x} {cut_y}");
+        assert!(run.stderr.contains(&dimensions), "{}", run.stderr);
+        assert_eq!(std::fs::read(&gds).unwrap(), b"old GDS");
+        assert_eq!(read(&report), "old report");
+        assert_eq!(entries(&dir), ["design.def", "out.gds", "report.json"]);
+    }
+
+    let run = export(26, 26);
+    assert_eq!((run.status, run.stderr.as_str()), (0, ""));
+    let report = read(&report);
+    assert!(report.contains(r#""rectangles":3,"vias":1,"#), "{report}");
+    // The fixture maps Cut1 to GDS layer 4.
+    assert!(
+        report.contains(r#"{"layer":4,"datatype":0,"rectangles":1}"#),
+        "{report}"
+    );
+}
+
+/// Runs a command with the same stdout a shell's `>>path` would provide.
+#[cfg(unix)]
+fn append_stdout(command: CommandLine, path: &Path) -> Output {
+    let file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    Command::new(command.binary)
+        .args(command.args)
+        .stdout(file)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn gds_refuses_standard_output_appended_to_the_gds_file() {
+    let dir = scratch("gds-stdout");
+    let def = gds_design(&dir, GDS_DESIGN);
+    let gds_out = dir.join("out.gds");
+    std::fs::write(&gds_out, "old GDS").unwrap();
+    let command = gds_command(&def, Path::new(ROUTED_MAP)).flag("--gds", &gds_out);
+    let run = append_stdout(command, &gds_out);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("usage: --gds and standard output must name different files"),
+        "{stderr}"
+    );
+    assert_eq!(read(&gds_out), "old GDS");
+    assert_eq!(entries(&dir), ["design.def", "out.gds"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn verilog_refuses_standard_output_appended_to_the_netlist() {
+    let dir = scratch("verilog-stdout");
+    let netlist = dir.join("out.v");
+    std::fs::write(&netlist, "old netlist").unwrap();
+    let command = CommandLine {
+        binary: env!("CARGO_BIN_EXE_ariadne-verilog"),
+        args: lef_def(
+            &["tests/fixtures/verilog/cells.lef"],
+            "tests/fixtures/verilog/supplied.def",
+        ),
+    }
+    .flag("--verilog-out", &netlist);
+    let run = append_stdout(command, &netlist);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("outputs must name different files"),
+        "{stderr}"
+    );
+    assert_eq!(read(&netlist), "old netlist");
+    assert_eq!(entries(&dir), ["out.v"]);
+}
+
+#[test]
+fn gds_refuses_inputs_and_geometry_and_keeps_the_earlier_outputs() {
+    let dir = scratch("gds-refused");
+    let (gds_out, output) = (dir.join("out.gds"), dir.join("report.json"));
+    let map = read(Path::new(ROUTED_MAP));
+    let changed = |from: &str, to: &str| {
+        let text = map.replacen(from, to, 1);
+        assert_ne!(text, map, "{from}");
+        text
+    };
+    let design = |from: &str, to: &str| {
+        let text = GDS_DESIGN.replacen(from, to, 1);
+        assert_ne!(text, GDS_DESIGN, "{from}");
+        text
+    };
+    let good = GDS_DESIGN.to_owned();
+    let polygon = design(
+        "NETS 3 ;",
+        "VIAS 1 ;\n - poly + POLYGON S1 ( 0 0 ) ( 10 0 ) ( 10 10 ) ( 0 10 )\
+         \n + RECT Cut1 ( 0 0 ) ( 10 10 ) + RECT S2 ( 0 0 ) ( 10 10 ) ;\nEND VIAS\nNETS 3 ;",
+    )
+    .replacen("S1_Cut1_S2", "poly", 1);
+    let cases: Vec<(&str, String, String, &[&str])> = vec![
+        (
+            "def",
+            "not a DEF".to_owned(),
+            map.clone(),
+            &["design.def: "],
+        ),
+        (
+            "layer_map",
+            good.clone(),
+            "{".to_owned(),
+            &["map.json: the layer map does not read"],
+        ),
+        (
+            "layer_map",
+            good.clone(),
+            "[]".to_owned(),
+            &["map.json: ", "not an object"],
+        ),
+        (
+            "layer_map",
+            good.clone(),
+            changed("[3, 0]", "[3]"),
+            &["map.json: ", "S1 is not a [layer, datatype] pair"],
+        ),
+        (
+            "layer_map",
+            good.clone(),
+            changed("\"S2\"", "\"S1\""),
+            &["map.json: the layer map names S1 twice"],
+        ),
+        (
+            "layer_map",
+            good.clone(),
+            changed("[5, 0]", "[3, 0]"),
+            &["map.json: S1 and S2 are both drawn on GDS pair [3, 0]"],
+        ),
+        (
+            "layer_map",
+            good.clone(),
+            changed("[3, 0]", "[1023, 0]"),
+            &["map.json: ", "S1", "1023"],
+        ),
+        (
+            "layer_map",
+            good.clone(),
+            changed("[3, 0]", "[-1, 0]"),
+            &["map.json: ", "S1", "-1"],
+        ),
+        (
+            "layer_map",
+            good.clone(),
+            changed("[3, 0]", "[3, 256]"),
+            &["map.json: ", "S1", "256"],
+        ),
+        (
+            "layer_map",
+            good.clone(),
+            changed("[3, 0]", "[70000, 0]"),
+            &["map.json: ", "S1 is not two small integers"],
+        ),
+        (
+            "unmapped_layer",
+            good.clone(),
+            changed("\"S3\"", "\"Other\""),
+            &["design.def: the layer map does not draw S3"],
+        ),
+        (
+            "unsupported_geometry",
+            design("( 4000 1000 )", "( 4000 1200 )"),
+            map.clone(),
+            &["net b: a wire that is not horizontal or vertical"],
+        ),
+        (
+            "unsupported_geometry",
+            polygon,
+            map.clone(),
+            &["via poly: a polygon of a via"],
+        ),
+        (
+            "unsupported_geometry",
+            design("S2 140", "S2 -140"),
+            map.clone(),
+            &["net vdd", "layer S2", "width", "-140"],
+        ),
+        (
+            "unsupported_geometry",
+            design("S2 140", "S2 0"),
+            map.clone(),
+            &["net vdd", "layer S2", "width", "nonpositive"],
+        ),
+        (
+            "inexact_geometry",
+            design("S2 140", "S2 141"),
+            map.clone(),
+            &["net vdd, layer S2: a rectangle edge has no exact database unit"],
+        ),
+    ];
+    let def = dir.join("design.def");
+    let map_path = dir.join("map.json");
+    let command = || {
+        gds_command(&def, &map_path)
+            .flag("--gds", &gds_out)
+            .flag("--output", &output)
+    };
+    for earlier in [false, true] {
+        if earlier {
+            std::fs::write(&gds_out, "old GDS").unwrap();
+            std::fs::write(&output, "old report").unwrap();
+        }
+        let kept = |run: &Run| {
+            assert!(run.stdout.is_empty());
+            if earlier {
+                assert_eq!(read(&gds_out), "old GDS");
+                assert_eq!(read(&output), "old report");
+                assert_eq!(
+                    entries(&dir),
+                    ["design.def", "map.json", "out.gds", "report.json"]
+                );
+            } else {
+                assert_eq!(entries(&dir), ["design.def", "map.json"]);
+            }
+        };
+        for (category, text, layers, messages) in &cases {
+            std::fs::write(&def, text).unwrap();
+            std::fs::write(&map_path, layers).unwrap();
+            let run = command().run();
+            assert_eq!(run.status, 1, "{messages:?}: {}", run.stderr);
+            let prefix = format!("ariadne-gds: {category}: ");
+            assert!(run.stderr.starts_with(&prefix), "{}", run.stderr);
+            for message in *messages {
+                assert!(run.stderr.contains(message), "{message}: {}", run.stderr);
+            }
+            kept(&run);
+        }
+
+        // Files that are not there.
+        std::fs::write(&def, &good).unwrap();
+        std::fs::write(&map_path, &map).unwrap();
+        for (category, run) in [
+            ("lef", command().flag("--lef", "no-such.lef").run()),
+            ("def", command().flag("--def", "no-such.def").run()),
+            (
+                "layer_map",
+                command().flag("--layer-map", "no-such.json").run(),
+            ),
+        ] {
+            assert_eq!(run.status, 1, "{}", run.stderr);
+            let prefix = format!("ariadne-gds: {category}: no-such.");
+            assert!(run.stderr.starts_with(&prefix), "{}", run.stderr);
+            assert!(run.stderr.contains("cannot read the file"));
+            kept(&run);
+        }
+    }
+}
+
+#[test]
+fn gds_usage_errors_exit_2() {
+    let dir = scratch("gds-usage");
+    let def = gds_design(&dir, GDS_DESIGN);
+    let out = dir.join("out.gds");
+    let command = || gds_command(&def, Path::new(ROUTED_MAP));
+    let bare = |args: &[&str]| CommandLine {
+        binary: env!("CARGO_BIN_EXE_ariadne-gds"),
+        args: args.iter().map(PathBuf::from).collect(),
+    };
+    for help in ["--help", "-h"] {
+        let run = command().arg(help).run();
+        assert_eq!(run.status, 2);
+        assert!(run.stderr.starts_with("ariadne-gds: stream the route"));
+        assert!(run.stdout.is_empty());
+    }
+    for (run, message) in [
+        (command(), "--gds is required"),
+        (bare(&[]), "--lef is required"),
+        (bare(&["--lef", "a"]), "--def is required"),
+        (
+            bare(&["--lef", "a", "--def", "b", "--gds", "c"]),
+            "--layer-map is required",
+        ),
+        (command().arg("--gds"), "--gds needs a value"),
+        (command().flag("--bogus", "1"), "unknown argument --bogus"),
+        (
+            command().flag("--def-out", &out),
+            "unknown argument --def-out",
+        ),
+        (
+            command()
+                .flag("--gds", &out)
+                .flag("--output", dir.join("./out.gds")),
+            "--gds and --output must name different files",
+        ),
+    ] {
+        let run = run.run();
+        assert_eq!(run.status, 2, "{message}: {}", run.stderr);
+        let line = format!("ariadne-gds: usage: {message}\n");
+        assert!(run.stderr.starts_with(&line), "{}", run.stderr);
+        assert!(run.stderr.contains("Usage: ariadne-gds"), "{}", run.stderr);
+    }
+    assert_eq!(entries(&dir), ["design.def"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_linked_gds_and_report_are_a_usage_error() {
+    let dir = scratch("gds-hard-link");
+    let def = gds_design(&dir, GDS_DESIGN);
+    let gds = dir.join("out.gds");
+    let report = dir.join("report.json");
+    std::fs::write(&gds, "earlier contents").unwrap();
+    std::fs::hard_link(&gds, &report).unwrap();
+
+    let run = gds_command(&def, Path::new(ROUTED_MAP))
+        .flag("--gds", &gds)
+        .flag("--output", &report)
+        .run();
+    assert_eq!(run.status, 2, "{}", run.stderr);
+    assert!(
+        run.stderr.starts_with("ariadne-gds: usage: "),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("must name different files"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stdout.is_empty());
+    assert_eq!(read(&gds), "earlier contents");
+    assert_eq!(read(&report), "earlier contents");
+    assert_eq!(entries(&dir), ["design.def", "out.gds", "report.json"]);
+}
+
+#[test]
+fn a_gds_output_that_cannot_be_written_leaves_the_earlier_outputs() {
+    let dir = scratch("gds-output");
+    let def = gds_design(&dir, GDS_DESIGN);
+    let (gds_out, output) = (dir.join("out.gds"), dir.join("report.json"));
+    let command = || gds_command(&def, Path::new(ROUTED_MAP));
+    let failed = |run: Run| {
+        assert_eq!(run.status, 3, "{}", run.stderr);
+        assert!(
+            run.stderr.starts_with("ariadne-gds: output: cannot write "),
+            "{}",
+            run.stderr
+        );
+    };
+    // A report that fails after the GDSII has taken its name, and a GDSII
+    // in a directory that is not there.
+    let refused = [
+        (gds_out.clone(), dir.join("report.json/")),
+        (dir.join("missing/out.gds"), output.clone()),
+    ];
+    for (gds_path, report) in &refused {
+        failed(
+            command()
+                .flag("--gds", gds_path)
+                .flag("--output", report)
+                .run(),
+        );
+        assert_eq!(entries(&dir), ["design.def"]);
+    }
+    std::fs::write(&gds_out, "old GDS").unwrap();
+    std::fs::write(&output, "old report").unwrap();
+    for (gds_path, report) in &refused {
+        failed(
+            command()
+                .flag("--gds", gds_path)
+                .flag("--output", report)
+                .run(),
+        );
+        assert_eq!(read(&gds_out), "old GDS");
+        assert_eq!(read(&output), "old report");
+        assert_eq!(entries(&dir), ["design.def", "out.gds", "report.json"]);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let mut args = command().flag("--gds", &gds_out).args;
+        let run = Command::new(env!("CARGO_BIN_EXE_ariadne-gds"))
+            .args(args.drain(..))
+            .stdout(full)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&run.stderr).contains("cannot write the report"));
+        assert_eq!(read(&gds_out), "old GDS");
+        assert_eq!(entries(&dir), ["design.def", "out.gds", "report.json"]);
     }
 }

@@ -62,6 +62,10 @@ path = "src/bin/route.rs"
 name = "ariadne-verilog"
 path = "src/bin/verilog.rs"
 
+[[bin]]
+name = "ariadne-gds"
+path = "src/bin/gds.rs"
+
 [dependencies]
 dashu-base = "0.6.2"
 dashu-ratio = { version = "0.6.2", default-features = false, features = ["std"] }

@@ -61,7 +61,8 @@ through the flow from a script
 ([`ariadne-pnr/README.md`](ariadne-pnr/README.md)). `ariadne-tap` adds well-tap
 cells to a floorplan's rows before placement. `ariadne-fill` then fills
 the empty row sites of a placed design with filler cells, and `ariadne-verilog`
-writes the structural Verilog netlist of the result.
+writes the structural Verilog netlist of the result. `ariadne-gds` streams
+routed wiring to GDSII for an external DRC.
 
 ## Why build this
 

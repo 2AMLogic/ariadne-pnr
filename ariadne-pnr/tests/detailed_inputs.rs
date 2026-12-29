@@ -7,6 +7,7 @@
 
 use ariadne_pnr::check;
 use ariadne_pnr::def;
+use ariadne_pnr::gds::{self, LayerMap};
 use ariadne_pnr::lef;
 use ariadne_pnr::route::detailed::{AccessId, DetailedError, Direction, Move, Node, Options, Rect};
 use ariadne_pnr::route::flow;
@@ -4413,9 +4414,19 @@ fn a_pin_narrower_than_its_track_wire_is_reached_by_a_via_off_the_track() {
     assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
 
     let design = def::parse(&text).unwrap();
-    let routed = flow::route(&design, &library(TECH), &Default::default()).unwrap();
+    let library = library(TECH);
+    let routed = flow::route(&design, &library, &Default::default()).unwrap();
     let net = &routed.report.nets[0];
     assert!(net.vias >= 2, "{net:?}");
+
+    let written = def::write(&routed.design).unwrap();
+    let read_back = def::validate(&written, &library).unwrap();
+    let map = LayerMap::parse_json(r#"{"Li":[1,0],"V1":[2,0],"M1":[3,0],"V2":[4,0],"M2":[5,0]}"#)
+        .unwrap();
+    let stream = gds::route_geometry(&read_back, &library, &map).unwrap();
+    let report = gds::Report::new(&read_back, &stream, &stream.gdsii().unwrap());
+    assert_eq!(report.vias as u64, net.vias);
+    assert!(report.layers.contains(&((2, 0), 2)), "one V1 cut per pin");
 }
 
 #[test]

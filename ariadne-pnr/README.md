@@ -753,6 +753,62 @@ an 8-vCPU AWS dispatch worker, and is not a claim beyond it. To reproduce, run
 from the result, run `ariadne-place-pins`, and evaluate both DEFs with
 `metrics::evaluate` over the technology and cell LEFs.
 
+## Route GDSII
+
+`ariadne-gds` draws the wiring and vias of a routed DEF, the `+ ROUTED`,
+`+ FIXED` and `+ COVER` records of regular and special nets, as a GDSII stream
+for an external layout DRC. It is `gds::route_geometry` followed by
+`Stream::gdsii`: pins, cell abstracts and blockages are not drawn.
+
+```
+cargo run -p ariadne-pnr --bin ariadne-gds -- \
+    --lef tests/fixtures/sky130_like/technology.lef --lef tests/fixtures/routed/macros.lef \
+    --def routed.def --layer-map tests/fixtures/routed/layer_map.json \
+    --gds routed.gds --output gds.json
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--lef FILE` | required, repeatable: the technology LEF first, then the cell LEFs |
+| `--def FILE` | required: the DEF design |
+| `--layer-map FILE` | required: the layer map |
+| `--gds FILE`, `--out-gds FILE` | required: the GDSII output |
+| `--output FILE` | the report file; standard output without it |
+| `--help`, `-h` | print usage on standard error and exit 2 |
+
+The layer map is an `ariadne-pnr/layer-map/1` document, a bare JSON object of
+LEF layer names to `[layer, datatype]` pairs, cut layers included:
+
+```
+{ "Lok": [1, 0], "Kontakt": [2, 0], "S1": [3, 0], "Cut1": [4, 0], "S2": [5, 0] }
+```
+
+A layer is from 0 to 1022 and a datatype from 0 to 255. Every layer the wiring
+draws must be there. A LEF name may appear once, and the command also refuses
+two names on one GDS pair, which the library's `LayerMap` accepts.
+
+The `ariadne-pnr/gds/1` report has these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `ariadne-pnr/gds/1` |
+| `gdsii_bytes` | length of the GDSII file |
+| `gdsii_sha256` | its SHA-256, lowercase hexadecimal |
+| `rectangles` | rectangles in the whole stream |
+| `vias` | DEF via placements on regular and special route points, each counted once |
+| `layer_limit` | the most rows `layers` lists, 256 |
+| `layers_truncated` | whether more populated pairs exist than `layers` lists |
+| `layers` | `{layer, datatype, rectangles}` of each populated GDS pair, ascending |
+
+Exit status is 0 for a written stream, 1 for an input that does not read or
+geometry that is refused, 2 for a usage error (including one file named as both
+outputs, or as `--gds` with standard output redirected to it) and 3 for an output that could not be written. A failure prints
+`ariadne-gds: <category>: <reason>` on standard error, with category `usage`,
+`lef`, `def`, `layer_map`, `unmapped_layer`, `unsupported_geometry`,
+`inexact_geometry` (an edge on half a database unit) or `output`. Outputs are
+published as the [stage commands](#stage-commands) publish theirs, and two runs
+on one input give byte-identical files.
+
 ## Stage commands
 
 `ariadne-place`, `ariadne-repair`, `ariadne-cts` and `ariadne-route` run
@@ -770,7 +826,8 @@ back and leaves no file of the run; a run that is killed while publishing is
 not rolled back, and text a failing standard output already accepted cannot
 be taken back. An output path must be absent or a regular file (a directory,
 FIFO, device or symbolic link is refused). All requested output paths must
-be distinct, including hard links to the same file on Unix. A file
+be distinct, including hard links to the same file on Unix, and without
+`--output` none may be the file standard output is redirected to. A file
 that replaces another keeps its permission bits and group (access control
 lists and ownership are not carried over). While a run publishes, it holds an
 advisory lock beside each output path, and a second run that would write one
