@@ -718,9 +718,9 @@ is not checked (DRC spacing, voltage drop, electromigration, well ties, feeding
 a macro whose pins no rail abuts), are in the `ariadne_pnr::power` module
 documentation.
 
-The grid does not model a layer's minimum `AREA`: a layer a via stack only
-passes through can carry metal below it, which `ariadne-check` reports as
-`min_area`.
+A layer a via stack only passes through gets one more wire where its pads
+cover less than the layer's minimum `AREA`; where no such wire is legal, the
+run is a named error.
 
 ## Pin placement
 

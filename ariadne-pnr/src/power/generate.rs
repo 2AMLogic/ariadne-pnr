@@ -3,6 +3,7 @@
 use super::{
     Outcome, PowerError, Report, Request, Strap, SupplyReport, MAX_WIRES, UNVERIFIED_LIMIT,
 };
+use crate::check::area::{self, Island, Metal};
 use crate::check::wiring::{
     grid_contact, lef_via_shapes, metal_contact, placement_metal, slabs, via_stack_components,
     GridError, PinContact,
@@ -14,6 +15,7 @@ use crate::def::{
 };
 use crate::geometry::{on_component, polygon_meets_span};
 use crate::lef::{Direction, LayerKind, Macro, MacroClass, PinUse, Shape, Technology};
+use crate::route::{patch_candidates, ShapeIndex, ShapeIndexEntry};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// `[x1, y1, x2, y2]` in twice the DEF database units.
@@ -859,6 +861,61 @@ fn foreign(design: &Design, technology: &Technology, request: &Request) -> Resul
     Ok(found)
 }
 
+/// The foreign metal by layer, for the clearance test of one rectangle.
+struct Nearby<'a> {
+    /// Per layer: the shapes by their lower edge, and the greatest height.
+    by_layer: HashMap<usize, (Vec<&'a Foreign>, i128)>,
+}
+
+impl<'a> Nearby<'a> {
+    fn new(foreign: &'a [Foreign]) -> Self {
+        let mut by_layer: HashMap<usize, (Vec<&Foreign>, i128)> = HashMap::new();
+        for shape in foreign {
+            let (list, tallest) = by_layer.entry(shape.layer).or_default();
+            list.push(shape);
+            *tallest = (*tallest).max(shape.rect[3] - shape.rect[1]);
+        }
+        for (list, _) in by_layer.values_mut() {
+            list.sort_by_key(|shape| shape.rect[1]);
+        }
+        Self { by_layer }
+    }
+
+    /// The foreign metal that `rect` of `supply` may not meet as it does.
+    fn blocking(&self, layer: usize, rect: &Rect, supply: usize) -> Option<&'a Foreign> {
+        let (list, tallest) = self.by_layer.get(&layer)?;
+        let first = list.partition_point(|s| s.rect[1] < rect[1] - tallest);
+        list[first..]
+            .iter()
+            .take_while(|s| s.rect[1] <= rect[3])
+            .find(|other| {
+                other.allowed != Some(supply)
+                    && if other.conducts {
+                        touches(rect, &other.rect)
+                    } else {
+                        overlaps(rect, &other.rect)
+                    }
+            })
+            .copied()
+    }
+}
+
+/// The obstruction that supply metal at `rect` runs into.
+fn obstruction<'a>(obstacles: &'a [Obstacle], layer: usize, rect: &Rect) -> Option<&'a Obstacle> {
+    obstacles
+        .iter()
+        .find(|o| o.layer.is_none_or(|l| l == layer) && overlaps(rect, &o.rect))
+}
+
+/// The pads and cuts of a placed via, about its crossing.
+fn pads<'a>(via: &Placed, kinds: &'a [ViaKind]) -> impl Iterator<Item = (usize, Rect)> + 'a {
+    let (x, y) = (2 * i128::from(via.at.0), 2 * i128::from(via.at.1));
+    kinds[via.kind]
+        .shapes
+        .iter()
+        .map(move |&(layer, [a, b, c, d])| (layer, [a + x, b + y, c + x, d + y]))
+}
+
 /// Every wire and via pad against the obstructions, the other metal and the
 /// other supply.
 fn check_clear(
@@ -876,28 +933,12 @@ fn check_clear(
         .collect();
     for via in placed {
         let kind = &kinds[via.kind];
-        let (x, y) = (2 * i128::from(via.at.0), 2 * i128::from(via.at.1));
         let label = format!("via {} at {} {}", kind.name, via.at.0, via.at.1);
-        drawn.extend(kind.shapes.iter().map(|&(layer, [a, b, c, d])| {
-            (
-                layer,
-                [a + x, b + y, c + x, d + y],
-                via.supply,
-                label.clone(),
-            )
-        }));
+        drawn
+            .extend(pads(via, kinds).map(|(layer, rect)| (layer, rect, via.supply, label.clone())));
     }
     drawn.sort_by_key(|d| (d.0, d.1[0]));
-    // Per layer: the shapes by their lower edge, and the greatest height.
-    let mut by_layer: HashMap<usize, (Vec<&Foreign>, i128)> = HashMap::new();
-    for shape in foreign {
-        let (list, tallest) = by_layer.entry(shape.layer).or_default();
-        list.push(shape);
-        *tallest = (*tallest).max(shape.rect[3] - shape.rect[1]);
-    }
-    for (list, _) in by_layer.values_mut() {
-        list.sort_by_key(|shape| shape.rect[1]);
-    }
+    let nearby = Nearby::new(foreign);
     for (index, (layer, rect, supply, label)) in drawn.iter().enumerate() {
         let blocked = |obstacle: String| {
             Err(PowerError::Obstructed {
@@ -906,28 +947,10 @@ fn check_clear(
                 obstacle,
             })
         };
-        if let Some(obstacle) = obstacles
-            .iter()
-            .find(|o| o.layer.is_none_or(|l| l == *layer) && overlaps(rect, &o.rect))
-        {
+        if let Some(obstacle) = obstruction(obstacles, *layer, rect) {
             return blocked(obstacle.name.clone());
         }
-        let meets = |other: &&&Foreign| {
-            other.allowed != Some(*supply)
-                && if other.conducts {
-                    touches(rect, &other.rect)
-                } else {
-                    overlaps(rect, &other.rect)
-                }
-        };
-        let near = by_layer.get(layer).and_then(|(list, tallest)| {
-            let first = list.partition_point(|s| s.rect[1] < rect[1] - tallest);
-            list[first..]
-                .iter()
-                .take_while(|s| s.rect[1] <= rect[3])
-                .find(meets)
-        });
-        if let Some(other) = near {
+        if let Some(other) = nearby.blocking(*layer, rect, *supply) {
             return blocked(other.name.clone());
         }
         for (other_layer, other, other_supply, other_label) in &drawn[index + 1..] {
@@ -943,6 +966,164 @@ fn check_clear(
         }
     }
     Ok(())
+}
+
+/// The wires that bring every piece of the grid's metal up to the minimum
+/// `AREA` of its layer. See the [module documentation](super), “Minimum area”.
+#[allow(clippy::too_many_arguments)]
+fn area_patches(
+    technology: &Technology,
+    request: &Request,
+    die: Rect,
+    wires: &[Wire],
+    placed: &[Placed],
+    kinds: &[ViaKind],
+    obstacles: &[Obstacle],
+    foreign: &[Foreign],
+) -> Result<Vec<Wire>> {
+    let minimum = |layer: usize| match &technology.layers[layer].kind {
+        // The DEF and LEF units are the same.
+        LayerKind::Routing(routing) => routing
+            .min_area
+            .map(|least| area::required(least, technology.scale, technology.scale)),
+        _ => None,
+    };
+    let metal: Vec<Metal> =
+        wires
+            .iter()
+            .map(|w| (w.supply, w.layer, w.rect()))
+            .chain(placed.iter().flat_map(|via| {
+                pads(via, kinds).map(move |(layer, rect)| (via.supply, layer, rect))
+            }))
+            .map(|(net, layer, rect)| Metal {
+                net,
+                layer,
+                rect,
+                rule_width: 0,
+                wired: true,
+            })
+            .collect();
+    let islands = area::small_islands(&metal, minimum);
+    if islands.is_empty() {
+        return Ok(Vec::new());
+    }
+    let nearby = Nearby::new(foreign);
+    // The grid's own metal, to keep the supplies apart. Cells of several
+    // wire widths, so a query meets few shapes.
+    let step = islands
+        .iter()
+        .filter_map(|island| match &technology.layers[island.layer].kind {
+            LayerKind::Routing(routing) => Some(16 * i128::from(routing.width)),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(1);
+    let mut index = ShapeIndex::new(step);
+    let entry = |net, layer, rect| ShapeIndexEntry {
+        layer,
+        rect,
+        rule_width: 0,
+        net: Some(net),
+    };
+    for m in &metal {
+        index.push(entry(m.net, m.layer, m.rect));
+    }
+    let grid = technology
+        .manufacturing_grid
+        .map_or(1, |grid| i128::from(grid).max(1));
+    let mut patches = Vec::new();
+    // A patch only adds metal, so one pass over the pieces suffices.
+    for island in islands {
+        let supply = island.net;
+        let legal = |patch: &Rect| {
+            patch[0] >= die[0]
+                && patch[1] >= die[1]
+                && patch[2] <= die[2]
+                && patch[3] <= die[3]
+                && obstruction(obstacles, island.layer, patch).is_none()
+                && nearby.blocking(island.layer, patch, supply).is_none()
+                && index.near(island.layer, *patch).into_iter().all(|i| {
+                    let other = &index.shapes[i];
+                    other.net == Some(supply) || !touches(patch, &other.rect)
+                })
+        };
+        let wire = patch_wire(technology, &island, &metal, grid, legal)?.ok_or_else(|| {
+            let [x0, y0, x1, y1] = island.bbox;
+            PowerError::MinimumArea {
+                net: request.supplies[supply].net.clone(),
+                layer: technology.layers[island.layer].name.clone(),
+                bbox: [
+                    x0.div_euclid(2),
+                    y0.div_euclid(2),
+                    (x1 + 1).div_euclid(2),
+                    (y1 + 1).div_euclid(2),
+                ],
+            }
+        })?;
+        index.push(entry(supply, island.layer, wire.rect()));
+        patches.push(wire);
+        if patches.len() > MAX_WIRES {
+            return Err(PowerError::InvalidDimension(format!(
+                "the request makes more than {MAX_WIRES} minimum-area patches"
+            )));
+        }
+    }
+    Ok(patches)
+}
+
+/// The best legal patch of a piece, as a wire: along the layer's direction
+/// before across it, then the least metal, then the most central. The thin
+/// candidates are tried before the wide ones.
+fn patch_wire(
+    technology: &Technology,
+    island: &Island,
+    metal: &[Metal],
+    grid: i128,
+    legal: impl Fn(&Rect) -> bool,
+) -> Result<Option<Wire>> {
+    let layer = &technology.layers[island.layer];
+    let LayerKind::Routing(routing) = &layer.kind else {
+        return Ok(None);
+    };
+    let preferred = routing.direction != Direction::Vertical;
+    // Twice the grid keeps both the edges and the centre line on it.
+    let even = 2 * grid;
+    let width = (i128::from(routing.width) + even - 1).div_euclid(even) * even;
+    let rects: Vec<Rect> = island.members.iter().map(|&i| metal[i].rect).collect();
+    let centre = |r: &Rect| (r[0] + r[2], r[1] + r[3]);
+    let (cx, cy) = centre(&island.bbox);
+    let best = [false, true].into_iter().find_map(|wide| {
+        patch_candidates(grid, &[], width, preferred, &rects, island, wide)
+            .into_iter()
+            .filter(|&(across, _, patch)| {
+                // In doubled units: the wire's width is half a side.
+                let side = if preferred != across { 1 } else { 0 };
+                (patch[side + 2] - patch[side]) % (2 * even) == 0 && legal(&patch)
+            })
+            .min_by_key(|&(across, total, patch)| {
+                let (x, y) = centre(&patch);
+                (across, total, (x - cx).abs() + (y - cy).abs(), patch)
+            })
+    });
+    let Some((across, _, [x0, y0, x1, y1])) = best else {
+        return Ok(None);
+    };
+    let horizontal = preferred != across;
+    let (from, to, low, high) = if horizontal {
+        (x0, x1, y0, y1)
+    } else {
+        (y0, y1, x0, x1)
+    };
+    Ok(Some(Wire {
+        supply: island.net,
+        layer: island.layer,
+        horizontal,
+        at: coordinate((low + high) / 4)?,
+        span: (coordinate(from / 2)?, coordinate(to / 2)?),
+        width: coordinate((high - low) / 2)?,
+        strap: true,
+        label: format!("the minimum-area patch on {}", layer.name),
+    }))
 }
 
 /// The supply connections and records of the output.
@@ -1105,12 +1286,14 @@ fn records(design: &mut Design, technology: &Technology, request: &Request) -> R
     Ok(Records { supplies, merged })
 }
 
-/// The wiring of one supply: its rails, its straps, then its vias.
+/// The wiring of one supply: its rails, its straps, its vias, then its
+/// minimum-area patches.
 fn route(
     technology: &Technology,
     supply: usize,
     wires: &[Wire],
     placed: &[Placed],
+    patches: &[Wire],
     vias: &Vias,
 ) -> Route {
     let point = |location, vias| RoutePoint {
@@ -1126,8 +1309,7 @@ fn route(
         shape: Some(shape.to_owned()),
         points,
     };
-    let mut segments = Vec::new();
-    for wire in wires.iter().filter(|w| w.supply == supply) {
+    let straight = |wire: &Wire| {
         let end = |along| {
             if wire.horizontal {
                 (along, wire.at)
@@ -1135,7 +1317,7 @@ fn route(
                 (wire.at, along)
             }
         };
-        segments.push(segment(
+        segment(
             wire.layer,
             wire.width,
             if wire.strap { "STRIPE" } else { "FOLLOWPIN" },
@@ -1143,8 +1325,10 @@ fn route(
                 point(end(wire.span.0), Vec::new()),
                 point(end(wire.span.1), Vec::new()),
             ],
-        ));
-    }
+        )
+    };
+    let own = |wire: &&Wire| wire.supply == supply;
+    let mut segments: Vec<_> = wires.iter().filter(own).map(straight).collect();
     for via in placed.iter().filter(|v| v.supply == supply) {
         let kind = &vias.kinds[via.kind];
         let low = kind.conductors.0;
@@ -1169,6 +1353,7 @@ fn route(
             vec![point(via.at, vec![reference])],
         ));
     }
+    segments.extend(patches.iter().filter(own).map(straight));
     Route {
         status: RouteStatus::Routed,
         segments,
@@ -1348,6 +1533,16 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
     let placed = connect(&wires, &vias, request)?;
     let foreign = foreign(design, technology, request)?;
     check_clear(&wires, &placed, &vias.kinds, &obstacles, &foreign, request)?;
+    let patches = area_patches(
+        technology,
+        request,
+        die,
+        &wires,
+        &placed,
+        &vias.kinds,
+        &obstacles,
+        &foreign,
+    )?;
 
     let mut report = Report {
         design: design.name.clone(),
@@ -1369,7 +1564,7 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
             vias: placed.iter().filter(|v| v.supply == supply).count(),
             reached_pins: 0,
         });
-        let route = route(technology, supply, &wires, &placed, &vias);
+        let route = route(technology, supply, &wires, &placed, &patches, &vias);
         if !route.segments.is_empty() {
             net.routes.push(route);
         }
