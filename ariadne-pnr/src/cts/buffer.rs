@@ -140,14 +140,17 @@
 //!   signal pin ([`BufferError::NotABuffer`]). Each master has one electrical
 //!   model ([`BufferError::ConflictingBufferModel`]).
 //! - **Supply pins.** A supply pin of a buffer gets no connection of its own
-//!   when a `( * pin )` connection reaches it, no net with such a connection
-//!   has a `USE` other than the pin's kind (power or ground), and at most one
-//!   has that `USE`. It gets none either when no wildcard reaches it and the design has no supply of its kind: no
-//!   net connects a component pin of the kind, and no net of that `USE` is
-//!   routed or has a top-level pin. Any other is named, as `( buffer pin )`,
-//!   which overrides a wildcard, on a net whose `USE` is that kind: the one
-//!   such net that connects a pin of this name, or, if none does, the only
-//!   such net of the design. With no such net or several, the result is
+//!   when exactly one net has a `( * pin )` connection for it and that net's
+//!   `USE` is the pin's kind (power or ground). A lone such net of no `USE`
+//!   serves it too, unless a net of the pin's kind names a pin of this name,
+//!   or the design has a net of that `USE` while the wildcard reaches no
+//!   supply pin of the design. It gets none either when no wildcard reaches
+//!   it and the design has no supply of its kind: no net connects a component
+//!   pin of the kind, and no net of that `USE` is routed or has a top-level
+//!   pin. Any other is named, as `( buffer pin )`, which overrides a
+//!   wildcard, on a net whose `USE` is that kind: the one such net that
+//!   connects a pin of this name, or, if none does, the only such net of the
+//!   design. With no such net or several, the result is
 //!   [`BufferError::UnconnectedSupply`]. Existing connections are unchanged,
 //!   so supplies may be wired before the tree is built.
 //! - **Names.** The buffers are `net_buf1`, `net_buf2`, ... and drive
@@ -931,12 +934,13 @@ impl<'a> Cells<'a> {
                     cell: cell.to_owned(),
                 });
             }
-            let supplies = supply_connections(design, &macros, macro_).map_err(|pin| {
-                BufferError::UnconnectedSupply {
-                    cell: cell.to_owned(),
-                    pin,
-                }
-            })?;
+            let supplies =
+                supply_connections(design, &macros, macro_, &request.net).map_err(|pin| {
+                    BufferError::UnconnectedSupply {
+                        cell: cell.to_owned(),
+                        pin,
+                    }
+                })?;
             let geometry = scale.macro_geometry(macro_).map_err(|diagnostic| {
                 BufferError::Library(MetricsError::single(
                     diagnostic.code,
@@ -1092,6 +1096,7 @@ fn supply_connections(
     design: &Design,
     macros: &HashMap<&str, Option<&Macro>>,
     macro_: &Macro,
+    clock: &str,
 ) -> Result<Vec<(String, String)>, String> {
     let models: HashMap<&str, &str> = design
         .components
@@ -1133,7 +1138,8 @@ fn supply_connections(
                 let Connection::Component { component, pin } = connection else {
                     continue;
                 };
-                if connection.wildcard_pin() == Some(declared.name.as_str()) {
+                // A wildcard on the clock net is refused when it is resolved.
+                if net.name != clock && connection.wildcard_pin() == Some(declared.name.as_str()) {
                     wildcards.insert(net.name.as_str());
                 }
                 present = present
@@ -1149,15 +1155,25 @@ fn supply_connections(
                 }
             }
         }
-        // A wildcard on a net without a `USE` is taken at its word.
-        let typed: Vec<Use> = wildcards
-            .iter()
-            .filter_map(|net| uses.get(net).copied())
-            .collect();
-        let served = if wildcards.is_empty() {
-            !present
-        } else {
-            typed.len() <= 1 && typed.iter().all(|&use_| use_ == purpose)
+        // Every owner counts, with or without a `USE`. A lone wildcard of no
+        // `USE` is taken at its word unless a supply competes with it: one
+        // that names the pin, or any when it reaches no pin of the design.
+        let mut owners = wildcards.iter();
+        let served = match (owners.next(), owners.next()) {
+            (None, _) => !present,
+            (Some(&owner), None) => match uses.get(owner) {
+                Some(&use_) => use_ == purpose,
+                None => {
+                    naming.is_empty()
+                        && (!uses.values().any(|&use_| use_ == purpose)
+                            || design
+                                .wildcard_components(&declared.name, |component, pin| {
+                                    is_supply(&component.model, pin, kind)
+                                })
+                                .is_some_and(|reached| !reached.is_empty()))
+                }
+            },
+            _ => false,
         };
         if served {
             continue;

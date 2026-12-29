@@ -1747,6 +1747,80 @@ fn a_wildcard_of_the_other_supply_is_overridden_or_refused() {
 }
 
 #[test]
+fn an_untyped_wildcard_does_not_capture_a_supply_another_net_claims() {
+    let technology = library();
+    let request = hand_request(UNIT);
+    let components = ["u_clk", "s0", "s1", "s2", "s3"];
+    let mut design = hand_case();
+    design.special_nets.clear();
+    let power = power::Request::parse_json(
+        r#"{
+          "schema": "ariadne-pnr/power-request/1",
+          "supplies": [
+            { "net": "vdd", "use": "POWER" },
+            { "net": "vss", "use": "GROUND" }
+          ],
+          "rails": { "layer": "M2", "width": 150 },
+          "straps": [
+            { "net": "vdd", "layer": "M1", "width": 140, "pitch": 80000, "offset": 38000 },
+            { "net": "vss", "layer": "M1", "width": 140, "pitch": 80000, "offset": 39000 }
+          ],
+          "vias": ["M1_CUT1_M2"]
+        }"#,
+    )
+    .unwrap();
+    let mut wired = power::generate(&design, &technology, &power)
+        .unwrap()
+        .design;
+    for (name, pin) in [("vdd", "VPWR"), ("vss", "VGND")] {
+        let supply = wired
+            .special_nets
+            .iter_mut()
+            .find(|entry| entry.name == name)
+            .unwrap();
+        supply.connections = components.map(|c| comp(c, pin)).to_vec();
+    }
+    // Every original `VPWR` is named outright, so this reaches only buffers.
+    wired
+        .special_nets
+        .push(net("aux", vec![comp("s3", "Q"), wildcard("VPWR")]));
+
+    // Alone, and then beside a wildcard of the power net itself.
+    for both in [false, true] {
+        if both {
+            wired
+                .special_nets
+                .iter_mut()
+                .find(|entry| entry.name == "vdd")
+                .unwrap()
+                .connections
+                .push(wildcard("VPWR"));
+        }
+        let buffered = insert(&wired, &technology, &request).unwrap();
+        let count = buffered.report.summary.buffers;
+        assert!(count > 0);
+        let written = def::write(&buffered.design).unwrap();
+        let read = def::validate(&written, &technology).unwrap();
+        let expected: Vec<String> = (1..=count).map(|k| format!("clk_buf{k}/VPWR")).collect();
+        assert_eq!(of_buffers(&read, "vdd"), expected);
+        assert!(of_buffers(&read, "aux").is_empty());
+    }
+}
+
+#[test]
+fn a_lone_untyped_wildcard_serves_the_buffers_with_no_competing_supply() {
+    let technology = library();
+    let mut design = hand_case();
+    design.special_nets = vec![
+        net("vdd", vec![wildcard("VPWR")]),
+        net("vss", vec![wildcard("VGND")]),
+    ];
+    let buffered = insert(&design, &technology, &hand_request(UNIT)).unwrap();
+    assert!(buffered.report.summary.buffers > 0);
+    assert_eq!(buffered.design.special_nets, design.special_nets);
+}
+
+#[test]
 fn a_routed_supply_is_bound_though_only_buffers_have_its_pin() {
     // The fixture's library with `VGND` on no cell but the buffers.
     let mut technology = library();
