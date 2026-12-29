@@ -104,8 +104,8 @@ fn the_generated_grid_passes_the_def_checks_and_needs_its_lone_via() {
         .iter()
         .map(|s| (s.net.as_str(), s.rails, s.straps, s.vias, s.reached_pins))
         .collect();
-    // Six cells, and the VPWR port.
-    assert_eq!(reached, [("VPWR", 2, 1, 2, 7), ("VGND", 2, 1, 2, 6)]);
+    // Six cells, and the port: VPWR's from the input, VGND's generated.
+    assert_eq!(reached, [("VPWR", 2, 1, 2, 7), ("VGND", 2, 1, 2, 7)]);
     let text = output();
     let (pins, geometry) = judged("whole", CELLS, &text);
     assert_eq!(pins.status(), Status::Pass, "{:?}", pins.findings);
@@ -209,7 +209,9 @@ fn the_output_keeps_the_design_round_trips_and_repeats() {
     assert_eq!(read.tracks, input.tracks);
     assert_eq!(read.blockages, input.blockages);
     assert_eq!(read.die_area, input.die_area);
-    assert_eq!(read.pins, input.pins);
+    // The input's pins are unchanged, and only VGND lacked one.
+    assert_eq!(read.pins[..input.pins.len()], input.pins);
+    assert_eq!(read.pins.len(), input.pins.len() + 1);
     // The router reads the result as supply wiring that takes tracks away.
     let gcells = replaced(
         &text,
@@ -680,7 +682,10 @@ fn existing_supply_records_are_taken_in_or_refused() {
             || outcome.design.net_order.is_empty()
     );
     let text = def::write(&outcome.design).expect("the DEF writes");
-    assert!(text.contains("- VGND ( * VGND ) + USE GROUND"), "{text}");
+    assert!(
+        text.contains("- VGND ( * VGND ) ( PIN VGND ) + USE GROUND"),
+        "{text}"
+    );
     assert_eq!(text.matches("( u0 VPWR )").count(), 1);
     assert_eq!(design(&text), outcome.design);
     let (_, geometry) = judged("listed", CELLS, &text);
@@ -996,4 +1001,137 @@ fn a_repeated_missing_or_null_field_has_its_own_diagnostic() {
             "{text}"
         );
     }
+}
+
+/// The fixture without its one supply port.
+fn portless() -> String {
+    replaced(
+        &replaced(
+            DESIGN,
+            "    - VPWR + NET VPWR + SPECIAL + DIRECTION INOUT + USE POWER\n      \
+             + LAYER S3 ( -150 -150 ) ( 150 150 )\n      + PLACED ( 2100 9600 ) N ;\n",
+            "",
+        ),
+        "PINS 2 ;",
+        "PINS 1 ;",
+    )
+}
+
+#[test]
+fn each_supply_without_a_port_gets_one_on_its_own_strap() {
+    let input = portless();
+    let outcome = run(&input, REQUEST).expect("the grid builds");
+    let text = def::write(&outcome.design).unwrap();
+    assert_eq!(
+        text,
+        def::write(&run(&input, REQUEST).unwrap().design).unwrap()
+    );
+    let read = design(&text);
+    assert_eq!(read, outcome.design);
+    assert_eq!(read.pins[0], design(&input).pins[0]);
+    assert_eq!(read.pins.len(), 3);
+    for (net, purpose, x) in [("VPWR", "POWER", 2100), ("VGND", "GROUND", 5460)] {
+        let pin = format!("- {net} + NET {net} + SPECIAL + DIRECTION INOUT + USE {purpose}");
+        assert!(text.contains(&pin), "{pin} in\n{text}");
+        // The strap is 300 wide and runs from y -1400 to 9800.
+        for part in [
+            "+ LAYER S3 ( -150 0 ) ( 150 11200 )".to_owned(),
+            format!("+ FIXED ( {x} -1400 ) N"),
+            format!("( PIN {net} )"),
+        ] {
+            assert!(text.contains(&part), "{part} in\n{text}");
+        }
+    }
+    assert!(outcome.report.contact_verified());
+    assert!(outcome.report.supplies.iter().all(|s| s.reached_pins == 7));
+    let (pins, geometry) = judged("portless", CELLS, &text);
+    assert_eq!(pins.status(), Status::Pass, "{:?}", pins.findings);
+    assert_eq!(geometry.status(), Status::Pass, "{:?}", geometry.findings);
+    // The checks see the ports: one moved off its strap is an open.
+    for (net, at, off) in [
+        ("VPWR", "( 2100 -1400 )", "( 3000 -1400 )"),
+        ("VGND", "( 5460 -1400 )", "( 6300 -1400 )"),
+    ] {
+        let moved = replaced(&text, &format!("+ FIXED {at}"), &format!("+ FIXED {off}"));
+        let (_, geometry) = judged("port-off", CELLS, &moved);
+        assert!(
+            geometry
+                .findings
+                .iter()
+                .any(|f| f.code == "net_open" && f.subject == net),
+            "{:?}",
+            geometry.findings
+        );
+    }
+}
+
+#[test]
+fn a_horizontal_uppermost_strap_carries_the_port() {
+    let tech = replaced(
+        TECH,
+        "LAYER PadOverlap",
+        "LAYER Cut3 TYPE CUT ; WIDTH 0.026 ; SPACING 0.04 ; END Cut3\n\
+         LAYER S4 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.28 ; WIDTH 0.30 ; END S4\n\
+         LAYER PadOverlap",
+    );
+    let tech = replaced(
+        &tech,
+        "SITE LokRow",
+        "VIA S3_Cut3_S4\n  LAYER S3 ;\n    RECT ( -0.15 -0.15 ) ( 0.15 0.15 ) ;\n  \
+         LAYER Cut3 ;\n    RECT ( -0.013 -0.013 ) ( 0.013 0.013 ) ;\n  \
+         LAYER S4 ;\n    RECT ( -0.15 -0.15 ) ( 0.15 0.15 ) ;\nEND S3_Cut3_S4\nSITE LokRow",
+    );
+    let mut library = lef::parse(&tech).unwrap();
+    lef::load_cells(CELLS, &mut library).unwrap();
+    let request = replaced(
+        &replaced(
+            REQUEST,
+            r#"["S2_Cut2_S3"]"#,
+            r#"["S2_Cut2_S3", "S3_Cut3_S4"]"#,
+        ),
+        r#""straps": ["#,
+        r#""straps": [
+    { "net": "VPWR", "layer": "S4", "width": 300, "pitch": 8400, "offset": 1400 },
+    { "net": "VGND", "layer": "S4", "width": 300, "pitch": 8400, "offset": 4200 },"#,
+    );
+    let request = Request::parse_json(&request).unwrap();
+    let outcome = generate(&design(&portless()), &library, &request).unwrap();
+    let text = def::write(&outcome.design).unwrap();
+    // Of each net's straps on S4, the one at the least y; all span the die.
+    for part in [
+        "( 0 -150 ) ( 11200 150 )",
+        "( -1400 1400 ) N",
+        "( -1400 4200 ) N",
+    ] {
+        assert!(text.contains(part), "{part} in\n{text}");
+    }
+    assert!(outcome.report.contact_verified());
+    assert!(outcome.report.supplies.iter().all(|s| s.reached_pins == 7));
+}
+
+#[test]
+fn a_supply_without_a_strap_gets_no_port() {
+    let one_row = replaced(
+        &portless(),
+        "ROW ROW_1 LokRow 0 2800 FS DO 20 BY 1 STEP 420 0 ;\nROW ROW_2 LokRow 0 5600 N DO 20 BY 1 STEP 420 0 ;\n",
+        "",
+    );
+    let mut request = Request::parse_json(REQUEST).unwrap();
+    request.straps.clear();
+    request.vias.clear();
+    let input = floorplan(&one_row);
+    let outcome = generate(&input, &library(CELLS), &request).unwrap();
+    assert_eq!(outcome.design.pins, input.pins);
+}
+
+#[test]
+fn a_supply_port_name_taken_by_another_net_is_an_error() {
+    // VGND has no port, and a signal port has its name.
+    let taken = replaced(DESIGN, "- in_a + NET n1", "- VGND + NET n1");
+    let taken = replaced(&taken, "( PIN in_a )", "( PIN VGND )");
+    let err = run(&taken, REQUEST).unwrap_err();
+    assert!(
+        matches!(err, PowerError::Conflict(ref why) if why.contains("pin VGND is on net n1")),
+        "{err}"
+    );
 }

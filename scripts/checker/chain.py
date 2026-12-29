@@ -219,9 +219,6 @@ def run(design, work, binaries):
     settings = json.loads((HERE / "designs" / design / "chain.json").read_text())
     supplies = [supply["net"] for supply in settings["power"]["supplies"]]
     summary["check_power_grid"] = power_grid("power-grid", "check-power.tcl", first, work, supplies)
-    summary["check_power_grid_with_added_pins"] = power_grid(
-        "power-grid-pins", "check-power-terminals.tcl", first, work, supplies
-    )
     steps["equiv"], summary["equivalence"] = equivalence(first, work)
     summary["repeat"] = {"files": made, "identical": True}
 

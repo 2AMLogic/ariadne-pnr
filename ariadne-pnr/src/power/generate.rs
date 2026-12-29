@@ -9,9 +9,9 @@ use crate::check::wiring::{
     GridError, PinContact,
 };
 use crate::def::{
-    self, Blockage, BlockagePurpose, Component, Connection, Design, Net, NetKind, Orientation,
-    PinName, PinRule, Placement, Route, RoutePoint, RouteSegment, RouteStatus, Use, ViaGeometry,
-    ViaReference, EVERY_COMPONENT,
+    self, Blockage, BlockagePurpose, Component, Connection, Design, Net, NetKind, Orientation, Pin,
+    PinDirection, PinName, PinRule, PinShape, Placement, Port, Position, Route, RoutePoint,
+    RouteSegment, RouteStatus, Use, ViaGeometry, ViaReference, EVERY_COMPONENT,
 };
 use crate::geometry::{on_component, polygon_meets_span};
 use crate::lef::{Direction, LayerKind, Macro, MacroClass, PinUse, Shape, Technology};
@@ -1286,6 +1286,67 @@ fn records(design: &mut Design, technology: &Technology, request: &Request) -> R
     Ok(Records { supplies, merged })
 }
 
+/// Gives each supply without a top-level pin one, named after its net, over
+/// the whole of one of its straps: the uppermost layer, then the least
+/// coordinate. A supply without a strap gets none.
+fn add_ports(
+    design: &mut Design,
+    records: &mut Records,
+    technology: &Technology,
+    request: &Request,
+    wires: &[Wire],
+) -> Result<()> {
+    for (at, supply) in request.supplies.iter().enumerate() {
+        if design.pins.iter().any(|pin| pin.net == supply.net) {
+            continue;
+        }
+        let Some(strap) = wires
+            .iter()
+            .filter(|w| w.supply == at && w.strap)
+            .max_by_key(|w| (w.layer, std::cmp::Reverse(w.at)))
+        else {
+            continue;
+        };
+        if let Some(pin) = design.pins.iter().find(|pin| pin.name == supply.net) {
+            return Err(conflict(format!(
+                "pin {} is on net {}, so supply net {} cannot have a port of its name",
+                pin.name, pin.net, supply.net
+            )));
+        }
+        // The port is placed at the start of the strap's centre line, so
+        // that every coordinate is one the strap already has.
+        let (low, high) = strap.span;
+        let (half, length) = (strap.width / 2, high - low);
+        let (location, corners) = if strap.horizontal {
+            ((low, strap.at), [(0, -half), (length, half)])
+        } else {
+            ((strap.at, low), [(-half, 0), (half, length)])
+        };
+        design.pins.push(Pin {
+            name: supply.net.clone(),
+            net: supply.net.clone(),
+            special: true,
+            direction: Some(PinDirection::Inout),
+            purpose: Some(supply.purpose),
+            ports: vec![Port {
+                shapes: vec![PinShape::Rect {
+                    layer: technology.layers[strap.layer].name.clone(),
+                    rule: None,
+                    corners,
+                }],
+                placement: Placement::Fixed(Position {
+                    location,
+                    orientation: Orientation::N,
+                }),
+            }],
+        });
+        records.supplies[at]
+            .connections
+            .push(Connection::Pin(supply.net.clone()));
+    }
+    Ok(())
+}
+
 /// The wiring of one supply: its rails, its straps, its vias, then its
 /// minimum-area patches.
 fn route(
@@ -1543,6 +1604,7 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
         &obstacles,
         &foreign,
     )?;
+    add_ports(&mut output, &mut records, technology, request, &wires)?;
 
     let mut report = Report {
         design: design.name.clone(),
