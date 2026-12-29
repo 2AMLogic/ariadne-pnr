@@ -1,20 +1,14 @@
 # A small SKY130 block through the engine
 
-The first exercise of the placement and routing code on a real PDK
-(#252). A 50-cell counter is synthesized and floorplanned on
-`sky130_fd_sc_hd` by the checker's own steps, placed and routed by this
-engine, and judged by `ariadne-check` if it routes. **The engine places
-the block and stops at routing with a typed error**, recorded below with its
-cause as far as it is known. Engine defects found on the way are fixed,
-each with a regression test; the stop that remains is that the detailed route
-does not converge.
+The engine places the 50-cell `sky130_fd_sc_hd` counter and routes all 62
+signal nets. The independent DEF geometry check finds zero opens and shorts.
+The requested SKY130 layout deck finds zero signal-net spacing violations
+and two nwell-width violations. The floorplan has no supply wiring.
 
-Recorded on 2026-12-28 with the experiment at `01551cf` (base `23e127d`), on an 8-vCPU AWS dispatch
-worker shared with other work, so the times below are not a performance
-claim about any tool. The router's stops were measured again for #255 (stops
-2 and 3 below) and for #267 (stops 3 to 5); the block was run again on
-2026-12-29 for #277 (stop 4) and for #287 (the routing row and stops 5 and
-6); the other rows are from the first run.
+The first measurements were taken on 2026-12-28 at `01551cf` (base
+`23e127d`). The stops below record the development of the router through
+#340. The [completed counter run](#completed-counter-run-321) uses the same
+design with the default placement and routing options.
 
 ## Result
 
@@ -23,24 +17,23 @@ claim about any tool. The router's stops were measured again for #255 (stops
 | `klt synthesize` | 50 cells of 23 types on `sky130_fd_sc_hd`: 8 `dfxtp_1`, 42 combinational; 407.8912 um², of which 160.1536 um² sequential |
 | `klt place-and-route` to `floorplan` | a 41.935 um square die, 11 rows of `unithd` sites (0.46 by 2.72 um) from y = 5.44 um, tracks on `li1` and `met1` to `met5`, 21 ports, no `GCELLGRID`, no `SPECIALNETS`, no fixed cell |
 | `place-pins.tcl` | 21 ports placed on `met3`, 142 slots, I/O HPWL 590.13 um |
-| `GCELLGRID` added by the script | `X 0 DO 23 STEP 1840`, `Y 0 DO 16 STEP 2720` |
+| Engine-derived `GCELLGRID` | 41 × 41 cells, 1,020 DBU in each direction with a final 1,135 DBU cell |
 | this engine, `place::global::place` | `overflow_reached` after 293 iterations, final overflow 0.09892, HPWL 645 135 DBU, 50 movable cells, 66 fillers, 62 nets, 16 bins |
-| this engine, `route::flow::route` | **stopped**: `Unrouted` after 50 iterations, 10 conflicts and 5 same-net spacing gaps left ([measured for #321](#history-on-nodes-321-remains-unrouted)) |
-| `ariadne-check`, OpenROAD read, GDS, SPEF | not reached: there is no routed DEF |
+| this engine, `route::flow::route` | 62 nets routed, 0 unjoined terminals, 0 violations, 926.375 µm of wire and 570 vias |
+| External readback and checks | OpenROAD imported the DEF and wrote a SPEF. All signal-routing checks passed. See the [check results](#completed-counter-run-321) for DRC and supply findings. |
 
-The placement is written before routing starts (`placed.def`, 71 placed
-records: 50 cells and 21 ports). It was not checked by OpenROAD here; that
-is the subject of #251.
+The published [routed DEF](sky130-counter/routed.def) and [route report](sky130-counter/route.json)
+are the engine outputs from the run below.
 
 ## Reproducing
 
-Needs `klt`, `yosys`, `docker` with the pinned OpenROAD image,
+Needs `klt 0.10.14`, `yosys`, `docker` with the pinned OpenROAD image,
 `/usr/bin/time` and an installed sky130A (`PDK_ROOT`, `~/.ciel` by default),
 as the [baselines](checker-baselines.md#reproducing) do. The work directory
 takes the PDK copies and must be outside the repository.
 
 ```
-cargo build --release -p ariadne-pnr --example place_route --bin ariadne-check
+CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked -p ariadne-pnr --example place_route --bin ariadne-check
 python3 scripts/checker/run.py engine counter --work /tmp/ariadne-block \
     --engine target/release/examples/place_route --checker target/release/ariadne-check
 ```
@@ -57,22 +50,113 @@ checker inputs in `submission/`. A typed placement or routing stop exits 0.
 A process or I/O failure exits nonzero and leaves the previous result in
 place. The baseline and its `check` command use `counter/submission/`.
 
-`place_route` is a harness, not a command: no command places or routes a
-DEF yet (#250). Had the design routed, the same command would have merged
-the routed DEF with the cells' GDS views (`klt place-and-route --from-def`),
-extracted its SPEF with OpenRCX (`extract-spef-def.tcl`), read it back with
-OpenROAD (`import-def.tcl`), and judged it with the supplied `ariadne-check`.
-Those steps were not reached from the engine's DEF.
-Each was run by hand on OpenROAD's routed DEF of the same block, where it
-does what it says: the merge writes `counter_from_def.gds` in 4.8 s and
-reports `min_area_repair` clean and the other repairs skipped; OpenRCX
-writes a SPEF of 59 554 bytes; the import prints `ARIADNE IMPORT OK
-regular_nets=73 special_nets=2 connections=869`. The one warning line of
-that import is `[WARNING ODB-0220] NOWIREEXTENSIONATPIN statement is
-obsolete`, which the SKY130 cell LEF itself draws when OpenROAD reads it,
-before the DEF; it is not a finding against the DEF. The script records
-every warning and error line of its import under `openroad_import`, and
-leaves judging them to the reader of `engine.json`.
+After routing, the runner merges the DEF with the cell GDS views using
+`klt place-and-route --from-def`, extracts SPEF with OpenRCX, imports the
+DEF with OpenROAD and runs the supplied checker twice on the submission.
+
+## Completed counter run (#321)
+
+Measured on 2026-12-29 at `e025fd1` against base `89dd24d`, including
+#322 and #340.
+The starting run on a fresh floorplan reproduced the 50-iteration stop on
+the second attempt. All terminals were joined. The 15 findings comprised
+eight inter-net conflicts, two same-net cut conflicts and five same-net
+spacing findings on `met1`. The error omitted zero findings.
+
+Two `met1` gaps recurred across schedules. On `_11_`, the via centers
+were (13.110, 11.390) and (13.110, 11.730) µm. On `_12_`, they were
+(15.410, 22.610) and (15.410, 22.950) µm. Each pair of pads faced across
+0.080 µm. A fill fit the guide, but the clearance check compared it with
+a farther tile of the continuous wire leaving the pad. It interpreted the
+empty quadrant of an inside corner as another notch. The router now
+accepts that corner only when the permitted same-net metal covers both
+arms and their turn with positive area. Facing edges still need a fill,
+and a break or point contact in the arms fails the corner check.
+
+Different-net conflicts also accumulated just one unit of move history
+per pass, while the wire or via that needed to move cost hundreds of DBU.
+On the corrected geometry, raising the budget to 100 with the former move
+increment still left one inter-net via conflict. Charging move history
+in multiples of the contested move's cost gives detours a chance to win.
+The flow allows 100 detailed passes per attempt. The existing pin tracks
+and guide widening on retry joined the three terminals that the first
+attempt could not reach. The retry reached zero violations on pass 70.
+The report retains 22 unsupported or unverified input-rule diagnostics.
+The PDK-free tests exercise a filled pad beside a continuing wire and a
+three-net detour whose extra cost must be paid by congestion history.
+
+OpenRCX also needs a starting wire path when ordering the net. Leading
+one-point terminal rectangles caused `ODB-0395` during extraction on a
+connected trial DEF. Putting the wire and via paths ahead of those
+rectangles let the same geometry extract successfully.
+
+| Check on the emitted counter | Observation |
+|---|---|
+| Engine summary | `outcome: routed`. The 62 distinct names in `route.json` match the input `NETS` |
+| `ariadne-check` signal routing | `wired`, `klt_components` and `def_geometry` pass, each with zero findings |
+| Request's `klt drc`, deck `sky130` | 0 signal-spacing violations. Both reported markers are `nwell.width.1` on `nwell.drawing` |
+| OpenROAD readback | Exit 0, `regular_nets=62 special_nets=0 connections=207`. The single `ODB-0220` warning occurs while reading the cell LEF |
+| OpenROAD `drt::check_drc` | 0 markers. A separate control with two `met3` wires 0.100 µm apart produced a `Metal Spacing` marker naming both nets |
+| SPEF | 58,465 bytes. OpenRCX reports 60 extracted nets and 62 nets finished. It warns about the deprecated rules-file option and 11 nets whose path starts away from a terminal |
+| Overall checker verdict | `fail` on `power_connected` (disconnected supply pins) and `drc_clean` (the two nwell widths). Inputs, netlist agreement, equivalence, placement, signal routing and antenna pass |
+
+The release build used rustc 1.99.0 (`b940084d7`) on a shared 16-vCPU
+Xeon Platinum 8488C. The checker ran the pinned `klt 0.10.14`, KLayout
+Python 0.30.14, Yosys `0.67+post` (`b8e7da6f`) and OpenROAD
+`26Q3-1510-g6cb3f2b704`. The runner verified the manifest's three
+sky130A file digests. This host had no Docker socket. For these measurements
+the launcher ran the executable and RCX rules extracted from the manifest's
+pinned OpenROAD image and called a local copy of GNU time. The synthesis,
+floorplan, engine arguments, checker request and decks were the runner's.
+On the same input, GNU time measured 12.86 s and 123,848 KiB peak RSS for
+the base engine through its typed stop, and 34.52 s and 124,004 KiB for
+placement and successful routing with this change (one run each).
+
+To inspect a completed run, set `work` to the absolute directory passed
+to `--work` and run the following from the repository root. The checker
+returns 1 for the recorded verdict. The standalone `klt drc` returns 3
+with the rule name and coordinates of each marker in its JSON.
+
+```sh
+attempt="$work/counter/$(jq -r .run_directory "$work/counter/engine.json")"
+jq '.totals | {nets, unrouted, violations, unverified}' "$attempt/build/route.json"
+target/release/ariadne-check "$attempt/submission/request.json" --output "$work/check.json"
+klt drc "$attempt/submission/output.gds" --deck sky130 --top counter --format json > "$work/drc.json"
+```
+
+OpenROAD's detailed-route DRC requires one GCell pattern per axis. The
+emitted DEF has two because the last cell ends at the die boundary. On a
+direct read, `drt::check_drc` stops with `DRT-0001`. For the DRC pass,
+replace the in-memory GCell index with a uniform grid covering the entire
+die. The program reads the emitted DEF, and all components, pins and wires
+keep their original coordinates.
+
+```sh
+cd "$attempt/submission"
+cat > counter-drc.tcl <<'TCL'
+read_lef tech.lef
+read_lef cells.lef
+read_def routed.def
+set grid [[ord::get_db_block] getGCellGrid]
+$grid resetGrid
+$grid addGridPatternX 0 43 1020
+$grid addGridPatternY 0 43 1020
+drt::check_drc -output_file counter-drc.rpt
+TCL
+"$work/bin/openroad" -no_init -exit counter-drc.tcl
+wc -c counter-drc.rpt
+```
+
+Two fresh work directories produced byte-identical LEFs, floorplans and
+engine outputs. The SHA-256 of `build/floorplan.def` was
+`8d71ebaed15977843213cd9603e04c24bbeacd1aad5ea7531f683dcdb51b4ad1`.
+To repeat the comparison, resolve `attempt` as above for each run and
+compare `build/routed.def` and `build/route.json` with `cmp`.
+
+| Output | SHA-256 |
+|---|---|
+| `build/routed.def` | `994fe2b9ddebfef8967a7efe1add9bf0b0028143d40e2403d2d2c24c8fdd1fbc` |
+| `build/route.json` | `fa98419ed230261943150674d4f69807f10fe2b5850eb7f3f54d313920fa60bc` |
 
 ## The design
 
@@ -86,7 +170,7 @@ copies it from `committed` instead of downloading it. Its `synth.json`,
 another top module, so `run.py baseline counter` builds an OpenROAD
 reference of the same block.
 
-## Versions and hardware
+## Versions and hardware of the original experiment
 
 | | |
 |---|---|
@@ -288,7 +372,7 @@ To repeat the "before" count, set `MAX_GUIDE_CHECKS` to `usize::MAX` at
 row also needs `route_graph` to pass the inputs of `inputs::derive` to
 `route_guided` with the guided build's regions.
 
-### 6. The detailed route does not converge (remains)
+### 6. The detailed route did not converge (fixed)
 
 `Unrouted { iterations: 50, left_out: [], .. }`: no net is left out, and the
 findings are 3 `Inaccessible` terminals (terminal 1 of nets 29, 54 and 57),
@@ -296,7 +380,7 @@ findings are 3 `Inaccessible` terminals (terminal 1 of nets 29, 54 and 57),
 `floorplan.def`, unedited, in a run of the command under
 [Reproducing](#reproducing) on 2026-12-29 (release build, rustc 1.101.0,
 `klt 0.10.15.dev961+ged0128f4ade4`, a shared 16-vCPU dispatch worker); two
-runs gave the same error. The causes have not been investigated.
+runs gave the same error. The causes and fixes are recorded below.
 
 ### Beyond it, measured before the supply fix
 
@@ -316,9 +400,7 @@ diagnostics, not results of the flow:
   between via pads on adjacent tracks, which the engine already lists as
   unverified same-net spacing. Since #285 such a gap fails the run.
 
-So routing the block still needs the convergence of the detailed route. Via
-rules and timing on a
-completely routed block are unknown.
+These experiments established convergence as the remaining obstacle at #267.
 
 ### Diagnosed and partly fixed (#315)
 
@@ -338,17 +420,16 @@ Measured on 2026-12-29 on `a4320d5` with a scratch diagnostic over
 - **Pin access.** `A1`, `B1`, `B2` and `C2` of `_58_` share one `met1` track,
   and no combination of their candidates and on-grid vias up was found for
   `B1`. The second attempt adds a `met2` track through each such pin.
-- **Cost schedule (remains).** With the three changes and the default
+- **Cost schedule at #315.** With the three changes and the default
   schedule, the run still stops after 50 iterations with 112 findings and no
   inaccessible terminal (two runs, same output). The 20 listed are 13
   `SharedNode` and 7 `Conflict`; the other 92 were not classified. In scratch
   runs with all guides opened, stronger history and 300 iterations, 2 to 5
   conflicts remained, so no setting tried routes the block.
 
-The DEF is therefore not routed, and `ariadne-check` and OpenROAD's DRC check
-were not run on it.
+That run ended before DEF output or external checks.
 
-### History on nodes (#321, remains unrouted)
+### History on nodes (#340)
 
 Measured on 2026-12-29 on a shared 16-vCPU dispatch worker (load average
 about 40), rustc 1.101.0 (4fe83d837 2026-12-22),
@@ -366,9 +447,8 @@ about 40), rustc 1.101.0 (4fe83d837 2026-12-22),
 
 The breakdown before the change comes from a temporary print of the whole
 finding list in `route::flow`; the error itself shows 20. Two runs of
-`place_route` after the change printed the same error. The run still stops
-with `Unrouted`, so no `routed.def` is written, and `ariadne-check` and
-OpenROAD's DRC check were not run.
+`place_route` after #340 printed the same error. That revision stopped
+with `Unrouted` before DEF output or external checks.
 
 Two causes were demonstrated, both in how the negotiation builds history:
 
@@ -387,13 +467,12 @@ Tests: `node_history_moves_a_net_off_a_resource_another_cannot_leave` in
 `a_same_net_conflict_is_priced_on_the_scale_of_move_costs` in
 `src/route/detailed.rs`.
 
-**What is left.** Scratch runs on these inputs, with changes that are not in
+**At that revision.** Scratch runs on these inputs, with changes that are not in
 the code, varied the node increment, the present-factor cap, the iteration
 limit (up to 900), net order and selective rerouting. None routed the block.
 The best ended with 2 findings, both same-net spacing gaps, and the same
-gaps recurred across settings. Why negotiation cannot remove them has not been
-established; inspecting the two shapes and the rejected fill of each is the
-next step.
+gaps recurred across settings. The [completed run](#completed-counter-run-321)
+identifies the shapes and the clearance check that rejected their fills.
 
 ## The graph limited to the guides (#271)
 
@@ -609,23 +688,19 @@ here for which `klt sta` lists enough to settle the parasitics
 The check ran with `klt 0.10.15.dev437+g99c35f732e61`, the build the host
 provisioned during this session; the engine run above had
 `klt 0.10.15.dev183+ge5995b9c21b3`. Yosys and OpenROAD are as in the table
-of versions. This reference shows the checker's machinery judges this
-block completely, so the engine's routed DEF will get a full verdict when
-there is one.
+of versions. The engine's independent verdict is recorded in the
+[completed counter run](#completed-counter-run-321).
 
 ## Choices recorded
 
 - **The `GCELLGRID` is the engine's.** The floorplan DEF has none, so
   `route::flow::route` derives one by the rule of
   `route::supply::derived_gcell_grids` and writes it into `routed.def`; the
-  engine's input is `floorplan.def` as OpenROAD wrote it. The run in the
-  table above predates this: its script added a 1.84 by 2.72 um grid. The
-  runs for #267 and #277 pass `floorplan.def` as written.
-- **No power.** The floorplan has no supply wiring and no `SPECIALNETS`,
-  and the engine routes signal nets alone, so a routed DEF would have
-  carried no supply. `power_connected` would have been judged as found.
-- **The checker's pins.** `request()` writes the manifest's `klt 0.10.14`,
-  so a check run on this host holds every gate that needs `klt`
-  `unverified` as `tool_version_mismatch`, as the OpenROAD reference shows.
-  The `pass` above is from a copy of that request with the installed build
-  pinned; no gate was loosened. No check ran on the engine's DEF.
+  engine's input is `floorplan.def` as OpenROAD wrote it. The original #252
+  script added a 1.84 by 2.72 µm grid. The runs for #267 and #277 pass
+  `floorplan.def` as written.
+- **Power.** The floorplan has no supply wiring and no `SPECIALNETS`.
+  The engine routes the signals. The checker reports the disconnected supply pins.
+- **Checker versions.** The OpenROAD reference above also records a run on
+  a development build of `klt`. The completed engine run uses the manifest's
+  pinned `klt 0.10.14`.
