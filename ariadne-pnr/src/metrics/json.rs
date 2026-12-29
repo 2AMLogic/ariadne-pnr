@@ -122,6 +122,16 @@ impl<'a> Writer<'a> {
         self.int(i128::try_from(value).expect("a usize fits 128 bits"));
     }
 
+    /// The counts of a bounded list: `total`, `returned` and `omitted`.
+    fn bounded_counts(&mut self, total: usize, returned: usize) {
+        self.key("total");
+        self.usize(total);
+        self.key("returned");
+        self.usize(returned);
+        self.key("omitted");
+        self.usize(total - returned);
+    }
+
     pub fn half(&mut self, value: super::HalfDbu) {
         self.separate();
         self.out.push_str(&value.to_string());
@@ -284,12 +294,7 @@ impl super::Report {
                 w.usize(keep_outs.overlapping_cells);
                 w.key("detail");
                 w.begin_object();
-                w.key("total");
-                w.usize(keep_outs.total);
-                w.key("returned");
-                w.usize(keep_outs.items.len());
-                w.key("omitted");
-                w.usize(keep_outs.total - keep_outs.items.len());
+                w.bounded_counts(keep_outs.total, keep_outs.items.len());
                 w.key("items");
                 w.begin_array();
                 for item in &keep_outs.items {
@@ -351,12 +356,7 @@ impl super::Report {
         ranked.sort_by(|a, b| b.hpwl.cmp(&a.hpwl).then_with(|| a.name.cmp(&b.name)));
         let total = ranked.len();
         let returned = total.min(self.top_nets);
-        w.key("total");
-        w.usize(total);
-        w.key("returned");
-        w.usize(returned);
-        w.key("omitted");
-        w.usize(total - returned);
+        w.bounded_counts(total, returned);
         w.key("items");
         w.begin_array();
         for net in &ranked[..returned] {
@@ -480,12 +480,7 @@ impl super::Report {
         w.end_object();
         w.key("detail");
         w.begin_object();
-        w.key("total");
-        w.usize(groups.total);
-        w.key("returned");
-        w.usize(groups.items.len());
-        w.key("omitted");
-        w.usize(groups.total - groups.items.len());
+        w.bounded_counts(groups.total, groups.items.len());
         w.key("items");
         w.begin_array();
         for GroupMetrics {
@@ -605,12 +600,7 @@ impl super::Report {
         w.end_object();
         w.key("hotspots");
         w.begin_object();
-        w.key("total");
-        w.usize(rudy.hotspot_total);
-        w.key("returned");
-        w.usize(rudy.hotspots.len());
-        w.key("omitted");
-        w.usize(rudy.hotspot_total - rudy.hotspots.len());
+        w.bounded_counts(rudy.hotspot_total, rudy.hotspots.len());
         w.key("items");
         w.begin_array();
         for hotspot in &rudy.hotspots {
