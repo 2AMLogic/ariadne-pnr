@@ -1817,6 +1817,229 @@ fn sparse_stops_cannot_bridge_a_gap_in_the_layer_guide_with_an_access_patch() {
     );
 }
 
+/// The reproducer of #286: two pins on the S2 tracks 1540 and 2380, in
+/// GCells `(2, 1)` and `(5, 1)`. Every candidate of either pin is on S2,
+/// and no track of one pin's candidates is a track of the other's.
+const SINGLE_LAYER: &str = "VERSION 5.8 ; DESIGN GuideProbe ; UNITS DISTANCE MICRONS 1000 ;
+    DIEAREA ( 0 0 ) ( 8400 6300 ) ;
+    TRACKS X 210 DO 20 STEP 420 LAYER S1 ;
+    TRACKS X 210 DO 20 STEP 420 LAYER S3 ;
+    TRACKS Y 140 DO 22 STEP 280 LAYER S2 ;
+    GCELLGRID X 0 DO 13 STEP 700 ;
+    GCELLGRID Y 0 DO 6 STEP 1260 ;
+    PINS 2 ;
+    - a + NET n + DIRECTION INPUT + USE SIGNAL
+      + LAYER S2 ( -70 -70 ) ( 70 70 ) + PLACED ( 1470 1540 ) N ;
+    - b + NET n + DIRECTION OUTPUT + USE SIGNAL
+      + LAYER S2 ( -70 -70 ) ( 70 70 ) + PLACED ( 3570 2380 ) N ;
+    END PINS
+    NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS
+    END DESIGN";
+
+#[test]
+fn a_coarse_tree_on_one_layer_opens_that_layers_via_neighbours() {
+    use ariadne_pnr::route::detailed::Finding;
+
+    let lib = library();
+    let design = def::validate(SINGLE_LAYER, &lib).unwrap();
+    let inputs = inputs::derive(&design, &lib).unwrap();
+    let layer = |name: &str| {
+        (0..inputs.layers.len())
+            .find(|&l| inputs.layer_name(l) == name)
+            .unwrap()
+    };
+    let (s1, s2, s3) = (layer("S1"), layer("S2"), layer("S3"));
+    let net = &inputs.nets[0];
+    let tracks: Vec<BTreeSet<i64>> = net
+        .terminals
+        .iter()
+        .map(|t| t.access.iter().map(|a| a.node.y).collect())
+        .collect();
+    assert!(
+        net.terminals
+            .iter()
+            .all(|t| t.access.iter().all(|a| a.node.layer == s2)),
+        "every candidate lies on S2"
+    );
+    assert!(
+        tracks[0].is_disjoint(&tracks[1]),
+        "the pins share no access track: {tracks:?}"
+    );
+    let s2_tracks: BTreeSet<i64> = inputs.layers[s2].tracks.iter().copied().collect();
+
+    let routed = flow::route(&design, &lib, &Options::default()).expect("a via detour fits");
+    // The coarse tree converged on three S2 wire edges along row 1, from
+    // column 2 to column 5, and every guide cell is on S2.
+    assert!(routed.coarse.converged);
+    assert_eq!((routed.coarse.vias, routed.coarse.wirelength), (0, 3));
+    let supply = supply::supply(&design, &lib, 1, supply::PlacedObstructions::Included).unwrap();
+    let tree = &routed.coarse.routes[0];
+    assert_eq!(tree.len(), 3);
+    assert!(tree.iter().all(|edge| edge.kind == EdgeKind::Wire));
+    assert_eq!(
+        (
+            tree.iter().map(|edge| edge.from.y).collect::<BTreeSet<_>>(),
+            tree.iter().map(|edge| edge.from.x).min(),
+            tree.iter().map(|edge| edge.from.x).max(),
+        ),
+        (BTreeSet::from([1]), Some(2), Some(4))
+    );
+    assert!(
+        tree.iter()
+            .all(|edge| supply.layers()[edge.from.layer] == "S2"),
+        "every coarse edge is on S2"
+    );
+    assert!(
+        routed.guides.nets[0]
+            .iter()
+            .all(|cell| supply.layers()[cell.layer] == "S2"),
+        "every guide cell is on S2"
+    );
+
+    // The guide opens S1 and S3 over exactly the grown S2 cells, and no
+    // other layer.
+    let regions = routed.guides.layered(&inputs, &supply).unwrap();
+    let on = |l: usize| -> BTreeSet<_> {
+        regions[0]
+            .iter()
+            .filter(|(k, _)| *k == l)
+            .map(|(_, r)| *r)
+            .collect()
+    };
+    assert!(!on(s2).is_empty());
+    assert_eq!(on(s1), on(s2));
+    assert_eq!(on(s3), on(s2));
+    assert_eq!(regions[0].len(), 3 * on(s2).len());
+
+    // The baseline: with every other layer closed, as before the fix, the
+    // second terminal is inaccessible although the coarse route converged.
+    let mut closed = regions.clone();
+    closed[0].retain(|&(l, _)| l == s2);
+    let routing = inputs
+        .route_guided(&closed, &Options::default().detailed)
+        .unwrap();
+    assert!(!routing.success);
+    assert_eq!(
+        routing.findings,
+        [Finding::Inaccessible {
+            net: 0,
+            terminal: 1
+        }]
+    );
+
+    // The wiring joins the pins on S2 through a track change on S1 or S3.
+    let record = &routed.design.nets[0];
+    assert_eq!(record.name, "n");
+    let segments: Vec<&RouteSegment> = record.routes.iter().flat_map(|r| &r.segments).collect();
+    assert!(record
+        .routes
+        .iter()
+        .all(|r| r.status == RouteStatus::Routed));
+    let detour: Vec<&RouteSegment> = segments
+        .iter()
+        .copied()
+        .filter(|s| s.layer == "S1" || s.layer == "S3")
+        .collect();
+    assert_eq!(detour.len(), 1, "{segments:?}");
+    let ends = (
+        detour[0].points.first().unwrap().location,
+        detour[0].points.last().unwrap().location,
+    );
+    assert_ne!(ends.0 .1, ends.1 .1, "the segment changes track");
+    assert!(s2_tracks.contains(&ends.0 .1) && s2_tracks.contains(&ends.1 .1));
+    let via = match detour[0].layer.as_str() {
+        "S1" => "S1_Cut1_S2",
+        "S3" => "S2_Cut2_S3",
+        other => panic!("{other}"),
+    };
+    let vias: Vec<&str> = segments
+        .iter()
+        .flat_map(|s| &s.points)
+        .flat_map(|p| &p.vias)
+        .map(|v| v.name.as_str())
+        .collect();
+    assert_eq!(vias, [via, via]);
+    assert_eq!(routed.report.nets[0].by_via, [(via.to_owned(), 2)]);
+    assert_eq!(routed.report.nets[0].by_layer.len(), 2);
+
+    // The emitted metal touches both pins and stays inside the per-layer
+    // guide: the detour is bounded by the net's own cells.
+    let geometry = stream(&written(&routed.design));
+    let touches =
+        |a: [i64; 4], b: [i64; 4]| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+    for pin in [[1400, 1470, 1540, 1610], [3500, 2310, 3640, 2450]] {
+        assert!(
+            geometry
+                .of_net("n")
+                .filter(|shape| shape.layer == 5)
+                .any(|shape| touches(shape.rect, pin)),
+            "no S2 metal reaches the pin at {pin:?}"
+        );
+    }
+    let (xs, ys) = (supply.x_lines(), supply.y_lines());
+    for shape in geometry.of_net("n") {
+        let Some(&(_, name)) = SIGNAL_LAYERS
+            .iter()
+            .find(|(number, _)| *number == shape.layer)
+        else {
+            continue; // Cut layers have no guide.
+        };
+        let [x0, y0, x1, y1] = shape.rect;
+        for x in xs.windows(2).filter(|x| x[0] < x1 && x0 < x[1]) {
+            for y in ys.windows(2).filter(|y| y[0] < y1 && y0 < y[1]) {
+                assert!(
+                    regions[0]
+                        .iter()
+                        .filter(|(l, _)| inputs.layer_name(*l) == name)
+                        .any(|(_, r)| r.contains(x[0], y[0]) && r.contains(x[1], y[1])),
+                    "{shape:?} leaves the {name} guide at {x:?} x {y:?}"
+                );
+            }
+        }
+    }
+    // The written DEF joins the pins, and a second run writes the same.
+    let dir = temp("single-layer");
+    assert_eq!(
+        nets_routed(&dir, &written(&routed.design)).status(),
+        Status::Pass
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    let again = flow::route(&design, &lib, &Options::default()).unwrap();
+    assert_eq!(written(&again.design), written(&routed.design));
+    assert_eq!(again.report.to_json(), routed.report.to_json());
+}
+
+/// [`Guides::layered`] is public and the via spans of [`inputs::Inputs`] are
+/// too: a span the graph rejects is rejected before it opens any layer.
+#[test]
+fn a_via_span_outside_the_graph_is_rejected_before_the_guide_opens_it() {
+    use ariadne_pnr::route::detailed::DetailedError;
+
+    let lib = library();
+    let design = def::validate(SINGLE_LAYER, &lib).unwrap();
+    let mut inputs = inputs::derive(&design, &lib).unwrap();
+    let routed = flow::route(&design, &lib, &Options::default()).unwrap();
+    let supply = supply::supply(&design, &lib, 1, supply::PlacedObstructions::Included).unwrap();
+    let via = inputs
+        .vias
+        .iter()
+        .position(|via| via.name == "S1_Cut1_S2")
+        .unwrap();
+    let (bottom, top) = (inputs.vias[via].bottom, inputs.vias[via].top);
+    let count = inputs.layers.len();
+    // The first index past the layers, a huge one, and an empty span.
+    for (bottom, top) in [(bottom, count), (bottom, usize::MAX), (top, top)] {
+        (inputs.vias[via].bottom, inputs.vias[via].top) = (bottom, top);
+        let expected = DetailedError::ViaLayers { via };
+        assert_eq!(inputs.graph().unwrap_err(), expected);
+        assert_eq!(
+            routed.guides.layered(&inputs, &supply).unwrap_err(),
+            expected,
+            "span {bottom}..={top}"
+        );
+    }
+}
+
 /// The fixture's DEF without its `GCELLGRID` statements.
 fn without_grid() -> def::Design {
     let mut design = design(DEF);
