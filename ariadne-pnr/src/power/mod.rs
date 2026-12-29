@@ -62,6 +62,18 @@
 //! metal must also keep clear of the other supply, routes and pins of other
 //! nets, and the interior of cell `OBS` shapes.
 //!
+//! # Minimum area
+//!
+//! A via stack draws the layers between its two wires with pads alone, which
+//! may cover less than the layer's LEF `AREA`. The grid's wires and pads are
+//! measured piece by connected piece, as `def_geometry` measures them, and
+//! each piece below the minimum gets one more `STRIPE` wire over it: along the
+//! layer's direction first and across it otherwise, a wire or the piece wide
+//! where that is legal and wider where not. It stays inside the die and passes
+//! the obstruction and foreign-metal tests of all supply metal. Where no
+//! candidate does, the result is [`PowerError::MinimumArea`]. Pin metal is not
+//! counted. Layers without `AREA` get no such wire.
+//!
 //! # Connectivity
 //!
 //! All wires, pads and cuts of a supply net must form one connected piece
@@ -176,6 +188,14 @@ pub enum PowerError {
     },
     /// Wires of a net that the rest of its grid does not reach.
     Unconnected { net: String, wire: String },
+    /// A piece of a net's metal below its layer's minimum `AREA` that no
+    /// patch can legally enlarge.
+    MinimumArea {
+        net: String,
+        layer: String,
+        /// The piece's bounding box in DEF database units, rounded outward.
+        bbox: [i128; 4],
+    },
     /// A supply pin that the wiring of its net does not reach.
     UnreachedPin {
         net: String,
@@ -205,6 +225,15 @@ impl fmt::Display for PowerError {
             Self::Unconnected { net, wire } => write!(
                 f,
                 "unconnected: net {net}, {wire} does not reach the rest of the grid"
+            ),
+            Self::MinimumArea {
+                net,
+                layer,
+                bbox: [x0, y0, x1, y1],
+            } => write!(
+                f,
+                "minimum area: net {net}, no legal patch on {layer} for the metal in \
+                 ( {x0} {y0} ) ( {x1} {y1} )"
             ),
             Self::UnreachedPin { net, pin, row } => {
                 write!(f, "unreached pin: net {net} does not reach {pin}")?;

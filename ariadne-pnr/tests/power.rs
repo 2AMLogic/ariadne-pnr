@@ -841,34 +841,40 @@ fn openroad_reads_the_generated_def_without_warnings() {
         eprintln!("SKIPPED: this test needs openroad on PATH and it is not installed");
         return;
     }
-    let dir = scratch("openroad");
-    write(&dir, "technology.lef", TECH);
-    write(&dir, "cells.lef", CELLS);
-    write(&dir, "out.def", &output());
-    write(
-        &dir,
-        "import.tcl",
-        "read_lef technology.lef\nread_lef cells.lef\nread_def out.def\n\
+    // The second grid has minimum-area wires.
+    let stacked = run(DESIGN, &stacked_request()).expect("the grid builds");
+    let stacked = def::write(&stacked.design).expect("the DEF writes");
+    for (name, text) in [("openroad", output()), ("openroad-stacked", stacked)] {
+        let dir = scratch(name);
+        write(&dir, "technology.lef", TECH);
+        write(&dir, "cells.lef", CELLS);
+        write(&dir, "out.def", &text);
+        write(
+            &dir,
+            "import.tcl",
+            "read_lef technology.lef\nread_lef cells.lef\nread_def out.def\n\
          puts \"ARIADNE IMPORT OK [llength [[ord::get_db_block] getNets]]\"\nexit 0\n",
-    );
-    let run = Command::new("openroad")
-        .args(["-no_init", "-exit", "import.tcl"])
-        .current_dir(&dir)
-        .output()
-        .expect("openroad runs");
-    let log =
-        String::from_utf8_lossy(&run.stdout).into_owned() + &String::from_utf8_lossy(&run.stderr);
-    assert!(run.status.success(), "{log}");
-    assert!(log.contains("ARIADNE IMPORT OK 4"), "{log}");
-    assert!(
-        !log.contains("[WARNING") && !log.contains("[ERROR"),
-        "{log}"
-    );
+        );
+        let run = Command::new("openroad")
+            .args(["-no_init", "-exit", "import.tcl"])
+            .current_dir(&dir)
+            .output()
+            .expect("openroad runs");
+        let log = String::from_utf8_lossy(&run.stdout).into_owned()
+            + &String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{log}");
+        assert!(log.contains("ARIADNE IMPORT OK 4"), "{log}");
+        assert!(
+            !log.contains("[WARNING") && !log.contains("[ERROR"),
+            "{log}"
+        );
+    }
 }
 
-#[test]
-fn layers_further_apart_are_joined_by_a_stack_of_vias() {
-    let stacked = replaced(
+/// The request with a `Lok` strap, so that `S1` and `S2` carry via pads
+/// alone where it crosses the `VPWR` strap.
+fn stacked_request() -> String {
+    replaced(
         &replaced(
             REQUEST,
             r#"["S2_Cut2_S3"]"#,
@@ -877,24 +883,82 @@ fn layers_further_apart_are_joined_by_a_stack_of_vias() {
         r#""straps": ["#,
         r#""straps": [
     { "net": "VPWR", "layer": "Lok", "width": 170, "pitch": 9000, "offset": 4000 },"#,
-    );
+    )
+}
+
+#[test]
+fn layers_further_apart_are_joined_by_a_stack_of_vias() {
+    let stacked = stacked_request();
     let outcome = run(DESIGN, &stacked).expect("the grid builds");
     // Two rail crossings, and three vias where the two straps cross.
     assert_eq!(outcome.report.supplies[0].vias, 5);
     let text = def::write(&outcome.design).expect("the DEF writes");
+    assert_eq!(
+        text,
+        def::write(&run(DESIGN, &stacked).unwrap().design).unwrap()
+    );
+    // The pads are 0.0289 um2, under the 0.06 um2 of `S1` and `S2`. One wire
+    // on each, along the layer's direction, brings the stack up to it.
+    for wire in [
+        "S1 170 + SHAPE STRIPE ( 2100 3825 ) ( 2100 4180 )",
+        "S2 170 + SHAPE STRIPE ( 1925 4000 ) ( 2280 4000 )",
+    ] {
+        assert_eq!(text.matches(wire).count(), 1, "{wire} in\n{text}");
+    }
     let (_, geometry) = judged("stacked", CELLS, &text);
-    // The grid is joined and shorts nothing. The middle layer of the stack
-    // carries its pads alone, below the layer's minimum AREA, which
-    // `ariadne-power` does not model and the check reports.
-    let found: Vec<_> = geometry
-        .findings
-        .iter()
-        .map(|finding| (finding.code, finding.subject.as_str()))
-        .collect();
-    assert!(!found.is_empty(), "{:?}", geometry.findings);
+    assert_eq!(geometry.status(), Status::Pass, "{:?}", geometry.findings);
+
+    // Without `AREA` the grid is the wires and vias alone.
+    let mut tech = library(CELLS);
+    for layer in &mut tech.layers {
+        if let lef::LayerKind::Routing(routing) = &mut layer.kind {
+            routing.min_area = None;
+        }
+    }
+    let request = Request::parse_json(&stacked).unwrap();
+    let plain = generate(&design(DESIGN), &tech, &request).unwrap();
+    assert_eq!(plain.report, outcome.report);
+    let segments = |design: &Design| design.special_nets[0].routes[0].segments.clone();
+    let (plain, patched) = (segments(&plain.design), segments(&outcome.design));
+    assert_eq!(patched.len(), plain.len() + 2);
+    assert_eq!(patched[..plain.len()], plain);
+}
+
+#[test]
+fn a_minimum_area_patch_keeps_clear_of_other_metal() {
+    let stacked = stacked_request();
+    // A signal on `S1` across the upper end of the centred patch.
+    let routed = replaced(
+        DESIGN,
+        "- n2 ( u0 Y ) ( u1 A ) ;",
+        "- n2 ( u0 Y ) ( u1 A ) + ROUTED S1 ( 1900 4200 ) ( 2300 4200 ) ;",
+    );
+    let text = def::write(&run(&routed, &stacked).unwrap().design).unwrap();
     assert!(
-        found.iter().all(|&found| found == ("min_area", "VPWR")),
+        !text.contains("( 2100 3825 ) ( 2100 4180 )")
+            && text.contains("S1 170 + SHAPE STRIPE ( 2100 "),
+        "{text}"
+    );
+    let (_, geometry) = judged("patch-clear", CELLS, &text);
+    assert!(
+        geometry
+            .findings
+            .iter()
+            .all(|f| !matches!(f.code, "min_area" | "power_net_short")),
         "{:?}",
         geometry.findings
     );
+
+    // Blockages on all four sides of the `S1` pads leave no patch.
+    let walled = replaced(
+        DESIGN,
+        "BLOCKAGES 1 ;",
+        "BLOCKAGES 2 ;\n    - LAYER S1 RECT ( 1000 3000 ) ( 2015 5000 ) \
+         RECT ( 2185 3000 ) ( 3000 5000 ) RECT ( 2015 3000 ) ( 2185 3915 ) \
+         RECT ( 2015 4085 ) ( 2185 5000 ) ;",
+    );
+    let expected = "minimum area: net VPWR, no legal patch on S1 for the metal in \
+                    ( 2015 3915 ) ( 2185 4085 )";
+    assert_eq!(error(&walled, &stacked), expected);
+    assert_eq!(error(&walled, &stacked), expected);
 }

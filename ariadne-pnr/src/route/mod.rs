@@ -12,3 +12,7 @@ pub mod flow;
 pub mod global;
 pub mod inputs;
 pub mod supply;
+
+pub(crate) use area::{
+    candidates as patch_candidates, Index as ShapeIndex, Shape as ShapeIndexEntry,
+};
