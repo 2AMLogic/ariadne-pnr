@@ -52,6 +52,13 @@
 //! vias in the next cell when placed-cell obstructions prevent access in
 //! the cell chosen by the coarse route.
 //!
+//! A net whose cells all lie on one layer, as two pins on different tracks
+//! of a horizontal layer with every candidate on that layer, cannot change
+//! track while every other layer is closed. Its cells open that layer's
+//! via neighbours as well: every other layer a via from it occupies, over
+//! the same grown rectangles, so a track change stays within the net's own
+//! cells.
+//!
 //! # Wiring
 //!
 //! The wires and vias of a net form a graph whose nodes are the track
@@ -305,7 +312,10 @@ impl Guides {
     /// Each net's cells on the layers of the graph of `inputs`, the guide of
     /// [`Inputs::route_guided`]: each rectangle grown to the next line of the
     /// GCell grid of `supply` on every side, on its own layer. A layer with no
-    /// cell of a net is closed to it. See the [module documentation](super::flow#guides).
+    /// cell of a net is closed to it, except for a net whose cells all lie on
+    /// one layer: it cannot change track there, so its cells also open every
+    /// other layer a via from that one occupies. See the
+    /// [module documentation](super::flow#guides).
     pub fn layered(
         &self,
         inputs: &Inputs,
@@ -329,7 +339,26 @@ impl Guides {
             .collect();
         let mut regions = Vec::with_capacity(self.nets.len());
         for (net, cells) in self.nets.iter().enumerate() {
-            let mut region = Vec::with_capacity(cells.len());
+            // A net whose cells all lie on one layer cannot change track
+            // there. The other graph layers a via from that layer occupies
+            // open over the same cells.
+            let beside: BTreeSet<usize> = cells
+                .first()
+                .map(|cell| cell.layer)
+                .filter(|alone| cells.iter().all(|cell| cell.layer == *alone))
+                .and_then(|alone| layers.get(alone))
+                .and_then(|layer| graph.get(layer.as_str()))
+                .map(|&alone| {
+                    inputs
+                        .vias
+                        .iter()
+                        .filter(move |via| via.bottom <= alone && alone <= via.top)
+                        .flat_map(move |via| via.bottom..=via.top)
+                        .filter(|layer| *layer != alone)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut region = Vec::with_capacity(cells.len() * (1 + beside.len()));
             for (rect, cell) in cells.iter().enumerate() {
                 let invalid = || detailed::DetailedError::BadRect { net, rect };
                 let layer = layers.get(cell.layer).ok_or_else(invalid)?;
@@ -337,7 +366,11 @@ impl Guides {
                 let (x0, x1) = grow(xs, x0, x1).ok_or_else(invalid)?;
                 let (y0, y1) = grow(ys, y0, y1).ok_or_else(invalid)?;
                 if let Some(&layer) = graph.get(layer.as_str()) {
-                    region.push((layer, Rect { x0, y0, x1, y1 }));
+                    let grown = Rect { x0, y0, x1, y1 };
+                    region.push((layer, grown));
+                    for &other in &beside {
+                        region.push((other, grown));
+                    }
                 }
             }
             regions.push(region);
