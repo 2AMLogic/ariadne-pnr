@@ -1,6 +1,6 @@
 # SERV clock tree on SKY130, timed by OpenSTA
 
-On 2026-12-28, `ariadne-cts` and OpenROAD's clock tree synthesis each
+On 2026-12-29, `ariadne-cts` and OpenROAD's clock tree synthesis each
 buffered the clock of the engine's [SERV placement](placement-serv-sky130.md),
 and OpenSTA timed both results from their placements. This is a pre-route
 measurement: no clock wire is routed, and neither tree's figures are silicon
@@ -14,9 +14,10 @@ external timer, with clock slew up to 789 ps. OpenROAD's two-level tree of 17
 `clkbuf_16` has 11.1 ps of skew, 441 ps of latency and at most 74 ps of slew.
 No skew or slew target was set.
 
-The engine result depends on loose load limits. With limits that keep each
-buffer's output transition near the value its delay model assumes, the engine
-refuses the design ([#282](https://github.com/2AMLogic/ariadne-pnr/issues/282)).
+The table's engine tree depends on loose load limits. With limits that keep
+each buffer's output transition near the value its delay model assumes, the
+engine builds a different tree, of 11 `clkbuf_16` in three levels, measured
+under [Load limits](#load-limits).
 
 | Rising edge from port `clk` to the flip-flop `CLK` pins, ps | Engine tree | OpenROAD tree |
 |---|---|---|
@@ -83,15 +84,32 @@ for `clkbuf_4`, `_8` and `_16`. Those allow the single `clkbuf_8` to drive all
 163 sinks, far past the loads at which the model's assumed transition holds.
 
 The script also runs the request with each limit set to the load whose output
-transition equals the assumed 122.5 ps: 36.9, 64.1 and 104.7 fF. It exits 1:
+transition equals the assumed 122.5 ps: 36.9, 64.1 and 104.7 fF, and checks
+and times the tree the engine builds from it. Until
+[#282](https://github.com/2AMLogic/ariadne-pnr/issues/282) the engine refused
+this request. It now plans it level by level: see the `cts::buffer` module
+documentation.
 
-```
-ariadne-cts: no buffer drives the capacitance below merge 38 with its sides buffered
-```
+| Transition-matched limits | Engine tree |
+|---|---|
+| Added clock buffers | 11 `clkbuf_16` |
+| Buffers from the source to each of the 163 sinks | 3 |
+| Largest buffer stage load, of its limit, fF | 100.7 of 104.7 |
+| `check_placement -verbose` and connectivity comparison | passed |
+| Original instances moved or reoriented, of 591 | 244 |
+| Elmore latency, rebalanced, ps | 571.2 |
+| Elmore skew: designed, legalized, rebalanced, ps | 0.000, 6.590, 0.000 |
+| Wire, rebalanced, um, of which detour | 2750.1, 656.2 |
+| OpenSTA smallest and largest arrival, ps | 438.002, 451.450 |
+| OpenSTA skew, ps | 13.448 |
+| OpenSTA largest rise transition at a `CLK` pin, ps | 86.856 |
 
-No DEF is written, so **there is no measurement at these limits**. The cause
-and the variations tried are in
-[#282](https://github.com/2AMLogic/ariadne-pnr/issues/282).
+The detour is mostly the load wire that gives the buffers of a level one
+delay. It is in the engine's model only: the DEF holds no shape for it, so
+OpenSTA's estimated tree does not include it, and the skew and latency it
+reports are not those of the tree the engine balanced. The moved instances are
+the legalizer's answer to eleven buffers on this placement; the effect on
+signal timing and wirelength is not measured here.
 
 ## Method
 
@@ -167,11 +185,11 @@ driver, cycle or unreached net.
 
 | | |
 |---|---|
-| Host | Intel Xeon Platinum 8488C, 16 logical CPUs (8 cores, 2 threads each), 61 GiB, Linux 7.0.0-1018-aws, shared |
-| Engine | `ariadne-cts` release build of `b09da767909b9ac06205b7ae274ef721ee4dcd1e`; no engine source changed |
-| `rustc` | 1.100.0 (`0ef1bc386`) |
+| Host | Intel Xeon Platinum 8488C, 16 logical CPUs (8 cores, 2 threads each), 61 GiB, Linux 7.0.0-1021-aws, shared |
+| Engine | `ariadne-cts` release build of `d1fc16b106b2fff5c737a167a4d46c7136ed9ebd` |
+| `rustc` | 1.101.0 (`4fe83d837`) |
 | OpenROAD and OpenSTA | `26Q3-1510-g6cb3f2b704`, image `openroad/orfs@sha256:bb7f31697fb8466ab61852fc796376cc16d9df38f762ccb733218b8a5e55824b`, run with Docker |
-| `klt`, Yosys | `0.10.14`, `0.67+post` (placement input) |
+| `klt`, Yosys | `0.10.15.dev766+gf8010b904faa`, `0.67+post` (placement input, same SHA-256 as below) |
 | PDK | `open_pdks` `f6eeac7dad085ffcc829ccfd721f7b4ce39edcf7`, `sky130A` |
 
 | Input | SHA-256 |
@@ -187,10 +205,13 @@ driver, cycle or unreached net.
 | `engine.def` | `2f33e15ed27f99b129d689b6b067370b5808abe0cb5d32d4dd1ade52c9edaae1` |
 | `engine-report.json` | `f2a9babcb3569a91dd3f1ed7826784a9108df951b4b2fcc9925b9c55d83f59fd` |
 | `openroad.def` | `1bff714e715aef52254240822a79ac8241157a6e31260a8f0cafc42a41d5c18d` |
+| `request-matched.json` | `75d7e6fc3c67e28a400754fc9aea1199b83bfb6405731393f1c34d811ad87bee` |
+| `engine-matched.def` | `0e0112cd453bcc19fc55a75666e9d928d4e2ba2bbf59ed0e5118e2fc134140e9` |
+| `engine-matched-report.json` | `187a56ea3859d92f19800ff1538cebdc60f313a11c944827dbfb173f457c214c` |
 
-Two CTS attempts in one fresh work directory gave the same bytes for the
-requests, both DEF files, the engine report and the arrival files. The script
-also runs the engine twice within an attempt and stops if the outputs differ.
+The Liberty-limit request, DEF files and engine report have the same hashes as
+in the run of 2026-12-28, before the level-by-level plan. The script also
+runs the engine twice within an attempt and stops if the outputs differ.
 
 ## Reproducing
 
@@ -213,7 +234,9 @@ input and output DEF files, the engine report, `arrivals-engine.json`,
 `arrivals-openroad.json`, `per-pin.json` (each sink's three Elmore arrivals
 beside both external ones), `cts.json` and `logs/`. `<work>/serv/cts.json` is
 replaced only when a run passes. The engine report lists all 163 sinks, none
-omitted. No PDK file is committed.
+omitted. No PDK file is committed. With the transition-matched
+limits it also holds `engine-matched.def`, its report and
+`arrivals-engine-matched.json`.
 
 ## Limitations
 
