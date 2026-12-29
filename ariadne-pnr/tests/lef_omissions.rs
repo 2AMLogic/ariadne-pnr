@@ -149,18 +149,6 @@ const UNITS_STATEMENTS: &[&str] = &[
 ];
 
 const PIN_STATEMENTS: &[&str] = &[
-    "ANTENNAPARTIALMETALAREA 0.1 ;",
-    "ANTENNAPARTIALMETALAREA 0.1 LAYER Wire ;",
-    "ANTENNAPARTIALMETALSIDEAREA 0.2 ;",
-    "ANTENNAPARTIALMETALSIDEAREA 0.2 LAYER Wire ;",
-    "ANTENNAGATEAREA 0.3 ;",
-    "ANTENNAGATEAREA 0.3 LAYER Wire ;",
-    "ANTENNADIFFAREA 0.4 ;",
-    "ANTENNADIFFAREA 0.4 LAYER Wire ;",
-    "ANTENNAMODEL OXIDE1 ;",
-    "ANTENNAMODEL OXIDE2 ;",
-    "ANTENNAMODEL OXIDE3 ;",
-    "ANTENNAMODEL OXIDE4 ;",
     "SHAPE ABUTMENT ;",
     "SHAPE RING ;",
     "SHAPE FEEDTHRU ;",
@@ -194,7 +182,6 @@ const ROUTING_STATEMENTS: &[&str] = &[
     "MINIMUMCUT 4 WIDTH 1.2 FROMABOVE ;",
     "MINIMUMCUT 4 WIDTH 1.2 FROMBELOW LENGTH 5 WITHIN 2 ;",
     "MINIMUMCUT 3 WIDTH 1 WITHIN 0.3 FROMABOVE LENGTH 5 WITHIN 2 ;",
-    "THICKNESS 0.3333 ;",
     "HEIGHT 1.2345 ;",
     "RESISTANCE RPERSQ 0.11 ;",
     "CAPACITANCE CPERSQDIST 2.5E-5 ;",
@@ -204,28 +191,6 @@ const ROUTING_STATEMENTS: &[&str] = &[
     "DENSITYCHECKWINDOW 100 80 ;",
     "DENSITYCHECKSTEP 50 ;",
     "FILLACTIVESPACING 0.4 ;",
-    "ANTENNAMODEL OXIDE1 ;",
-    "ANTENNAMODEL OXIDE32 ;",
-    "ANTENNAAREARATIO 300 ;",
-    "ANTENNADIFFAREARATIO 900 ;",
-    "ANTENNADIFFAREARATIO PWL ( ( 0 300 ) ( 0.1 900 ) ) ;",
-    "ANTENNACUMAREARATIO 600 ;",
-    "ANTENNACUMDIFFAREARATIO 1800 ;",
-    "ANTENNACUMDIFFAREARATIO PWL ( ( 0 600 ) ( 0.2 800 ) ) ;",
-    "ANTENNAAREAFACTOR 1.5 ;",
-    "ANTENNAAREAFACTOR 1.5 DIFFUSEONLY ;",
-    "ANTENNASIDEAREARATIO 400 ;",
-    "ANTENNADIFFSIDEAREARATIO 1200 ;",
-    "ANTENNADIFFSIDEAREARATIO PWL ( ( 0 400 ) ( 0.1 1200 ) ( 20 9000 ) ) ;",
-    "ANTENNACUMSIDEAREARATIO 800 ;",
-    "ANTENNACUMDIFFSIDEAREARATIO 2400 ;",
-    "ANTENNACUMDIFFSIDEAREARATIO PWL ( ( 0 800 ) ( 0.1 2400 ) ) ;",
-    "ANTENNASIDEAREAFACTOR 0.8 ;",
-    "ANTENNASIDEAREAFACTOR 0.8 DIFFUSEONLY ;",
-    "ANTENNACUMROUTINGPLUSCUT ;",
-    "ANTENNAGATEPLUSDIFF 2 ;",
-    "ANTENNAAREAMINUSDIFF 1 ;",
-    "ANTENNAAREADIFFREDUCEPWL ( ( 0 1 ) ( 0.5 0.8 ) ) ;",
     "PROPERTY Weight 2.5 ;",
     "PROPERTY Note \"a ; b\" ;",
     "ACCURRENTDENSITY PEAK 4 ;",
@@ -256,19 +221,6 @@ const CUT_STATEMENTS: &[&str] = &[
     "ACCURRENTDENSITY RMS FREQUENCY 10 100 ; CUTAREA 0.04 0.4 ; TABLEENTRIES 5 4 4 3 ;",
     "DCCURRENTDENSITY AVERAGE 2 ;",
     "DCCURRENTDENSITY AVERAGE CUTAREA 0.04 0.4 ; TABLEENTRIES 2 1.5 ;",
-    "ANTENNAMODEL OXIDE4 ;",
-    "ANTENNAAREARATIO 20 ;",
-    "ANTENNADIFFAREARATIO 60 ;",
-    "ANTENNADIFFAREARATIO PWL ( ( 0 20 ) ( 0.1 60 ) ) ;",
-    "ANTENNACUMAREARATIO 40 ;",
-    "ANTENNACUMDIFFAREARATIO 120 ;",
-    "ANTENNACUMDIFFAREARATIO PWL ( ( 0 40 ) ( 0.1 120 ) ) ;",
-    "ANTENNAAREAFACTOR 1.5 ;",
-    "ANTENNAAREAFACTOR 1.5 DIFFUSEONLY ;",
-    "ANTENNACUMROUTINGPLUSCUT ;",
-    "ANTENNAGATEPLUSDIFF 2 ;",
-    "ANTENNAAREAMINUSDIFF 1 ;",
-    "ANTENNAAREADIFFREDUCEPWL ( ( 0 1 ) ( 0.5 0.8 ) ) ;",
 ];
 
 const PROPERTY_STATEMENTS: &[&str] = &["PROPERTY Weight 2.5 ;", "PROPERTY Note \"a ; b\" ;"];
@@ -350,6 +302,9 @@ fn header_delimiters_have_a_fixed_width_on_one_line() {
 
 #[test]
 fn antenna_tables_require_at_least_two_points() {
+    // The antenna statements are modelled: a table of two points reads and
+    // is kept, and one of a single point is a diagnostic at the closing
+    // parenthesis that stands where a point should.
     for context in [CutLayer, RoutingLayer] {
         let mut forms = vec![
             "ANTENNADIFFAREARATIO PWL",
@@ -366,7 +321,8 @@ fn antenna_tables_require_at_least_two_points() {
             let one = library(context, &format!("{form} ( ( 0 1 ) ) ;"));
             assert_eq!(assert_error_at(&one, ") ;"), "expected (");
             let two = library(context, &format!("{form} ( ( 0 1 ) ( 2 3 ) ) ;"));
-            assert_eq!(lef::parse(&two).unwrap().omitted.statements(), 1);
+            let tech = lef::parse(&two).unwrap();
+            assert!(tech.omitted.is_empty(), "{form}");
         }
     }
 }
@@ -389,13 +345,6 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
         (MastersliceLayer, "PROPERTY", 1, "PROPERTY LEF58_TYPE"),
         (CutLayer, "PREFERENCLOSURE", 3, "PREFERENCLOSURE BELOW"),
         (CutLayer, "RESISTANCE", 2, "RESISTANCE 11.25"),
-        (CutLayer, "ANTENNAMODEL", 2, "ANTENNAMODEL OXIDE1"),
-        (
-            CutLayer,
-            "ANTENNADIFFAREARATIO",
-            2,
-            "ANTENNADIFFAREARATIO PWL ( ( 0 4 )",
-        ),
         (
             CutLayer,
             "DCCURRENTDENSITY",
@@ -408,7 +357,6 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
         (RoutingLayer, "SPACING", 9, "SPACING 0.09 ENDOFLINE"),
         (RoutingLayer, "MINENCLOSEDAREA", 2, "MINENCLOSEDAREA 0.031"),
         (RoutingLayer, "MINIMUMCUT", 2, "MINIMUMCUT 2 WIDTH 0.6"),
-        (RoutingLayer, "THICKNESS", 1, "THICKNESS 0.123456"),
         (RoutingLayer, "HEIGHT", 1, "HEIGHT 0.654321"),
         (RoutingLayer, "RESISTANCE", 2, "RESISTANCE RPERSQ 0.175"),
         (RoutingLayer, "CAPACITANCE", 1, "CAPACITANCE CPERSQDIST"),
@@ -418,91 +366,6 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
         (RoutingLayer, "DENSITYCHECKWINDOW", 1, "DENSITYCHECKWINDOW"),
         (RoutingLayer, "DENSITYCHECKSTEP", 1, "DENSITYCHECKSTEP"),
         (RoutingLayer, "FILLACTIVESPACING", 1, "FILLACTIVESPACING"),
-        (
-            RoutingLayer,
-            "ANTENNAMODEL",
-            2,
-            "ANTENNAMODEL OXIDE1 ;\n  ANTENNAAREARATIO 310",
-        ),
-        (RoutingLayer, "ANTENNAAREARATIO", 1, "ANTENNAAREARATIO 310"),
-        (
-            RoutingLayer,
-            "ANTENNADIFFAREARATIO",
-            1,
-            "ANTENNADIFFAREARATIO 1200",
-        ),
-        (
-            RoutingLayer,
-            "ANTENNACUMAREARATIO",
-            1,
-            "ANTENNACUMAREARATIO 950",
-        ),
-        (
-            RoutingLayer,
-            "ANTENNACUMDIFFAREARATIO",
-            1,
-            "ANTENNACUMDIFFAREARATIO PWL",
-        ),
-        (
-            RoutingLayer,
-            "ANTENNAAREAFACTOR",
-            1,
-            "ANTENNAAREAFACTOR 1.2",
-        ),
-        (
-            RoutingLayer,
-            "ANTENNASIDEAREARATIO",
-            1,
-            "ANTENNASIDEAREARATIO",
-        ),
-        (
-            RoutingLayer,
-            "ANTENNADIFFSIDEAREARATIO",
-            1,
-            "ANTENNADIFFSIDEAREARATIO",
-        ),
-        (
-            RoutingLayer,
-            "ANTENNACUMSIDEAREARATIO",
-            1,
-            "ANTENNACUMSIDEAREARATIO",
-        ),
-        (
-            RoutingLayer,
-            "ANTENNACUMDIFFSIDEAREARATIO",
-            1,
-            "ANTENNACUMDIFFSIDEAREARATIO",
-        ),
-        (
-            RoutingLayer,
-            "ANTENNASIDEAREAFACTOR",
-            1,
-            "ANTENNASIDEAREAFACTOR",
-        ),
-        (
-            RoutingLayer,
-            "ANTENNACUMROUTINGPLUSCUT",
-            1,
-            "ANTENNACUMROUTINGPLUSCUT",
-        ),
-        (
-            RoutingLayer,
-            "ANTENNAGATEPLUSDIFF",
-            1,
-            "ANTENNAGATEPLUSDIFF 1.75",
-        ),
-        (
-            RoutingLayer,
-            "ANTENNAAREAMINUSDIFF",
-            1,
-            "ANTENNAAREAMINUSDIFF 0.5",
-        ),
-        (
-            RoutingLayer,
-            "ANTENNAAREADIFFREDUCEPWL",
-            1,
-            "ANTENNAAREADIFFREDUCEPWL ( ( 0 1 ) ( 0.4 0.85 )",
-        ),
         (RoutingLayer, "PROPERTY", 1, "PROPERTY Derate 1.25"),
         (RoutingLayer, "ACCURRENTDENSITY", 2, "ACCURRENTDENSITY PEAK"),
         (
@@ -521,39 +384,6 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
             2,
             "ACCURRENTDENSITY PEAK\n    FREQUENCY 50 300 ;\n    CUTAREA",
         ),
-        (CutLayer, "ANTENNAAREARATIO", 1, "ANTENNAAREARATIO 22"),
-        (CutLayer, "ANTENNACUMAREARATIO", 1, "ANTENNACUMAREARATIO 66"),
-        (
-            CutLayer,
-            "ANTENNACUMDIFFAREARATIO",
-            1,
-            "ANTENNACUMDIFFAREARATIO 88",
-        ),
-        (CutLayer, "ANTENNAAREAFACTOR", 1, "ANTENNAAREAFACTOR 1.1"),
-        (
-            CutLayer,
-            "ANTENNACUMROUTINGPLUSCUT",
-            1,
-            "ANTENNACUMROUTINGPLUSCUT ;\n  ANTENNAGATEPLUSDIFF 1.5",
-        ),
-        (
-            CutLayer,
-            "ANTENNAGATEPLUSDIFF",
-            1,
-            "ANTENNAGATEPLUSDIFF 1.5",
-        ),
-        (
-            CutLayer,
-            "ANTENNAAREAMINUSDIFF",
-            1,
-            "ANTENNAAREAMINUSDIFF 0.25",
-        ),
-        (
-            CutLayer,
-            "ANTENNAAREADIFFREDUCEPWL",
-            1,
-            "ANTENNAAREADIFFREDUCEPWL ( ( 0 1 ) ( 0.4 0.9 )",
-        ),
         (OverlapLayer, "PROPERTY", 1, "PROPERTY Derate 2 ;"),
         (Via, "PROPERTY", 1, "PROPERTY Reuse 4"),
         (
@@ -566,7 +396,7 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
     let expected: Vec<Omission> = expected.iter().map(|&kind| omission(RULES, kind)).collect();
     let tech = lef::parse(RULES).unwrap();
     assert_eq!(tech.omitted.kinds(), expected);
-    assert_eq!(tech.omitted.statements(), 92);
+    assert_eq!(tech.omitted.statements(), 63);
     assert_eq!(
         tech.omitted.statements(),
         expected.iter().map(|kind| kind.count).sum::<usize>()
@@ -736,18 +566,6 @@ fn a_statement_outside_its_block_and_an_unknown_keyword_are_diagnostics() {
             "ANTENNAINPUTGATEAREA 1 ;",
             "ANTENNAINPUTGATEAREA",
         ),
-        (RoutingLayer, "ANTENNAMODEL OXIDE33 ;", "OXIDE33"),
-        (RoutingLayer, "ANTENNAMODEL OXIDE0 ;", "OXIDE0"),
-        (RoutingLayer, "ANTENNAMODEL OXIDE01 ;", "OXIDE01"),
-        (RoutingLayer, "ANTENNAMODEL NITRIDE1 ;", "NITRIDE1"),
-        (RoutingLayer, "ANTENNAAREARATIO PWL ( ( 0 1 ) ) ;", "PWL"),
-        (RoutingLayer, "ANTENNADIFFAREARATIO PWL ( ) ;", ") ;"),
-        (
-            RoutingLayer,
-            "ANTENNADIFFAREARATIO PWL ( ( 0 ) ) ;",
-            ") ) ;",
-        ),
-        (RoutingLayer, "ANTENNAAREAFACTOR 1 SIDEONLY ;", "SIDEONLY"),
         (RoutingLayer, "THICKNESS thick ;", "thick"),
         (RoutingLayer, "THICKNESS NaN ;", "NaN"),
         (RoutingLayer, "THICKNESS inf ;", "inf"),
@@ -825,20 +643,14 @@ fn a_statement_outside_its_block_and_an_unknown_keyword_are_diagnostics() {
     );
 }
 
-/// “Macro Pin” lists `OXIDE1` to `OXIDE4` for a pin's `ANTENNAMODEL`.
+/// “Macro Pin” lists `OXIDE1` to `OXIDE4` for a pin's `ANTENNAMODEL`, and
+/// “Layer (Routing)” `OXIDE1` to `OXIDE32` for a layer's.
 #[test]
 fn a_pin_names_one_of_four_oxide_models() {
     for model in 1..=4 {
         let source = library(MacroPin, &format!("ANTENNAMODEL OXIDE{model} ;"));
         let tech = lef::parse(&source).unwrap_or_else(|error| panic!("OXIDE{model}: {error}"));
-        assert_eq!(
-            tech.omitted.kinds(),
-            [omission(
-                &source,
-                (MacroPin, "ANTENNAMODEL", 1, "ANTENNAMODEL")
-            )],
-            "OXIDE{model}"
-        );
+        assert!(tech.omitted.is_empty(), "OXIDE{model}");
     }
     for model in [
         "OXIDE0", "OXIDE5", "OXIDE6", "OXIDE31", "OXIDE32", "OXIDE33",
@@ -850,11 +662,11 @@ fn a_pin_names_one_of_four_oxide_models() {
             "{model}"
         );
     }
-    // The layer statement has a row of its own, with its own range.
+    // The layer statement has a range of its own.
     for model in ["OXIDE4", "OXIDE5", "OXIDE32"] {
         let source = library(RoutingLayer, &format!("ANTENNAMODEL {model} ;"));
         let tech = lef::parse(&source).unwrap_or_else(|error| panic!("{model}: {error}"));
-        assert_eq!(tech.omitted.statements(), 1, "{model}");
+        assert!(tech.omitted.is_empty(), "{model}");
     }
     assert_eq!(
         assert_error_at(&library(CutLayer, "ANTENNAMODEL OXIDE33 ;"), "OXIDE33"),
@@ -1561,7 +1373,7 @@ const CELLS: &str = "\
     END Edge
     END LIBRARY";
 
-const CELL_KINDS: [Expected; 8] = [
+const CELL_KINDS: [Expected; 5] = [
     (
         Library,
         "NOWIREEXTENSIONATPIN",
@@ -1571,10 +1383,7 @@ const CELL_KINDS: [Expected; 8] = [
     (Library, "DIVIDERCHAR", 1, "DIVIDERCHAR \"/\""),
     (Library, "BUSBITCHARS", 1, "BUSBITCHARS \"[]\""),
     (MacroPin, "SHAPE", 3, "SHAPE ABUTMENT"),
-    (MacroPin, "ANTENNAGATEAREA", 4, "ANTENNAGATEAREA 0.126"),
-    (MacroPin, "ANTENNADIFFAREA", 2, "ANTENNADIFFAREA 0.429"),
     (MacroPin, "NETEXPR", 1, "NETEXPR \"rail VDD\""),
-    (MacroPin, "ANTENNAMODEL", 1, "ANTENNAMODEL OXIDE2"),
 ];
 
 #[test]
@@ -1587,7 +1396,7 @@ fn a_cell_load_records_each_omitted_statement_with_its_count_and_first_span() {
         .map(|&kind| omission_in(OmissionInput::Cells, CELLS, kind))
         .collect();
     assert_eq!(record.kinds(), expected);
-    assert_eq!(record.statements(), 14);
+    assert_eq!(record.statements(), 7);
     assert!(record
         .kinds()
         .iter()
@@ -1850,18 +1659,13 @@ fn a_cell_load_reads_all_three_versions_and_a_rejected_load_changes_nothing() {
 #[test]
 fn the_modelled_cells_equal_a_twin_without_the_omitted_statements() {
     let mut stripped = CELLS.to_string();
+    // The antenna statements of the cells are modelled, so they stay.
     for statement in [
         "NOWIREEXTENSIONATPIN ON ;",
         "DIVIDERCHAR \"/\" ;",
         "BUSBITCHARS \"[]\" ;",
         "SHAPE ABUTMENT ;",
-        "ANTENNAGATEAREA 0.126 ;",
-        "ANTENNAGATEAREA 0.2475 ;",
-        "ANTENNADIFFAREA 0.429 ;",
         "NETEXPR \"rail VDD\" ;",
-        "ANTENNAMODEL OXIDE2 ;",
-        "ANTENNAGATEAREA 0.495 LAYER Rail_1 ;",
-        "ANTENNADIFFAREA 0.891 LAYER Rail_1 ;",
     ] {
         assert!(stripped.contains(statement), "{statement}");
         stripped = stripped.replace(statement, "");
@@ -1874,7 +1678,7 @@ fn the_modelled_cells_equal_a_twin_without_the_omitted_statements() {
     assert!(lef::load_cells(&stripped, &mut without).unwrap().is_empty());
     assert_eq!(modelled(with), without);
     assert_eq!(lef::parse(&lef::write(&without).unwrap()).unwrap(), without);
-    assert_eq!(record.statements(), 14);
+    assert_eq!(record.statements(), 7);
 }
 
 #[test]
@@ -1883,8 +1687,8 @@ fn the_writer_reports_a_loss_that_lies_in_the_cell_file_alone() {
     assert!(technology.omitted.is_empty());
     let mut library = technology.clone();
     let record = lef::load_cells(CELLS, &mut library).unwrap();
-    assert_eq!(record.statements(), 14);
-    assert_eq!(lef::write(&library), Err(WriteError::OmittedStatements(14)));
+    assert_eq!(record.statements(), 7);
+    assert_eq!(lef::write(&library), Err(WriteError::OmittedStatements(7)));
     // Setting the record aside writes the modelled subset, which is lossless.
     library.omitted = Omissions::default();
     let text = lef::write(&library).unwrap();
@@ -1905,11 +1709,7 @@ fn omitted_values_are_read_as_numbers_and_not_scaled_to_database_units() {
         )
     };
     assert_error_at(&layer("SPACING 0.0001 ;"), "0.0001");
-    for statement in [
-        "SPACING 0.0001 SAMENET ;",
-        "MINWIDTH 0.0001 ;",
-        "THICKNESS 1e-4 ;",
-    ] {
+    for statement in ["SPACING 0.0001 SAMENET ;", "MINWIDTH 0.0001 ;"] {
         let tech = lef::parse(&layer(statement)).unwrap();
         assert_eq!(tech.omitted.statements(), 1, "{statement}");
     }

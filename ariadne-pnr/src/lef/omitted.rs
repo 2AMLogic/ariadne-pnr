@@ -6,7 +6,9 @@
 //! Language Reference*, “LEF Syntax”: “Bus Bit Characters”, “Clearance
 //! Measure”, “Divider Character”, “No Wire Extension At Pin”, “Property
 //! Definitions”, “Units”, “Use Min Spacing”, “Via”, “Layer (Cut)”, “Layer
-//! (Masterslice or Overlap)”, “Layer (Routing)” and “Macro Pin”. The reader
+//! (Masterslice or Overlap)”, “Layer (Routing)” and “Macro Pin”, less the
+//! antenna statements and `THICKNESS` of a layer and the antenna areas of a
+//! pin, which the model holds. The reader
 //! consumes a statement through its own terminator, checking each keyword,
 //! value position and separator against that body, and counts it in
 //! [`Omissions`]. A value is checked to be a number, a name or a quoted
@@ -30,8 +32,7 @@ use OmissionContext::{
     CutLayer, Library, MacroPin, MastersliceLayer, OverlapLayer, RoutingLayer, Units, Via,
 };
 use Part::{
-    Delimiters, Either, Integer, Maybe, Name, NetExpression, Number, OneOf, Oxide, Quoted, Repeat,
-    Sequence, Word,
+    Delimiters, Either, Integer, Maybe, Name, NetExpression, Number, OneOf, Quoted, Repeat, Word,
 };
 
 /// The block an omitted statement was written in.
@@ -181,13 +182,9 @@ enum Part {
     Quoted,
     /// This many delimiter characters in double quotes.
     Delimiters(usize),
-    /// An oxide model, from `OXIDE1` to the one this number names.
-    Oxide(u8),
     /// A double-quoted string that holds a property name and a default net
     /// name: `"netExprPropName defaultNetName"`.
     NetExpression,
-    /// All of these parts in order.
-    Sequence(&'static [Part]),
     /// These parts, when the first of them comes next.
     Maybe(&'static [Part]),
     /// These parts once, then again for as long as the first of them comes
@@ -233,28 +230,13 @@ const IN_UNITS: &[OmissionContext] = &[Units];
 const IN_ROUTING: &[OmissionContext] = &[RoutingLayer];
 const IN_CUT: &[OmissionContext] = &[CutLayer];
 const IN_PIN: &[OmissionContext] = &[MacroPin];
-const IN_ROUTING_OR_CUT: &[OmissionContext] = &[RoutingLayer, CutLayer];
 const WITH_PROPERTIES: &[OmissionContext] =
     &[RoutingLayer, CutLayer, MastersliceLayer, OverlapLayer, Via];
 
 const ONE_NUMBER: &[Part] = &[Number];
 const RANGE: &[Part] = &[Word("RANGE"), Number, Number];
-const POINT: &[Part] = &[Word("("), Number, Number, Word(")")];
 /// `( ( x1 y1 ) ( x2 y2 ) ... )`
-const POINT_LIST: &[Part] = &[Word("("), Sequence(POINT), Repeat(POINT), Word(")")];
-/// `{value | PWL ( ( d1 r1 ) ( d2 r2 ) ... )}`
-const RATIO: &[Part] = &[Either(&[ONE_NUMBER, &[Word("PWL"), Sequence(POINT_LIST)]])];
-/// `value [DIFFUSEONLY]`
-const FACTOR: &[Part] = &[Number, Maybe(&[Word("DIFFUSEONLY")])];
-/// `value [LAYER layerName]`: a pin's antenna area, for one layer when
-/// `LAYER` is named.
-const PIN_AREA: &[Part] = &[Number, Maybe(&[Word("LAYER"), Name])];
 const LIMIT: &[&str] = &["PEAK", "AVERAGE", "RMS"];
-/// The last oxide model a layer's `ANTENNAMODEL` names.
-const LAYER_OXIDES: u8 = 32;
-/// The last oxide model a pin's `ANTENNAMODEL` names: “Macro Pin” lists
-/// `OXIDE1` to `OXIDE4`.
-const PIN_OXIDES: u8 = 4;
 
 static STATEMENTS: &[Statement] = &[
     statement(IN_LIBRARY, "BUSBITCHARS", &[Delimiters(2)]),
@@ -415,7 +397,6 @@ static STATEMENTS: &[Statement] = &[
             Maybe(&[Word("LENGTH"), Number, Word("WITHIN"), Number]),
         ],
     ),
-    statement(IN_ROUTING, "THICKNESS", ONE_NUMBER),
     statement(IN_ROUTING, "HEIGHT", ONE_NUMBER),
     statement(IN_ROUTING, "RESISTANCE", &[Word("RPERSQ"), Number]),
     statement(IN_ROUTING, "CAPACITANCE", &[Word("CPERSQDIST"), Number]),
@@ -550,39 +531,16 @@ static STATEMENTS: &[Statement] = &[
             ]),
         ],
     ),
-    // The process antenna statements, each by its own keyword. The side
-    // area ones belong to routing layers alone.
-    statement(IN_ROUTING_OR_CUT, "ANTENNAMODEL", &[Oxide(LAYER_OXIDES)]),
-    statement(IN_ROUTING_OR_CUT, "ANTENNAAREARATIO", ONE_NUMBER),
-    statement(IN_ROUTING_OR_CUT, "ANTENNADIFFAREARATIO", RATIO),
-    statement(IN_ROUTING_OR_CUT, "ANTENNACUMAREARATIO", ONE_NUMBER),
-    statement(IN_ROUTING_OR_CUT, "ANTENNACUMDIFFAREARATIO", RATIO),
-    statement(IN_ROUTING_OR_CUT, "ANTENNAAREAFACTOR", FACTOR),
-    statement(IN_ROUTING, "ANTENNASIDEAREARATIO", ONE_NUMBER),
-    statement(IN_ROUTING, "ANTENNADIFFSIDEAREARATIO", RATIO),
-    statement(IN_ROUTING, "ANTENNACUMSIDEAREARATIO", ONE_NUMBER),
-    statement(IN_ROUTING, "ANTENNACUMDIFFSIDEAREARATIO", RATIO),
-    statement(IN_ROUTING, "ANTENNASIDEAREAFACTOR", FACTOR),
-    statement(IN_ROUTING_OR_CUT, "ANTENNACUMROUTINGPLUSCUT", &[]),
-    statement(IN_ROUTING_OR_CUT, "ANTENNAGATEPLUSDIFF", ONE_NUMBER),
-    statement(IN_ROUTING_OR_CUT, "ANTENNAAREAMINUSDIFF", ONE_NUMBER),
-    statement(IN_ROUTING_OR_CUT, "ANTENNAAREADIFFREDUCEPWL", POINT_LIST),
     // PROPERTY propName propVal ; with a number or a quoted string as value.
     statement(
         WITH_PROPERTIES,
         "PROPERTY",
         &[Name, Either(&[&[Quoted], ONE_NUMBER])],
     ),
-    // “Macro Pin”: the antenna areas of the pin, its oxide model, its shape
-    // and the expression that names its net. The antenna rules themselves
-    // belong to the layers. A pin names one of four oxide models, and
-    // NETEXPR "netExprPropName defaultNetName" holds both names inside its
-    // quotes, with the semicolon straight after them.
-    statement(IN_PIN, "ANTENNAPARTIALMETALAREA", PIN_AREA),
-    statement(IN_PIN, "ANTENNAPARTIALMETALSIDEAREA", PIN_AREA),
-    statement(IN_PIN, "ANTENNAGATEAREA", PIN_AREA),
-    statement(IN_PIN, "ANTENNADIFFAREA", PIN_AREA),
-    statement(IN_PIN, "ANTENNAMODEL", &[Oxide(PIN_OXIDES)]),
+    // “Macro Pin”: the shape of the pin and the expression that names its
+    // net. NETEXPR "netExprPropName defaultNetName" holds both names inside
+    // its quotes, with the semicolon straight after them. The antenna
+    // statements of a pin and of a layer are modelled.
     statement(IN_PIN, "SHAPE", &[OneOf(&["ABUTMENT", "RING", "FEEDTHRU"])]),
     statement(IN_PIN, "NETEXPR", &[NetExpression]),
 ];
@@ -612,7 +570,6 @@ impl Statement {
 fn consume(tokens: &mut Tokens<'_>, parts: &[Part]) -> Result<(), Diagnostic> {
     for part in parts {
         match part {
-            Sequence(inner) => consume(tokens, inner)?,
             Maybe(inner) => {
                 if comes_next(tokens, &inner[0]) {
                     consume(tokens, inner)?;
@@ -648,7 +605,7 @@ fn consume(tokens: &mut Tokens<'_>, parts: &[Part]) -> Result<(), Diagnostic> {
                     ));
                 }
             }
-            Word(_) | OneOf(_) | Number | Integer | Oxide(_) => {
+            Word(_) | OneOf(_) | Number | Integer => {
                 if !comes_next(tokens, part) {
                     return Err(expected(tokens, part));
                 }
@@ -670,8 +627,7 @@ fn comes_next(tokens: &Tokens<'_>, part: &Part) -> bool {
         Integer => is_integer(next.text),
         Name => !next.text.is_empty() && next.text != ";",
         Quoted | Delimiters(_) | NetExpression => next.text.starts_with('"'),
-        Oxide(last) => is_oxide(next.text, *last),
-        Sequence(parts) | Maybe(parts) | Repeat(parts) => comes_next(tokens, &parts[0]),
+        Maybe(parts) | Repeat(parts) => comes_next(tokens, &parts[0]),
         Either(alternatives) => alternatives
             .iter()
             .any(|parts| comes_next(tokens, &parts[0])),
@@ -694,8 +650,7 @@ fn describe(part: &Part) -> String {
         Name => "a name".into(),
         Quoted | NetExpression => "a quoted string".into(),
         Delimiters(count) => format!("{count} quoted delimiter characters"),
-        Oxide(last) => format!("OXIDE1 to OXIDE{last}"),
-        Sequence(parts) | Maybe(parts) | Repeat(parts) => describe(&parts[0]),
+        Maybe(parts) | Repeat(parts) => describe(&parts[0]),
         Either(alternatives) => alternatives
             .iter()
             .map(|parts| describe(&parts[0]))
@@ -711,16 +666,6 @@ fn is_number(text: &str) -> bool {
 fn is_integer(text: &str) -> bool {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit())
-}
-
-/// Whether `text` names an oxide model from `OXIDE1` to `OXIDE` and `last`.
-fn is_oxide(text: &str, last: u8) -> bool {
-    let Some((head, number)) = text.split_at_checked(5) else {
-        return false;
-    };
-    head.eq_ignore_ascii_case("OXIDE")
-        && !number.starts_with(['0', '+'])
-        && number.parse::<u8>().is_ok_and(|n| (1..=last).contains(&n))
 }
 
 /// Whether `quoted`, a string with both of its quotes, holds a property name
@@ -858,7 +803,7 @@ mod tests {
     #[test]
     fn each_statement_has_one_row_per_block() {
         let kinds: usize = STATEMENTS.iter().map(|row| row.contexts.len()).sum();
-        assert_eq!(kinds, 76);
+        assert_eq!(kinds, 45);
         for (index, row) in STATEMENTS.iter().enumerate() {
             assert_eq!(row.keyword, row.keyword.to_ascii_uppercase());
             for &context in row.contexts {
@@ -882,33 +827,6 @@ mod tests {
         ] {
             assert!(!is_integer(text), "{text:?}");
         }
-    }
-
-    #[test]
-    fn an_oxide_model_is_numbered_from_one_to_the_last_of_its_block() {
-        for (last, inside, outside) in [
-            (
-                PIN_OXIDES,
-                ["OXIDE1", "oxide2", "Oxide3", "OXIDE4"],
-                "OXIDE5",
-            ),
-            (
-                LAYER_OXIDES,
-                ["OXIDE1", "OXIDE4", "OXIDE5", "OXIDE32"],
-                "OXIDE33",
-            ),
-        ] {
-            for text in inside {
-                assert!(is_oxide(text, last), "{text:?} of {last}");
-            }
-            for text in [
-                outside, "OXIDE0", "OXIDE01", "OXIDE+1", "OXIDE", "OXIDE1.0", "OXIDE256",
-                "NITRIDE1", "",
-            ] {
-                assert!(!is_oxide(text, last), "{text:?} of {last}");
-            }
-        }
-        assert!(!is_oxide("OXIDE32", PIN_OXIDES));
     }
 
     #[test]
@@ -950,7 +868,7 @@ mod tests {
         fn check(parts: &[Part], keyword: &str) {
             for part in parts {
                 match part {
-                    Sequence(inner) | Maybe(inner) | Repeat(inner) => {
+                    Maybe(inner) | Repeat(inner) => {
                         assert!(!matches!(inner[0], Maybe(_)), "{keyword}");
                         check(inner, keyword);
                     }
@@ -961,7 +879,7 @@ mod tests {
                         }
                     }
                     Word(_) | OneOf(_) | Number | Integer | Name | Quoted | Delimiters(_)
-                    | Oxide(_) | NetExpression => {}
+                    | NetExpression => {}
                 }
             }
         }

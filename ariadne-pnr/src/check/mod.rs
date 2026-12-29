@@ -56,6 +56,7 @@
 //! | `placement_legal` | OpenROAD's `check_placement` finds no cell unplaced, off a site, outside the rows or overlapping another. The DEF and LEF files are given to OpenROAD as the request names them. | OpenROAD |
 //! | `nets_routed` | Every signal net with two or more connections carries wiring, and the DEF's wiring, drawn as metal, joins each signal net's pins and touches no other net. With a `stack`, also that the pins of every signal net lie on one component of `submission.gds` and no other net's pin lies on it. | DEF reader; `klt` and a layout for the second |
 //! | `power_connected` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`, and the DEF's metal joins the pins of each supply net and touches no other. With a `stack`, also that every pin of a supply net lies where the net's other pins lie. | DEF reader, LEF reader; `klt` and a layout for the second |
+//! | `antenna_ratios` | The LEF's process antenna ratios hold for every gate of every signal net at every fabrication step, on the DEF's wiring drawn as metal. LEF without antenna ratios, or without a gate area for an input pin, is `unverified`, never `pass`. The rules and assumptions are in `docs/checker.md`. | DEF reader, LEF reader |
 //! | `drc_clean` | `klt drc` on `submission.gds` reports `clean` with the request's deck. | `klt`, a layout, a deck |
 //!
 //! # Metrics
@@ -100,6 +101,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod antenna;
 pub(crate) mod area;
 mod gates;
 pub(crate) mod json;
@@ -1002,6 +1004,7 @@ impl Run<'_> {
             self.placement_legal(&openroad, &scratch, &sides),
             layout::nets_routed(&sides, limit, reach.as_ref(), signal_drawn),
             layout::power_connected(&sides, limit, reach.as_ref(), supply_drawn),
+            antenna::antenna_ratios(&sides, limit),
             self.drc_clean(&klt, &scratch, &layout_file),
         ];
         let spef = self.texts("spef");
