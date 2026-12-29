@@ -1,6 +1,6 @@
 """Buffers the clock net of the engine's SERV placement with `ariadne-cts`
 and with OpenROAD's clock tree synthesis, both from the same placed DEF, and
-times both trees with OpenSTA over estimated wire parasitics.
+times the trees with OpenSTA over estimated wire parasitics.
 `docs/cts-serv-sky130.md` records the results and the method. Run by
 `run.py cts`, after `run.py place` in the same work directory."""
 
@@ -24,6 +24,8 @@ ROOT_BUFFER = BUFFERS[-1]
 # The input transition the linear buffer models are taken at, in ns: a point
 # of the Liberty delay tables' input axis.
 SLEW_NS = 0.122474
+# The limit of the slew-bounded request, on the engine's 10-90 % transition.
+SLEW_TARGET_PS = 150.0
 WIRE_LAYER = "met3"
 
 
@@ -147,6 +149,36 @@ def buffer_model(liberty, cell, matched=False, slew=SLEW_NS):
     }
     residual = max(abs(intercept + slope * x - y) for x, y in points)
     return entry, {"cell": cell, "points": len(points), "largest_residual_ps": residual * 1000}
+
+
+def to_10_90(liberty):
+    """The factor from a transition the library states, between its own
+    thresholds, to one from 10 % to 90 %, the edge taken as linear."""
+    lower, upper, derate = (
+        float(attribute(liberty, name))
+        for name in ("slew_lower_threshold_pct_rise", "slew_upper_threshold_pct_rise", "slew_derate_from_library")
+    )
+    return derate * 80.0 / (upper - lower)
+
+
+def slew_model(liberty, cell, slew=SLEW_NS):
+    """The engine's linear model of a buffer's rising output transition, from
+    10 % to 90 %: a least-squares line through `rise_transition` at the loads
+    below `max_capacitance` and at it. A negative intercept, which the request
+    refuses, is raised to zero. Returns the request's pair and the figures
+    behind it."""
+    entry, _ = buffer_model(liberty, cell, slew=slew)
+    output = pin_group(cell_group(liberty, cell), entry["output"])
+    limit = entry["max_load_ff"] / 1000
+    loads, transitions = at_slew(table(group(output, r"\btiming \(\)"), "rise_transition"), slew)
+    points = [(x, y) for x, y in zip(loads, transitions) if x < limit]
+    points.append((limit, interpolate(loads, transitions, limit)))
+    intercept, slope = fit(points)
+    scale = to_10_90(liberty)
+    # ns to ps; a slope in ns/pF is one in ps/fF.
+    pair = {"intrinsic_slew_ps": max(intercept, 0.0) * scale * 1000, "slew_ps_per_ff": slope * scale}
+    residual = max(abs(intercept + slope * x - y) for x, y in points)
+    return pair, {"cell": cell, "points": len(points), "largest_residual_ps": residual * scale * 1000}
 
 
 def layer_rc(setup, layer):
@@ -393,15 +425,33 @@ def time_tree(name, placed, sinks, out, work, env):
     return result, found
 
 
+def missing_prerequisite(inputs):
+    """The first missing saved input or OpenROAD prerequisite, if any."""
+    for path in inputs:
+        if not path.is_file():
+            return f"the saved placement input {path} is not present"
+    image = driver.TOOLS["openroad_image"]
+    if not shutil.which("docker"):
+        return "docker is not on PATH"
+    if subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode:
+        return f"the image {image} is not present"
+    return None
+
+
 def run(design, work, cts):
     """One attempt in a fresh directory. Publishes `<work>/<design>/cts.json`
-    after checking the trees. SERV requires the transition-matched tree."""
+    after checking the trees. SERV requires both extra CTS configurations."""
     published = work / design / "placement.json"
-    if not published.exists():
-        sys.exit(f"no {published}: run `run.py place {design}` into this work directory first")
+    if not published.is_file():
+        print(f"SKIPPED: no {published}; run `run.py place {design}` into this work directory first")
+        return
     placement = json.loads(published.read_text())
     previous = work / design / placement["run_directory"]
     placed = previous / "placement" / "engine" / "placed.def"
+    inputs = [previous / "submission" / name for name in ("tech.lef", "cells.lef", "cells.lib")]
+    if missing := missing_prerequisite((placed, *inputs)):
+        print(f"SKIPPED: {missing}; no clock tree was compared")
+        return
     driver.pinned(placed, placement["engine"]["sha256"])
 
     runs = work / design / "cts-runs"
@@ -411,8 +461,9 @@ def run(design, work, cts):
     out.mkdir()
     driver.openroad_shim(work)
     lef = []
-    for name in ("tech.lef", "cells.lef", "cells.lib"):
-        shutil.copyfile(previous / "submission" / name, out / name)
+    for path in inputs:
+        name = path.name
+        shutil.copyfile(path, out / name)
         driver.pinned(out / name, driver.MANIFEST["pdk"]["files"][name]["sha256"])
         if name.endswith(".lef"):
             lef.append(out / name)
@@ -497,6 +548,49 @@ def run(design, work, cts):
     if design == "serv" and not matched_built:
         stop(f"ariadne-cts refused the transition-matched design (exit {matched_status.returncode}): {diagnostic}")
 
+    # The same request with a transition limit: identical inputs otherwise.
+    # The timer drives the clock port ideally, so the source's model is zero.
+    pairs = [slew_model(liberty, cell) for cell in BUFFERS]
+    bounded = request | {
+        "buffers": [entry | pair for entry, (pair, _) in zip(request["buffers"], pairs)],
+        "max_transition_ps": SLEW_TARGET_PS,
+        "source_driver": {"intrinsic_slew_ps": 0.0, "slew_ps_per_ff": 0.0},
+    }
+    (out / "request-slew.json").write_text(json.dumps(bounded, indent=2) + "\n")
+    command = [
+        str(cts), *place.lef_arguments(lef), "--def", str(placed),
+        "--request", str(out / "request-slew.json"),
+        "--def-out", str(out / "engine-slew.def"),
+        "--output", str(out / "engine-slew-report.json"),
+    ]  # fmt: skip
+    slew_status = subprocess.run(command, capture_output=True, text=True, env=driver.environment(work))
+    (out / "engine-slew.err").write_text(slew_status.stderr)
+    diagnostic = slew_status.stderr.strip()
+    summary["slew_bounded"] = {
+        "max_transition_ps": SLEW_TARGET_PS,
+        "models": bounded["buffers"],
+        "fit": [figures for _, figures in pairs],
+        "exit": slew_status.returncode,
+        "diagnostic": diagnostic,
+    }
+    slew_built = slew_status.returncode == 0
+    if design == "serv" and not slew_built:
+        stop(f"ariadne-cts refused the slew-bounded design (exit {slew_status.returncode}): {diagnostic}")
+    if slew_built:
+        slew_report = json.loads((out / "engine-slew-report.json").read_text())["summary"]
+        transition = slew_report.get("transition")
+        limit = bounded["max_transition_ps"]
+        if not isinstance(transition, dict):
+            stop("slew-bounded report is missing summary.transition")
+        if transition.get("limit_ps") != limit:
+            stop(f"slew-bounded report must have the requested {limit} ps limit")
+        if transition.get("root_stage") != "modeled" or transition.get("unmodeled_pins") != 0:
+            stop("slew-bounded report must model every receiving pin")
+        worst_by_phase = transition.get("worst_ps")
+        worst = worst_by_phase.get("rebalanced") if isinstance(worst_by_phase, dict) else None
+        if type(worst) not in (int, float) or not 0 <= worst <= limit:
+            stop(f"slew-bounded report must have a rebalanced worst transition within {limit} ps, got {worst!r}")
+
     # The engine, twice: equal inputs must give equal bytes.
     for suffix in ("", "-repeat"):
         command = [
@@ -527,6 +621,7 @@ def run(design, work, cts):
     report = json.loads((out / "engine-report.json").read_text())
     timed = {}
     names = ("engine", "openroad") + (("engine-matched",) if matched_built else ())
+    names += ("engine-slew",) if slew_built else ()
     for name in names:
         tree = out / f"{name}.def"
         log = openroad(
@@ -553,6 +648,16 @@ def run(design, work, cts):
             "largest_load_ff": figures["summary"]["largest_load_ff"],
             "buffers_by_cell": dict(sorted(Counter(b["cell"] for b in figures["buffers"]["items"]).items())),
         }
+    if slew_built:
+        summary["engine-slew"]["report"] = {
+            key: slew_report.get(key)
+            for key in ("buffers", "sinks", "latency_fs", "skew_fs", "wirelength_dbu", "detour_dbu", "transition")
+        }
+    # The timer measures between the library's thresholds; the limit is 10-90 %.
+    for name in names:
+        measured = summary[name]["timing"].get("largest_clock_slew_ns")
+        if measured is not None:
+            summary[name]["timing"]["largest_clock_slew_10_90_ps"] = measured * to_10_90(liberty) * 1000
     listed = report["sinks"]
     summary["engine"] |= {
         "report": {

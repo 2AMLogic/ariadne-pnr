@@ -174,8 +174,39 @@
 //!   route or abutment, or else one of its routes; otherwise it is a
 //!   [`BufferError::NetOpen`].
 //!   Metal the checker cannot draw returns [`BufferError::RoutingUnverified`].
-//! - **Out of scope.** Liberty parsing, slew, useful skew, clock gates,
-//!   routing and the drive resistance of the source.
+//! - **Out of scope.** Liberty parsing, useful skew, clock gates, routing and
+//!   the drive resistance of the source.
+//!
+//! # Transition limit
+//!
+//! With [`Request::max_transition_ps`] the pass also bounds the modeled
+//! 10 % to 90 % transition at every clock sink and buffer input that a
+//! modeled driver drives. Without it, the pass and its bytes are unchanged.
+//!
+//! - **Estimate.** `S = intrinsic_slew_ps + slew_ps_per_ff * C`, `C` the
+//!   whole stage's pin and wire load in fF, and `hypot(S, ln(9) * T)` at a
+//!   pin, `T` the Elmore delay in ps from the stage's driver, which restarts
+//!   at each buffer. Stage wire, load wire and balancing detours are all in
+//!   `C` and `T`. It is an estimate of the engine's own tree, not a timing
+//!   analysis; an external timer builds its own wires from the placement.
+//! - **Models.** Only a buffer cell with [`BufferCell::slew`] is inserted;
+//!   the others are ignored, and no cell with one is
+//!   [`BufferError::TransitionModelMissing`]. The source's stage is judged
+//!   only with [`Request::source_slew`]; without it the report counts its
+//!   receiving pins as unmodeled.
+//! - **Planning.** A merge takes a buffer when its load is over the smallest
+//!   limit, or when the cell of the smallest limit that can meet the
+//!   transition limit at all would not keep the merge's slowest pin within
+//!   it. The chosen cell holds both the load and the transition. With a
+//!   source model, the planners check the unbuffered tree first and judge
+//!   the root stage using the source's own wire and coefficients. Load wire
+//!   is bounded by both limits. A wire that needs repeaters, or a stage no
+//!   eligible cell can drive within the limit, returns
+//!   [`BufferError::TransitionUnreachable`].
+//! - **Limits after placement.** A rebalanced tree over the transition limit
+//!   is planned again with a margin under the limit, within the same eight
+//!   attempts as an overload; what remains is
+//!   [`BufferError::TransitionExceeded`].
 //!
 //! # Report schema `ariadne-pnr/cts/1`
 //!
@@ -184,7 +215,13 @@
 //! `summary`, whose `wirelength_dbu`, `detour_dbu`, `latency_fs` and
 //! `skew_fs` each hold the three phases and whose `largest_load_ff` names the
 //! buffer with the largest load in the rebalanced tree or is `null` without
-//! buffers. Then `stages`, `buffers`, `sinks` and `wire`, each `{ total,
+//! buffers. With a transition limit, and only then, `summary` also has
+//! `transition`: `{ limit_ps, worst_ps: { designed, legalized, rebalanced },
+//! root_stage, unmodeled_pins }`. A worst is the largest modeled transition
+//! of a receiving pin of the whole tree, `null` when the phase models none;
+//! `root_stage` is `modeled` or `unmodeled` by the source model, and
+//! `unmodeled_pins` counts the source's receiving pins when it has none.
+//! Then `stages`, `buffers`, `sinks` and `wire`, each `{ total,
 //! returned, omitted, items }`, where at most [`MAX_ITEMS`] items are kept
 //! in the order of the tree and `omitted` counts the rest, while every
 //! figure of `summary` covers the whole tree. A stage is one driver's net:
@@ -201,6 +238,7 @@
 //! figures. Equal inputs give
 //! byte-identical JSON.
 
+use super::transition::{self, Bound};
 use super::{balance, lengthened, topology, Cluster, CtsError, Region, Sink, Wire};
 use crate::check::{verify_placement_connectivity, PlacementError};
 use crate::def::{
@@ -213,7 +251,7 @@ use crate::legalize::{self, LegalizeError, Stats, Verification};
 use crate::metrics::geometry::{Library, Scale};
 use crate::metrics::{macro_library, pin_bounds, MetricsError};
 use crate::repair::electrical::{buffer_pins, Geometry};
-use crate::repair::{RepairError, RepairOptions};
+use crate::repair::{RepairError, RepairOptions, SlewDriver};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::RangeInclusive;
@@ -245,6 +283,10 @@ pub struct BufferCell {
     pub intrinsic_delay_fs: f64,
     /// The largest load the output drives, in fF: finite, above zero.
     pub max_load_ff: f64,
+    /// The output transition of the cell: finite coefficients of at least
+    /// zero, not `-0.0`. A cell without it is not inserted under a
+    /// transition limit.
+    pub slew: Option<SlewDriver>,
 }
 
 /// What [`insert`] needs beyond the design and its library.
@@ -260,6 +302,12 @@ pub struct Request {
     pub pin_capacitance_ff: HashMap<(String, String), f64>,
     /// The capacitance of a top-level sink pin, in fF, by name.
     pub port_capacitance_ff: HashMap<String, f64>,
+    /// The largest modeled transition at a receiving pin, in ps: finite,
+    /// above zero. `None` judges no transition.
+    pub max_transition_ps: Option<f64>,
+    /// The output transition of whatever drives the clock net, as
+    /// [`BufferCell::slew`].
+    pub source_slew: Option<SlewDriver>,
 }
 
 /// A list of a report: the first [`MAX_ITEMS`] items, and how many more
@@ -482,6 +530,21 @@ pub struct Summary {
     /// The largest load on a buffer in the rebalanced tree, in fF, with the
     /// buffer and its limit; `None` without buffers.
     pub largest_load: Option<(f64, String, f64)>,
+    /// `None` without a transition limit.
+    pub transition: Option<TransitionSummary>,
+}
+
+/// The modeled transitions under [`Request::max_transition_ps`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransitionSummary {
+    pub limit_ps: f64,
+    /// The largest modeled transition of a receiving pin in the designed, the
+    /// legalized and the rebalanced tree, in ps; `None` without a modeled pin.
+    pub worst_ps: [Option<f64>; 3],
+    /// Whether the source has a model, and so its stage is judged.
+    pub source_modeled: bool,
+    /// The receiving pins of the source's stage when it has none.
+    pub unmodeled_pins: usize,
 }
 
 /// What the pass did and what the three phases of its tree measure.
@@ -569,6 +632,17 @@ pub enum BufferError {
         net: String,
         load_ff: f64,
         limit_ff: f64,
+    },
+    /// A transition limit is set and no buffer cell has a transition model.
+    TransitionModelMissing,
+    /// No plan keeps every modeled transition within the limit.
+    TransitionUnreachable { limit_ps: f64 },
+    /// After placement and rebalancing, a receiving pin is over the
+    /// transition limit. No design comes back.
+    TransitionExceeded {
+        pin: String,
+        transition_ps: f64,
+        limit_ps: f64,
     },
     /// An inserted buffer would touch existing metal of another net.
     RoutingShort { component: String },
@@ -672,6 +746,23 @@ impl fmt::Display for BufferError {
                 "the placed stage {net} of buffer {component} loads {load_ff:.3} fF, over its \
                  limit of {limit_ff:.3} fF"
             ),
+            Self::TransitionModelMissing => write!(
+                f,
+                "a transition limit is set, but no buffer cell has a transition model"
+            ),
+            Self::TransitionUnreachable { limit_ps } => write!(
+                f,
+                "no buffer tree keeps every modeled transition within {limit_ps} ps"
+            ),
+            Self::TransitionExceeded {
+                pin,
+                transition_ps,
+                limit_ps,
+            } => write!(
+                f,
+                "the placed tree has a modeled transition of {transition_ps:.3} ps at {pin}, \
+                 over the limit of {limit_ps} ps"
+            ),
             Self::RoutingShort { component } => write!(
                 f,
                 "buffer {component} would touch existing metal of another net"
@@ -736,6 +827,7 @@ struct Cell<'a> {
     resistance: f64,
     delay: f64,
     limit: f64,
+    slew: Option<SlewDriver>,
     /// Twice the centre of the input pin, the cell at the origin oriented
     /// `N`, in DEF database units.
     input_offset: (i128, i128),
@@ -748,7 +840,8 @@ struct Cells<'a> {
     /// In request order.
     all: Vec<Cell<'a>>,
     /// Indices into `all` by ascending limit, then request order, so the
-    /// weakest cell that holds a load is found first.
+    /// weakest cell that holds a load is found first. Under a transition
+    /// limit, only the cells with a transition model.
     by_limit: Vec<usize>,
 }
 
@@ -791,6 +884,12 @@ impl<'a> Cells<'a> {
                         field,
                     });
                 }
+            }
+            if let Some(field) = candidate.slew.and_then(invalid_slew) {
+                return Err(BufferError::InvalidBuffer {
+                    cell: cell.to_owned(),
+                    field,
+                });
             }
             let macro_ = match macros.get(cell) {
                 Some(Some(macro_)) => macro_,
@@ -859,10 +958,16 @@ impl<'a> Cells<'a> {
                 resistance: candidate.drive_resistance_ohm,
                 delay: candidate.intrinsic_delay_fs,
                 limit: candidate.max_load_ff,
+                slew: candidate.slew,
                 input_offset,
             });
         }
-        let mut by_limit: Vec<usize> = (0..all.len()).collect();
+        let mut by_limit: Vec<usize> = (0..all.len())
+            .filter(|&index| request.max_transition_ps.is_none() || all[index].slew.is_some())
+            .collect();
+        if by_limit.is_empty() {
+            return Err(BufferError::TransitionModelMissing);
+        }
         by_limit.sort_by(|&a, &b| {
             all[a]
                 .limit
@@ -881,14 +986,91 @@ impl<'a> Cells<'a> {
         self.all[self.by_limit[0]].limit
     }
 
-    /// The cell with the smallest limit that holds `load`: its index into
-    /// the request, or `None` when no cell holds it.
-    fn holding(&self, load: f64) -> Option<usize> {
-        self.by_limit
-            .iter()
-            .copied()
-            .find(|&index| self.all[index].limit >= load)
+    /// Whether the cell `index` keeps a pin `reach` fs behind it within the
+    /// transition bound, its stage loaded with `load`.
+    fn meets(&self, index: usize, load: f64, reach: f64, bound: Option<&Bound>) -> bool {
+        bound.is_none_or(|bound| {
+            self.all[index]
+                .slew
+                .is_some_and(|model| bound.holds(model, load, reach))
+        })
     }
+
+    /// The cell with the smallest limit that holds `load` with `headroom` to
+    /// spare and keeps the slowest pin, `reach` fs behind it, within the
+    /// transition bound: its index into the request, or `None`.
+    fn holding(
+        &self,
+        load: f64,
+        reach: f64,
+        headroom: f64,
+        bound: Option<&Bound>,
+    ) -> Option<usize> {
+        self.by_limit.iter().copied().find(|&index| {
+            self.all[index].limit >= load + headroom && self.meets(index, load, reach, bound)
+        })
+    }
+
+    /// Whether a stage must be buffered before it grows: it is over the
+    /// smallest limit, or the weakest cell that meets the transition bound at
+    /// all would not keep it.
+    fn needs_buffer(&self, load: f64, reach: f64, headroom: f64, bound: Option<&Bound>) -> bool {
+        load + headroom > self.threshold()
+            || self
+                .by_limit
+                .iter()
+                .copied()
+                .find(|&index| self.meets(index, 0.0, 0.0, bound))
+                .is_some_and(|index| !self.meets(index, load, reach, bound))
+    }
+}
+
+/// The first field of a transition model that is out of its range.
+fn invalid_slew(model: SlewDriver) -> Option<&'static str> {
+    let bad = |value: f64| !value.is_finite() || value.is_sign_negative();
+    if bad(model.intrinsic_slew_ps) {
+        Some("intrinsic_slew_ps")
+    } else if bad(model.slew_ps_per_ff) {
+        Some("slew_ps_per_ff")
+    } else {
+        None
+    }
+}
+
+/// Whether the source keeps the stage it drives into `top` within the bound:
+/// `top` sits at its nearest point from the source and its slowest pin is
+/// `reach` fs behind it. True without a bound or a source model.
+fn source_holds(
+    top: Cluster,
+    reach: f64,
+    origin: (f64, f64),
+    wire: Wire,
+    bound: Option<&Bound>,
+) -> Result<bool, BufferError> {
+    let Some((bound, model)) = bound.and_then(|bound| Some((bound, bound.source?))) else {
+        return Ok(true);
+    };
+    let source = bound.source_position;
+    let from = Region::point((source.0 - origin.0, source.1 - origin.1))?.centre();
+    let at = top.region.nearest(from);
+    let length = finite((at.0 - from.0).abs().max((at.1 - from.1).abs()))?;
+    let load = finite(top.capacitance + wire.capacitance * length)?;
+    let delay = finite(reach + wire_delay(wire, length, top.capacitance)?)?;
+    Ok(bound.holds(model, load, delay))
+}
+
+/// The Elmore delay from the root of a merge to its slowest pin in the stage,
+/// its sides `reach` behind their own roots.
+fn merged_reach(
+    a: (Cluster, f64),
+    b: (Cluster, f64),
+    (ea, eb): (f64, f64),
+    wire: Wire,
+) -> Result<f64, BufferError> {
+    finite(
+        (a.1 + wire_delay(wire, ea, a.0.capacitance)?)
+            .max(b.1 + wire_delay(wire, eb, b.0.capacitance)?),
+    )
 }
 
 /// The first supply pin a new instance of `macro_` would leave unconnected:
@@ -1324,6 +1506,7 @@ fn assign(
     wire: Wire,
     cells: &Cells<'_>,
     headroom: f64,
+    bound: Option<&Bound>,
 ) -> Result<Vec<Option<usize>>, BufferError> {
     let count = sinks.len();
     let origin = sinks[0].position;
@@ -1338,8 +1521,18 @@ fn assign(
         })
         .collect::<Result<_, BufferError>>()?;
     let mut assignment = vec![None; count + merges.len()];
+    // The Elmore delay from each cluster to the slowest pin of its stage.
+    let mut reach = vec![0.0; count];
+    // Whether only the transition keeps a load from every cell.
+    let transition = |load: f64| {
+        bound
+            .filter(|_| cells.holding(load, 0.0, headroom, None).is_some())
+            .map(|bound| BufferError::TransitionUnreachable {
+                limit_ps: bound.limit_ps,
+            })
+    };
     for (merge, &(a, b)) in merges.iter().enumerate() {
-        let (ea, eb) = loop {
+        let (ea, eb, slowest) = loop {
             let (ea, eb) = edges(clusters[a], clusters[b], None, wire, merge)?;
             let load = finite(
                 clusters[a].capacitance
@@ -1347,13 +1540,31 @@ fn assign(
                     + clusters[b].capacitance
                     + wire.capacitance * eb,
             )?;
-            match cells.holding(load + headroom) {
-                Some(cell) if load + headroom > cells.threshold() => {
+            let slowest = merged_reach(
+                (clusters[a], reach[a]),
+                (clusters[b], reach[b]),
+                (ea, eb),
+                wire,
+            )?;
+            let mut needed = cells.needs_buffer(load, slowest, headroom, bound);
+            if needed
+                && merge + 1 == merges.len()
+                && load + headroom <= cells.threshold()
+                && bound.is_some_and(|bound| bound.source.is_some())
+            {
+                let region = clusters[a].region.merge(ea, clusters[b].region, eb)?;
+                let top = merged(clusters[a], clusters[b], (ea, eb), region, wire, None)?;
+                // The source can still try a lighter buffered stage if
+                // evaluating this load overflows.
+                needed = !source_holds(top, slowest, origin, wire, bound).unwrap_or(false);
+            }
+            match cells.holding(load, slowest, headroom, bound) {
+                Some(cell) if needed => {
                     assignment[count + merge] = Some(cell);
-                    break (ea, eb);
+                    break (ea, eb, slowest);
                 }
-                Some(_) => break (ea, eb),
-                None => {
+                _ if !needed => break (ea, eb, slowest),
+                _ => {
                     // No cell drives the merge: the heavier side without a
                     // buffer takes one at its own root, and the merge is
                     // balanced again.
@@ -1364,11 +1575,14 @@ fn assign(
                             clusters[x].capacitance.total_cmp(&clusters[y].capacitance)
                         });
                     let Some(side) = side else {
-                        return Err(BufferError::LoadExceeded { merge });
+                        return Err(transition(load).unwrap_or(BufferError::LoadExceeded { merge }));
                     };
                     let load = clusters[side].capacitance;
-                    let cell = cells.holding(load + headroom).ok_or_else(|| {
-                        if side < count {
+                    let holder = cells.holding(load, reach[side], headroom, bound);
+                    let cell = holder.ok_or_else(|| {
+                        if let Some(error) = transition(load) {
+                            error
+                        } else if side < count {
                             BufferError::SinkTooHeavy {
                                 pin: spellings[side].clone(),
                             }
@@ -1383,6 +1597,7 @@ fn assign(
                     clusters[side].capacitance = cell.capacitance;
                     clusters[side].delay =
                         finite(clusters[side].delay + cell.delay + cell.resistance * load)?;
+                    reach[side] = 0.0;
                 }
             }
         };
@@ -1395,6 +1610,29 @@ fn assign(
             wire,
             assignment[count + merge].map(|cell| cells.get(cell)),
         )?);
+        reach.push(match assignment[count + merge] {
+            Some(_) => 0.0,
+            None => slowest,
+        });
+    }
+    // The source's own wire: a buffer at the root takes it off the tree.
+    let top = clusters.len() - 1;
+    if !source_holds(clusters[top], reach[top], origin, wire, bound)? {
+        let unreachable = BufferError::TransitionUnreachable {
+            limit_ps: bound.expect("only a bound fails").limit_ps,
+        };
+        if assignment[top].is_some() {
+            return Err(unreachable);
+        }
+        let load = clusters[top].capacitance;
+        let Some(cell) = cells.holding(load, reach[top], headroom, bound) else {
+            return Err(unreachable);
+        };
+        assignment[top] = Some(cell);
+        clusters[top].capacitance = cells.get(cell).capacitance;
+        if !source_holds(clusters[top], 0.0, origin, wire, bound)? {
+            return Err(unreachable);
+        }
     }
     Ok(assignment)
 }
@@ -1418,12 +1656,44 @@ struct Plan {
     levels: Vec<Vec<usize>>,
 }
 
+/// Tries the unbuffered tree before the greedy pass splits any subtrees for
+/// slew. The source drives the entire tree when it meets the transition limit
+/// and the tree below the source wire fits the usual capacitance threshold.
+fn source_plan(
+    sinks: &[Sink],
+    merges: &[(usize, usize)],
+    wire: Wire,
+    cells: &Cells<'_>,
+    headroom: f64,
+    bound: &Bound,
+) -> Option<(Plan, Tree)> {
+    let model = bound.source?;
+    let plan = Plan {
+        merges: merges.to_vec(),
+        assignment: vec![None; sinks.len() + merges.len()],
+        levels: Vec::new(),
+    };
+    // The ordinary planners can still try buffered trees if the direct
+    // embedding cannot be built.
+    let tree = embed(sinks, &plan, bound.source_position, wire, cells, None).ok()?;
+    // The root cluster's capacitance excludes the wire from the source.
+    if tree.seen[1] + headroom <= cells.threshold()
+        && bound.holds(model, tree.load[0], tree.latency)
+    {
+        Some((plan, tree))
+    } else {
+        None
+    }
+}
+
 /// A buffered cluster before its buffer: the delay from the merging point to
 /// every sink below it, and the load there.
 #[derive(Debug, Clone, Copy)]
 struct Unpadded {
     below: f64,
     load: f64,
+    /// The Elmore delay to the slowest pin of the stage.
+    reach: f64,
 }
 
 /// The delay through the buffer `cell` and `pad` DBU of load wire on its
@@ -1461,6 +1731,34 @@ fn pad_to(
     finite(pad)
 }
 
+/// The longest representable load wire up to `longest` DBU that keeps an
+/// already compliant stage within the transition bound.
+fn bounded_pad(stage: Unpadded, cell: &Cell<'_>, wire: Wire, bound: &Bound, longest: f64) -> f64 {
+    let model = cell.slew.expect("the bounded cell has a slew model");
+    // The bits of nonnegative floats increase in numerical order. Bisect
+    // those bits to narrow the exponent as well as the significand, even
+    // when the capacitance limit gives a very loose upper bound.
+    let mut low = 0;
+    let mut high = longest.min(f64::MAX).to_bits();
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        let pad = f64::from_bits(middle);
+        // An overflowing trial is too long. A shorter pad can still hold.
+        if wire_delay(wire, pad, stage.load).is_ok_and(|delay| {
+            bound.holds(
+                model,
+                stage.load + wire.capacitance * pad,
+                stage.reach + delay,
+            )
+        }) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    f64::from_bits(low)
+}
+
 /// The merges at `depth` below the root of a tree over `count` leaves, or
 /// `None` when one of them would be a leaf.
 fn subtrees(count: usize, merges: &[(usize, usize)], depth: usize) -> Option<Vec<usize>> {
@@ -1495,13 +1793,13 @@ fn below(count: usize, merges: &[(usize, usize)], top: usize, found: &mut Vec<us
 /// root cluster of each, with its id.
 fn build_groups(
     count: usize,
-    nodes: &[(usize, Cluster)],
+    nodes: &[(usize, Cluster, f64)],
     local: &[(usize, usize)],
     tops: &[usize],
     merges: &mut Vec<(usize, usize)>,
     wire: Wire,
-) -> Result<Vec<(usize, Cluster)>, BufferError> {
-    let mut made: Vec<Option<(usize, Cluster)>> = nodes.iter().copied().map(Some).collect();
+) -> Result<Vec<(usize, Cluster, f64)>, BufferError> {
+    let mut made: Vec<Option<(usize, Cluster, f64)>> = nodes.iter().copied().map(Some).collect();
     made.resize(nodes.len() + local.len(), None);
     let mut roots = Vec::with_capacity(tops.len());
     for &top in tops {
@@ -1509,12 +1807,13 @@ fn build_groups(
         below(nodes.len(), local, top, &mut order);
         for k in order {
             let (a, b) = local[k];
-            let (ida, a) = made[a].expect("children come first");
-            let (idb, b) = made[b].expect("children come first");
+            let (ida, a, reach_a) = made[a].expect("children come first");
+            let (idb, b, reach_b) = made[b].expect("children come first");
             let lengths = edges(a, b, None, wire, merges.len())?;
             let region = a.region.merge(lengths.0, b.region, lengths.1)?;
             let cluster = merged(a, b, lengths, region, wire, None)?;
-            made[nodes.len() + k] = Some((count + merges.len(), cluster));
+            let reach = merged_reach((a, reach_a), (b, reach_b), lengths, wire)?;
+            made[nodes.len() + k] = Some((count + merges.len(), cluster, reach));
             merges.push((ida, idb));
         }
         roots.push(made[top].expect("a root is made"));
@@ -1529,6 +1828,7 @@ fn delay_range(
     cell: &Cell<'_>,
     wire: Wire,
     headroom: f64,
+    bound: Option<&Bound>,
 ) -> Result<RangeInclusive<f64>, BufferError> {
     if wire.resistance == 0.0 {
         // The zero-resistance policy keeps the skew, so every cell can
@@ -1538,13 +1838,23 @@ fn delay_range(
     let earliest = driven_delay(stage, cell, wire, 0.0)?;
     let latest = if wire.capacitance > 0.0 {
         let extra_load = (cell.limit - headroom - stage.load).max(0.0);
-        let pad = extra_load / wire.capacitance;
+        let mut pad = extra_load / wire.capacitance;
+        if let Some(bound) = bound {
+            pad = bounded_pad(stage, cell, wire, bound, pad);
+        }
         // An overflowing upper bound does not rule out a finite target.
         // The concrete pad and its delay are checked when selected.
         driven_delay(stage, cell, wire, pad).unwrap_or(f64::INFINITY)
     } else if stage.load > 0.0 {
-        // A resistive wire with no capacitance can be added without limit.
-        f64::INFINITY
+        // A resistive wire with no capacitance can be added without limit,
+        // but for the transition.
+        match bound {
+            Some(bound) => {
+                let pad = bounded_pad(stage, cell, wire, bound, f64::INFINITY);
+                driven_delay(stage, cell, wire, pad).unwrap_or(f64::INFINITY)
+            }
+            None => f64::INFINITY,
+        }
     } else {
         earliest
     };
@@ -1588,23 +1898,28 @@ fn common_delay(groups: &[Vec<(usize, RangeInclusive<f64>)>]) -> Option<f64> {
 /// it, all with one delay to their sinks; `None` when no cells give the
 /// groups a common delay within their limits.
 fn choose(
-    groups: &[(usize, Cluster)],
+    groups: &[(usize, Cluster, f64)],
     wire: Wire,
     cells: &Cells<'_>,
     headroom: f64,
+    bound: Option<&Bound>,
 ) -> Result<Option<Vec<(usize, Cluster)>>, BufferError> {
-    let stage = |cluster: Cluster| Unpadded {
+    let stage = |cluster: Cluster, reach: f64| Unpadded {
         below: cluster.delay,
         load: cluster.capacitance,
+        reach,
     };
     let mut ranges = Vec::with_capacity(groups.len());
-    for &(_, cluster) in groups {
-        let unpadded = stage(cluster);
+    for &(_, cluster, reach) in groups {
+        let unpadded = stage(cluster, reach);
         let mut group_ranges = Vec::new();
         for &index in &cells.by_limit {
             let cell = cells.get(index);
-            if unpadded.load + headroom <= cell.limit {
-                group_ranges.push((index, delay_range(unpadded, cell, wire, headroom)?));
+            if unpadded.load + headroom <= cell.limit
+                && cells.meets(index, unpadded.load, unpadded.reach, bound)
+            {
+                let range = delay_range(unpadded, cell, wire, headroom, bound)?;
+                group_ranges.push((index, range));
             }
         }
         if group_ranges.is_empty() {
@@ -1616,14 +1931,14 @@ fn choose(
         return Ok(None);
     };
     let mut chosen = Vec::with_capacity(groups.len());
-    for (&(id, cluster), group_ranges) in groups.iter().zip(ranges) {
+    for (&(id, cluster, reach), group_ranges) in groups.iter().zip(ranges) {
         // Ranges are in ascending load limit, with ties in request order.
         let (index, _) = group_ranges
             .into_iter()
             .find(|(_, range)| range.contains(&target))
             .expect("every group can reach the common delay");
         let cell = cells.get(index);
-        let unpadded = stage(cluster);
+        let unpadded = stage(cluster, reach);
         let pad = pad_to(unpadded, cell, wire, target, id)?;
         chosen.push((
             index,
@@ -1647,10 +1962,11 @@ fn assign_levels(
     wire: Wire,
     cells: &Cells<'_>,
     headroom: f64,
+    bound: Option<&Bound>,
 ) -> Result<Option<Plan>, BufferError> {
     let count = sinks.len();
     let origin = sinks[0].position;
-    let mut nodes: Vec<(usize, Cluster)> = sinks
+    let mut nodes: Vec<(usize, Cluster, f64)> = sinks
         .iter()
         .enumerate()
         .map(|(id, sink)| {
@@ -1664,6 +1980,7 @@ fn assign_levels(
                     capacitance: sink.capacitance,
                     delay: 0.0,
                 },
+                0.0,
             ))
         })
         .collect::<Result<_, BufferError>>()?;
@@ -1673,7 +1990,7 @@ fn assign_levels(
     while nodes.len() > 1 {
         let points: Vec<Sink> = nodes
             .iter()
-            .map(|(_, cluster)| {
+            .map(|(_, cluster, _)| {
                 let (u, v) = cluster.region.centre();
                 Sink {
                     position: (u / 2.0 + v / 2.0, u / 2.0 - v / 2.0),
@@ -1686,7 +2003,14 @@ fn assign_levels(
         let top = [points.len() + local.len() - 1];
         let start = merges.len();
         let whole = build_groups(count, &nodes, &local, &top, &mut merges, wire)?;
-        if whole[0].1.capacitance + headroom <= cells.threshold() {
+        let (_, rest, reach) = whole[0];
+        let root_holds = if bound.is_some_and(|bound| bound.source.is_some()) {
+            rest.capacitance + headroom <= cells.threshold()
+                && source_holds(rest, reach, origin, wire, bound).unwrap_or(false)
+        } else {
+            !cells.needs_buffer(rest.capacitance, reach, headroom, bound)
+        };
+        if root_holds {
             break;
         }
         let mut depth = 0;
@@ -1696,21 +2020,27 @@ fn assign_levels(
                 return Ok(None);
             };
             let groups = build_groups(count, &nodes, &local, &tops, &mut merges, wire)?;
-            if let Some(chosen) = choose(&groups, wire, cells, headroom)? {
-                let mut level: Vec<usize> = groups.iter().map(|&(id, _)| id).collect();
+            if let Some(chosen) = choose(&groups, wire, cells, headroom, bound)? {
+                let mut level: Vec<usize> = groups.iter().map(|&(id, ..)| id).collect();
                 level.sort_unstable();
                 levels.push(level);
                 nodes = groups
                     .iter()
                     .zip(chosen)
-                    .map(|(&(id, _), (cell, cluster))| {
+                    .map(|(&(id, ..), (cell, cluster))| {
                         buffered.push((id, cell));
-                        (id, cluster)
+                        (id, cluster, 0.0)
                     })
                     .collect();
                 break;
             }
             depth += 1;
+        }
+    }
+    if let [(_, last, reach)] = nodes[..] {
+        // One cluster left: no further level can shorten the source's wire.
+        if !source_holds(last, reach, origin, wire, bound)? {
+            return Ok(None);
         }
     }
     let mut assignment = vec![None; count + merges.len()];
@@ -1813,6 +2143,7 @@ fn embed(
                 let stage = Unpadded {
                     below: clusters[id].delay,
                     load: clusters[id].capacitance,
+                    reach: 0.0,
                 };
                 let cell = assignment[id].expect("a level's cluster is buffered");
                 (id, stage, cells.get(cell))
@@ -2249,6 +2580,7 @@ impl Report {
         inserted: &[Inserted],
         cells: &Cells<'_>,
         legalization: Stats,
+        transition: Option<TransitionSummary>,
     ) -> Self {
         let (designed, rebalanced) = (trees[0], trees[2]);
         let name = &net.name;
@@ -2415,6 +2747,7 @@ impl Report {
                 legalized: phase(trees[1]),
                 rebalanced: phase(rebalanced),
                 largest_load: largest,
+                transition,
             },
             stages,
             buffers,
@@ -2467,40 +2800,64 @@ pub fn insert(
     // Placement can lengthen wire past what a buffer was chosen for. The
     // tree is then planned again with the excess reserved under every limit.
     let mut headroom = 0.0;
+    let mut margin = 0.0;
     let mut overload = None;
     let mut attempts = 0;
     let options = RepairOptions::default();
     let routing = routing_geometry(design, technology, &options)?;
     let (inserted, legalized, designed, legalized_tree, rebalanced) = loop {
-        let plan = match assign(&sinks, &spellings, &merges, request.wire, &cells, headroom) {
-            Ok(assignment) => Plan {
-                merges: merges.clone(),
-                assignment,
-                levels: Vec::new(),
-            },
-            Err(error) => {
-                let levelled = match error {
-                    BufferError::LoadExceeded { .. } => {
-                        assign_levels(&sinks, request.wire, &cells, headroom)?
+        let bound = request.max_transition_ps.map(|limit_ps| Bound {
+            limit_ps,
+            margin_ps: margin,
+            source: request.source_slew,
+            source_position: net.driver.position,
+        });
+        let bound = bound.as_ref();
+        let direct = bound
+            .and_then(|bound| source_plan(&sinks, &merges, request.wire, &cells, headroom, bound));
+        let (plan, designed) = if let Some(direct) = direct {
+            direct
+        } else {
+            let plan = match assign(
+                &sinks,
+                &spellings,
+                &merges,
+                request.wire,
+                &cells,
+                headroom,
+                bound,
+            ) {
+                Ok(assignment) => Plan {
+                    merges: merges.clone(),
+                    assignment,
+                    levels: Vec::new(),
+                },
+                Err(error) => {
+                    let levelled = match error {
+                        BufferError::LoadExceeded { .. }
+                        | BufferError::TransitionUnreachable { .. } => {
+                            assign_levels(&sinks, request.wire, &cells, headroom, bound)?
+                        }
+                        _ => None,
+                    };
+                    // No tree keeps that headroom: the overload that asked
+                    // for it stands.
+                    match levelled {
+                        Some(plan) => plan,
+                        None => return Err(overload.unwrap_or(error)),
                     }
-                    _ => None,
-                };
-                // No tree keeps that headroom: the overload that asked for it
-                // stands.
-                match levelled {
-                    Some(plan) => plan,
-                    None => return Err(overload.unwrap_or(error)),
                 }
-            }
+            };
+            let designed = embed(
+                &sinks,
+                &plan,
+                net.driver.position,
+                request.wire,
+                &cells,
+                None,
+            )?;
+            (plan, designed)
         };
-        let designed = embed(
-            &sinks,
-            &plan,
-            net.driver.position,
-            request.wire,
-            &cells,
-            None,
-        )?;
         let (edited, mut inserted) = edit(design, &net, &designed, &cells, &net_names);
         let targets: HashMap<String, (f64, f64)> = inserted
             .iter()
@@ -2590,27 +2947,54 @@ pub fn insert(
             &cells,
             Some(&pinned),
         )?;
-        let worst = inserted
+        let heavy = inserted
             .iter()
             .map(|buffer| {
                 let load = rebalanced.load[buffer.node];
                 (load - cells.get(buffer.cell).limit, load, buffer)
             })
-            .max_by(|a, b| a.0.total_cmp(&b.0));
-        let Some((excess, load, buffer)) = worst.filter(|&(excess, ..)| excess > 0.0) else {
-            break (inserted, legalized, designed, legalized_tree, rebalanced);
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .filter(|&(excess, ..)| excess > 0.0);
+        let slow = match request.max_transition_ps {
+            Some(limit) => measure(&rebalanced, request, &cells)?
+                .worst
+                .filter(|worst| worst.transition_ps > limit)
+                .map(|worst| (worst, limit)),
+            None => None,
         };
-        let error = BufferError::StageOverload {
-            component: buffer.name.clone(),
-            net: buffer.net.clone(),
-            load_ff: load,
-            limit_ff: cells.get(buffer.cell).limit,
+        let error = match (heavy, slow) {
+            (None, None) => break (inserted, legalized, designed, legalized_tree, rebalanced),
+            (Some((_, load, buffer)), _) => BufferError::StageOverload {
+                component: buffer.name.clone(),
+                net: buffer.net.clone(),
+                load_ff: load,
+                limit_ff: cells.get(buffer.cell).limit,
+            },
+            (None, Some((worst, limit_ps))) => BufferError::TransitionExceeded {
+                pin: match rebalanced.nodes[worst.node].kind {
+                    Kind::Sink { sink } => net.sinks[sink].spelling.clone(),
+                    _ => inserted
+                        .iter()
+                        .find(|buffer| buffer.node == worst.node)
+                        .map(|buffer| format!("{}/{}", buffer.name, cells.get(buffer.cell).input))
+                        .expect("a receiving pin is a sink or a buffer"),
+                },
+                transition_ps: worst.transition_ps,
+                limit_ps,
+            },
         };
         attempts += 1;
         if attempts == PLAN_ATTEMPTS {
             return Err(error);
         }
-        headroom += excess;
+        if let Some((excess, ..)) = heavy {
+            headroom += excess;
+        }
+        if let Some((worst, limit)) = slow {
+            // At least doubling, from a hundredth of the limit: a smaller step
+            // may leave the plan as it was.
+            margin += (worst.transition_ps - limit).max(margin).max(limit / 100.0);
+        }
         overload = Some(error);
     };
     verify_placement_connectivity(design, &legalized.design, technology, &request.net).map_err(
@@ -2622,6 +3006,24 @@ pub fn insert(
             PlacementError::Open { net } => BufferError::NetOpen { net },
         },
     )?;
+    let transition = match request.max_transition_ps {
+        Some(limit_ps) => {
+            let mut measured = [transition::Measured::default(); 3];
+            for (found, tree) in measured
+                .iter_mut()
+                .zip([&designed, &legalized_tree, &rebalanced])
+            {
+                *found = measure(tree, request, &cells)?;
+            }
+            Some(TransitionSummary {
+                limit_ps,
+                worst_ps: measured.map(|found| found.worst.map(|worst| worst.transition_ps)),
+                source_modeled: request.source_slew.is_some(),
+                unmodeled_pins: measured[2].unmodeled,
+            })
+        }
+        None => None,
+    };
     let report = Report::new(
         design,
         &net,
@@ -2629,12 +3031,27 @@ pub fn insert(
         &inserted,
         &cells,
         legalized.stats,
+        transition,
     );
     Ok(Buffered {
         design: legalized.design,
         trees: [designed, legalized_tree, rebalanced],
         report,
     })
+}
+
+/// The transitions of every receiving pin of `tree`.
+fn measure(
+    tree: &Tree,
+    request: &Request,
+    cells: &Cells<'_>,
+) -> Result<transition::Measured, BufferError> {
+    transition::measure(
+        tree,
+        request.source_slew,
+        |cell| cells.get(cell).slew,
+        |length, load| wire_delay(request.wire, length, load),
+    )
 }
 
 fn routing_geometry<'a>(
@@ -2672,6 +3089,15 @@ fn validate(request: &Request) -> Result<(), BufferError> {
     }
     if request.buffers.is_empty() {
         return Err(invalid("buffers"));
+    }
+    if request
+        .max_transition_ps
+        .is_some_and(|limit| !(limit.is_finite() && limit > 0.0))
+    {
+        return Err(invalid("max_transition_ps"));
+    }
+    if request.source_slew.and_then(invalid_slew).is_some() {
+        return Err(invalid("source_driver"));
     }
     Ok(())
 }

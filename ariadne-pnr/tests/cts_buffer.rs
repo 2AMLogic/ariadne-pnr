@@ -167,6 +167,8 @@ fn grid_case() -> (Design, Request, Vec<f64>) {
         ],
         pin_capacitance_ff: pin_capacitance,
         port_capacitance_ff: HashMap::new(),
+        max_transition_ps: None,
+        source_slew: None,
     };
     (design("grid", 8, components, vec![], nets), request, caps)
 }

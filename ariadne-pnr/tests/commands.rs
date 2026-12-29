@@ -304,6 +304,8 @@ fn cts_writes_what_the_library_writes_from_a_request_file() {
             .into_iter()
             .collect(),
         port_capacitance_ff: [("clk".to_owned(), 2.0)].into_iter().collect(),
+        max_transition_ps: None,
+        source_slew: None,
     };
     assert_eq!(cts_request(), expected);
 
@@ -349,6 +351,109 @@ fn cts_writes_what_the_library_writes_from_a_request_file() {
     assert_eq!(run.status, 0, "{}", run.stderr);
     assert_eq!(read(&again.join("buffered.def")), read(&def_out));
     assert_eq!(read(&again.join("cts.json")), read(&output));
+}
+
+#[test]
+fn cts_keeps_the_tree_when_its_source_meets_the_transition_limit() {
+    let dir = scratch("cts-source-slew");
+    let request = dir.join("request.json");
+    let def_out = dir.join("buffered.def");
+    let output = dir.join("cts.json");
+    let run = |intrinsic| {
+        std::fs::write(
+            &request,
+            format!(
+                r#"{{
+                    "schema": "{REQUEST_SCHEMA}",
+                    "net": "clk",
+                    "wire": {{ "resistance_ohm_per_dbu": 0.0001, "capacitance_ff_per_dbu": 0.0001 }},
+                    "buffers": [{{
+                        "cell": "CtsBuf", "input": "A", "output": "Z",
+                        "input_capacitance_ff": 1.0, "drive_resistance_ohm": 1.0,
+                        "intrinsic_delay_fs": 10.0, "max_load_ff": 1000.0,
+                        "intrinsic_slew_ps": {intrinsic}, "slew_ps_per_ff": 3.0
+                    }}],
+                    {PINS},
+                    "max_transition_ps": 5.0,
+                    "source_driver": {{ "intrinsic_slew_ps": 1.0, "slew_ps_per_ff": 0.0 }}
+                }}"#,
+            ),
+        )
+        .unwrap();
+        let result = CommandLine::cts(Path::new(CTS_DESIGN))
+            .flag("--request", &request)
+            .outputs(&def_out, Some(&output))
+            .run();
+        assert_eq!(result.status, 0, "{intrinsic} ps: {}", result.stderr);
+        (read(&def_out), read(&output))
+    };
+
+    let reference = run(6.0);
+    assert!(reference.1.contains("\"buffers\":0"));
+    assert_eq!(run(0.0), reference);
+}
+
+#[test]
+fn cts_transition_keys_are_opt_in_and_refusals_write_nothing() {
+    let dir = scratch("cts-slew");
+    let run = |name: &str, request: &str| {
+        let file = dir.join(format!("{name}-request.json"));
+        std::fs::write(&file, request).unwrap();
+        let def_out = dir.join(format!("{name}.def"));
+        let output = dir.join(format!("{name}.json"));
+        let run = CommandLine::cts(Path::new(CTS_DESIGN))
+            .flag("--request", &file)
+            .outputs(&def_out, Some(&output))
+            .run();
+        (run, def_out, output)
+    };
+    let with = |top: &str, cell: &str| {
+        REQUEST
+            .replace(
+                "\"max_load_ff\": 6.0",
+                &format!("\"max_load_ff\": 6.0{cell}"),
+            )
+            .replace(
+                "\"max_load_ff\": 20.0",
+                &format!("\"max_load_ff\": 20.0{cell}"),
+            )
+            .replacen('{', &format!("{{{top}"), 1)
+    };
+
+    let (plain, plain_def, plain_report) = run("plain", REQUEST);
+    assert_eq!(plain.status, 0, "{}", plain.stderr);
+    let nulls = with(
+        "\"max_transition_ps\": null, \"source_driver\": null,",
+        ", \"intrinsic_slew_ps\": null, \"slew_ps_per_ff\": null",
+    );
+    let (null, null_def, null_report) = run("null", &nulls);
+    assert_eq!(null.status, 0, "{}", null.stderr);
+    assert_eq!(read(&null_def), read(&plain_def));
+    assert_eq!(read(&null_report), read(&plain_report));
+
+    let pair = ", \"intrinsic_slew_ps\": 1.0, \"slew_ps_per_ff\": 0.1";
+    let active = with("\"max_transition_ps\": 1000,", pair);
+    let (first, first_def, first_report) = run("active", &active);
+    assert_eq!(first.status, 0, "{}", first.stderr);
+    let (again, again_def, again_report) = run("active-again", &active);
+    assert_eq!(again.status, 0, "{}", again.stderr);
+    assert_eq!(read(&again_def), read(&first_def));
+    assert_eq!(read(&again_report), read(&first_report));
+    let library = cts_library();
+    let design = read_design(CTS_DESIGN, &library);
+    let request = Request::parse_json(&active).unwrap();
+    let buffered = insert(&design, &library, &request).unwrap();
+    assert_eq!(read(&first_def), written(&buffered.design));
+    assert_eq!(
+        read(&first_report),
+        format!("{}\n", buffered.report.to_json())
+    );
+    assert!(read(&first_report).contains("\"transition\""));
+
+    let (refused, def_out, output) = run("refused", &with("\"max_transition_ps\": 0.5,", pair));
+    assert_eq!(refused.status, 1, "{}", refused.stderr);
+    assert!(refused.stderr.contains("transition"), "{}", refused.stderr);
+    assert!(!def_out.exists() && !output.exists());
 }
 
 #[test]
