@@ -1,0 +1,216 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+
+# Original abstracts on the 0.48 x 3.78 CoreSite of technology.lef; no cell of
+# any PDK is copied. Each signal pin is a 0.3 x 0.3 Metal1 square centred on a
+# multiple of 0.48 in x and 0.42 in y, so it is on the DEF's Metal1 and Metal2
+# tracks in either row orientation. The rails are 0.44 wide Metal1 strips on
+# the cell's lower and upper edges.
+
+MACRO SgInv
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.44 BY 3.78 ;
+  SYMMETRY X Y ;
+  SITE CoreSite ;
+  PIN A
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0.33 1.11 0.63 1.41 ;
+    END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0.81 1.95 1.11 2.25 ;
+    END
+  END Y
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 3.56 1.44 4 ;
+    END
+  END VDD
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 -0.22 1.44 0.22 ;
+    END
+  END VSS
+END SgInv
+
+MACRO SgBuf
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.92 BY 3.78 ;
+  SYMMETRY X Y ;
+  SITE CoreSite ;
+  PIN A
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0.33 1.11 0.63 1.41 ;
+    END
+  END A
+  PIN Z
+    DIRECTION OUTPUT ;
+    USE CLOCK ;
+    PORT
+      LAYER Metal1 ;
+        RECT 1.29 1.95 1.59 2.25 ;
+    END
+  END Z
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 3.56 1.92 4 ;
+    END
+  END VDD
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 -0.22 1.92 0.22 ;
+    END
+  END VSS
+END SgBuf
+
+MACRO SgFF
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.84 BY 3.78 ;
+  SYMMETRY X Y ;
+  SITE CoreSite ;
+  PIN D
+    DIRECTION INPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0.33 1.95 0.63 2.25 ;
+    END
+  END D
+  PIN CK
+    DIRECTION INPUT ;
+    USE CLOCK ;
+    PORT
+      LAYER Metal1 ;
+        RECT 1.29 1.11 1.59 1.41 ;
+    END
+  END CK
+  PIN Q
+    DIRECTION OUTPUT ;
+    USE SIGNAL ;
+    PORT
+      LAYER Metal1 ;
+        RECT 3.21 1.95 3.51 2.25 ;
+    END
+  END Q
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 3.56 3.84 4 ;
+    END
+  END VDD
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 -0.22 3.84 0.22 ;
+    END
+  END VSS
+  OBS
+    LAYER Metal1 ;
+      RECT 1.9 0.7 2.9 1.5 ;
+  END
+END SgFF
+
+MACRO SgFill1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 0.48 BY 3.78 ;
+  SYMMETRY X Y ;
+  SITE CoreSite ;
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 3.56 0.48 4 ;
+    END
+  END VDD
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 -0.22 0.48 0.22 ;
+    END
+  END VSS
+END SgFill1
+
+MACRO SgFill2
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 0.96 BY 3.78 ;
+  SYMMETRY X Y ;
+  SITE CoreSite ;
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 3.56 0.96 4 ;
+    END
+  END VDD
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 -0.22 0.96 0.22 ;
+    END
+  END VSS
+END SgFill2
+
+MACRO SgFill4
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.92 BY 3.78 ;
+  SYMMETRY X Y ;
+  SITE CoreSite ;
+  PIN VDD
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 3.56 1.92 4 ;
+    END
+  END VDD
+  PIN VSS
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER Metal1 ;
+        RECT 0 -0.22 1.92 0.22 ;
+    END
+  END VSS
+END SgFill4
+
+END LIBRARY

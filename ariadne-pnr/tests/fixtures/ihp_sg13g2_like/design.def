@@ -1,0 +1,121 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN AriadneSg13g2 ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 33600 33600 ) ;
+
+# An eight-stage shift register with inverters on every second stage and one
+# clock driver, on five rows of forty sites. The supply is outside the core:
+# Metal1 rails on the row boundaries, a TopMetal1 stripe in each side margin
+# with a via stack to each of its rails, and a TopMetal2 strap for each net
+# above and below the core.
+#
+# No TRACKS statement names Metal1, the layer of every cell pin, so the
+# coarse grid gives it no capacity and signals are planned from Metal2 up.
+# The detailed router takes Metal1 tracks from the LEF PITCH and OFFSET.
+ROW ROW_0 CoreSite 7200 7560 N DO 40 BY 1 STEP 480 0 ;
+ROW ROW_1 CoreSite 7200 11340 FS DO 40 BY 1 STEP 480 0 ;
+ROW ROW_2 CoreSite 7200 15120 N DO 40 BY 1 STEP 480 0 ;
+ROW ROW_3 CoreSite 7200 18900 FS DO 40 BY 1 STEP 480 0 ;
+ROW ROW_4 CoreSite 7200 22680 N DO 40 BY 1 STEP 480 0 ;
+TRACKS X 480 DO 69 STEP 480 LAYER Metal2 ;
+TRACKS Y 420 DO 79 STEP 420 LAYER Metal3 ;
+TRACKS X 480 DO 69 STEP 480 LAYER Metal4 ;
+TRACKS Y 420 DO 79 STEP 420 LAYER Metal5 ;
+TRACKS X 1640 DO 10 STEP 3280 LAYER TopMetal1 ;
+TRACKS Y 2000 DO 8 STEP 4000 LAYER TopMetal2 ;
+
+COMPONENTS 13 ;
+    - u_clk SgBuf ;
+    - ff0 SgFF ;
+    - ff1 SgFF ;
+    - ff2 SgFF ;
+    - ff3 SgFF ;
+    - ff4 SgFF ;
+    - ff5 SgFF ;
+    - ff6 SgFF ;
+    - ff7 SgFF ;
+    - inv0 SgInv ;
+    - inv1 SgInv ;
+    - inv2 SgInv ;
+    - inv3 SgInv ;
+END COMPONENTS
+PINS 3 ;
+    - clk + NET clk_in + DIRECTION INPUT + USE CLOCK
+      + LAYER Metal2 ( -100 -210 ) ( 100 210 )
+      + FIXED ( 9600 420 ) N ;
+    - din + NET d_in + DIRECTION INPUT + USE SIGNAL
+      + LAYER Metal2 ( -100 -210 ) ( 100 210 )
+      + FIXED ( 14400 420 ) N ;
+    - dout + NET d_out + DIRECTION OUTPUT + USE SIGNAL
+      + LAYER Metal2 ( -100 -210 ) ( 100 210 )
+      + FIXED ( 19200 33180 ) N ;
+END PINS
+NETS 15 ;
+    - clk_in ( PIN clk ) ( u_clk A ) ;
+    - clk ( u_clk Z ) ( ff0 CK ) ( ff1 CK ) ( ff2 CK ) ( ff3 CK ) ( ff4 CK ) ( ff5 CK ) ( ff6 CK ) ( ff7 CK ) ;
+    - d_in ( PIN din ) ( ff0 D ) ;
+    - q0 ( ff0 Q ) ( inv0 A ) ;
+    - d1 ( inv0 Y ) ( ff1 D ) ;
+    - q1 ( ff1 Q ) ( ff2 D ) ;
+    - q2 ( ff2 Q ) ( inv1 A ) ;
+    - d3 ( inv1 Y ) ( ff3 D ) ;
+    - q3 ( ff3 Q ) ( ff4 D ) ;
+    - q4 ( ff4 Q ) ( inv2 A ) ;
+    - d5 ( inv2 Y ) ( ff5 D ) ;
+    - q5 ( ff5 Q ) ( ff6 D ) ;
+    - q6 ( ff6 Q ) ( inv3 A ) ;
+    - d7 ( inv3 Y ) ( ff7 D ) ;
+    - d_out ( ff7 Q ) ( PIN dout ) ;
+END NETS
+
+SPECIALNETS 2 ;
+    - VDD ( * VDD )
+      + USE POWER
+      + ROUTED Metal1 440 ( 3360 11340 ) ( 30240 11340 )
+      NEW Metal1 440 ( 3360 18900 ) ( 30240 18900 )
+      NEW Metal1 440 ( 3360 26460 ) ( 30240 26460 )
+      NEW TopMetal1 1640 ( 3360 3360 ) ( 3360 30240 )
+      NEW TopMetal2 2000 ( 3360 30240 ) ( 30240 30240 )
+      NEW TopMetal2 2000 ( 3360 30240 ) SgTopVia2
+      NEW Metal1 440 ( 3360 11340 ) SgVia1
+      NEW Metal2 200 ( 3360 11340 ) SgVia2
+      NEW Metal3 200 ( 3360 11340 ) SgVia3
+      NEW Metal4 200 ( 3360 11340 ) SgVia4
+      NEW Metal5 620 ( 3360 11340 ) SgTopVia1
+      NEW Metal1 440 ( 3360 18900 ) SgVia1
+      NEW Metal2 200 ( 3360 18900 ) SgVia2
+      NEW Metal3 200 ( 3360 18900 ) SgVia3
+      NEW Metal4 200 ( 3360 18900 ) SgVia4
+      NEW Metal5 620 ( 3360 18900 ) SgTopVia1
+      NEW Metal1 440 ( 3360 26460 ) SgVia1
+      NEW Metal2 200 ( 3360 26460 ) SgVia2
+      NEW Metal3 200 ( 3360 26460 ) SgVia3
+      NEW Metal4 200 ( 3360 26460 ) SgVia4
+      NEW Metal5 620 ( 3360 26460 ) SgTopVia1 ;
+    - VSS ( * VSS )
+      + USE GROUND
+      + ROUTED Metal1 440 ( 3360 7560 ) ( 30240 7560 )
+      NEW Metal1 440 ( 3360 15120 ) ( 30240 15120 )
+      NEW Metal1 440 ( 3360 22680 ) ( 30240 22680 )
+      NEW TopMetal1 1640 ( 30240 3360 ) ( 30240 30240 )
+      NEW TopMetal2 2000 ( 3360 3360 ) ( 30240 3360 )
+      NEW TopMetal2 2000 ( 30240 3360 ) SgTopVia2
+      NEW Metal1 440 ( 30240 7560 ) SgVia1
+      NEW Metal2 200 ( 30240 7560 ) SgVia2
+      NEW Metal3 200 ( 30240 7560 ) SgVia3
+      NEW Metal4 200 ( 30240 7560 ) SgVia4
+      NEW Metal5 620 ( 30240 7560 ) SgTopVia1
+      NEW Metal1 440 ( 30240 15120 ) SgVia1
+      NEW Metal2 200 ( 30240 15120 ) SgVia2
+      NEW Metal3 200 ( 30240 15120 ) SgVia3
+      NEW Metal4 200 ( 30240 15120 ) SgVia4
+      NEW Metal5 620 ( 30240 15120 ) SgTopVia1
+      NEW Metal1 440 ( 30240 22680 ) SgVia1
+      NEW Metal2 200 ( 30240 22680 ) SgVia2
+      NEW Metal3 200 ( 30240 22680 ) SgVia3
+      NEW Metal4 200 ( 30240 22680 ) SgVia4
+      NEW Metal5 620 ( 30240 22680 ) SgTopVia1 ;
+END SPECIALNETS
+END DESIGN
