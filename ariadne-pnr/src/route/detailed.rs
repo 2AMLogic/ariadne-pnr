@@ -200,6 +200,9 @@ pub(super) struct Landing {
     pub length: u64,
     /// The rectangles emitted for this access, in doubled database units.
     pub shapes: Vec<[i128; 4]>,
+    /// The pad of an off-track via on the layer below `node`'s, which a layer
+    /// guide must cover too. Empty for every other access.
+    pub below: Vec<[i128; 4]>,
 }
 
 /// A wire segment, via stack or physical terminal attachment.
@@ -1299,7 +1302,8 @@ pub struct Routing {
     pub dropped_findings: usize,
     /// Sum of the wire and selected access-wire lengths, in coordinate units.
     pub wirelength: u64,
-    /// The new via moves of all nets.
+    /// The new vias of all nets: the via moves, and, from the LEF/DEF inputs
+    /// router, the vias of its off-track attachments.
     pub vias: u64,
 }
 
@@ -1394,8 +1398,15 @@ impl Region {
         budget: &mut usize,
     ) -> Result<bool, DetailedError> {
         if let Self::Layers(layers) = self {
-            for &patch in &landing.shapes {
-                if !super::coverage::covers(&layers[landing.node.layer], patch, budget)
+            let layer = landing.node.layer;
+            let below = landing.below.iter().map(|&patch| (layer - 1, patch));
+            for (layer, patch) in landing
+                .shapes
+                .iter()
+                .map(|&patch| (layer, patch))
+                .chain(below)
+            {
+                if !super::coverage::covers(&layers[layer], patch, budget)
                     .ok_or(DetailedError::TooManyGuideChecks)?
                 {
                     return Ok(false);
