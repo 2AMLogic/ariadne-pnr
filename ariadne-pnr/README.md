@@ -739,9 +739,9 @@ cargo run -p ariadne-pnr --bin ariadne-route -- \
     --def-out routed.def --output route.json
 ```
 
-**Well-tap insertion.** `ariadne-tap` takes a floorplanned DEF, the tap
-macro and a maximum distance in DEF database units, and writes the DEF with
-taps appended to `COMPONENTS` as `+ SOURCE DIST + FIXED` entries
+**Well-tap insertion.** `ariadne-tap` takes a floorplanned DEF, a
+`CLASS CORE WELLTAP` macro and a maximum distance in DEF database units,
+and writes the DEF with taps appended to `COMPONENTS` as `+ SOURCE DIST + FIXED` entries
 (`legalize::tap`). Existing components and nets do not change. Run it before
 placement: placement, clock-tree buffering and filler insertion keep `FIXED`
 components where they are, and `ariadne-power` connects the taps' supply pins.
@@ -760,28 +760,27 @@ The distance is defined as follows:
   those of a row above, below or abutting.
 - It runs to the tap's **farther edge**, since LEF does not say where in the
   cell the well contact is.
-- A row is covered **stretch by stretch**. A stretch is a maximal run of sites
-  inside the die under no macro (a `FIXED` or `COVER` component that is neither
-  `CLASS CORE` nor `ENDCAP`) and no keep-out, plus the sites under fixed core
-  and end cap cells. A tap covers only its own stretch. A row cut by a macro
-  or a blockage therefore needs taps on each side; points in no stretch hold
-  no cell and need none.
+- Coverage extends across the whole declared `ROW`, including points under
+  fixed components, blockages and halos. Each `ROW` fragment in a cut
+  floorplan gets its own coverage.
 
-A tap takes the row's orientation, or its y mirror where the macro's
-`SYMMETRY` requires it. It overlaps no `FIXED` or `COVER` component, stays out
-of hard and `SOFT` placement blockages and halos, and does not straddle a
-`FENCE` boundary. A `PARTIAL` blockage caps movable cells only, so it does not
-keep taps out. `PLACED` components are movable and ignored. Each stretch gets
-the fewest taps that cover it; a fixed instance of the tap macro already on a
-row site counts, so a second run adds nothing. If a stretch cannot be covered,
-including one narrower than the tap, the command names the row, exits 1 and
-writes nothing.
+A new tap fits on the row's site grid inside the die. It takes the row's
+orientation or its y mirror where the site and macro allow it. It overlaps no
+`FIXED` or `COVER` component, stays out of hard and `SOFT` placement
+blockages and halos, and does not straddle a `FENCE` boundary. Its name
+must resolve to a compatible region under any matching `GROUPS` membership.
+`PARTIAL` blockages constrain movable cells, which can be placed later
+around the fixed taps. Each row gets the fewest new taps that cover it. An
+existing fixed or cover instance of the tap macro counts if it fits on the
+grid inside the die and has a legal orientation. A second run adds no taps.
+If any row cannot be covered, the command names the row, exits 1 and writes
+nothing.
 
 The report is `ariadne-pnr/tap/1`: `macro`, `max_distance`, `taps`,
-`existing_taps`, `row_count` and the first 256 `rows` (name, stretches, taps
-added). `tests/tap.rs` judges coverage with a check of its own, compares the
-tap counts with an exhaustive search on small rows and, where OpenROAD is
-installed, runs its `check_placement` on a tapped design:
+`existing_taps`, `row_count` and the first 256 `rows` (name, one coverage
+segment per row, taps added). `tests/tap.rs` checks coverage independently,
+compares tap counts with an exhaustive search on small rows and runs
+OpenROAD's `check_placement` on a tapped design where OpenROAD is installed.
 
 ```
 cargo test -p ariadne-pnr --test tap

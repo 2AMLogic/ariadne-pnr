@@ -27,7 +27,7 @@ Usage: ariadne-tap --lef FILE [--lef FILE ...] --def FILE --def-out FILE \\
   --lef FILE          LEF 5.8 files: the technology first, then the cells
   --def FILE          floorplanned DEF 5.8 design
   --def-out FILE      write the DEF with the taps here
-  --tap MACRO         the well-tap cell
+  --tap MACRO         the CLASS CORE WELLTAP cell
   --max-distance DBU  the farthest a point of a row may be from a tap, in DEF
                       database units, along the row to the tap's farther edge
   --output FILE       write the report here instead of standard output

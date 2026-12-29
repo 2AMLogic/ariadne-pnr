@@ -8,7 +8,7 @@ use crate::def::{
     effective_net_uses, Component, ComponentOptions, ComponentSource, Connection, Design,
     Orientation, Placement, Position, RegionType, Use,
 };
-use crate::lef::{PinUse, Technology};
+use crate::lef::{Macro, PinUse, Technology};
 use crate::metrics::json::Writer;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
@@ -280,7 +280,7 @@ pub struct Filled {
 
 /// A listed macro that fits the rows.
 pub(super) struct Filler<'a> {
-    model: &'a str,
+    pub(super) macro_: &'a Macro,
     pub(super) site: usize,
     pub(super) sites: i64,
     pub(super) symmetry: [bool; 3],
@@ -354,7 +354,7 @@ pub(super) fn read_fillers<'a>(
             return Err(misfit(Misfit::TooWide));
         }
         let filler = Filler {
-            model: &macro_.name,
+            macro_,
             site,
             sites: cell.size.0 / width,
             symmetry: cell.symmetry,
@@ -635,7 +635,7 @@ fn bind_supplies(
             let Some(net) = net else {
                 if let Some(&net) = pin_nets.wildcards.first() {
                     return Err(FillError::WildcardSupplyConflict {
-                        model: filler.model.to_owned(),
+                        model: filler.macro_.name.clone(),
                         pin: pin.to_owned(),
                         purpose,
                         net: net.to_owned(),
@@ -644,7 +644,7 @@ fn bind_supplies(
                 unbound_count += names.len() as u64;
                 if unbound.len() < MAX_UNBOUND {
                     unbound.push(Unbound {
-                        model: filler.model.to_owned(),
+                        model: filler.macro_.name.clone(),
                         pin: pin.to_owned(),
                         purpose,
                         count: names.len() as u64,
@@ -797,7 +797,7 @@ pub fn fill(
             added[filler_index].push(name.clone());
             components.push(Component {
                 name,
-                model: filler.model.to_owned(),
+                model: filler.macro_.name.clone(),
                 placement: Placement::Placed(Position {
                     location: (footprint.x0, footprint.y0),
                     orientation: filler
@@ -826,7 +826,7 @@ pub fn fill(
         cells: fillers
             .iter()
             .zip(&added)
-            .map(|(filler, names)| (filler.model.to_owned(), names.len() as u64))
+            .map(|(filler, names)| (filler.macro_.name.clone(), names.len() as u64))
             .collect(),
         capped_sites: capacity.capped_sites(&declared, &left),
         empty_sites: left.iter().map(|interval| i128::from(interval.sites)).sum(),

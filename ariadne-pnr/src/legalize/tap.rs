@@ -4,9 +4,9 @@ use super::abacus::free_intervals;
 use super::fill::names::{Names, TAPS};
 use super::fill::{read_fillers, runs, FillError, Misfit};
 use super::regions::join;
-use super::{flipped, overlap_witnesses, LegalizeError, Model, Rect, Scale, SiteInterval};
+use super::{orientation_fits_row, overlap_witnesses, LegalizeError, Model, Rect, Scale};
 use crate::def::{Component, ComponentOptions, ComponentSource, Design, Placement, Position};
-use crate::lef::{MacroClass, Technology};
+use crate::lef::{CoreSubclass, MacroClass, Technology};
 use crate::metrics::json::Writer;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -34,6 +34,10 @@ pub enum TapError {
     DuplicateMacro {
         model: String,
     },
+    /// The macro does not declare `CLASS CORE WELLTAP`.
+    NotWellTap {
+        model: String,
+    },
     /// The macro has a pin that is neither `USE POWER` nor `USE GROUND`.
     SignalPin {
         model: String,
@@ -47,16 +51,12 @@ pub enum TapError {
     RowTooLong {
         row: String,
     },
-    /// No choice of legal tap sites brings every point of this stretch of
-    /// the row, from `x0` to `x1`, within the distance of a tap.
+    /// No choice of legal tap sites brings every point of the row, from
+    /// `x0` to `x1`, within the distance of a tap.
     Uncovered {
         row: String,
         x0: i64,
         x1: i64,
-    },
-    /// Groups claim every name a tap could take for a region it cannot join.
-    NameClaimed {
-        name: String,
     },
     /// The design cannot be read.
     Legalize(LegalizeError),
@@ -71,6 +71,9 @@ impl fmt::Display for TapError {
             Self::UnknownMacro { model } => write!(f, "unknown tap macro {model}"),
             Self::DuplicateMacro { model } => {
                 write!(f, "the library declares macro {model} more than once")
+            }
+            Self::NotWellTap { model } => {
+                write!(f, "tap macro {model} must declare CLASS CORE WELLTAP")
             }
             Self::SignalPin { model, pin } => {
                 write!(f, "tap macro {model} has the signal pin {pin}")
@@ -94,10 +97,6 @@ impl fmt::Display for TapError {
                 f,
                 "row {row} cannot meet the tap distance between x {x0} and {x1}"
             ),
-            Self::NameClaimed { name } => write!(
-                f,
-                "a group claims the tap name {name} for a region the tap cannot join"
-            ),
             Self::Legalize(error) => error.fmt(f),
         }
     }
@@ -111,23 +110,20 @@ impl From<LegalizeError> for TapError {
     }
 }
 
-/// The reading of a macro and the naming of cells are shared with [`fill`],
-/// whose errors these are.
-///
-/// [`fill`]: super::fill()
-impl From<FillError> for TapError {
-    fn from(error: FillError) -> Self {
+impl TapError {
+    /// Convert errors from the macro reader shared with [`super::fill()`].
+    fn from_macro_error(error: FillError) -> Self {
         match error {
             FillError::UnknownMacro { model } => Self::UnknownMacro { model },
             FillError::DuplicateMacro { model } => Self::DuplicateMacro { model },
             FillError::SignalPin { model, pin } => Self::SignalPin { model, pin },
             FillError::DoesNotFit { model, misfit } => Self::DoesNotFit { model, misfit },
-            FillError::NameClaimed { name } => Self::NameClaimed { name },
             FillError::Legalize(error) => Self::Legalize(error),
             FillError::NoFillers
             | FillError::IllegalPlacement { .. }
+            | FillError::NameClaimed { .. }
             | FillError::WildcardSupplyConflict { .. } => {
-                unreachable!("only macros are read and names taken")
+                unreachable!("only macros are read")
             }
         }
     }
@@ -138,7 +134,7 @@ impl From<FillError> for TapError {
 pub struct TapRow {
     /// The name of the row.
     pub row: String,
-    /// The stretches of the row that were covered one by one.
+    /// Coverage segments. Each declared row is one continuous segment.
     pub segments: u64,
     /// Taps added to the row.
     pub taps: u64,
@@ -214,24 +210,18 @@ struct Start {
     fence: Option<usize>,
 }
 
-/// The fewest new taps that cover the sites `from..until`, as indices into
-/// `starts`, which are in increasing `at`, one per site, and inside the
-/// stretch; `None` when no choice covers it.
+/// The fewest new taps that cover the row, as indices into `starts`, which
+/// are inside the row in increasing `at`, one per site. Returns `None` if
+/// the candidates cannot cover the row.
 ///
 /// A tap of `width` sites at `a` reaches the sites' points from
 /// `a + width - reach` to `a + reach`, where `reach` is the distance in
-/// sites. So the first tap has `a + width - from <= reach`, the last
-/// `until - a <= reach`, and two that follow each other have
+/// sites. So the first tap has `a + width <= reach`, the last
+/// `sites - a <= reach`, and two that follow each other have
 /// `b + width - a <= span`, where `span` is twice the distance in sites, and
 /// `a + width <= b` so that they do not overlap. All three are exact after
 /// rounding the distances down to whole sites.
-fn cover(
-    starts: &[Start],
-    (from, until): (i64, i64),
-    width: i64,
-    reach: i128,
-    span: i128,
-) -> Option<Vec<usize>> {
+fn cover(starts: &[Start], sites: i64, width: i64, reach: i128, span: i128) -> Option<Vec<usize>> {
     // Per start, the fewest new taps of a chain ending there and its
     // predecessor.
     let mut best: Vec<Option<(u64, Option<usize>)>> = vec![None; starts.len()];
@@ -257,14 +247,14 @@ fn cover(
             window.pop_front();
         }
         let own = u64::from(!start.existing);
-        best[index] = if at + i128::from(width) - i128::from(from) <= reach {
+        best[index] = if at + i128::from(width) <= reach {
             // Nothing need come before; an earlier existing tap adds nothing.
             Some((own, None))
         } else {
             window.front().map(|&(count, q)| (count + own, Some(q)))
         };
         if let Some((count, _)) = best[index] {
-            if i128::from(until) - at <= reach && end.is_none_or(|(least, _)| count <= least) {
+            if i128::from(sites) - at <= reach && end.is_none_or(|(least, _)| count <= least) {
                 end = Some((count, index));
             }
         }
@@ -279,9 +269,9 @@ fn cover(
     Some(chain)
 }
 
-/// Adds well-tap cells of the macro `tap_macro` to the rows of `design`, so
-/// that every point of every row a standard cell can take is within
-/// `max_distance` DEF database units of a tap.
+/// Adds well-tap cells of the macro `tap_macro` to `design` so that every
+/// point of every declared row is within `max_distance` DEF database units
+/// of a tap.
 ///
 /// The input is a floorplan; the taps are appended to `COMPONENTS` as
 /// `+ SOURCE DIST + FIXED` entries, so every later stage keeps them in
@@ -296,29 +286,27 @@ fn cover(
 /// distance to the tap's **farther edge**. LEF does not say where in the cell
 /// the well contact is, so this holds wherever it is.
 ///
-/// A row is covered stretch by stretch. A **stretch** is a maximal run of
-/// sites that a standard cell can take or holds: sites inside the die under
-/// no macro (a `FIXED` or `COVER` component that is neither `CLASS CORE` nor
-/// `ENDCAP`) and no keep-out, plus the sites under the `FIXED` and `COVER`
-/// core and end cap cells, keep-out or not. A tap covers points of its own
-/// stretch only, since a gap without cells interrupts the wells. Points of a
-/// row in no stretch hold no cell and need no tap.
+/// The requirement extends across each declared row from end to end,
+/// including points in blockages, halos and under fixed components. Each
+/// declared fragment of a cut row needs coverage from taps in that fragment.
 ///
 /// # Where taps go
 ///
-/// A tap starts on a site of its row and takes the row's orientation or,
-/// where the macro's `SYMMETRY` does not allow that, its mirror image about
-/// the y axis, as in [legalization](super#orientation). It overlaps no
-/// `FIXED` or `COVER` footprint, and shares no area with a placement
+/// The macro must declare `CLASS CORE WELLTAP`. A new tap starts on a site
+/// inside the die and takes the row's orientation or its mirror image about
+/// the y axis, as allowed by the macro and site [symmetry](super#orientation).
+/// It overlaps no `FIXED` or `COVER` footprint and shares no area with a placement
 /// blockage or a `HALO`, `SOFT` ones included. A `PARTIAL` blockage is a cap
 /// on movable cells, which a `FIXED` tap is not: it does not keep taps out,
 /// and its capacity, taken over the free sites, shrinks by the sites they
-/// hold. A tap lies wholly inside one `FENCE`, whose `+ REGION` it takes, or
-/// outside every fence. `PLACED` components are movable and are ignored.
+/// hold. A new tap lies wholly inside one `FENCE`, whose `+ REGION` it
+/// takes, or outside every fence. `PLACED` components are movable and are
+/// ignored.
 ///
-/// Each stretch gets the fewest new taps that cover it. A `FIXED` or `COVER`
-/// component of `tap_macro` that sits on a site of the row, right side up,
-/// counts as a tap, so a second run adds nothing.
+/// Each row gets the fewest new taps that cover it. A `FIXED` or `COVER`
+/// component of `tap_macro` counts if it fits on the row grid inside the die
+/// with an orientation allowed by the row, site and macro. A second run adds
+/// no taps.
 ///
 /// Taps take the first compatible unused suffix of `TAP_<n>`, or
 /// `ariadne_tap_<n>`, as fillers do.
@@ -326,8 +314,8 @@ fn cover(
 /// # Errors
 ///
 /// A [`TapError`] for a distance that is not positive, a macro that cannot be
-/// a tap, a stretch of a row that no legal taps cover, or a design that
-/// cannot be read, including immutable components that overlap.
+/// a tap, a row that no legal taps cover, or an invalid design, including
+/// immutable components that overlap.
 pub fn tap(
     design: &Design,
     technology: &Technology,
@@ -339,14 +327,21 @@ pub fn tap(
             distance: max_distance,
         });
     }
+    design.region_membership().map_err(LegalizeError::from)?;
     let mut model = Model::build(design, technology)?;
     let scale = Scale {
         def: design.scale.ok_or(LegalizeError::MissingUnits)?,
         lef: technology.scale,
     };
-    let cell = read_fillers(&mut model, technology, scale, &[tap_macro.to_owned()])?
+    let cell = read_fillers(&mut model, technology, scale, &[tap_macro.to_owned()])
+        .map_err(TapError::from_macro_error)?
         .pop()
         .expect("one macro was listed");
+    if cell.macro_.class != MacroClass::Core(Some(CoreSubclass::Welltap)) {
+        return Err(TapError::NotWellTap {
+            model: tap_macro.to_owned(),
+        });
+    }
     if let Some(row) = (0..model.rows.len()).find(|&r| model.rows[r].count > MAX_TAP_ROW_SITES) {
         return Err(TapError::RowTooLong {
             row: design.rows[row].name.clone(),
@@ -362,162 +357,134 @@ pub fn tap(
         }
         .into());
     }
-    // The obstacles that hold row cells, and the macros.
-    let macros_by_name = technology.macro_index();
-    let (mut cells, mut macros) = (Vec::new(), Vec::new());
-    for (&footprint, &owner) in obstacles.iter().zip(&owners) {
-        let name = design.components[owner].model.as_str();
-        let class = macros_by_name
-            .get(name)
-            .and_then(|&macro_| macro_)
-            .expect("the model read every macro")
-            .class;
-        if name == tap_macro || matches!(class, MacroClass::Core(_) | MacroClass::Endcap(_)) {
-            cells.push((footprint, owner));
-        } else {
-            macros.push(footprint);
-        }
-    }
-
-    // Site ranges of each row, as offsets from its start.
-    let offsets = |interval: &SiteInterval| {
-        let from = (interval.x - model.rows[interval.row].x) / interval.site_width;
-        (from, from + interval.sites)
-    };
-    let mut demand = vec![Vec::new(); model.rows.len()];
-    let open = model.takes_sites(&macros);
-    for interval in free_intervals(&model, open) {
-        demand[interval.row].push(offsets(&interval));
-    }
-    let mut on_die = vec![Vec::new(); model.rows.len()];
-    for interval in free_intervals(&model, macros.iter().copied()) {
-        on_die[interval.row].push(offsets(&interval));
-    }
-    let mut existing = vec![BTreeMap::new(); model.rows.len()];
+    // Rows share no area. The closest origin at this height and at or left
+    // of the tap is the only row that can contain its footprint.
+    let origins: BTreeMap<_, _> = model
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| ((row.y, row.x), index))
+        .collect();
+    let mut candidates = vec![Vec::new(); model.rows.len()];
     let mut existing_taps = 0;
-    for &(footprint, owner) in &cells {
-        for row in 0..model.rows.len() {
-            let area = model.row_rect(row);
-            if !area.overlaps(&footprint) {
-                continue;
-            }
-            let width = i128::from(model.sites[model.rows[row].site].width);
-            let left = i128::from(footprint.x0) - i128::from(area.x0);
-            let right = i128::from(footprint.x1) - i128::from(area.x0);
-            let held = |x: i128| x.clamp(0, i128::from(model.rows[row].count)) as i64;
-            let (from, until) = (
-                held(left.div_euclid(width)),
-                held(-(-right).div_euclid(width)),
-            );
-            for &(a, b) in &on_die[row] {
-                if from.max(a) < until.min(b) {
-                    demand[row].push((from.max(a), until.min(b)));
-                }
-            }
-            let component = &design.components[owner];
-            let (Placement::Fixed(position) | Placement::Cover(position)) = component.placement
-            else {
-                continue;
-            };
-            if component.model == tap_macro
-                && model.rows[row].site == cell.site
-                && footprint.y0 == area.y0
-                && left >= 0
-                && left % width == 0
-                && footprint.x1 <= area.x1
-                && flipped(position.orientation) == flipped(model.rows[row].orientation)
-            {
-                existing[row].insert(held(left / width), ());
-                existing_taps += 1;
-            }
+    for (&footprint, &owner) in obstacles.iter().zip(&owners) {
+        let component = &design.components[owner];
+        if component.model != tap_macro || !model.die.contains(&footprint) {
+            continue;
+        }
+        let (Placement::Fixed(position) | Placement::Cover(position)) = component.placement else {
+            continue;
+        };
+        let Some((_, &index)) = origins.range(..=(footprint.y0, footprint.x0)).next_back() else {
+            continue;
+        };
+        let row = &model.rows[index];
+        let site = &model.sites[row.site];
+        if row.site == cell.site
+            && row.y == footprint.y0
+            && model.row_rect(index).contains(&footprint)
+            && (footprint.x0 - row.x) % site.width == 0
+            && orientation_fits_row(
+                row.orientation,
+                position.orientation,
+                cell.symmetry,
+                site.symmetric_y,
+            )
+        {
+            candidates[index].push(Start {
+                at: (footprint.x0 - row.x) / site.width,
+                existing: true,
+                fence: None,
+            });
+            existing_taps += 1;
         }
     }
 
-    // The sites a new tap may take.
+    // Keep-outs and occupied sites restrict placement within each row.
     let declared = design.region_indices();
     let mut free = vec![Vec::new(); model.rows.len()];
-    let taken = free_intervals(&model, model.takes_sites(&obstacles));
-    for (run, fence) in runs(design, &declared, &taken) {
-        free[run.row].push((offsets(&run), fence));
+    let open = free_intervals(&model, model.takes_sites(&obstacles));
+    for (run, fence) in runs(design, &declared, &open) {
+        if run.sites >= cell.sites {
+            free[run.row].push((run, fence));
+        }
     }
 
     let mut names = Names::new(design, &declared, TAPS);
     let mut components = Vec::new();
     let mut rows = Vec::new();
-    for (index, row) in model.rows.iter().enumerate() {
+    for (index, (row, mut starts)) in model.rows.iter().zip(candidates).enumerate() {
         let site = &model.sites[row.site];
         let orientation = (row.site == cell.site)
             .then(|| cell.orientation(&model, row.orientation))
             .flatten();
         let reach = i128::from(max_distance) / i128::from(site.width);
         let span = 2 * i128::from(max_distance) / i128::from(site.width);
-        let mut report = TapRow {
+        let uncovered = || TapError::Uncovered {
             row: design.rows[index].name.clone(),
-            segments: 0,
-            taps: 0,
+            x0: row.x,
+            x1: row.x + row.count * site.width,
         };
-        for (from, until) in join(std::mem::take(&mut demand[index])) {
-            let mut starts = BTreeMap::new();
-            if orientation.is_some() {
-                for &((a, b), fence) in &free[index] {
-                    for at in a.max(from)..=b.min(until) - cell.sites {
-                        starts.insert(at, (false, fence));
-                    }
-                }
-            }
-            if from <= until - cell.sites {
-                for (&at, ()) in existing[index].range(from..=until - cell.sites) {
-                    starts.insert(at, (true, None));
-                }
-            }
-            let starts: Vec<Start> = starts
-                .into_iter()
-                .map(|(at, (existing, fence))| Start {
-                    at,
-                    existing,
-                    fence,
-                })
-                .collect();
-            let chain =
-                cover(&starts, (from, until), cell.sites, reach, span).ok_or_else(|| {
-                    TapError::Uncovered {
-                        row: report.row.clone(),
-                        x0: row.x + from * site.width,
-                        x1: row.x + until * site.width,
-                    }
-                })?;
-            report.segments += 1;
-            for start in chain.into_iter().map(|index| starts[index]) {
-                if start.existing {
+        if orientation.is_some() {
+            for &(run, fence) in &free[index] {
+                let Ok(spans) = names.spans(&run, fence) else {
                     continue;
-                }
-                let x = row.x + start.at * site.width;
-                let footprint = Rect {
-                    x0: x,
-                    y0: row.y,
-                    x1: x + cell.sites * site.width,
-                    y1: row.y + site.height,
                 };
-                components.push(Component {
-                    name: names.take(start.fence, &footprint)?,
-                    model: tap_macro.to_owned(),
-                    placement: Placement::Fixed(Position {
-                        location: (x, row.y),
-                        orientation: orientation.expect("new starts have an orientation"),
-                    }),
-                    options: ComponentOptions {
-                        source: Some(ComponentSource::Dist),
-                        region: start
-                            .fence
-                            .map(|region| design.regions[region].name.clone()),
-                        ..ComponentOptions::default()
-                    },
-                });
-                report.taps += 1;
+                let offset = (run.x - row.x) / site.width;
+                // A tap must fit wholly inside one compatible region or
+                // have an unbound name. Merge overlapping start ranges
+                // only after accounting for the full tap width.
+                let start_ranges = spans
+                    .into_iter()
+                    .map(|(from, until)| (from, until - cell.sites + 1))
+                    .collect();
+                for (from, until) in join(start_ranges) {
+                    starts.extend((from..until).map(|at| Start {
+                        at: offset + at,
+                        existing: false,
+                        fence,
+                    }));
+                }
             }
         }
+        starts.sort_unstable_by_key(|start| start.at);
+        let chain = cover(&starts, row.count, cell.sites, reach, span).ok_or_else(uncovered)?;
+        let before = components.len();
+        for start in chain.into_iter().map(|index| starts[index]) {
+            if start.existing {
+                continue;
+            }
+            let x = row.x + start.at * site.width;
+            let footprint = Rect {
+                x0: x,
+                y0: row.y,
+                x1: x + cell.sites * site.width,
+                y1: row.y + site.height,
+            };
+            components.push(Component {
+                name: names
+                    .take(start.fence, &footprint)
+                    .map_err(|_| uncovered())?,
+                model: tap_macro.to_owned(),
+                placement: Placement::Fixed(Position {
+                    location: (x, row.y),
+                    orientation: orientation.expect("new starts have an orientation"),
+                }),
+                options: ComponentOptions {
+                    source: Some(ComponentSource::Dist),
+                    region: start
+                        .fence
+                        .map(|region| design.regions[region].name.clone()),
+                    ..ComponentOptions::default()
+                },
+            });
+        }
         if rows.len() < MAX_TAP_ROWS {
-            rows.push(report);
+            rows.push(TapRow {
+                row: design.rows[index].name.clone(),
+                segments: 1,
+                taps: (components.len() - before) as u64,
+            });
         }
     }
 

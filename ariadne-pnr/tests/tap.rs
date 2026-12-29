@@ -3,12 +3,10 @@
 //! `ariadne-tap` command.
 
 use ariadne_pnr::cts::buffer::{insert, Request as CtsRequest};
-use ariadne_pnr::def::{
-    self, Blockage, Component, ComponentSource, Design, Orientation, Placement, PlacementLimit,
-};
+use ariadne_pnr::def::{self, ComponentSource, Design, Orientation, Placement, RegionError};
 use ariadne_pnr::geometry::Dbu;
-use ariadne_pnr::lef::{self, MacroClass, Technology};
-use ariadne_pnr::legalize::{fill, legalize, tap, verify, Misfit, TapError, Tapped};
+use ariadne_pnr::lef::{self, Symmetry, Technology};
+use ariadne_pnr::legalize::{fill, legalize, tap, verify, LegalizeError, Misfit, TapError, Tapped};
 use ariadne_pnr::place::global::{place, GlobalPlaceOptions};
 use ariadne_pnr::power::{generate, Request as PowerRequest};
 use std::collections::HashMap;
@@ -48,6 +46,7 @@ fn library() -> Technology {
     let cells = [
         "VERSION 5.8 ;\n".to_owned(),
         cell("Tap", "CORE WELLTAP", "0.2", ""),
+        cell("Spacer", "CORE SPACER", "0.2", ""),
         cell("Logic", "CORE", "0.1", ""),
         cell("Block", "BLOCK", "0.1", ""),
         cell("Signal", "CORE WELLTAP", "0.1", signal),
@@ -85,113 +84,51 @@ fn design(rows: u32, sites: u32, components: &[String], body: &str) -> Design {
     def::validate(&text, &library()).unwrap_or_else(|error| panic!("{error}\n{text}"))
 }
 
-/// Whether every point of every stretch is within `distance` of the farther
-/// edge of a tap inside that stretch. Everything is in half DBU steps.
-fn covered(stretches: &[(Dbu, Dbu)], taps: &[(Dbu, Dbu)], distance: Dbu) -> bool {
-    stretches.iter().all(|&(from, until)| {
-        (2 * from..=2 * until).all(|x| {
-            taps.iter().any(|&(a, b)| {
-                from <= a && b <= until && (x - 2 * a).abs().max((x - 2 * b).abs()) <= 2 * distance
-            })
+/// Whether every point of a row is within `distance` of the farther edge
+/// of a tap in that row. Coverage boundaries are integral DBU, so checking
+/// every whole and half DBU also finds gaps between integer boundaries.
+fn covered((from, until): (Dbu, Dbu), taps: &[(Dbu, Dbu)], distance: Dbu) -> bool {
+    (2 * from..=2 * until).all(|x| {
+        taps.iter().any(|&(a, b)| {
+            from <= a && b <= until && (x - 2 * a).abs().max((x - 2 * b).abs()) <= 2 * distance
         })
     })
 }
 
-/// The coverage definition of the documentation, applied to a written design
-/// from its own records: the names of the rows that fail it. It takes nothing
-/// from the insertion but the design.
+/// The rows that fail the distance check, using the legal tap placements
+/// and ROW records of the fixture.
 fn uncovered_rows(
     design: &Design,
     library: &Technology,
     model: &str,
     distance: Dbu,
 ) -> Vec<String> {
-    let size = |component: &Component| {
-        let macro_ = library
-            .macros
-            .iter()
-            .find(|macro_| macro_.name == component.model)
-            .unwrap();
-        (macro_.size.unwrap(), macro_.class)
-    };
-    let die = design.die_area.as_ref().unwrap().bounds().unwrap();
-    let halos: Vec<_> = design
+    let tap = library
+        .macros
+        .iter()
+        .find(|cell| cell.name == model)
+        .unwrap();
+    let tap_width = tap.size.unwrap().0;
+    let fixed: Vec<_> = design
         .components
         .iter()
-        .filter_map(|component| {
-            let halo = component.options.halo.as_ref()?;
-            let Placement::Fixed(p) = component.placement else {
-                panic!("a halo here is on a fixed component");
-            };
-            // The margins are read as written, which is right for `N`.
-            assert_eq!(p.orientation, Orientation::N);
-            let ((w, h), _) = size(component);
-            let (x, y) = p.location;
-            Some([
-                (x - halo.left, y - halo.bottom),
-                (x + w + halo.right, y + h + halo.top),
-            ])
+        .filter(|component| component.model == model)
+        .filter_map(|component| match component.placement {
+            Placement::Fixed(p) | Placement::Cover(p) => Some(p.location),
+            Placement::Placed(_) | Placement::Unplaced => None,
         })
-        .collect();
-    let keep_outs: Vec<_> = design
-        .blockages
-        .iter()
-        .filter_map(|blockage| match blockage {
-            Blockage::Placement(entry)
-                if !matches!(entry.limit, Some(PlacementLimit::Partial(_))) =>
-            {
-                Some(entry.rects.clone())
-            }
-            _ => None,
-        })
-        .flatten()
-        .chain(halos)
         .collect();
     let mut failed = Vec::new();
     for row in &design.rows {
         let site = library.sites.iter().find(|s| s.name == row.site).unwrap();
-        let (width, height) = (site.size.0, site.size.1);
         let (x, y) = row.origin;
-        let meets = |[(ax, ay), (bx, by)]: [(Dbu, Dbu); 2], from: Dbu| {
-            ax.min(bx) < from + width
-                && ax.max(bx) > from
-                && ay.min(by) < y + height
-                && ay.max(by) > y
-        };
-        let fixed: Vec<_> = design
-            .components
-            .iter()
-            .filter_map(|component| {
-                let (Placement::Fixed(p) | Placement::Cover(p)) = component.placement else {
-                    return None;
-                };
-                let ((w, h), class) = size(component);
-                let (cx, cy) = p.location;
-                let is_cell = matches!(class, MacroClass::Core(_) | MacroClass::Endcap(_));
-                Some(([(cx, cy), (cx + w, cy + h)], is_cell, component))
-            })
-            .collect();
-        let mut stretches: Vec<(Dbu, Dbu)> = Vec::new();
-        for index in 0..row.repeat.unwrap().count.0 {
-            let from = x + index * width;
-            let in_die = from >= die[0].0 && from + width <= die[1].0;
-            let macro_ = fixed.iter().any(|f| !f.1 && meets(f.0, from));
-            let held = fixed.iter().any(|f| f.1 && meets(f.0, from));
-            let kept_out = keep_outs.iter().any(|&rect| meets(rect, from));
-            if !in_die || macro_ || (kept_out && !held) {
-                continue;
-            }
-            match stretches.last_mut() {
-                Some(last) if last.1 == from => last.1 += width,
-                _ => stretches.push((from, from + width)),
-            }
-        }
+        let end = x + row.repeat.map_or(1, |repeat| repeat.count.0) * site.size.0;
         let taps: Vec<_> = fixed
             .iter()
-            .filter(|f| f.2.model == model && f.0[0].1 == y)
-            .map(|f| (f.0[0].0, f.0[1].0))
+            .filter(|&&(tap_x, tap_y)| tap_y == y && (tap_x - x) % site.size.0 == 0)
+            .map(|&(tap_x, _)| (tap_x, tap_x + tap_width))
             .collect();
-        if !covered(&stretches, &taps, distance) {
+        if !covered((x, end), &taps, distance) {
             failed.push(row.name.clone());
         }
     }
@@ -240,10 +177,11 @@ fn added(input: &Design, result: &Tapped, library: &Technology) -> Vec<(Dbu, Dbu
 }
 
 #[test]
-fn taps_keep_to_legal_sites_and_cover_every_stretch() {
+fn taps_keep_to_legal_sites_and_cover_every_row() {
     let library = library();
-    // A macro cuts both rows, a soft and a hard blockage keep taps out of
-    // the first, a partial one does not, and a name is taken.
+    // Both rows extend across the macros. Soft and hard blockages also
+    // restrict sites in the first row, and a partial blockage in the second
+    // permits taps.
     let input = design(
         2,
         40,
@@ -289,12 +227,9 @@ END BLOCKAGES
     }
     assert_eq!(result.design.components[4].name, "TAP_1");
     let segments: Vec<_> = result.report.rows.iter().map(|r| r.segments).collect();
-    // The fixed cell at 700 is a stretch of its own only if the blockage
-    // beside it cuts the row: sites 0..6, 7..20, 21..30 and 33..40.
-    assert_eq!(segments, [4, 2]);
+    assert_eq!(segments, [1, 1]);
 
-    // Removing any tap of a stretch that needs each one is found. Every tap
-    // the search added is needed.
+    // Every tap the search added is needed.
     for index in input.components.len()..result.design.components.len() {
         let mut without = result.design.clone();
         without.components.remove(index);
@@ -333,36 +268,23 @@ END REGIONS
     }
 }
 
-/// Every way to lay out eight sites as free, macro or fixed core cell: the
+/// Every way to lay out eight sites as free or occupied by a fixed cell: the
 /// stage adds the fewest taps that any choice of legal sites needs, and
 /// refuses exactly where no choice covers the row.
 #[test]
 fn the_tap_counts_match_an_exhaustive_search() {
     const SITES: u32 = 8;
     let library = library();
-    for layout in 0..3_u32.pow(SITES) {
-        let kinds: Vec<u32> = (0..SITES).map(|s| layout / 3_u32.pow(s) % 3).collect();
-        let components: Vec<String> = kinds
-            .iter()
-            .enumerate()
-            .filter(|(_, &kind)| kind != 0)
-            .map(|(site, &kind)| {
-                let model = if kind == 1 { "Block" } else { "Logic" };
-                format!("c{site} {model} + FIXED ( {} 0 ) N", site * 100)
-            })
+    for layout in 0..1_u32 << SITES {
+        let free = |site| (layout >> site) & 1_u32 == 0;
+        let components: Vec<String> = (0..SITES)
+            .filter(|&site| !free(site))
+            .map(|site| format!("c{site} Block + FIXED ( {} 0 ) N", site * 100))
             .collect();
         let input = design(1, SITES, &components, "");
-        let mut stretches: Vec<(Dbu, Dbu)> = Vec::new();
-        for (site, _) in kinds.iter().enumerate().filter(|(_, &kind)| kind != 1) {
-            let from = site as Dbu * 100;
-            match stretches.last_mut() {
-                Some(last) if last.1 == from => last.1 += 100,
-                _ => stretches.push((from, from + 100)),
-            }
-        }
-        let starts: Vec<Dbu> = (0..SITES as usize - 1)
-            .filter(|&s| kinds[s] == 0 && kinds[s + 1] == 0)
-            .map(|s| s as Dbu * 100)
+        let starts: Vec<Dbu> = (0..SITES - 1)
+            .filter(|&site| free(site) && free(site + 1))
+            .map(|site| Dbu::from(site) * 100)
             .collect();
         for distance in [150, 200, 299, 300, 450] {
             let fewest = (0..1_u32 << starts.len())
@@ -374,14 +296,15 @@ fn the_tap_counts_match_an_exhaustive_search() {
                         .map(|(_, &x)| (x, x + 200))
                         .collect();
                     let apart = taps.windows(2).all(|pair| pair[0].1 <= pair[1].0);
-                    (apart && covered(&stretches, &taps, distance)).then_some(taps.len() as u64)
+                    (apart && covered((0, Dbu::from(SITES) * 100), &taps, distance))
+                        .then_some(taps.len() as u64)
                 })
                 .min();
             let found = tap(&input, &library, "Tap", distance).ok();
             assert_eq!(
                 found.as_ref().map(|result| result.report.taps),
                 fewest,
-                "layout {kinds:?}, distance {distance}"
+                "occupied sites {layout:08b}, distance {distance}"
             );
             if let Some(result) = found {
                 assert!(uncovered_rows(&result.design, &library, "Tap", distance).is_empty());
@@ -393,19 +316,25 @@ fn the_tap_counts_match_an_exhaustive_search() {
 #[test]
 fn what_cannot_be_tapped_is_a_typed_error() {
     let library = library();
-    let input = design(2, 20, &["m Block + FIXED ( 100 1000 ) N".to_owned()], "");
+    let mut input = design(1, 20, &[], "");
+    let mut fragment = input.rows[0].clone();
+    fragment.name = "fragment".to_owned();
+    fragment.origin.0 = 1900;
+    fragment.repeat.as_mut().unwrap().count.0 = 1;
+    input.rows[0].repeat.as_mut().unwrap().count.0 = 19;
+    input.rows.push(fragment);
     let error = |name: &str, distance| tap(&input, &library, name, distance).unwrap_err();
-    // One site left of the macro in the second row takes no two-site tap.
+    // The one-site ROW fragment abuts the first row and cannot fit a tap.
     let narrow = error("Tap", 10_000);
     assert_eq!(
         narrow,
         TapError::Uncovered {
-            row: "r1".to_owned(),
-            x0: 0,
-            x1: 100
+            row: "fragment".to_owned(),
+            x0: 1900,
+            x1: 2000
         }
     );
-    assert!(narrow.to_string().contains("row r1"), "{narrow}");
+    assert!(narrow.to_string().contains("row fragment"), "{narrow}");
     assert_eq!(error("Tap", 0), TapError::InvalidDistance { distance: 0 });
     assert!(matches!(error("Nope", 500), TapError::UnknownMacro { .. }));
     assert!(matches!(error("Signal", 500), TapError::SignalPin { .. }));
@@ -416,6 +345,86 @@ fn what_cannot_be_tapped_is_a_typed_error() {
             ..
         }
     ));
+}
+
+#[test]
+fn a_pinless_spacer_cannot_be_used_as_a_tap() {
+    let error = tap(&design(1, 10, &[], ""), &library(), "Spacer", 600).unwrap_err();
+    assert_eq!(
+        error,
+        TapError::NotWellTap {
+            model: "Spacer".to_owned(),
+        }
+    );
+    assert!(error.to_string().contains("CORE WELLTAP"), "{error}");
+}
+
+#[test]
+fn group_membership_constrains_the_candidate_footprints() {
+    let library = library();
+    let input = design(
+        1,
+        10,
+        &[],
+        "REGIONS 1 ;
+  - pen ( 0 0 ) ( 200 1000 ) ;
+END REGIONS
+GROUPS 1 ;
+  - all * + REGION pen ;
+END GROUPS
+",
+    );
+    let result = tap(&input, &library, "Tap", 1000).unwrap();
+    assert_eq!(added(&input, &result, &library), [(0, 0, Orientation::N)]);
+    let membership = result.design.region_membership().unwrap();
+    assert_eq!(membership.region_of, [Some(0)]);
+}
+
+#[test]
+fn existing_taps_need_both_macro_and_site_orientation_support() {
+    let input = design(1, 10, &["old Tap + FIXED ( 400 0 ) FN".to_owned()], "");
+    for (site_allows, macro_allows) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let mut library = library();
+        if !site_allows {
+            library.sites[0]
+                .symmetry
+                .retain(|&flag| flag != Symmetry::Y);
+        }
+        if !macro_allows {
+            let tap = library
+                .macros
+                .iter_mut()
+                .find(|cell| cell.name == "Tap")
+                .unwrap();
+            tap.symmetry.retain(|&flag| flag != Symmetry::Y);
+        }
+        let result = tap(&input, &library, "Tap", 600).unwrap();
+        let new = added(&input, &result, &library);
+        if site_allows && macro_allows {
+            assert_eq!(result.report.existing_taps, 1);
+            assert!(new.is_empty());
+        } else {
+            assert_eq!(result.report.existing_taps, 0);
+            assert_eq!(new.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn unresolved_group_regions_return_a_typed_error_from_the_library() {
+    let text = def::write(&design(1, 10, &[], "")).unwrap().replace(
+        "END DESIGN",
+        "GROUPS 1 ;\n  - all * + REGION missing ;\nEND GROUPS\nEND DESIGN",
+    );
+    let input = def::parse(&text).unwrap();
+    assert_eq!(
+        tap(&input, &library(), "Tap", 600).unwrap_err(),
+        TapError::Legalize(LegalizeError::Region(RegionError::UnknownRegion {
+            owner: "group all".to_owned(),
+            region: "missing".to_owned(),
+        }))
+    );
 }
 
 const CTS_TECH: &str = include_str!("fixtures/cts/technology.lef");
@@ -515,14 +524,16 @@ fn the_command_repeats_its_bytes_and_writes_nothing_on_a_refusal() {
     let dir = std::env::temp_dir().join(format!("ariadne-tap-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = |name: &str| dir.join(name);
-    std::fs::write(path("technology.lef"), CTS_TECH).unwrap();
-    let tap_cell = "VERSION 5.8 ;\nMACRO Tap\n  CLASS CORE WELLTAP ;\n  SIZE 1.0 BY 2.0 ;\n  SYMMETRY X Y ;\n  SITE CtsSite ;\nEND Tap\nEND LIBRARY\n";
-    std::fs::write(path("cells.lef"), CTS_CELLS).unwrap();
-    std::fs::write(path("tap.lef"), tap_cell).unwrap();
-    std::fs::write(path("in.def"), CTS_DESIGN).unwrap();
+    std::fs::write(path("technology.lef"), TECHNOLOGY).unwrap();
+    let taps = format!(
+        "VERSION 5.8 ;\n{}END LIBRARY\n",
+        cell("Tap", "CORE WELLTAP", "0.2", "")
+    );
+    std::fs::write(path("tap.lef"), taps).unwrap();
+    std::fs::write(path("in.def"), def::write(&design(1, 10, &[], "")).unwrap()).unwrap();
     let run = |out: &str, extra: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ariadne-tap"));
-        for lef in ["technology.lef", "cells.lef", "tap.lef"] {
+        for lef in ["technology.lef", "tap.lef"] {
             command.arg("--lef").arg(path(lef));
         }
         command
@@ -535,8 +546,8 @@ fn the_command_repeats_its_bytes_and_writes_nothing_on_a_refusal() {
             .output()
             .unwrap()
     };
-    let first = run("a.def", &["--max-distance", "8000"]);
-    let second = run("b.def", &["--max-distance", "8000"]);
+    let first = run("a.def", &["--max-distance", "600"]);
+    let second = run("b.def", &["--max-distance", "600"]);
     assert!(first.status.success(), "{first:?}");
     assert_eq!(first.stdout, second.stdout);
     assert_eq!(
@@ -544,11 +555,30 @@ fn the_command_repeats_its_bytes_and_writes_nothing_on_a_refusal() {
         std::fs::read(path("b.def")).unwrap()
     );
     assert!(String::from_utf8_lossy(&first.stdout).starts_with("{\"schema\":\"ariadne-pnr/tap/1\""));
-    let refused = run("c.def", &["--max-distance", "600"]);
-    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("row ROW_0"));
-    assert!(!path("c.def").exists());
     assert_eq!(run("d.def", &[]).status.code(), Some(2));
+
+    let blocked = design(
+        1,
+        10,
+        &[],
+        "BLOCKAGES 1 ;\n  - PLACEMENT + SOFT RECT ( 200 0 ) ( 800 1000 ) ;\nEND BLOCKAGES\n",
+    );
+    std::fs::write(path("in.def"), def::write(&blocked).unwrap()).unwrap();
+    let report = path("blocked.json");
+    let refused = run(
+        "blocked.def",
+        &[
+            "--max-distance",
+            "200",
+            "--output",
+            report.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("row r0"));
+    assert!(refused.stdout.is_empty());
+    assert!(!path("blocked.def").exists());
+    assert!(!report.exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

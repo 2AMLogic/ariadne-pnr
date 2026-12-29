@@ -775,14 +775,6 @@ struct Cell {
     symmetry: [bool; 3],
 }
 
-impl Cell {
-    /// Whether the macro's `SYMMETRY` allows the orientation: whether the
-    /// mirror images and the quarter turn it names generate it from `N`.
-    fn allows(&self, orientation: Orientation) -> bool {
-        orientation_allowed(self.symmetry, orientation)
-    }
-}
-
 /// Whether the `SYMMETRY` flags `[x, y, r90]` of a macro allow the
 /// orientation: whether the mirror images and the quarter turn they name
 /// generate it from `N`.
@@ -795,6 +787,19 @@ pub(crate) fn orientation_allowed([x, y, r90]: [bool; 3], orientation: Orientati
         Orientation::W | Orientation::E => r90,
         Orientation::FW | Orientation::FE => r90 && (x || y),
     }
+}
+
+/// Whether a placed orientation aligns the rails with a horizontal row
+/// and is allowed by both the macro and the site.
+fn orientation_fits_row(
+    row: Orientation,
+    orientation: Orientation,
+    symmetry: [bool; 3],
+    site_symmetric_y: bool,
+) -> bool {
+    flipped(orientation).is_some_and(|cell| Some(cell) == flipped(row))
+        && (orientation == row || site_symmetric_y)
+        && orientation_allowed(symmetry, orientation)
 }
 
 /// The orientation a cell of `SYMMETRY` flags `symmetry` takes in a row of

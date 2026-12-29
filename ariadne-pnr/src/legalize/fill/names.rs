@@ -1,4 +1,4 @@
-//! Allocate filler names that resolve to a compatible region.
+//! Allocate inserted cell names that resolve to a compatible region.
 
 use super::super::regions::{contains, coverage, rects};
 use super::{FillError, Rect, SiteInterval};
@@ -76,7 +76,7 @@ impl<'a> Names<'a> {
     /// A name either has no binding region, or binds to exactly one.
     /// Keep overlapping spans separate: a filler must fit in one region,
     /// even when their union covers the whole row.
-    pub(super) fn spans(
+    pub(in crate::legalize) fn spans(
         &self,
         run: &SiteInterval,
         fence: Option<usize>,
