@@ -21,7 +21,7 @@ use ariadne_pnr::place::global::{place, GlobalPlaceOptions};
 use ariadne_pnr::repair::request::{
     RequestError as RepairRequestError, REQUEST_SCHEMA as REPAIR_SCHEMA,
 };
-use ariadne_pnr::repair::{repair, Guidance, RepairOptions};
+use ariadne_pnr::repair::{repair, Guidance, RepairOptions, SlewDriver, SlewOptions};
 use ariadne_pnr::route::detailed::Options as DetailedOptions;
 use ariadne_pnr::route::flow::{self, Options as RouteOptions};
 use ariadne_pnr::route::global::Schedule;
@@ -1580,6 +1580,92 @@ fn a_design_goes_through_place_repair_cts_and_route() {
     assert!(!net.routes.is_empty());
 }
 
+/// A request without `slew` and one with it `null` write the same bytes; one
+/// with it writes what the library writes, and its members are read strictly.
+#[test]
+fn repair_reads_the_slew_model_of_a_request() {
+    let design = repairs::upsizing_design();
+    let dir = scratch("repair-slew");
+    let [lef, def_in, request, guide] = repair_inputs(&dir, &design, repairs::UPSIZING);
+    let lefs = [lef.to_str().unwrap()];
+    let base = repair_request();
+    let with = |member: &str| format!("{},{member}}}", base.strip_suffix('}').unwrap());
+    let run = |text: &str, name: &str| {
+        std::fs::write(&request, text).unwrap();
+        let def_out = dir.join(format!("{name}.def"));
+        let run = CommandLine::repair(&lefs, &def_in, &request, &guide)
+            .outputs(&def_out, None)
+            .run();
+        assert_eq!(run.status, 0, "{}", run.stderr);
+        (read(&def_out), run.stdout)
+    };
+    let legacy = run(&base, "legacy");
+    assert_eq!(run(&with(r#""slew":null"#), "null"), legacy);
+    assert!(!legacy.1.contains("worst_ps"));
+
+    let slew = r#""slew":{"wire_resistance_ohm_per_dbu":0.001,"cell_drivers":[{"cell":"RBUF_1","intrinsic_slew_ps":10,"slew_ps_per_ff":20},{"cell":"RBUF_2","intrinsic_slew_ps":10,"slew_ps_per_ff":10}],"port_drivers":[{"pin":"in","intrinsic_slew_ps":20,"slew_ps_per_ff":1}],"max_transition_ps":100,"cell_max_transition_ps":[{"cell":"RINV_1","limit_ps":90}]}"#;
+    let options = RepairOptions::parse_json(&with(slew)).unwrap();
+    let driver = |intrinsic_slew_ps, slew_ps_per_ff| SlewDriver {
+        intrinsic_slew_ps,
+        slew_ps_per_ff,
+    };
+    let expected_slew = SlewOptions {
+        wire_resistance_ohm_per_dbu: 0.001,
+        cell_drivers: [("RBUF_1", 20.0), ("RBUF_2", 10.0)]
+            .into_iter()
+            .map(|(cell, per_ff)| (cell.to_owned(), driver(10.0, per_ff)))
+            .collect(),
+        port_drivers: [("in".to_owned(), driver(20.0, 1.0))].into_iter().collect(),
+        max_transition_ps: Some(100.0),
+        cell_max_transition_ps: [("RINV_1".to_owned(), 90.0)].into_iter().collect(),
+    };
+    assert_eq!(
+        options,
+        RepairOptions {
+            slew: Some(expected_slew),
+            ..repair_options()
+        }
+    );
+    let library = repairs::library();
+    let expected = repair(
+        &read_design(&def_in, &library),
+        &library,
+        &Guidance::parse(repairs::UPSIZING).unwrap(),
+        &options,
+    )
+    .unwrap();
+    let found = run(&with(slew), "slew");
+    assert_eq!(found.0, written(&expected.design));
+    assert_eq!(found.1, format!("{}\n", expected.report.to_json()));
+    assert!(found.1.contains("worst_ps"));
+
+    for (member, message) in [
+        (r#""slew":{}"#, "wire_resistance_ohm_per_dbu"),
+        (r#""slew":[]"#, "slew must be an object"),
+        (
+            r#""slew":{"wire_resistance_ohm_per_dbu":0,"other":1}"#,
+            "other",
+        ),
+        (
+            r#""slew":{"wire_resistance_ohm_per_dbu":-1e-400}"#,
+            "must not be negative",
+        ),
+        (
+            r#""slew":{"wire_resistance_ohm_per_dbu":0,"cell_drivers":[{"cell":"RBUF_1","intrinsic_slew_ps":1}]}"#,
+            "slew_ps_per_ff",
+        ),
+        (
+            r#""slew":{"wire_resistance_ohm_per_dbu":0,"cell_max_transition_ps":[{"cell":"A","limit_ps":1},{"cell":"A","limit_ps":2}]}"#,
+            "its cell is named twice",
+        ),
+    ] {
+        let error = RepairOptions::parse_json(&with(member))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(message), "{member}: {error}");
+    }
+}
+
 const ROUTED_MAP: &str = "tests/fixtures/routed/layer_map.json";
 
 /// Regular wiring of all three statuses and special wiring, with one via in
@@ -1665,6 +1751,17 @@ fn gds_writes_the_library_stream_and_reports_it() {
     assert_eq!(std::fs::read(&again).unwrap(), bytes);
 }
 
+/// Runs a command with the same stdout a shell's `>>path` would provide.
+#[cfg(unix)]
+fn append_stdout(command: CommandLine, path: &Path) -> Output {
+    let file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    Command::new(command.binary)
+        .args(command.args)
+        .stdout(file)
+        .output()
+        .unwrap()
+}
+
 #[cfg(unix)]
 #[test]
 fn gds_refuses_standard_output_appended_to_the_gds_file() {
@@ -1672,17 +1769,8 @@ fn gds_refuses_standard_output_appended_to_the_gds_file() {
     let def = gds_design(&dir, GDS_DESIGN);
     let gds_out = dir.join("out.gds");
     std::fs::write(&gds_out, "old GDS").unwrap();
-    // What a shell's `>>out.gds` hands the command.
-    let appended = std::fs::OpenOptions::new()
-        .append(true)
-        .open(&gds_out)
-        .unwrap();
     let command = gds_command(&def, Path::new(ROUTED_MAP)).flag("--gds", &gds_out);
-    let run = Command::new(command.binary)
-        .args(&command.args)
-        .stdout(appended)
-        .output()
-        .unwrap();
+    let run = append_stdout(command, &gds_out);
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert_eq!(run.status.code(), Some(2), "{stderr}");
     assert!(
@@ -1691,6 +1779,31 @@ fn gds_refuses_standard_output_appended_to_the_gds_file() {
     );
     assert_eq!(read(&gds_out), "old GDS");
     assert_eq!(entries(&dir), ["design.def", "out.gds"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn verilog_refuses_standard_output_appended_to_the_netlist() {
+    let dir = scratch("verilog-stdout");
+    let netlist = dir.join("out.v");
+    std::fs::write(&netlist, "old netlist").unwrap();
+    let command = CommandLine {
+        binary: env!("CARGO_BIN_EXE_ariadne-verilog"),
+        args: lef_def(
+            &["tests/fixtures/verilog/cells.lef"],
+            "tests/fixtures/verilog/supplied.def",
+        ),
+    }
+    .flag("--verilog-out", &netlist);
+    let run = append_stdout(command, &netlist);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("outputs must name different files"),
+        "{stderr}"
+    );
+    assert_eq!(read(&netlist), "old netlist");
+    assert_eq!(entries(&dir), ["out.v"]);
 }
 
 #[test]

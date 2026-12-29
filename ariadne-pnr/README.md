@@ -343,9 +343,9 @@ Upsizing preserves each connected pin's LEF direction, including
 `OUTPUT TRISTATE`. Both replacement and legalization check routed supply
 contacts using the bounding rectangles described in the module documentation.
 
-The report judges capacitance, wire and fanout from the declared model and
-slew not at all: a `max_transition` violation is `unverified`, never
-`pass`. To settle the edited nets, run the timing analysis again on the
+Without the slew model below, the report judges capacitance, wire and fanout
+from the declared model and slew not at all: a `max_transition` violation is
+`unverified`, never `pass`. To settle the edited nets, run the timing analysis again on the
 repaired design and either read the `violations` of its guidance, or pass
 that guidance to `repair` once more: a net the first pass left above its
 limit or without data is judged again, `diagnostics` names each with its
@@ -374,6 +374,46 @@ them with:
 
 ```
 cargo test -p ariadne-pnr --test repair --test repair_equivalence -- --nocapture
+```
+
+#### Pre-route slew estimate
+
+`RepairOptions::slew` (off by default) makes the pass estimate the 10 %–90 %
+transition at every pin from the placement, and upsize or split by it. It is
+a **pre-route estimate**, not a timing analysis. With it off, or `"slew":
+null` in a request, the DEF and report are the same as without it.
+
+| `slew` member | unit and range | source |
+|---|---|---|
+| `wire_resistance_ohm_per_dbu` | Ω/DBU, finite, ≥ 0 | technology resistance per length, over the DEF units |
+| `cell_drivers[]`: `cell`, `intrinsic_slew_ps`, `slew_ps_per_ff` | ps and ps/fF, finite, ≥ 0 | a line through the cell's Liberty output transition table (repeaters included) |
+| `port_drivers[]`: `pin`, `intrinsic_slew_ps`, `slew_ps_per_ff` | as above | what drives the port from outside |
+| `max_transition_ps` | ps, finite, > 0 | default limit, and the limit of every port |
+| `cell_max_transition_ps[]`: `cell`, `limit_ps` | ps, finite, > 0 | limit of every pin of a cell, in place of the default |
+
+A pin's limit is the smaller of its configured limit and the `limit` of a
+guidance `max_transition` violation naming it. The driver's transition is
+`intrinsic_slew_ps + slew_ps_per_ff × C` over the net's whole capacitance `C`;
+a sink's is `sqrt(S_driver² + (ln 9 × T_elmore)²)`, the Elmore delay taken
+over the Steiner tree with each edge a π segment. Driving pins are checked
+against their limits too. A net with no applicable limit, or without the data
+to evaluate it, is `unverified`. The formulas, their references and the
+editing rules are in the `ariadne_pnr::repair` module documentation. Each
+reported net's `slew` gains `worst_ps` and `critical` (`pin`, `slew_ps`,
+`limit_ps`: the pin with least slack).
+
+To rerun timing on the edited design, write its netlist, extract or estimate
+its parasitics at the corner the parameters came from, and run an STA tool.
+`tests/repair_slew_sta.rs` does this for the long-wire fixture with OpenSTA
+inside OpenROAD `26Q3-1510-g6cb3f2b704`, before and after, on a SPEF written
+from the placement's Steiner trees: the sinks `s3/A` to `s8/A` go from
+485–592 ps to 31–149 ps against a 200 ps limit. It selects the `arnoldi`
+delay calculator, because the default `dmp_ceff_elmore` was observed to pass
+the driver's transition to those sinks unchanged. The fixture's library and
+parasitics are artificial, so this is no accuracy claim for any process.
+
+```
+cargo test -p ariadne-pnr --test repair_slew --test repair_slew_sta -- --nocapture
 ```
 
 ### Clock-tree buffering
@@ -833,8 +873,9 @@ before routing, since repair never edits a routed net. `--request` is an
 `pin_capacitance_ff`, an array of `{ cell, pin, capacitance_ff }`;
 `port_capacitance_ff`, an array of `{ pin, capacitance_ff }`;
 `max_capacitance_ff`, an array of `{ cell, capacitance_ff }`; and
-`max_wire_length_dbu` and `max_fanout`. The three arrays and two limits may be
-absent or `null`. A load with no declared capacitance is not an error: its net
+`max_wire_length_dbu` and `max_fanout`; and `slew`, the
+[pre-route slew estimate](#pre-route-slew-estimate). The three arrays, two
+limits and `slew` may be absent or `null`. A load with no declared capacitance is not an error: its net
 is reported `unverified`, as by the library. An unknown key, a key, pin or cell
 named twice, a wrong type, a non-finite number or a missing required member
 exits 1, as does a number out of range. `--guidance` is the Chronos timing
@@ -987,3 +1028,27 @@ filled one:
 ```
 cargo test -p ariadne-pnr --test fill
 ```
+
+**Netlist export.** `ariadne-verilog` writes the structural Verilog (IEEE
+1364-2005) of a DEF design and its LEF library, so a repaired or buffered
+design has a netlist again for `ariadne-check`, equivalence checking and timing
+analysis. It is `verilog::netlist`; the module documentation of
+`ariadne_pnr::verilog` states how names, ports, aliases, bus pins and supplies
+are written.
+
+```
+cargo run -p ariadne-pnr --bin ariadne-verilog -- \
+    --lef tech.lef --lef cells.lef --liberty cells.lib --def filled.def \
+    --verilog-out post.v --output verilog.json
+```
+
+By default the netlist has no supply connections and no `SOURCE DIST` cell
+with supply pins alone; `--include-pg` and `--include-physical` add them. DEF
+identifiers are kept character for character, DEF backslash escapes included.
+LEF does not order the bits of a cell bus, so a connected bus pin of two or
+more bits needs its range from `--liberty` and is refused without it.
+The report is `ariadne-pnr/verilog/1`: port, wire, `assign` and instance
+counts and at most 256 diagnostics, with `omitted` and `truncated`. A design
+it cannot write (an unknown macro or pin, a pin on two nets, two ports or
+instances of one name, two `inout` ports on one net) exits 1 and writes nothing. `ariadne-check` needs a
+Liberty entry for each physical cell of the DEF, emitted or not.

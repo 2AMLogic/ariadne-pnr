@@ -59,6 +59,10 @@ name = "ariadne-route"
 path = "src/bin/route.rs"
 
 [[bin]]
+name = "ariadne-verilog"
+path = "src/bin/verilog.rs"
+
+[[bin]]
 name = "ariadne-gds"
 path = "src/bin/gds.rs"
 

@@ -1,9 +1,9 @@
 //! What the stage commands (`ariadne-place-pins`, `ariadne-place`,
 //! `ariadne-repair`, `ariadne-cts`, `ariadne-route`, `ariadne-fill`,
-//! `ariadne-tap` and `ariadne-gds`) share: the arguments every design takes,
-//! the reading of its LEF files and its DEF, and the writing of its outputs as
-//! one set. `ariadne-init-floorplan` reads no DEF and uses the library, output
-//! and usage parts.
+//! `ariadne-tap`, `ariadne-verilog` and `ariadne-gds`) share: the arguments
+//! every design takes, the reading of its LEF files and its DEF, and the
+//! writing of its outputs as one set. `ariadne-init-floorplan` reads no DEF
+//! and uses the library, output and usage parts.
 //! Each command includes it with `#[path = "cli/mod.rs"] mod cli;`, as the
 //! tests include their `common.rs`.
 #![allow(dead_code)]
@@ -162,12 +162,10 @@ pub fn missing(flag: &str) -> String {
     format!("{flag} is required")
 }
 
-/// Refuses two `(flag, path)` destinations that name one file.
-pub fn distinct<'a>(
-    destinations: impl IntoIterator<Item = (&'a str, &'a Path)>,
-) -> Result<(), String> {
+/// Checks that each flag's output is a different destination.
+pub fn distinct<'a>(outputs: impl IntoIterator<Item = (&'a str, &'a Path)>) -> Result<(), String> {
     let mut names = std::collections::HashMap::new();
-    for (flag, path) in destinations {
+    for (flag, path) in outputs {
         if let Some(first) = names.insert(destination(path), flag) {
             return Err(format!("{first} and {flag} must name different files"));
         }
@@ -304,9 +302,22 @@ pub fn emit(
     for (path, design) in designs {
         let def = def::write(design)
             .map_err(|error| Failure::Output(format!("cannot write the DEF: {error}")))?;
-        outputs.push((path.to_path_buf(), format!("{def}\n").into_bytes()));
+        outputs.push((path.to_path_buf(), format!("{def}\n")));
     }
-    emit_files(outputs, output, report)
+    emit_texts(outputs, output, report)
+}
+
+/// [`emit`] on texts already made: each is written as it stands.
+pub fn emit_texts(
+    outputs: Vec<(PathBuf, String)>,
+    output: Option<&Path>,
+    report: &str,
+) -> Result<(), Failure> {
+    let files = outputs
+        .into_iter()
+        .map(|(path, text)| (path, text.into_bytes()))
+        .collect();
+    emit_files(files, output, report)
 }
 
 /// [`emit`] for artifacts that are already bytes. A report bound for standard

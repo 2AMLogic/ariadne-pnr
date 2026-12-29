@@ -16,3 +16,4 @@ pub mod power;
 pub mod repair;
 pub mod route;
 mod tokens;
+pub mod verilog;
