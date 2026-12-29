@@ -252,7 +252,7 @@ use crate::legalize::{
 use crate::metrics::json::Writer;
 use crate::metrics::{macro_library, pin_bounds, MetricsError};
 use crate::place::density::{self, Capped, DensityError, Rect};
-use crate::place::detail::DetailStats;
+use crate::place::detail::Improved;
 use crate::place::guidance::{Guidance, GuidanceError};
 use crate::place::wirelength::{self, Net, Pin, WirelengthError};
 use std::collections::{HashMap, VecDeque};
@@ -406,12 +406,12 @@ impl Telemetry {
         w.begin_object();
         w.key("schema");
         w.string(SCHEMA);
-        self.write_fields(&mut w);
+        self.write_fields(&mut w, self.regions.as_ref());
         w.end_object();
         out
     }
 
-    fn write_fields(&self, w: &mut Writer<'_>) {
+    fn write_fields(&self, w: &mut Writer<'_>, regions: Option<&Regions>) {
         w.key("design");
         w.string(&self.design);
         w.key("seed");
@@ -439,7 +439,7 @@ impl Telemetry {
         w.key("final_hpwl");
         w.float(self.final_hpwl);
         w.key("regions");
-        match &self.regions {
+        match regions {
             Some(regions) => w.raw_json(&regions.to_json()),
             None => w.null(),
         }
@@ -522,7 +522,8 @@ impl Placed {
 
     /// [`Self::report_json`] of a placement that
     /// [`detail::improve`](crate::place::detail::improve) has changed, with
-    /// `verification` of the improved design and one more object,
+    /// `verification` of the improved design, `regions` of that design and one
+    /// more object,
     /// `detailed_placement`: `move_budget`, `window`, `passes`, `stop`
     /// (`"converged"`, `"move_budget"` or `"pass_limit"`), `moves_tried`,
     /// `moves_kept`, and `hpwl_before` and `hpwl_after`, the
@@ -530,15 +531,15 @@ impl Placed {
     pub fn report_json_with_detail(
         &self,
         verification: &legalize::Verification,
-        detail: &DetailStats,
+        improved: &Improved,
     ) -> String {
-        self.write_report(verification, Some(detail))
+        self.write_report(verification, Some(improved))
     }
 
     fn write_report(
         &self,
         verification: &legalize::Verification,
-        detail: Option<&DetailStats>,
+        improved: Option<&Improved>,
     ) -> String {
         let stats = &self.legalized.stats;
         let mut out = String::new();
@@ -546,7 +547,11 @@ impl Placed {
         w.begin_object();
         w.key("schema");
         w.string(REPORT_SCHEMA);
-        self.global.telemetry.write_fields(&mut w);
+        let regions = match improved {
+            Some(improved) => improved.regions.as_ref(),
+            None => self.global.telemetry.regions.as_ref(),
+        };
+        self.global.telemetry.write_fields(&mut w, regions);
         w.key("legalization");
         w.begin_object();
         for (key, value) in [
@@ -581,7 +586,7 @@ impl Placed {
         w.key("overlap_tests");
         w.int(i128::from(verification.overlap_tests));
         w.end_object();
-        if let Some(detail) = detail {
+        if let Some(detail) = improved.map(|improved| &improved.stats) {
             w.key("detailed_placement");
             w.begin_object();
             w.key("move_budget");

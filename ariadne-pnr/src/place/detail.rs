@@ -54,7 +54,7 @@
 use crate::def::{Connection, Design, Orientation, Placement, Position};
 use crate::geometry::Dbu;
 use crate::lef::Technology;
-use crate::legalize::{self, ClassRuns, LegalizeError, View, ViewCell, ViewRow};
+use crate::legalize::{self, ClassRuns, LegalizeError, Regions, View, ViewCell, ViewRow};
 use crate::metrics::geometry::{by_name, Library, Scale};
 use crate::metrics::{pin_bounds, Code, Collector, HalfDbu, MetricsError};
 use std::collections::HashMap;
@@ -140,6 +140,9 @@ pub struct DetailStats {
 pub struct Improved {
     pub design: Design,
     pub stats: DetailStats,
+    /// [`legalize::region_compliance`] of [`Self::design`]; `None` for a
+    /// design without regions.
+    pub regions: Option<Regions>,
 }
 
 /// Why a placement could not be improved.
@@ -231,6 +234,15 @@ pub fn improve(
     if !verification.is_legal() {
         return Err(DetailError::Unverified(verification.violation_count));
     }
+    let regions = if improved.regions.is_empty() {
+        None
+    } else {
+        Some(legalize::region_compliance_with(
+            &improved,
+            technology,
+            &membership,
+        )?)
+    };
     let stats = DetailStats {
         move_budget: options.move_budget,
         window: options.window,
@@ -244,6 +256,7 @@ pub fn improve(
     Ok(Improved {
         design: improved,
         stats,
+        regions,
     })
 }
 
@@ -306,11 +319,47 @@ struct Place {
     orientation: Orientation,
 }
 
-/// What a candidate move changes.
-#[derive(Debug, Clone, Copy)]
-struct Gain {
-    hpwl: i128,
-    weighted: f64,
+/// The limbs of an [`Exact`]: a finite weight reaches 2^2098 of its units,
+/// which leaves 2^206 for the changes and the number of nets.
+const LIMBS: usize = 36;
+
+/// A sum of weights times changes of length without rounding or overflow: a
+/// whole number of the smallest positive `f64`, lowest limb first.
+struct Exact([u64; LIMBS]);
+
+impl Exact {
+    const ZERO: Self = Self([0; LIMBS]);
+
+    /// Adds `weight * times`, for a finite `weight` that is not negative.
+    fn add(&mut self, weight: f64, times: u128) {
+        let bits = weight.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as usize;
+        let fraction = bits & ((1 << 52) - 1);
+        let mantissa = fraction | (u64::from(exponent != 0) << 52);
+        let shift = exponent.saturating_sub(1);
+        for (half, at) in [(times as u64, shift), ((times >> 64) as u64, shift + 64)] {
+            let product = u128::from(mantissa) * u128::from(half);
+            self.add_at(product as u64, at);
+            self.add_at((product >> 64) as u64, at + 64);
+        }
+    }
+
+    /// Adds `value * 2^at`.
+    fn add_at(&mut self, value: u64, at: usize) {
+        let wide = u128::from(value) << (at % 64);
+        for (mut limb, mut part) in [(at / 64, wide as u64), (at / 64 + 1, (wide >> 64) as u64)] {
+            while part != 0 {
+                let (sum, carry) = self.0[limb].overflowing_add(part);
+                self.0[limb] = sum;
+                part = u64::from(carry);
+                limb += 1;
+            }
+        }
+    }
+
+    fn at_least(&self, other: &Self) -> bool {
+        self.0.iter().rev().ge(other.0.iter().rev())
+    }
 }
 
 struct State {
@@ -565,7 +614,7 @@ impl State {
 
     /// Tries one move, which counts against the budget, and gives its gain
     /// when it is legal and to be kept.
-    fn try_move(&mut self, moves: &[Place]) -> Option<Gain> {
+    fn try_move(&mut self, moves: &[Place]) -> Option<i128> {
         if self.tried >= self.budget {
             return None;
         }
@@ -573,16 +622,19 @@ impl State {
         if !self.legal(moves) {
             return None;
         }
-        let mut gain = Gain {
-            hpwl: 0,
-            weighted: 0.0,
-        };
+        let mut gain = 0;
+        let (mut shorter, mut longer) = (Exact::ZERO, Exact::ZERO);
         for net in self.nets_of(moves) {
             let change = self.nets[net].hpwl - self.net_hpwl(net, moves);
-            gain.hpwl += change;
-            gain.weighted += self.nets[net].weight * change as f64;
+            gain += change;
+            let side = if change > 0 {
+                &mut shorter
+            } else {
+                &mut longer
+            };
+            side.add(self.nets[net].weight, change.unsigned_abs());
         }
-        (gain.hpwl > 0 && gain.weighted >= 0.0).then_some(gain)
+        (gain > 0 && shorter.at_least(&longer)).then_some(gain)
     }
 
     fn apply(&mut self, moves: &[Place]) {
@@ -699,10 +751,10 @@ impl State {
                 self.candidates(cell, row, orientation, x, &mut candidates);
             }
         }
-        let mut best: Option<(Gain, &[Place])> = None;
+        let mut best: Option<(i128, &[Place])> = None;
         for moves in &candidates {
             if let Some(gain) = self.try_move(moves) {
-                if best.is_none_or(|(held, _)| gain.hpwl > held.hpwl) {
+                if best.is_none_or(|(held, _)| gain > held) {
                     best = Some((gain, moves));
                 }
             }
@@ -831,7 +883,7 @@ impl State {
                     self.cells[pair[1]].x - left.x - left.width
                 })
                 .collect();
-            let mut best: Option<(Gain, Vec<Place>)> = None;
+            let mut best: Option<(i128, Vec<Place>)> = None;
             // The first order is the one the window is in.
             for order in &orders[1..] {
                 let mut at = x;
@@ -849,7 +901,7 @@ impl State {
                     })
                     .collect();
                 if let Some(gain) = self.try_move(&moves) {
-                    if best.as_ref().is_none_or(|(held, _)| gain.hpwl > held.hpwl) {
+                    if best.as_ref().is_none_or(|(held, _)| gain > *held) {
                         best = Some((gain, moves));
                     }
                 }
@@ -917,17 +969,9 @@ fn build_nets(
         .enumerate()
         .map(|(cell, view)| (view.component, cell))
         .collect();
-    // A weight times a change of length must stay finite, or an infinite
-    // product would hide every other term of the weighted gain. Scaling by a
-    // power of two keeps the sign and the rounding of the sum.
-    let unit = if weights.iter().any(|&(_, weight)| weight > 2f64.powi(512)) {
-        2f64.powi(-512)
-    } else {
-        1.0
-    };
     let weights: HashMap<&str, f64> = weights
         .iter()
-        .map(|(name, weight)| (name.as_str(), *weight * unit))
+        .map(|(name, weight)| (name.as_str(), *weight))
         .collect();
 
     let mut offsets: PinOffsets = vec![Vec::new(); cells.len()];
@@ -1014,7 +1058,7 @@ fn build_nets(
         nets.push(Net {
             fixed,
             moving,
-            weight: weights.get(name).copied().unwrap_or(unit),
+            weight: weights.get(name).copied().unwrap_or(1.0),
             hpwl: 0,
         });
     }

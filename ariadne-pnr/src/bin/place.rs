@@ -108,7 +108,7 @@ fn run(args: &Args) -> Result<(), cli::Failure> {
         designs.push((path, &global));
     }
     let report = match &improved {
-        Some(improved) => placed.report_json_with_detail(&verification, &improved.stats),
+        Some(improved) => placed.report_json_with_detail(&verification, improved),
         None => placed.report_json(&verification),
     };
     cli::emit(&designs, args.files.output.as_deref(), &report)

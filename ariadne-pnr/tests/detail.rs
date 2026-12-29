@@ -401,3 +401,30 @@ fn a_huge_weight_does_not_hide_a_weighted_loss() {
     // Unweighted, the shift is a gain.
     assert_ne!(check(&design, &DetailOptions::default()).design, design);
 }
+
+/// One shift shortens two nets of tiny weight and lengthens one of ten times
+/// that weight, so it loses, whatever a net it does not change weighs.
+#[test]
+fn an_unmoved_heavy_net_does_not_hide_a_weighted_loss() {
+    let mut pins = Vec::new();
+    let mut nets = Vec::new();
+    for (i, x) in [600, 600, 0].into_iter().enumerate() {
+        pins.push(pin(&format!("p{i}"), x, 300));
+        nets.push(format!("p{i} ( PIN p{i} ) ( c A )"));
+    }
+    pins.push(pin("p3", 400, 300));
+    nets.push("p3 ( PIN p3 )".into());
+    let sections = section("COMPONENTS", &["c W1 + PLACED ( 0 0 ) N".into()])
+        + &section("PINS", &pins)
+        + &section("NETS", &nets);
+    let design = parse(&source(1, 4, &sections));
+    for heavy in [1.0, 1e200, f64::MAX] {
+        let mut options = DetailOptions::default();
+        options.net_weights = [1e-200, 1e-200, 1e-199, heavy]
+            .into_iter()
+            .enumerate()
+            .map(|(i, weight)| (format!("p{i}"), weight))
+            .collect();
+        assert_eq!(check(&design, &options).design, design);
+    }
+}
