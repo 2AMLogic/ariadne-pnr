@@ -356,7 +356,7 @@ def time_tree(name, placed, sinks, out, work, env):
 
 def run(design, work, cts):
     """One attempt in a fresh directory. Publishes `<work>/<design>/cts.json`
-    once both trees are legal, connected and timed at every sink."""
+    after checking the trees. SERV requires the transition-matched tree."""
     published = work / design / "placement.json"
     if not published.exists():
         sys.exit(f"no {published}: run `run.py place {design}` into this work directory first")
@@ -457,8 +457,7 @@ def run(design, work, cts):
         (out / "cts.json").write_text(json.dumps(summary, indent=2) + "\n")
         sys.exit(f"{reason}; see {out}")
 
-    # The same request with the tighter load limits, recorded whatever the
-    # engine makes of it.
+    # The SERV benchmark requires the tighter load limits to work.
     matched = request | {"buffers": [buffer_model(liberty, cell, matched=True)[0] for cell in BUFFERS]}
     (out / "request-matched.json").write_text(json.dumps(matched, indent=2) + "\n")
     command = [
@@ -467,13 +466,17 @@ def run(design, work, cts):
         "--def-out", str(out / "engine-matched.def"),
         "--output", str(out / "engine-matched-report.json"),
     ]  # fmt: skip
-    status = subprocess.run(command, capture_output=True, text=True, env=driver.environment(work))
-    (out / "engine-matched.err").write_text(status.stderr)
+    matched_status = subprocess.run(command, capture_output=True, text=True, env=driver.environment(work))
+    (out / "engine-matched.err").write_text(matched_status.stderr)
+    diagnostic = matched_status.stderr.strip()
     summary["transition_matched_limits"] = {
         "max_load_ff": {entry["cell"]: entry["max_load_ff"] for entry in matched["buffers"]},
-        "exit": status.returncode,
-        "diagnostic": status.stderr.strip(),
+        "exit": matched_status.returncode,
+        "diagnostic": diagnostic,
     }
+    matched_built = matched_status.returncode == 0
+    if design == "serv" and not matched_built:
+        stop(f"ariadne-cts refused the transition-matched design (exit {matched_status.returncode}): {diagnostic}")
 
     # The engine, twice: equal inputs must give equal bytes.
     for suffix in ("", "-repeat"):
@@ -504,7 +507,8 @@ def run(design, work, cts):
     buffer_pins = {entry["cell"]: (entry["input"], entry["output"]) for entry in request["buffers"]}
     report = json.loads((out / "engine-report.json").read_text())
     timed = {}
-    for name in ("engine", "openroad"):
+    names = ("engine", "openroad") + (("engine-matched",) if matched_built else ())
+    for name in names:
         tree = out / f"{name}.def"
         log = openroad(
             f"check-{name}", "check-placement.tcl", out, work, env | {"OPENROAD_CHECKER_DEF": str(tree)}
@@ -517,6 +521,18 @@ def run(design, work, cts):
             "added_loads_driving_nothing": added_loads(text, tree.read_text()),
             "moved_original_instances": moved(text, tree.read_text()),
             "timing": figures,
+        }
+    if matched_built:
+        figures = json.loads((out / "engine-matched-report.json").read_text())
+        summary["engine-matched"]["report"] = {
+            "buffers": figures["summary"]["buffers"],
+            "sinks": figures["summary"]["sinks"],
+            "latency_fs": figures["summary"]["latency_fs"],
+            "skew_fs": figures["summary"]["skew_fs"],
+            "wirelength_dbu": figures["summary"]["wirelength_dbu"],
+            "detour_dbu": figures["summary"]["detour_dbu"],
+            "largest_load_ff": figures["summary"]["largest_load_ff"],
+            "buffers_by_cell": dict(sorted(Counter(b["cell"] for b in figures["buffers"]["items"]).items())),
         }
     listed = report["sinks"]
     summary["engine"] |= {
@@ -557,11 +573,11 @@ def run(design, work, cts):
     summary["run_directory"] = str(attempt.relative_to(work / design))
     failed = [
         f"{name}: {what}"
-        for name in ("engine", "openroad")
+        for name in names
         for what, bad in (
             ("check_placement", summary[name]["check_placement"]["verdict"] != "passed"),
             # The reference may add cells of its own; only its sinks must hold.
-            ("connectivity", name == "engine" and summary[name]["connectivity"]["verdict"] != "passed"),
+            ("connectivity", name != "openroad" and summary[name]["connectivity"]["verdict"] != "passed"),
             ("untimed sinks", bool(summary[name]["timing"]["missing_or_unclocked"])),
         )
         if bad
