@@ -5,9 +5,9 @@
 #   klayout -b -r route.drc -rd input=<layout> -rd report=<file>.lyrdb
 #
 # Every rule is a value of technology.lef: the WIDTH and narrow-wire spacing
-# of the seven routing layers, the spacing the SPACINGTABLE adds for a wide
-# Metal1 to Metal5 shape, the SPACING of the six cut layers and, per metal
-# side of a cut, the smaller overhang of its ENCLOSURE. Minimum area is not
+# of the seven routing layers, the wide tiers of their SPACINGTABLEs, the WIDTH
+# and SPACING of the six cut layers and, per metal side of a cut, the two
+# overhangs of its ENCLOSURE. Minimum area is not
 # declared by the fixture LEF and not checked. Nothing comes from another
 # tool's deck.
 source($input)
@@ -33,12 +33,26 @@ tm2 = input(13, 0)
   layer.space(space.um).output("#{name}.space.1", "#{name} spacing < #{space}")
 end
 
-# A shape at least `wide` across that runs 1 um or more beside another.
-[[m1, "metal1", 0.3, 0.22], [m2, "metal2", 0.39, 0.24], [m3, "metal3", 0.39, 0.24],
- [m4, "metal4", 0.39, 0.24], [m5, "metal5", 0.39, 0.24]].each do |layer, name, wide, space|
-  broad = layer.sized(-(wide / 2 - 0.0005).um).sized((wide / 2 - 0.0005).um) & layer
-  broad.separation(layer, space.um, projection, projecting >= 1.um)
-       .output("#{name}.widespace.1", "#{name} spacing beside a wide shape < #{space}")
+# The wide tiers of the spacing tables: a shape at least `wide` across that
+# runs at least `run` beside another. Rule N of a layer is its Nth tier.
+[[m1, "metal1", 1, 0.3, 1, 0.22], [m1, "metal1", 2, 10, 10, 0.6],
+ [m2, "metal2", 1, 0.39, 1, 0.24], [m2, "metal2", 2, 10, 10, 0.6],
+ [m3, "metal3", 1, 0.39, 1, 0.24], [m3, "metal3", 2, 10, 10, 0.6],
+ [m4, "metal4", 1, 0.39, 1, 0.24], [m4, "metal4", 2, 10, 10, 0.6],
+ [m5, "metal5", 1, 0.39, 1, 0.24], [m5, "metal5", 2, 10, 10, 0.6],
+ [tm2, "topmetal2", 1, 5, 50, 5]].each do |layer, name, tier, wide, run, space|
+  broad = layer.sized(-(wide / 2.0 - 0.0005).um).sized((wide / 2.0 - 0.0005).um) & layer
+  # Transparent: the wide shape's own edges, which `layer` repeats, would
+  # otherwise shield its neighbour from a second wide shape.
+  broad.separation(layer, space.um, projection, projecting >= run.um, transparent)
+       .output("#{name}.widespace.#{tier}", "#{name} spacing beside a wide shape < #{space}")
+end
+
+# Every cut is a square of its declared width.
+[[via1, "via1", 0.19], [via2, "via2", 0.19], [via3, "via3", 0.19], [via4, "via4", 0.19],
+ [topvia1, "topvia1", 0.42], [topvia2, "topvia2", 0.9]].each do |cut, name, width|
+  square = cut.rectangles.with_bbox_width(width.um).with_bbox_height(width.um)
+  (cut - square).output("#{name}.width.1", "#{name} cut is not #{width} square")
 end
 
 [[via1, "via1", 0.22], [via2, "via2", 0.22], [via3, "via3", 0.22], [via4, "via4", 0.22],
@@ -46,16 +60,23 @@ end
   layer.space(space.um).output("#{name}.space.1", "#{name} spacing < #{space}")
 end
 
-# Every cut plus its required overhang must be covered, including a cut that
-# meets neither conductor.
-[[via1, "via1", m1, "metal1", 0.01], [via1, "via1", m2, "metal2", 0.005],
- [via2, "via2", m2, "metal2", 0.005], [via2, "via2", m3, "metal3", 0.005],
- [via3, "via3", m3, "metal3", 0.005], [via3, "via3", m4, "metal4", 0.005],
- [via4, "via4", m4, "metal4", 0.005], [via4, "via4", m5, "metal5", 0.005],
- [topvia1, "topvia1", m5, "metal5", 0.1], [topvia1, "topvia1", tm1, "topmetal1", 0.42],
- [topvia2, "topvia2", tm1, "topmetal1", 0.5], [topvia2, "topvia2", tm2, "topmetal2", 0.5]
-].each do |cut, cut_name, metal, metal_name, margin|
-  (cut.sized(margin.um) - metal).output(
+# Every cut plus its overhangs must be covered, including a cut that meets
+# neither conductor: `short` on two opposite sides and `long` on the other two,
+# in either orientation.
+[[via1, "via1", m1, "metal1", 0.01, 0.05], [via1, "via1", m2, "metal2", 0.005, 0.05],
+ [via2, "via2", m2, "metal2", 0.005, 0.05], [via2, "via2", m3, "metal3", 0.005, 0.05],
+ [via3, "via3", m3, "metal3", 0.005, 0.05], [via3, "via3", m4, "metal4", 0.005, 0.05],
+ [via4, "via4", m4, "metal4", 0.005, 0.05], [via4, "via4", m5, "metal5", 0.005, 0.05],
+ [topvia1, "topvia1", m5, "metal5", 0.1, 0.1],
+ [topvia1, "topvia1", tm1, "topmetal1", 0.42, 0.42],
+ [topvia2, "topvia2", tm1, "topmetal1", 0.5, 0.5],
+ [topvia2, "topvia2", tm2, "topmetal2", 0.5, 0.5]
+].each do |cut, cut_name, metal, metal_name, short, long|
+  wide_x = cut.sized(long.um, short.um) - metal
+  tall_y = cut.sized(short.um, long.um) - metal
+  # An uncovered part lies within `long` of its cut.
+  (cut.interacting(wide_x.sized(long.um)) &
+   cut.interacting(tall_y.sized(long.um))).output(
     "#{metal_name}.#{cut_name}.enclosure.1",
-    "#{metal_name} does not cover #{cut_name} with its #{margin} overhang")
+    "#{metal_name} does not cover #{cut_name} with its #{short} and #{long} overhangs")
 end

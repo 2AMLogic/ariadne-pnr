@@ -20,7 +20,7 @@ use ariadne_pnr::place::global::{self, GlobalPlaceOptions};
 use ariadne_pnr::route::flow;
 use json::Json;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -121,15 +121,212 @@ fn temp(name: &str) -> PathBuf {
     dir
 }
 
+/// Whether `tool` can be used. Only a tool that no `PATH` directory holds is
+/// skipped; one that is there and does not start fails the test.
 fn on_path(tool: &str, flag: &str) -> bool {
-    let ready = Command::new(tool)
+    let installed = std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| dir.join(tool).symlink_metadata().is_ok())
+    });
+    if !installed {
+        eprintln!("SKIPPED: this test needs {tool} on PATH and it is not installed");
+        return false;
+    }
+    let output = Command::new(tool)
         .arg(flag)
         .output()
-        .is_ok_and(|out| out.status.success());
-    if !ready {
-        eprintln!("SKIPPED: this test needs {tool} on PATH and it is not installed");
+        .unwrap_or_else(|why| panic!("{tool} is on PATH and does not start: {why}"));
+    assert!(
+        output.status.success(),
+        "{tool} {flag} failed with {}: {}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+/// Runs `klt drc` with the deck on `layout`, a GDS file of `dir`.
+fn klt_drc(dir: &Path, layout: &str, control: Option<&str>) -> Json {
+    std::fs::write(dir.join("route.drc"), DECK).unwrap();
+    std::fs::write(dir.join("route.rules"), RULES).unwrap();
+    let mut command = Command::new("klt");
+    command.args([
+        "drc",
+        layout,
+        "--engine",
+        "klayout",
+        "--deck-file",
+        "route.drc",
+        "--expect-rule-categories-file",
+        "route.rules",
+        "--format",
+        "json",
+    ]);
+    if let Some(control) = control {
+        command.args(["--negative-control", control]);
     }
-    ready
+    let output = command.current_dir(dir).output().expect("klt drc runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Json::parse(&stdout).unwrap_or_else(|why| {
+        panic!(
+            "no report ({why}): {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })
+}
+
+/// Hand-drawn rectangles, each group far from every other.
+#[derive(Default)]
+struct Drawing {
+    shapes: Vec<gds::Shape>,
+    groups: i64,
+}
+
+impl Drawing {
+    /// Adds rectangles `[x0, y0, x1, y1]`, in nanometres from the group's
+    /// own origin, on the named layers.
+    fn group(&mut self, rects: &[(&str, [i64; 4])]) {
+        let origin = self.groups * 200_000;
+        self.groups += 1;
+        for &(name, [x0, y0, x1, y1]) in rects {
+            let map = map();
+            let &(_, layer, datatype) = map
+                .entries()
+                .iter()
+                .find(|(layer, ..)| layer == name)
+                .expect("a mapped layer");
+            self.shapes.push(gds::Shape {
+                layer,
+                datatype,
+                rect: [x0 + origin, y0, x1 + origin, y1],
+                net: String::new(),
+            });
+        }
+    }
+
+    /// Two shapes `length` long and `width` wide, `gap` apart.
+    fn pair(&mut self, layer: &str, length: i64, width: i64, gap: i64) {
+        let upper = width + gap;
+        self.group(&[
+            (layer, [0, 0, length, width]),
+            (layer, [0, upper, length, upper + width]),
+        ]);
+    }
+
+    fn write(self, path: PathBuf) {
+        let stream = Stream {
+            top: "faults".to_owned(),
+            dbu_per_micron: 1000,
+            shapes: self.shapes,
+        };
+        std::fs::write(path, stream.gdsii().unwrap()).unwrap();
+    }
+}
+
+/// Each cut layer with its width and, for the metal below and above it, the
+/// two overhangs of its ENCLOSURE, in nanometres.
+type Cut = (&'static str, i64, [(&'static str, i64, i64); 2]);
+const CUTS: [Cut; 6] = [
+    ("Via1", 190, [("Metal1", 10, 50), ("Metal2", 5, 50)]),
+    ("Via2", 190, [("Metal2", 5, 50), ("Metal3", 5, 50)]),
+    ("Via3", 190, [("Metal3", 5, 50), ("Metal4", 5, 50)]),
+    ("Via4", 190, [("Metal4", 5, 50), ("Metal5", 5, 50)]),
+    (
+        "TopVia1",
+        420,
+        [("Metal5", 100, 100), ("TopMetal1", 420, 420)],
+    ),
+    (
+        "TopVia2",
+        900,
+        [("TopMetal1", 500, 500), ("TopMetal2", 500, 500)],
+    ),
+];
+
+/// A square of side `size` at the origin, grown by `x` and `y` on each side.
+fn grown(size: i64, x: i64, y: i64) -> [i64; 4] {
+    [-x, -y, size + x, size + y]
+}
+
+#[test]
+fn the_deck_holds_every_spacing_tier_cut_width_and_enclosure() {
+    if !(on_path("klt", "--version") && on_path("klayout", "-v")) {
+        return;
+    }
+    let (mut legal, mut faults) = (Drawing::default(), Drawing::default());
+    let mut expected = BTreeSet::new();
+
+    // (layer, length, width, the spacing its table asks for, a gap the tier
+    // below allows, the rule)
+    let mut tiers = vec![("TopMetal2", 55_000, 6000, 5000, 3000, 1)];
+    for (layer, wide, space, minimum) in [
+        ("Metal1", 500, 220, 200),
+        ("Metal2", 500, 240, 220),
+        ("Metal3", 500, 240, 220),
+        ("Metal4", 500, 240, 220),
+        ("Metal5", 500, 240, 220),
+    ] {
+        tiers.push((layer, 2000, wide, space, minimum, 1));
+        tiers.push((layer, 12_000, 11_000, 600, 400, 2));
+    }
+    for (layer, length, width, space, gap, tier) in tiers {
+        legal.pair(layer, length, width, space);
+        faults.pair(layer, length, width, gap);
+        expected.insert(format!("{}.widespace.{tier}", layer.to_lowercase()));
+    }
+
+    for (cut, size, metals) in CUTS {
+        let lower = cut.to_lowercase();
+        // Legal in both orientations.
+        for turned in [false, true] {
+            let mut rects = vec![(cut, grown(size, 0, 0))];
+            for (metal, short, long) in metals {
+                let (x, y) = if turned { (short, long) } else { (long, short) };
+                let [x0, y0, x1, y1] = grown(size, x, y);
+                // A TopMetal pad meets its 2 um width on the far sides only.
+                let width = if metal.starts_with("Top") { 2000 } else { 0 };
+                rects.push((metal, [x0, y0, x1.max(x0 + width), y1.max(y0 + width)]));
+            }
+            legal.group(&rects);
+        }
+        // A cut 40 nm narrow, under generous pads.
+        let pads = metals.map(|(metal, ..)| (metal, grown(size, 1000, 1000)));
+        faults.group(&[(cut, grown(size - 40, 0, 0)), pads[0], pads[1]]);
+        expected.insert(format!("{lower}.width.1"));
+        // One metal at a time falls short, the other is generous.
+        for (index, (metal, short, long)) in metals.into_iter().enumerate() {
+            let pad = if short < long {
+                // The smaller overhang everywhere, the larger on neither axis.
+                grown(size, short, short)
+            } else {
+                // 5 nm short on one side.
+                [5 - short, -1000, size + 1000, size + 1000]
+            };
+            faults.group(&[(cut, grown(size, 0, 0)), (metal, pad), pads[1 - index]]);
+            expected.insert(format!("{}.{lower}.enclosure.1", metal.to_lowercase()));
+        }
+    }
+
+    let dir = temp("deck");
+    legal.write(dir.join("legal.gds"));
+    faults.write(dir.join("faults.gds"));
+    let report = klt_drc(&dir, "legal.gds", Some("faults.gds"));
+    assert_eq!(
+        report.at("status").str(),
+        "clean",
+        "{} {}",
+        report.at("rule_counts").show(),
+        dir.display()
+    );
+    let report = klt_drc(&dir, "faults.gds", None);
+    let found = report.at("rule_counts").show();
+    let found: BTreeSet<String> = found
+        .trim_matches(['{', '}'])
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(found, expected, "{}", dir.display());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -262,35 +459,7 @@ fn klt_drc_passes_the_stream_and_flags_a_seeded_fault() {
     let dir = temp("drc");
     std::fs::write(dir.join("clean.gds"), clean.gdsii().unwrap()).unwrap();
     std::fs::write(dir.join("fault.gds"), fault.gdsii().unwrap()).unwrap();
-    std::fs::write(dir.join("route.drc"), DECK).unwrap();
-    std::fs::write(dir.join("route.rules"), RULES).unwrap();
-    let run = |layout: &str, control: Option<&str>| {
-        let mut command = Command::new("klt");
-        command.args([
-            "drc",
-            layout,
-            "--engine",
-            "klayout",
-            "--deck-file",
-            "route.drc",
-            "--expect-rule-categories-file",
-            "route.rules",
-            "--format",
-            "json",
-        ]);
-        if let Some(control) = control {
-            command.args(["--negative-control", control]);
-        }
-        let output = command.current_dir(&dir).output().expect("klt drc runs");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Json::parse(&stdout).unwrap_or_else(|why| {
-            panic!(
-                "no report ({why}): {stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            )
-        })
-    };
-    let report = run("clean.gds", Some("fault.gds"));
+    let report = klt_drc(&dir, "clean.gds", Some("fault.gds"));
     assert_eq!(
         report.at("status").str(),
         "clean",
@@ -310,7 +479,7 @@ fn klt_drc_passes_the_stream_and_flags_a_seeded_fault() {
     assert!(coverage.at("skipped").items().next().is_none());
     assert!(coverage.at("rules_skipped").items().next().is_none());
     assert!(coverage.at("known").boolean());
-    let faulted = run("fault.gds", None);
+    let faulted = klt_drc(&dir, "fault.gds", None);
     assert_eq!(
         faulted.at("status").str(),
         "violations",
