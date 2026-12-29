@@ -153,11 +153,16 @@ pub const MAX_LAYERS: usize = 16;
 pub const MAX_VIAS: usize = 256;
 /// The largest magnitude of a coordinate.
 pub const MAX_COORDINATE: i64 = 1 << 40;
-/// The most nodes, counted over all layers, that a graph may have.
+/// The most nodes, counted over all layers, that a graph may have: every
+/// track crossed with every stop of its layer, built moves or not. In the
+/// guided flow the tracks are those of the built window
+/// ([regions](super::inputs#regions)), not of the die.
 pub const MAX_NODES: usize = 1 << 20;
-/// The most moves a graph may have.
+/// The most moves a graph may have: the wire, via and access moves it holds.
+/// The guided flow holds only those built in the guides and near pins.
 pub const MAX_MOVES: usize = 1 << 20;
-/// The most conflict pairs a graph may have.
+/// The most conflict pairs a graph may have, among the moves it holds:
+/// different-net and same-net pairs together.
 pub const MAX_CONFLICTS: usize = 1 << 22;
 /// Maximum rectangle comparisons for explicit wire and access guide coverage per run.
 pub const MAX_GUIDE_CHECKS: usize = 8 * MAX_CONFLICTS;
@@ -418,6 +423,9 @@ pub enum DetailedError {
     TooManySpacingChecks,
     /// Checking explicit route guides exceeded the rectangle comparison budget.
     TooManyGuideChecks,
+    /// The layers or vias of inputs built in regions alone were changed
+    /// after they were derived.
+    StaleGraph,
     /// A blocked move or a move of a conflict pair is not in the graph.
     NoSuchMove(Move),
     /// A conflict pair names the same move twice.
@@ -523,6 +531,9 @@ impl fmt::Display for DetailedError {
             }
             Self::TooManySpacingChecks => f.write_str("same-net spacing comparison limit exceeded"),
             Self::TooManyGuideChecks => f.write_str("route guide comparison limit exceeded"),
+            Self::StaleGraph => {
+                f.write_str("the layers or vias changed after the inputs were derived")
+            }
             Self::NoSuchMove(m) => write!(f, "the graph has no move {m:?}"),
             Self::SelfConflict(m) => write!(f, "move {m:?} conflicts with itself"),
             Self::TooManyNets => write!(f, "more than {MAX_NETS} nets"),
@@ -601,8 +612,9 @@ pub struct Graph {
     vias: Vec<Via>,
     /// Node indices by layer: `node_base[l]..node_base[l + 1]`.
     node_base: Vec<usize>,
-    /// Wire move indices by layer: `wire_base[l]..wire_base[l + 1]`.
-    wire_base: Vec<usize>,
+    /// The lower end of each wire move, ascending; a wire's move index is
+    /// its position here.
+    wires: Vec<usize>,
     /// Via positions by via: `via_base[v]..via_base[v + 1]`, ascending.
     via_base: Vec<usize>,
     via_positions: Vec<(i64, i64)>,
@@ -732,7 +744,7 @@ impl Graph {
         blocked: &[Move],
         conflicts: &[[Move; 2]],
     ) -> Result<Self, DetailedError> {
-        Self::with_access(layers, vias, blocked, conflicts, Vec::new(), &[])
+        Self::with_access(layers, vias, blocked, conflicts, Vec::new(), &[], &|_| true)
     }
 
     pub(super) fn with_access(
@@ -742,6 +754,7 @@ impl Graph {
         conflicts: &[[Move; 2]],
         landings: Vec<Landing>,
         reserved: &[(Move, usize)],
+        built: &dyn Fn(Move) -> bool,
     ) -> Result<Self, DetailedError> {
         use DetailedError::*;
         if layers.is_empty() {
@@ -788,43 +801,49 @@ impl Graph {
             }
         }
         let mut node_base = vec![0usize];
-        let mut wire_base = vec![0usize];
         for layer in layers {
-            let tracks = layer.tracks.len();
-            let stops = layer.stops.len();
-            let total = |base: &[usize], per_track: usize| {
-                tracks
-                    .checked_mul(per_track)
-                    .and_then(|count| base.last().and_then(|&t| t.checked_add(count)))
-            };
-            let (nodes, wires) = (total(&node_base, stops), total(&wire_base, stops - 1));
-            match (nodes, wires) {
-                (Some(nodes), Some(wires)) => {
-                    node_base.push(nodes);
-                    wire_base.push(wires);
-                }
-                _ => return Err(TooManyNodes),
-            }
+            let nodes = layer
+                .tracks
+                .len()
+                .checked_mul(layer.stops.len())
+                .and_then(|count| node_base.last().and_then(|&t| t.checked_add(count)))
+                .ok_or(TooManyNodes)?;
+            node_base.push(nodes);
         }
         let nodes = node_base[layers.len()];
         if nodes > MAX_NODES {
             return Err(TooManyNodes);
         }
-        let wire_count = wire_base[layers.len()];
-        let via_limit = MAX_MOVES
-            .checked_sub(wire_count)
-            .and_then(|remaining| remaining.checked_sub(landings.len()))
-            .ok_or(TooManyMoves)?;
+        let move_limit = MAX_MOVES.checked_sub(landings.len()).ok_or(TooManyMoves)?;
+        let mut wires = Vec::new();
+        for (l, layer) in layers.iter().enumerate() {
+            let stops = layer.stops.len();
+            for track in 0..layer.tracks.len() {
+                for stop in 0..stops - 1 {
+                    let at = node_base[l] + track * stops + stop;
+                    let from = place(layers, &node_base, at).expect("a node");
+                    let to = place(layers, &node_base, at + 1).expect("a node");
+                    if built(Move::Wire { from, to }) {
+                        if wires.len() == move_limit {
+                            return Err(TooManyMoves);
+                        }
+                        wires.push(at);
+                    }
+                }
+            }
+        }
+        let wire_count = wires.len();
+        let via_limit = move_limit - wire_count;
         let mut via_positions = Vec::new();
         let mut via_base = vec![0];
-        for via in vias {
+        for (v, via) in vias.iter().enumerate() {
             let start = via_positions.len();
             let range = node_base[via.bottom]..node_base[via.bottom + 1];
             for placed in range.map(|index| place(layers, &node_base, index).expect("a node")) {
                 let Node { x, y, .. } = placed;
                 let everywhere = (via.bottom + 1..=via.top)
                     .all(|layer| node_index(layers, &node_base, Node { layer, x, y }).is_some());
-                if everywhere {
+                if everywhere && built(Move::Via { via: v, x, y }) {
                     if via_positions.len() == via_limit {
                         return Err(TooManyMoves);
                     }
@@ -839,18 +858,14 @@ impl Graph {
         let mut move_at = vec![0];
         let mut ends = Vec::with_capacity(move_count);
         let mut cost = Vec::with_capacity(move_count);
-        for (l, layer) in layers.iter().enumerate() {
-            let stops = layer.stops.len();
-            for track in 0..layer.tracks.len() {
-                for stop in 0..stops - 1 {
-                    let at = node_base[l] + track * stops + stop;
-                    move_nodes.extend([at, at + 1]);
-                    move_at.push(move_nodes.len());
-                    ends.push([at, at + 1]);
-                    let length = (layer.stops[stop + 1] - layer.stops[stop]) as u64;
-                    cost.push(length * u64::from(layer.wire_cost));
-                }
-            }
+        for &at in &wires {
+            move_nodes.extend([at, at + 1]);
+            move_at.push(move_nodes.len());
+            ends.push([at, at + 1]);
+            let Node { layer: l, x, y } = place(layers, &node_base, at).expect("a node");
+            let next = place(layers, &node_base, at + 1).expect("a node");
+            let length = x.abs_diff(next.x) + y.abs_diff(next.y);
+            cost.push(length * u64::from(layers[l].wire_cost));
         }
         for (v, via) in vias.iter().enumerate() {
             let range = via_base[v]..via_base[v + 1];
@@ -897,7 +912,7 @@ impl Graph {
             layers: layers.to_vec(),
             vias: vias.to_vec(),
             node_base,
-            wire_base,
+            wires,
             via_base,
             via_positions,
             coords,
@@ -1018,18 +1033,11 @@ impl Graph {
     /// Move at `index` in graph order. Wires are ordered by layer, track
     /// and stop, vias by definition and position, then accesses by [`AccessId`].
     pub fn get(&self, index: usize) -> Option<Move> {
-        let wires = self.wire_base[self.layers.len()];
+        let wires = self.wires.len();
         if let Some(landing) = self.landing(index) {
             return Some(Move::Access(landing.id));
         }
-        if index < wires {
-            let l = (0..self.layers.len())
-                .rev()
-                .find(|&l| self.wire_base[l] <= index)?;
-            let stops = self.layers[l].stops.len();
-            let local = index - self.wire_base[l];
-            let (track, stop) = (local / (stops - 1), local % (stops - 1));
-            let at = self.node_base[l] + track * stops + stop;
+        if let Some(&at) = self.wires.get(index) {
             Some(Move::Wire {
                 from: place(&self.layers, &self.node_base, at)?,
                 to: place(&self.layers, &self.node_base, at + 1)?,
@@ -1066,7 +1074,7 @@ impl Graph {
                 if local % stops == stops - 1 {
                     return None;
                 }
-                Some(self.wire_base[from.layer] + local - local / stops)
+                self.wires.binary_search(&a.min(b)).ok()
             }
             Move::Via { via, x, y } => {
                 if via >= self.vias.len() {
@@ -1076,7 +1084,7 @@ impl Graph {
                 let rank = self.via_positions[range.clone()]
                     .binary_search(&(x, y))
                     .ok()?;
-                Some(self.wire_base[self.layers.len()] + range.start + rank)
+                Some(self.wires.len() + range.start + rank)
             }
         }
     }
