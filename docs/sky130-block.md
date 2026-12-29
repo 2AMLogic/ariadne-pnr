@@ -262,8 +262,9 @@ allows 2²⁵ = 33 554 432 rectangle comparisons per run to check moves against
 the nets' guides, and compared each move again every time a search reached
 it, in every negotiation iteration. A net's guide does not change during a
 run, so the router now compares a move once per net and keeps the answer
-(#287). The limit and the unit it counts are unchanged, and it is still a
-typed error to exceed it.
+(#287). That change left the limit and its unit as they were; #316 has since
+[raised it](#serv-in-the-router-316) to 2²⁸ for SERV. It is still a typed
+error to exceed it.
 
 Measured on 2026-12-29 on the engine's `placed.def` with
 `examples/route_graph`, the limit lifted in a scratch build for "before":
@@ -367,14 +368,15 @@ no longer stands between it and a routed DEF. The guided detailed search
 over those nets then stopped at `TooManyGuideChecks`, on the whole-die graph
 and on the built one alike; that limit is [step 5](#5-the-route-guide-comparison-limit-fixed).
 
-**SERV does not fit yet.** On the placement of
+**SERV did not fit at that revision** (see
+[SERV in the router](#serv-in-the-router-316)). On the placement of
 [SERV on SKY130](placement-serv-sky130.md) (591 cells, a 146.79 um die),
 access derivation and the global route finish, and the guided input
 derivation stops with the typed `Inputs(Kernel(TooManyMoves))`: its guides
 cover more than 2^20 moves. The whole-die derivation stops with
 `Kernel(TooManyMoves)`. Both runs of each block printed the same bytes.
 
-To reproduce, from a checkout of that revision with the prerequisites under
+To reproduce, from a checkout of `77d1c93` with the prerequisites under
 [Reproducing](#reproducing):
 
 ```sh
@@ -398,6 +400,137 @@ done
 On the committed routing fixture the DEF and report of `ariadne-route` are
 byte for byte those of the whole-die build at `01bd911`: no change in
 wirelength or via count.
+
+## SERV in the router (#316)
+
+SERV's guided graph was too large for two reasons. It has 1,204,209 moves,
+over the former limit of 2²⁰, and 16,844,981 conflict pairs, four times the
+limit of 2²². The pairs were also the memory: with the limits lifted in a
+scratch build of `a4320d5`, listing them took a peak of 4.63 GiB.
+
+The search does not need the pairs listed. For each move it prices it needs
+the number of other nets' routes in conflict with it, and a run can keep that
+number by adding the conflicts of each move a route takes. So a build limited
+to regions now lists no pair: its graph derives a move's conflicts from the
+drawn shapes when a route first takes the move, and memory follows the
+routes. The routing is the same as with listed pairs. The whole-die build
+(`inputs::derive`) still lists them. Tiles or net groups would have split the
+negotiation; this keeps it whole.
+
+### The size of the guided build
+
+`examples/route_graph` on the placed DEF. A move has one cause, the first that
+applies:
+
+- **Guide**: all its nodes are in the union of the nets' guides.
+- **ExtraLayer**: all its nodes are in the regions, but only counting the
+  layers opened beside the layer of a net whose candidates lie on one layer.
+- **PinAccess**: some node is in a pin access region, or the move is a
+  terminal's attachment.
+
+The overlap is the column *also pin access*: moves counted under Guide or
+ExtraLayer that have a node in a pin access region. A via counts on its bottom
+layer. A conflict pair is counted once, with whichever of its two moves has
+the later cause in that list, the lower move in graph order on a tie. No via
+is already drawn, and `met5` holds no move.
+
+| Layer, cause | Moves | also pin access | Shapes | Different-net pairs | Same-net pairs |
+|---|---|---|---|---|---|
+| `li1` Guide | 295,030 | 291,347 | 740,920 | 3,379,960 | 1,524,940 |
+| `li1` PinAccess | 235,988 | | 592,821 | 2,292,853 | 1,267,395 |
+| `met1` Guide | 364,737 | 116,411 | 903,447 | 4,857,384 | 538,710 |
+| `met1` ExtraLayer | 3,036 | 2,340 | 7,716 | 41,406 | 4,680 |
+| `met1` PinAccess | 33,066 | | 99,591 | 609,504 | 110,093 |
+| `met2` Guide | 184,382 | 34,425 | 353,912 | 895,055 | 169,530 |
+| `met2` ExtraLayer | 1,065 | 1,065 | 3,195 | 6,760 | 2,130 |
+| `met2` PinAccess | 34,701 | | 93,281 | 582,041 | 56,980 |
+| `met3` Guide | 31,178 | 5,640 | 40,158 | 274,145 | 8,980 |
+| `met3` ExtraLayer | 321 | 87 | 321 | 3,408 | 0 |
+| `met3` PinAccess | 17,793 | | 46,561 | 180,606 | 27,920 |
+| `met4` Guide | 2,912 | 0 | 2,912 | 10,501 | 0 |
+| **Total** | **1,204,209** | **451,315** | **2,884,835** | **13,133,623** | **3,711,358** |
+
+The 846,754 nodes are the whole cropped window, built or not. By the same
+causes (a node in none of the regions is *unused*):
+
+| Layer | Guide | ExtraLayer | PinAccess | unused |
+|---|---|---|---|---|
+| `li1` | 73,381 | 0 | 48,819 | 84,512 |
+| `met1` | 95,997 | 702 | 598 | 109,199 |
+| `met2` | 100,129 | 0 | 3,348 | 103,235 |
+| `met3` | 26,985 | 321 | 2,467 | 73,475 |
+| `met4` | 2,948 | 0 | 0 | 100,084 |
+| `met5` | 0 | 0 | 0 | 20,554 |
+
+### The search
+
+All 696 nets of the inputs have access at every terminal; none is left out.
+The guided search runs its 50 iterations and does not converge. The first
+pass over all 696 nets leaves 41 terminals unjoined and 12,951 violations.
+
+| Over the 50 iterations | Used | Limit |
+|---|---|---|
+| conflict entries held for used moves | 1,694,033 | 16,777,216 |
+| shape comparisons to derive them | 77,880,776 | 268,435,456 |
+| guide comparisons | 87,357,525 | 268,435,456 (was 33,554,432) |
+
+These three were printed by a temporary line at the end of
+`route::detailed`'s run, which is not committed.
+
+The limits that changed:
+
+| Limit | Was | Is | Counts |
+|---|---|---|---|
+| `MAX_MOVES` | 2²⁰ | 2²¹ | per graph, as before |
+| `MAX_GUIDE_CHECKS` | 2²⁵ | 2²⁸ | per run, as before |
+| `MAX_HELD_CONFLICTS` | new | 2²⁴ | per run: entries of the moves routes have used |
+| `MAX_HELD_CONFLICT_PROBES` | new | 2²⁸ | per run: comparisons spent on those moves |
+| `MAX_CONFLICTS` | 2²² | 2²² | per graph, listed pairs only |
+
+The shape and index budgets of the input build scale with `MAX_MOVES`. The
+two raised limits are not where the memory was: the moves of SERV fit in the
+bound below, and `MAX_GUIDE_CHECKS` bounds the work of checking each net's
+moves against its own guide, of which SERV's first pass alone takes 82.7
+million. The whole-die derivation of SERV still stops with `TooManyMoves`.
+
+### Time and memory
+
+Measured on 2026-12-29 with rustc 1.100.0, release build, on a shared
+16-vCPU worker (Xeon Platinum 8488C, 30 GiB) under a load average of 60 to 80, so the times are
+rough. `ariadne-route`, the flow without the placement stages, on the placed
+DEF of each block; "base" is `a4320d5`. Peak is the maximum resident set size
+of `/usr/bin/time -v`.
+
+| Block | Build | Time | Peak | Result |
+|---|---|---|---|---|
+| counter | base | 7.7 s, 7.7 s | 220 MiB | `Unrouted` after 50 iterations |
+| counter | #316 | 20.0 s, 5.4 s | 89 MiB | the same error, byte for byte |
+| SERV | base | 15.5 s | 545 MiB | stops in input derivation: more than 1,048,576 moves |
+| SERV | #316 | 6 min 50 s, 6 min 30 s | 1,065 MiB | `Unrouted` after 50 iterations |
+
+SERV fits within **2 GiB** by this command. `route_graph`, which also splits
+and counts the pairs, peaks at 2.27 GiB on SERV. Two SERV runs printed the
+same error, byte for byte.
+
+**The next stop is convergence.** After 50 iterations SERV has 6,811
+findings, so the flow writes no DEF. The first 20, which the error prints, are
+all `Inaccessible` terminals. Their causes, and the mix of the rest, have not
+been investigated.
+
+To reproduce, from this revision, prepare `$counter` and `$serv` with the
+commands under [the graph limited to the guides](#the-graph-limited-to-the-guides-271), then:
+
+```sh
+cargo build --release -p ariadne-pnr --bin ariadne-route --example route_graph \
+    --target-dir target
+for def in "$counter $counter/build/placed.def" "$serv $serv/placement/engine/placed.def"; do
+    set -- $def
+    /usr/bin/time -v target/release/ariadne-route --lef "$1/submission/tech.lef" \
+        --lef "$1/submission/cells.lef" --def "$2" --def-out "$work/routed.def"
+done
+target/release/examples/route_graph "$serv/submission/tech.lef" \
+    "$serv/submission/cells.lef" "$serv/placement/engine/placed.def"
+```
 
 ## The OpenROAD reference
 

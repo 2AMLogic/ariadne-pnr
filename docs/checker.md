@@ -192,6 +192,7 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | `power_connected` | `pins` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`, either outright or as `( * pinName )`, and so is every such top-level pin. An outright connection takes precedence over a wildcard one. A pin no net names fails as `power_pin_disconnected`; one on a net of another use, or of no declared use, as `power_pin_wrong_use`. Each pin counts `pins` and each matched one `connected` |
 | | `klt_components` | The same run: every pin of each supply net must lie on the component the net's other pins lie on. One apart fails as `power_pin_unreached`, naming the pin, and a supply net that shares a component with another net as `power_net_short`. What is `unverified` is as for `nets_routed` |
 | | `def_geometry` | The same for the nets of `USE POWER` or `GROUND`, whose shorts fail as `power_net_short`; their metal is held to `AREA` too |
+| `antenna_ratios` | `process_antenna` | Every gate of every signal net stays within the LEF's process antenna ratios at every fabrication step ([below](#the-antenna-check)). One beyond a limit fails as `antenna_ratio`. What cannot be evaluated is `unverified` |
 | `drc_clean` | `klt_drc` | `klt drc` on `submission.gds` with the request's deck. `status: clean` passes and records the deck's name, content hash, release state, the `klt` and KLayout versions, the rules checked and skipped and the layers in the stream no rule covers; `violations` fails, one `drc_violation` per finding up to `max_findings`, subject the rule, with `violations` counting the deck's own total. `clean_partial` is `coverage_partial`, `coverage_unknown` and `not_checked` are `coverage_unknown`, and a deck that does not run is `tool_failed`: all `unverified`. No deck named is `deck_missing`, no layout `layout_missing`, a layout that cannot be read `input_unreadable`, no `klt` `tool_missing` |
 
 A bus bit is compared by the index its declaration gives it, so a bus that
@@ -371,6 +372,112 @@ findings share the check's `max_findings` bound and are ordered by net, layer
 and bounding box; `under_area` counts them all. A net with a part that cannot
 be drawn reports them as `unverified`.
 
+### The antenna check
+
+`antenna_ratios` needs the submitted DEF and the LEF files and no external
+tool. It follows the *LEF/DEF 5.8 Language Reference*, Appendix C,
+"Calculating and Fixing Process Antenna Violations", and the antenna
+statements of "Layer (Routing)", "Layer (Cut)" and "Macro Pin".
+
+**Every request is judged by it.** A request whose LEF states no antenna
+ratio is `unverified` with `antenna_rules_missing`. Such a request can no
+longer reach the verdict `pass`: `ariadne-check` exits 3 where it could exit 0
+before. A violation makes the verdict `fail` and the exit status 1.
+
+**Steps and nodes.** The steps are the routing and cut layers in LEF
+declaration order, bottom first. At a step only the metal of that layer and
+those below exists. A node is what it connects: same-layer shapes that overlap
+or share an edge, a cut and the routing metal next below or above that it
+overlaps, and the shapes of one pin `PORT`. A diode or a driver therefore
+protects a gate only from the step at which it is connected. The metal is
+that of the [DEF geometry check](#the-def-geometry-check): wires with their
+ends, `RECT` patches, via pads and cuts, and pin shapes.
+
+**Ratios**, per gate pin, on each layer the pin's node has metal on:
+
+| Kind | Value | Limits |
+|---|---|---|
+| `partial_area` | `max(0, factor * area * reduce - minus * diff) / (gate + plus * diff)` | `ANTENNAAREARATIO`, `ANTENNADIFFAREARATIO` |
+| `partial_side_area` | `sidefactor * side / (gate + plus * diff)`, routing layers only | `ANTENNASIDEAREARATIO`, `ANTENNADIFFSIDEAREARATIO` |
+| `cumulative_area` | the partial ratio plus the cumulative one of the previous layer of the same type, or of the other type under `ANTENNACUMROUTINGPLUSCUT` | `ANTENNACUMAREARATIO`, `ANTENNACUMDIFFAREARATIO` |
+| `cumulative_side_area` | the partial side ratios of the routing layers so far | `ANTENNACUMSIDEAREARATIO`, `ANTENNACUMDIFFSIDEAREARATIO` |
+
+`area` is the union of the node's shapes on the layer plus its pins'
+`ANTENNAPARTIALMETALAREA` (`ANTENNAPARTIALCUTAREA` on a cut layer). `side` is
+the perimeter of that union times `THICKNESS`, plus
+`ANTENNAPARTIALMETALSIDEAREA`. `gate` and `diff` sum `ANTENNAGATEAREA` and
+`ANTENNADIFFAREA` over the node's pins. A ratio equal to its limit passes.
+Without diffusion the limit is the smaller of `…AREARATIO` and, when it is a
+`PWL` or the layer states `ANTENNAGATEPLUSDIFF`, `…DIFFAREARATIO` at zero;
+with diffusion it is `…DIFFAREARATIO` alone. Each oxide model is judged with
+its own gate areas and layer statements. A repeated statement's last value is
+in force.
+
+A finding's subject is the net, and its message names the instance pin,
+layer, kind, ratio, limit and oxide model. Findings are ordered by net, then
+layer, pin, model and kind, and bounded by `max_findings`.
+
+**Assumptions**, where the reference is silent or unclear:
+
+- A `PWL` holds its first and last value beyond its points.
+- `ANTENNAAREADIFFREDUCEPWL` and `ANTENNAAREAMINUSDIFF` apply to drawn and
+  cut area, not to side area, which can only raise a side ratio.
+- A pin's gate or diffusion area with `LAYER` holds from that layer up to the
+  next one named; a partial area holds on its own layer. Without `LAYER`
+  either holds on every layer from the pin's own.
+- Supply nets are not judged (`supply_nets_not_judged` counts them). A
+  top-level pin brings metal and neither gate nor diffusion.
+
+**Left `unverified`:** an input pin with neither `ANTENNAGATEAREA` nor
+`ANTENNADIFFAREA` (`gate_area_missing`); a side-area limit where metal lies on
+a layer without `THICKNESS` (`thickness_missing`); gate areas under an oxide
+model no layer states a ratio for; wiring that cannot be drawn, with the
+codes of the DEF geometry check, in which case a ratio over its limit is
+`unverified` too; and a net whose result depends on wire ends under
+`NOWIREEXTENSIONATPIN`. `ANTENNAMAX*CAR`, for hierarchical blocks, is not
+read: such a LEF does not load. The check repairs nothing.
+
+#### Comparison with OpenROAD
+
+[`scripts/checker/antenna.py`](../scripts/checker/antenna.py) gives
+`ariadne-check` and OpenROAD `check_antennas` the same LEF and DEF paths,
+prints the input hashes and versions, and compares the violating nets. A
+missing tool or input is reported as `"status": "skipped"`.
+
+```sh
+cargo build --release -p ariadne-pnr --bin ariadne-check
+python3 scripts/checker/antenna.py --checker target/release/ariadne-check \
+  --lef ariadne-pnr/tests/fixtures/antenna/antenna.lef \
+  --def ariadne-pnr/tests/fixtures/antenna/antenna.def --expect long
+python3 scripts/checker/antenna.py --checker target/release/ariadne-check \
+  --lef $SUBMISSION/tech.lef --lef $SUBMISSION/cells.lef \
+  --def $SUBMISSION/routed.def
+```
+
+Measured on 2026-12-29 with OpenROAD `26Q3-1510-g6cb3f2b704`. The SKY130
+inputs are the counter [baseline](checker-baselines.md) with `sky130A`
+open_pdks `f6eeac7dad085ffcc829ccfd721f7b4ce39edcf7`, synthesized with Yosys
+`0.67+post` and routed by `klt 0.10.16.dev169+gb56da446577e` on the host
+OpenROAD, not in the baseline's pinned container. SHA-256: `tech.lef`
+`5de46c6f…`, `cells.lef` `3a3ea4e9…`, `routed.def` `bb8b3e04…`, `tight.tlef`
+`c9bfd51a…`.
+
+| Inputs | `ariadne-check` | OpenROAD |
+|---|---|---|
+| The fixture | net `long`, 2.1 over 1.5 | net `long`, 2.00 over 1.50 |
+| SKY130 counter: 73 signal nets, 147 gate pins | no violation, nothing `unverified` | no violation |
+| The same with every ratio limit divided by 100 | 72 nets | the same 72 nets |
+
+The third row uses a copy of the PDK's technology LEF with the ratio of every
+`PWL` point divided by 100, to make the rules bite; it is no process rule.
+
+The sets agree; individual ratios differ where pin shapes matter. This
+version of OpenROAD leaves the area of pin shapes out of a node's metal
+(0.01 um2 in the fixture, hence 2.1 against 2.00), while the reference adds it
+("Macro Pin", `ANTENNAPARTIALMETALAREA`). This checker therefore reports ratios
+at least as high, including extra layers of a violating net, such as the side
+area of `li1` pins in the third row.
+
 ## Metrics
 
 Each metric is `measured`, with a value and the basis it holds under, or
@@ -515,6 +622,9 @@ others it found, mean on two real designs.
   visible, not silent.
 
 ## Tests and evidence
+
+`cargo test -p ariadne-pnr --test check_antenna` holds `antenna_ratios` to
+ratios worked out by hand, and needs no tool.
 
 `cargo test -p ariadne-pnr --test check` seeds one fault per gate into a copy
 of the fixture. The tests that need `yosys` and `klt` print `SKIPPED` and

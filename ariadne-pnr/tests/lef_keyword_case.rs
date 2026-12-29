@@ -124,7 +124,7 @@ fn keywords_parse_in_any_ascii_case() {
 #[test]
 fn cell_file_keywords_and_classes_parse_in_any_ascii_case() {
     let upper = lef::parse(OMITTED).unwrap();
-    assert_eq!(upper.omitted.statements(), 6);
+    assert_eq!(upper.omitted.statements(), 4);
     for recased in [
         recase_keywords(OMITTED, str::to_ascii_lowercase),
         recase_keywords(OMITTED, mixed_case),

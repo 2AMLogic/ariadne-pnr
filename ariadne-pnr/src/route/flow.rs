@@ -405,17 +405,20 @@ impl Guides {
         inputs: &Inputs,
         supply: &Supply,
     ) -> Result<Vec<Vec<(usize, Rect)>>, detailed::DetailedError> {
-        self.widened(inputs, supply, &BTreeSet::new())
+        self.layered_beside(inputs, supply, &BTreeSet::new())
+            .map(|(regions, _)| regions)
     }
 
-    /// [`Self::layered`], with every cell of each net of `open` also opening
-    /// the layers a via from the cell's layer occupies.
-    fn widened(
+    /// [`Self::layered`], with the graph layers it opened beside each net's
+    /// own, and with every cell of each net of `open` also opening the layers
+    /// a via from the cell's layer occupies.
+    #[allow(clippy::type_complexity)]
+    fn layered_beside(
         &self,
         inputs: &Inputs,
         supply: &Supply,
         open: &BTreeSet<usize>,
-    ) -> Result<Vec<Vec<(usize, Rect)>>, detailed::DetailedError> {
+    ) -> Result<(Vec<Vec<(usize, Rect)>>, Vec<BTreeSet<usize>>), detailed::DetailedError> {
         inputs.check_guide_count(self.nets.len())?;
         // The via spans choose the layers to open below, and a caller may
         // have changed them since `inputs` was derived.
@@ -442,6 +445,7 @@ impl Guides {
             .map(|layer| (inputs.layer_name(layer), layer))
             .collect();
         let mut regions = Vec::with_capacity(self.nets.len());
+        let mut extra = Vec::with_capacity(self.nets.len());
         for (net, cells) in self.nets.iter().enumerate() {
             // A net whose cells all lie on one layer cannot change track
             // there. The other graph layers a via from that layer occupies
@@ -475,8 +479,9 @@ impl Guides {
                 }
             }
             regions.push(region);
+            extra.push(beside);
         }
-        Ok(regions)
+        Ok((regions, extra))
     }
 
     /// The number of cells by layer name over every net, in stack order.
@@ -583,6 +588,10 @@ pub struct Prepared {
     pub guides: Guides,
     /// [`Guides::layered`], what each net is routed inside.
     pub regions: Vec<Vec<(usize, Rect)>>,
+    /// The union of the regions without the layers opened beside a net's own
+    /// (the `regions` of a net whose candidates lie on one layer), grown as
+    /// the build grows them: what [`Inputs::graph_split`] counts as the guide.
+    pub guide_area: Vec<(usize, Rect)>,
     /// The inputs, with moves built in the regions and near pins alone.
     pub inputs: Inputs,
 }
@@ -604,7 +613,7 @@ pub fn guided_inputs(
 struct Widening {
     /// [`Inputs::pin_tracks`] of the first attempt.
     pin_tracks: Vec<(usize, i64)>,
-    /// The nets whose guides [`Guides::widened`] opens.
+    /// The nets whose guides [`Guides::layered_beside`] opens.
     open: BTreeSet<usize>,
 }
 
@@ -678,8 +687,8 @@ fn prepare(
         });
     }
     let guides = guides(&supply, &candidates, &coarse)?;
-    let regions = guides
-        .widened(near, &supply, &widening.open)
+    let (regions, beside) = guides
+        .layered_beside(near, &supply, &widening.open)
         .map_err(Error::Detailed)?;
     // The union of the guides, each distinct rectangle once, with the margin
     // the detailed search adds. An out-of-range margin is its error to give.
@@ -687,15 +696,24 @@ fn prepare(
         .detailed
         .expansion
         .clamp(0, detailed::MAX_COORDINATE);
-    let union: BTreeSet<(usize, [i64; 4])> = regions
-        .iter()
-        .flatten()
-        .map(|&(layer, r)| (layer, [r.x0, r.y0, r.x1, r.y1]))
-        .collect();
-    let union: Vec<_> = union
-        .into_iter()
-        .map(|(layer, [x0, y0, x1, y1])| (layer, Rect { x0, y0, x1, y1 }.grown(margin)))
-        .collect();
+    let grown_union = |skip: &[BTreeSet<usize>]| -> Vec<(usize, Rect)> {
+        let union: BTreeSet<(usize, [i64; 4])> = regions
+            .iter()
+            .enumerate()
+            .flat_map(|(net, region)| {
+                region
+                    .iter()
+                    .filter(move |(layer, _)| !skip.get(net).is_some_and(|s| s.contains(layer)))
+            })
+            .map(|&(layer, r)| (layer, [r.x0, r.y0, r.x1, r.y1]))
+            .collect();
+        union
+            .into_iter()
+            .map(|(layer, [x0, y0, x1, y1])| (layer, Rect { x0, y0, x1, y1 }.grown(margin)))
+            .collect()
+    };
+    let union = grown_union(&[]);
+    let guide_area = grown_union(&beside);
     let inputs = inputs::derive_within(&design, technology, &union, &widening.pin_tracks)
         .map_err(Error::Inputs)?;
     // The guides are per net of `near`, and hold its candidates. Both hold in
@@ -709,6 +727,7 @@ fn prepare(
         coarse,
         guides,
         regions,
+        guide_area,
         inputs,
     })
 }
@@ -758,6 +777,7 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
         guides,
         regions,
         inputs,
+        ..
     } = prepared;
     if !routing.success {
         return Err(unrouted(&routing));

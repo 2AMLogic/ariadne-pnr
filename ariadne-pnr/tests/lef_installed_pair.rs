@@ -176,7 +176,6 @@ fn the_pair_check_reads_keywords_in_any_ascii_case() {
         ("BUSBITCHARS", "BusBitChars"),
         ("NOWIREEXTENSIONATPIN", "nowireextensionatpin"),
         ("SHAPE", "shape"),
-        ("ANTENNAGATEAREA", "AntennaGateArea"),
         ("NETEXPR", "NetExpr"),
     ];
     // The cell file alone departs from upper case.
@@ -198,7 +197,6 @@ fn the_pair_check_reads_keywords_in_any_ascii_case() {
         [
             ("BUSBITCHARS", "BusBitChars"),
             ("DIVIDERCHAR", "dividerchar"),
-            ("THICKNESS", "Thickness"),
         ]
     );
     assert_eq!(

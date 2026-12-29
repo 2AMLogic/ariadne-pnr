@@ -131,6 +131,13 @@
 //! track positions expanded before the cut, and two far-apart regions keep
 //! the nodes, but not the moves, between them.
 //!
+//! The moves follow the guides, but their conflict pairs outnumber them about
+//! fourteen to one, so a region build lists no pair (#316). Its graph derives
+//! the conflicts of a move from the drawn shapes when a route first takes it
+//! ([`detailed`](super::detailed#obstacles-conflicts-and-nodes)), and memory
+//! follows the routes. [`Inputs::graph_split`] breaks the size of such a build
+//! down by layer and cause.
+//!
 //! # Obstacles
 //!
 //! Obstacles include macro `OBS`, macro and top-level pin shapes on routing
@@ -243,21 +250,29 @@
 //! [`detailed::MAX_NODES`] raw track positions can be expanded across all layers. Coordinate ranges
 //! and track/stop products are checked before allocation. The geometry build
 //! admits up to 2¹⁶ rectangles across all stored via definitions,
-//! 2²⁰ placed obstacle rectangles, 2²² graph wire/via rectangles,
-//! 2²² candidate access rectangles, 2²⁴ spatial index entries per index,
-//! 2²⁶ index probes to find conflicts, and 2²⁵ shape comparisons each for
-//! same-net cut exclusions, endpoint contacts and, in each routing
-//! iteration, potential same-net spacing gaps. A conflict probe is one index entry of a later move
-//! met by a shape's clearance box. A move's own entries and those of earlier
-//! moves are skipped, so only the earlier move of a pair queries the later one;
-//! a shape indexed in several of the queried cells costs a probe for each.
+//! 2²⁰ placed obstacle rectangles, 2²³ graph wire/via rectangles,
+//! 2²³ candidate access rectangles, 2²⁵ spatial index entries per index, and
+//! 2²⁵ shape comparisons each for same-net cut exclusions, endpoint contacts
+//! and, in each routing iteration, potential same-net spacing gaps.
+//!
+//! Conflicts are bounded by what holds them. The whole-die build lists every
+//! pair: at most [`detailed::MAX_CONFLICTS`] per build, found with 2²⁶ index
+//! probes, where a probe is one index entry of a later move met by a shape's
+//! clearance box. A move's own entries and those of earlier moves are skipped,
+//! so only the earlier move of a pair queries the later one; a shape indexed
+//! in several of the queried cells costs a probe for each. A build limited to
+//! regions lists none. Its graph derives a move's conflicts when a route first
+//! takes the move, and the kernel bounds what one run holds:
+//! [`detailed::MAX_HELD_CONFLICTS`] entries and
+//! [`detailed::MAX_HELD_CONFLICT_PROBES`] comparisons, there counting every
+//! index entry of another move.
 //! Polygon decomposition has a cumulative budget of 4,000,000 slab-edge
 //! visits. Cut grouping, pad connectivity and enclosure checks share a
 //! 4,000,000-comparison budget. Exceeding a budget returns [`Error::WorkLimit`].
 
 use super::detailed::{
-    self, wire_rect, AccessId, Candidate, DetailedError, Direction, Graph, Landing, Layer, Move,
-    Net, Node, Options, Routing, Via, MAX_CANDIDATES, MAX_FACTOR,
+    self, wire_rect, AccessId, Candidate, ConflictSource, DetailedError, Direction, Graph, Landing,
+    Layer, Move, Neighbours, Net, Node, Options, Routing, Via, MAX_CANDIDATES, MAX_FACTOR,
 };
 use crate::def::{
     self, Axis, Blockage, BlockagePurpose, Component, Design, Net as DefNet, PhysicalNet, PinName,
@@ -272,6 +287,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// The most findings in [`Inputs::findings`].
 pub const MAX_FINDINGS: usize = 100;
@@ -282,7 +298,7 @@ const MAX_CUTS: i64 = 4096;
 /// Bound retained via geometry, including definitions usable only as obstacles.
 const MAX_VIA_DEFINITION_SHAPES: usize = 1 << 16;
 /// Bound the rectangles expanded from all placed obstacles.
-const MAX_OBSTACLE_SHAPES: usize = detailed::MAX_MOVES;
+const MAX_OBSTACLE_SHAPES: usize = 1 << 20;
 /// Bound expansion of via arrays across all graph positions.
 const MAX_MOVE_SHAPES: usize = 4 * detailed::MAX_MOVES;
 /// Maximum total postings in a spatial index.
@@ -312,9 +328,11 @@ pub struct GraphCounts {
     pub shapes: usize,
     /// Different-net conflict pairs of built moves. With
     /// [`Self::same_net_conflicts`] against [`detailed::MAX_CONFLICTS`].
-    pub conflicts: usize,
-    /// Same-net conflict pairs of built moves.
-    pub same_net_conflicts: usize,
+    /// `None` for a build limited to regions, which lists no pair
+    /// ([`Inputs::conflict_totals`] counts them).
+    pub conflicts: Option<usize>,
+    /// Same-net conflict pairs of built moves, `None` likewise.
+    pub same_net_conflicts: Option<usize>,
 }
 /// Total slab-edge visits allowed when slicing rectilinear polygons in one derivation.
 const MAX_POLYGON_WORK: usize = 4_000_000;
@@ -593,6 +611,44 @@ impl Omissions {
     }
 }
 
+/// Why a build limited to regions holds a move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cause {
+    /// Every node of the move is in the guide area.
+    Guide,
+    /// Every node is in a region, but not every one in the guide area: the
+    /// move needs a layer opened beside a net's own.
+    ExtraLayer,
+    /// Not held by the regions: some node is in a pin access region, or the
+    /// move is a terminal's attachment.
+    PinAccess,
+    /// None of these: a via the design already draws.
+    DrawnVia,
+}
+
+/// The part of a built graph on one layer and held for one cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Split {
+    /// Graph layer: of a wire or attachment, and of the bottom of a via.
+    pub layer: usize,
+    /// Why the moves are held. A move has one cause, the first of
+    /// [`Cause`]'s order that applies.
+    pub cause: Cause,
+    /// Nodes of the built window on the layer, by the same order of cause;
+    /// the nodes in no region are under [`Cause::DrawnVia`].
+    pub nodes: usize,
+    pub moves: usize,
+    /// The moves of [`Cause::Guide`] or [`Cause::ExtraLayer`] that also have
+    /// a node in a pin access region: the overlap.
+    pub also_pin_access: usize,
+    pub shapes: usize,
+    /// Different-net pairs. A pair is counted once, with whichever of its two
+    /// moves has the later cause, the lower in graph order on a tie.
+    pub conflicts: usize,
+    /// Same-net pairs, counted likewise.
+    pub same_net_conflicts: usize,
+}
+
 /// The kernel's inputs derived from a design.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inputs {
@@ -603,9 +659,14 @@ pub struct Inputs {
     routing_spacing: Vec<(String, RoutingSpacing)>,
     /// The moves no net may use, in graph order.
     pub blocked: Vec<Move>,
-    /// The pairs of moves too close for two nets, in graph order.
+    /// What the moves draw and the rules between them.
+    drawing: Drawing,
+    /// The pairs of moves too close for two nets, in graph order. Empty for a
+    /// build limited to regions, whose graph derives the pairs of a move when
+    /// asked ([`Graph::conflicts_of`]).
     pub conflicts: Vec<[Move; 2]>,
-    /// The pairs of moves whose cuts are too close for one net, in graph order.
+    /// The pairs of moves whose cuts are too close for one net, in graph order;
+    /// empty likewise.
     pub same_net_conflicts: Vec<[Move; 2]>,
     /// Otherwise clear vias excluded for the owners of nearby existing cuts.
     excluded: Vec<(Move, usize)>,
@@ -678,7 +739,180 @@ impl Inputs {
         graph.exclude_moves(&self.excluded)?;
         graph.reuse_vias(&self.reused_vias)?;
         self.contacts.install(&mut graph, &self.nets)?;
+        if self.built.is_some() {
+            let nearby = self.nearby(&graph)?;
+            graph.derive_conflicts(Arc::new(nearby));
+        }
         Ok(graph)
+    }
+
+    /// The shapes of every move of `graph`, indexed for conflict derivation.
+    fn nearby(&self, graph: &Graph) -> Result<Nearby, DetailedError> {
+        let mut shapes = Vec::new();
+        let mut at = vec![0];
+        let mut owner = Vec::new();
+        for m in 0..graph.move_count() {
+            let id = graph.get(m).expect("a move of the graph");
+            match id {
+                Move::Access(id) => {
+                    let access = self
+                        .access(id)
+                        .ok_or(DetailedError::NoSuchMove(Move::Access(id)))?;
+                    shapes.extend(self.drawing.access(access));
+                }
+                _ => shapes.extend(self.drawing.drawn(id)),
+            }
+            if shapes.len() > MAX_MOVE_SHAPES {
+                return Err(DetailedError::TooManyConflictProbes);
+            }
+            owner.resize(shapes.len(), u32::try_from(m).expect("within MAX_MOVES"));
+            at.push(shapes.len());
+        }
+        // The shape and index budgets were met when these inputs were derived.
+        let bins = Bins::new(shapes.iter().map(LayerRect::extent), &self.drawing.least)
+            .map_err(|_| DetailedError::TooManyConflictProbes)?;
+        Ok(Nearby {
+            info: self.drawing.info.clone(),
+            shapes,
+            at,
+            owner,
+            bins,
+        })
+    }
+
+    /// Count the conflict pairs of the graph, different-net then same-net,
+    /// without holding them. It visits every move, so it costs what listing
+    /// the pairs would in time, and not in memory.
+    pub fn conflict_totals(&self) -> Result<(usize, usize), DetailedError> {
+        let mut totals = (0, 0);
+        self.for_each_conflict(|_, _, same| {
+            if same {
+                totals.1 += 1;
+            } else {
+                totals.0 += 1;
+            }
+        })?;
+        Ok(totals)
+    }
+
+    /// Split the size of a build limited to regions by layer and cause, in
+    /// that order, with a row for every layer and cause. `guide_area` is the
+    /// regions without the layers opened beside a net's own, in DBU, as
+    /// [`super::flow::Prepared::guide_area`] gives them. `None` for a
+    /// whole-die build.
+    pub fn graph_split(
+        &self,
+        guide_area: &[(usize, detailed::Rect)],
+    ) -> Result<Option<Vec<Split>>, DetailedError> {
+        let Some(built) = &self.built else {
+            return Ok(None);
+        };
+        let graph = self.graph()?;
+        let mut guide = Built::new(&built.layers, &built.vias);
+        for &(layer, r) in guide_area {
+            guide.mark(layer, doubled_rect(r), false);
+        }
+        const CAUSES: [Cause; 4] = [
+            Cause::Guide,
+            Cause::ExtraLayer,
+            Cause::PinAccess,
+            Cause::DrawnVia,
+        ];
+        let mut rows: Vec<Split> = (0..self.layers.len())
+            .flat_map(|layer| {
+                CAUSES.map(|cause| Split {
+                    layer,
+                    cause,
+                    nodes: 0,
+                    moves: 0,
+                    also_pin_access: 0,
+                    shapes: 0,
+                    conflicts: 0,
+                    same_net_conflicts: 0,
+                })
+            })
+            .collect();
+        let at = |layer: usize, cause: Cause| layer * CAUSES.len() + cause as usize;
+        for node in 0..graph.node_count() {
+            let layer = graph.place(node).expect("a node of the graph").layer;
+            let cause = if guide.region[node] {
+                Cause::Guide
+            } else if built.region[node] {
+                Cause::ExtraLayer
+            } else if built.access[node] {
+                Cause::PinAccess
+            } else {
+                Cause::DrawnVia
+            };
+            rows[at(layer, cause)].nodes += 1;
+        }
+        let mut row_of = Vec::with_capacity(graph.move_count());
+        for m in 0..graph.move_count() {
+            let nodes = graph.nodes_of(m);
+            let near = nodes.iter().any(|&n| built.access[n]);
+            let cause = if matches!(graph.get(m), Some(Move::Access(_))) {
+                Cause::PinAccess
+            } else if nodes.iter().all(|&n| guide.region[n]) {
+                Cause::Guide
+            } else if nodes.iter().all(|&n| built.region[n]) {
+                Cause::ExtraLayer
+            } else if near {
+                Cause::PinAccess
+            } else {
+                Cause::DrawnVia
+            };
+            let layer = graph.place(nodes[0]).expect("a node of the graph").layer;
+            let row = at(layer, cause);
+            rows[row].moves += 1;
+            rows[row].also_pin_access += usize::from(near && cause < Cause::PinAccess);
+            row_of.push(row);
+        }
+        let nearby = self.nearby(&graph)?;
+        for (m, &row) in row_of.iter().enumerate() {
+            rows[row].shapes += nearby.at[m + 1] - nearby.at[m];
+        }
+        self.for_each_conflict(|a, b, same| {
+            let cause = |m: usize| rows[row_of[m]].cause;
+            let row = row_of[if cause(b) > cause(a) { b } else { a }];
+            if same {
+                rows[row].same_net_conflicts += 1;
+            } else {
+                rows[row].conflicts += 1;
+            }
+        })?;
+        Ok(Some(rows))
+    }
+
+    /// Visit every conflict pair `(lower, higher, same_net)` of the graph once,
+    /// without holding the pairs.
+    fn for_each_conflict(
+        &self,
+        mut visit: impl FnMut(usize, usize, bool),
+    ) -> Result<(), DetailedError> {
+        let graph = self.graph()?;
+        if self.built.is_none() {
+            for m in 0..graph.move_count() {
+                for (list, same) in [
+                    (graph.conflicts_of(m), false),
+                    (graph.same_net_conflicts_of(m), true),
+                ] {
+                    for &other in list.iter().filter(|&&other| other > m) {
+                        visit(m, other, same);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let nearby = self.nearby(&graph)?;
+        for m in 0..graph.move_count() {
+            let found = nearby.neighbours(&graph, m);
+            for (list, same) in [(found.different, false), (found.same, true)] {
+                for other in list.into_iter().filter(|&other| other > m) {
+                    visit(m, other, same);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Route every net. A potential same-net conductor gap in the selected
@@ -893,6 +1127,103 @@ impl Inputs {
     }
 }
 
+/// What the moves of a graph draw, and the clearance rules between shapes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Drawing {
+    info: Vec<Info>,
+    /// The LEF layer, direction and width of each graph layer.
+    layers: Vec<(usize, Direction, i64)>,
+    /// The shapes of each via definition about its origin.
+    vias: Vec<Vec<LayerRect>>,
+    /// The least bin size of each LEF layer.
+    least: Vec<i128>,
+}
+
+impl Drawing {
+    /// The shapes of a wire or via move; an access is drawn by
+    /// [`Self::access`].
+    fn drawn(&self, m: Move) -> MoveShapes {
+        match m {
+            Move::Access(_) => Vec::new(),
+            Move::Wire { from, to } => {
+                let (layer, direction, width) = self.layers[from.layer];
+                let r = wire_rect(from, to, direction, width);
+                vec![LayerRect::new(layer, r).with_width(2 * i128::from(width))]
+            }
+            Move::Via { via, x, y } => {
+                let (x, y) = doubled((x, y));
+                self.vias[via]
+                    .iter()
+                    .map(|s| s.placed(|(px, py)| (px + x, py + y)))
+                    .collect()
+            }
+        }
+    }
+
+    fn access(&self, access: &Access) -> MoveShapes {
+        let (layer, _, width) = self.layers[access.node.layer];
+        let mut shapes: MoveShapes = access.layer_rects(layer, width).collect();
+        if let AccessKind::Offset { via, x, y } = access.kind {
+            // The pads on the node's layer are among `access.shapes`.
+            let (x, y) = doubled((x, y));
+            shapes.extend(
+                self.vias[via]
+                    .iter()
+                    .filter(|s| s.layer != layer)
+                    .map(|s| s.placed(|(px, py)| (px + x, py + y))),
+            );
+        }
+        shapes
+    }
+}
+
+/// The shapes of a graph's moves, from which its conflicts are derived.
+#[derive(Debug)]
+struct Nearby {
+    info: Vec<Info>,
+    /// The shapes in move order: move `m` draws `shapes[at[m]..at[m + 1]]`.
+    shapes: Vec<LayerRect>,
+    at: Vec<usize>,
+    /// The move of each shape.
+    owner: Vec<u32>,
+    bins: Bins,
+}
+
+impl ConflictSource for Nearby {
+    fn neighbours(&self, graph: &Graph, m: usize) -> Neighbours {
+        let (mut different, mut same) = (BTreeSet::new(), BTreeSet::new());
+        let mut probes = 0;
+        for shape in &self.shapes[self.at[m]..self.at[m + 1]] {
+            let rule = &self.info[shape.layer];
+            for i in self.bins.near(shape, rule.search_radius()) {
+                let other = self.owner[i] as usize;
+                if other == m {
+                    continue;
+                }
+                probes += 1;
+                let candidate = &self.shapes[i];
+                if !different.contains(&other)
+                    && rule.rule_broken(shape, candidate, false)
+                    && !graph
+                        .nodes_of(m)
+                        .iter()
+                        .any(|n| graph.nodes_of(other).contains(n))
+                {
+                    different.insert(other);
+                }
+                if !same.contains(&other) && rule.rule_broken(shape, candidate, true) {
+                    same.insert(other);
+                }
+            }
+        }
+        Neighbours {
+            different: different.into_iter().collect(),
+            same: same.into_iter().collect(),
+            probes,
+        }
+    }
+}
+
 /// The kernel accepts a physical access as long as the span of its coordinate grid.
 fn access_length(doubled: u128, layer: usize) -> Result<u64, DetailedError> {
     u64::try_from(doubled / 2)
@@ -1095,6 +1426,10 @@ fn notch_fill(a: &Rect, b: &Rect, width: i64) -> Option<Rect> {
     fill.iter().all(|edge| edge % 2 == 0).then_some(fill)
 }
 
+fn doubled_rect(r: detailed::Rect) -> Rect {
+    rect(doubled((r.x0, r.y0)), doubled((r.x1, r.y1)))
+}
+
 fn doubled((x, y): (i64, i64)) -> (i128, i128) {
     (2 * i128::from(x), 2 * i128::from(y))
 }
@@ -1127,7 +1462,7 @@ fn bound(points: &[(i128, i128)]) -> Rect {
     out
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LayerRect {
     layer: usize,
     rect: Rect,
@@ -1219,6 +1554,7 @@ struct Geometry {
 
 /// A uniform grid of cells over each layer, for the shapes that meet a
 /// given one.
+#[derive(Debug)]
 struct Bins {
     /// The cell size of each layer, in doubled DBU.
     sizes: Vec<i128>,
@@ -1318,7 +1654,7 @@ impl Bins {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CutSpacing {
     edge: Option<i64>,
     center: Option<i64>,
@@ -1390,6 +1726,7 @@ impl RoutingSpacing {
 }
 
 /// What the slice knows of one LEF layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Info {
     /// A routing layer of the graph: its index there, and its width and
     /// spacing in database units.
@@ -1836,7 +2173,7 @@ pub fn derive(design: &Design, technology: &Technology) -> Result<Inputs, Error>
 }
 
 /// [`derive`] with moves built in the pin access regions alone, and no
-/// conflict pairs: the terminals and access candidates a global route needs.
+/// listed conflict pairs: the terminals and access candidates a global route needs.
 /// The result does not route.
 pub(super) fn derive_access(
     design: &Design,
@@ -2594,10 +2931,7 @@ impl<'a> Derive<'a> {
         let regions: Vec<(usize, Rect)> = match extent {
             Extent::Regions(regions) => regions
                 .iter()
-                .map(|&(layer, r)| {
-                    let lo = doubled((r.x0, r.y0));
-                    (layer, rect(lo, doubled((r.x1, r.y1))))
-                })
+                .map(|&(layer, r)| (layer, doubled_rect(r)))
                 .collect(),
             _ => Vec::new(),
         };
@@ -2694,7 +3028,25 @@ impl<'a> Derive<'a> {
             }
             Err(cause) => return Err(Error::Kernel(cause)),
         };
-        let (mut move_shapes, flags) = self.moves(&graph, &grids, &defs, &bins)?;
+        let drawing = Drawing {
+            info: self.info.clone(),
+            layers: grids
+                .iter()
+                .map(|grid| (grid.tech, grid.direction, grid.width))
+                .collect(),
+            vias: defs
+                .iter()
+                .map(|def| {
+                    def.shapes
+                        .iter()
+                        .filter(|s| has_area(&s.rect))
+                        .copied()
+                        .collect()
+                })
+                .collect(),
+            least: least.clone(),
+        };
+        let (mut move_shapes, flags) = self.moves(&graph, &drawing, &defs, &bins)?;
         let excluded = self.existing_cut_exclusions(&move_shapes, &flags, &bins)?;
         let reusable_vias = self.reusable_vias(&graph, &move_shapes, &bins);
         let ctx = Ctx {
@@ -2743,27 +3095,15 @@ impl<'a> Derive<'a> {
                 terminal,
                 candidate,
             } = landing.id;
-            let a = &nets[net].terminals[terminal].access[candidate];
-            let layer = grids[a.node.layer].tech;
-            let mut shapes: MoveShapes = a.layer_rects(layer, grids[a.node.layer].width).collect();
-            if let AccessKind::Offset { via, x, y } = a.kind {
-                // The pads on the node's layer are among `a.shapes`.
-                let (x, y) = doubled((x, y));
-                shapes.extend(
-                    defs[via]
-                        .shapes
-                        .iter()
-                        .filter(|s| s.layer != layer && has_area(&s.rect))
-                        .map(|s| s.placed(|(px, py)| (px + x, py + y))),
-                );
-            }
-            move_shapes.push(shapes);
+            move_shapes.push(drawing.access(&nets[net].terminals[terminal].access[candidate]));
         }
         let mut graph =
             Graph::with_access(&layers, &vias, &blocked, &[], landings, &reserved, &holds)
                 .map_err(Error::Kernel)?;
         contacts.install(&mut graph, &nets).map_err(Error::Kernel)?;
-        let conflicts = if matches!(extent, Extent::Access) {
+        // A build limited to regions lists no pair: its graph derives those of
+        // a move when a route takes it.
+        let conflicts = if built.is_some() {
             MoveConflicts::default()
         } else {
             conflicts(
@@ -2779,8 +3119,8 @@ impl<'a> Derive<'a> {
             nodes: graph.node_count(),
             moves: graph.move_count(),
             shapes: move_shapes.iter().map(Vec::len).sum(),
-            conflicts: conflicts.different_net.len(),
-            same_net_conflicts: conflicts.same_net.len(),
+            conflicts: built.is_none().then_some(conflicts.different_net.len()),
+            same_net_conflicts: built.is_none().then_some(conflicts.same_net.len()),
         };
         Ok(Inputs {
             obstacles: self
@@ -2797,6 +3137,7 @@ impl<'a> Derive<'a> {
             layers,
             vias,
             contacts,
+            drawing,
             routing_spacing: grids
                 .iter()
                 .map(|grid| {
@@ -4261,7 +4602,7 @@ impl<'a> Derive<'a> {
     fn moves(
         &self,
         graph: &Graph,
-        grids: &[Grid],
+        drawing: &Drawing,
         defs: &[&ViaDef],
         bins: &Bins,
     ) -> Result<(Vec<MoveShapes>, Vec<bool>), Error> {
@@ -4269,29 +4610,16 @@ impl<'a> Derive<'a> {
         let mut shapes = Vec::with_capacity(graph.move_count());
         let mut blocked = Vec::with_capacity(graph.move_count());
         for m in 0..graph.move_count() {
-            let shape = match graph.get(m).expect("a move of the graph") {
+            let id = graph.get(m).expect("a move of the graph");
+            let charge = match id {
                 Move::Access(_) => unreachable!("physical moves are drawn before terminals"),
-                Move::Wire { from, to } => {
-                    remaining = remaining
-                        .checked_sub(1)
-                        .ok_or(Error::WorkLimit("move shapes"))?;
-                    let grid = &grids[from.layer];
-                    let r = wire_rect(from, to, grid.direction, grid.width);
-                    vec![LayerRect::new(grid.tech, r).with_width(2 * i128::from(grid.width))]
-                }
-                Move::Via { via, x, y } => {
-                    remaining = remaining
-                        .checked_sub(defs[via].shapes.len())
-                        .ok_or(Error::WorkLimit("move shapes"))?;
-                    let (x, y) = doubled((x, y));
-                    defs[via]
-                        .shapes
-                        .iter()
-                        .filter(|s| has_area(&s.rect))
-                        .map(|s| s.placed(|(px, py)| (px + x, py + y)))
-                        .collect()
-                }
+                Move::Wire { .. } => 1,
+                Move::Via { via, .. } => defs[via].shapes.len(),
             };
+            remaining = remaining
+                .checked_sub(charge)
+                .ok_or(Error::WorkLimit("move shapes"))?;
+            let shape = drawing.drawn(id);
             let hit = shape.iter().any(|s| self.shape_blocked(bins, s, None));
             shapes.push(shape);
             blocked.push(hit);

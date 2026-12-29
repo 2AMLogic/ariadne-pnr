@@ -29,7 +29,7 @@ fn read(value: &Value) -> Result<Request, InputError> {
         ],
     )
     .map_err(format)?;
-    let schema = text(value, "the request", "schema").map_err(format)?;
+    let schema = value.string("schema", "the request").map_err(format)?;
     if schema != REQUEST_SCHEMA {
         return Err(InputError::Schema(schema.to_owned()));
     }
@@ -41,7 +41,7 @@ fn body(value: &Value, schema: &str) -> Parsed<Request> {
     if budget < 0 {
         return Err("the request: budget must be nonnegative".to_owned());
     }
-    let seed = match optional(value, "seed") {
+    let seed = match value.non_null("seed") {
         Some(_) => integer(value, "the request", "seed")?,
         None => 1,
     };
@@ -50,16 +50,18 @@ fn body(value: &Value, schema: &str) -> Parsed<Request> {
     }
     Ok(Request {
         schema: schema.to_owned(),
-        core: core(required(value, "the request", "core")?)?,
-        hard: list(value, "the request", "hard")?
+        core: core(value.required("core", "the request")?)?,
+        hard: value
+            .optional_array("hard", "the request")?
             .iter()
             .map(hard_block)
             .collect::<Parsed<Vec<_>>>()?,
-        soft: list(value, "the request", "soft")?
+        soft: value
+            .optional_array("soft", "the request")?
             .iter()
             .map(soft_module)
             .collect::<Parsed<Vec<_>>>()?,
-        weights: match optional(value, "weights") {
+        weights: match value.non_null("weights") {
             Some(v) => weights(v)?,
             None => Weights {
                 area: 1,
@@ -88,7 +90,8 @@ fn hard_block(value: &Value) -> Parsed<HardBlock> {
         "a hard block",
         &["component", "orientations", "halo", "strap"],
     )?;
-    let orientations = list(value, "a hard block", "orientations")?
+    let orientations = value
+        .optional_array("orientations", "a hard block")?
         .iter()
         .map(|v| {
             v.as_str()
@@ -99,13 +102,13 @@ fn hard_block(value: &Value) -> Parsed<HardBlock> {
         })
         .collect::<Parsed<Vec<_>>>()?;
     Ok(HardBlock {
-        component: text(value, "a hard block", "component")?.to_owned(),
+        component: value.string("component", "a hard block")?.to_owned(),
         orientations,
-        halo: match optional(value, "halo") {
+        halo: match value.non_null("halo") {
             Some(v) => Some(margins(v)?),
             None => None,
         },
-        strap: match optional(value, "strap") {
+        strap: match value.non_null("strap") {
             Some(v) => straps(v)?,
             None => Straps { x: None, y: None },
         },
@@ -125,7 +128,7 @@ fn margins(value: &Value) -> Parsed<Margins> {
 fn straps(value: &Value) -> Parsed<Straps> {
     object(value, "strap", &["x", "y"])?;
     let one = |axis: &str| -> Parsed<Option<Strap>> {
-        match optional(value, axis) {
+        match value.non_null(axis) {
             Some(v) => {
                 object(v, "strap", &["pitch", "phase"])?;
                 Ok(Some(Strap {
@@ -145,7 +148,7 @@ fn straps(value: &Value) -> Parsed<Straps> {
 fn weights(value: &Value) -> Parsed<Weights> {
     object(value, "weights", &["area", "inter_block", "io"])?;
     let weight = |key: &str| -> Parsed<i64> {
-        Ok(match optional(value, key) {
+        Ok(match value.non_null(key) {
             Some(_) => integer(value, "weights", key)?,
             None => 1,
         })
@@ -171,7 +174,8 @@ fn soft_module(value: &Value) -> Parsed<SoftModule> {
             "area",
         ],
     )?;
-    let members = list(value, "a soft module", "members")?
+    let members = value
+        .optional_array("members", "a soft module")?
         .iter()
         .map(|v| {
             v.as_str()
@@ -179,10 +183,12 @@ fn soft_module(value: &Value) -> Parsed<SoftModule> {
                 .ok_or_else(|| "a soft module: members must be strings".to_owned())
         })
         .collect::<Parsed<Vec<_>>>()?;
-    let density = required(value, "a soft module", "density")?
+    let density = value
+        .required("density", "a soft module")?
         .as_f64()
         .ok_or("a soft module: density must be a number")?;
-    let shapes = list(value, "a soft module", "shapes")?
+    let shapes = value
+        .optional_array("shapes", "a soft module")?
         .iter()
         .map(|v| {
             object(v, "a shape", &["sites", "rows"])?;
@@ -193,57 +199,29 @@ fn soft_module(value: &Value) -> Parsed<SoftModule> {
         })
         .collect::<Parsed<Vec<_>>>()?;
     let minimum = |key: &str| -> Parsed<i64> {
-        Ok(match optional(value, key) {
+        Ok(match value.non_null(key) {
             Some(_) => integer(value, "a soft module", key)?,
             None => 0,
         })
     };
     Ok(SoftModule {
-        name: text(value, "a soft module", "name")?.to_owned(),
+        name: value.string("name", "a soft module")?.to_owned(),
         members,
         density,
         shapes,
         min_sites: minimum("min_sites")?,
         min_rows: minimum("min_rows")?,
-        area: match optional(value, "area") {
+        area: match value.non_null("area") {
             Some(_) => Some(i128::from(integer(value, "a soft module", "area")?)),
             None => None,
         },
     })
 }
 
-/// The object `value`, whose keys are all in `allowed`.
-fn object<'a>(value: &'a Value, role: &str, allowed: &[&str]) -> Parsed<&'a Value> {
-    let entries = value
-        .as_object()
-        .ok_or_else(|| format!("{role} must be an object"))?;
-    for (name, _) in entries {
-        if !allowed.contains(&name.as_str()) {
-            return Err(format!("{role}: unknown key {name}"));
-        }
-    }
-    Ok(value)
-}
-
-/// The value of `key`; `None` when absent or `null`.
-fn optional<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
-    match value.get(key) {
-        None | Some(Value::Null) => None,
-        Some(found) => Some(found),
-    }
-}
-
-fn required<'a>(value: &'a Value, role: &str, key: &str) -> Parsed<&'a Value> {
-    value
-        .get(key)
-        .ok_or_else(|| format!("{role}: {key} is required"))
-}
-
-fn text<'a>(value: &'a Value, role: &str, key: &str) -> Parsed<&'a str> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("{role}: {key} must be a string"))
+/// The object `value`, whose keys are all in `allowed`. A repeated key
+/// reads as its first value.
+fn object(value: &Value, role: &str, allowed: &[&str]) -> Parsed<()> {
+    value.keys(role, allowed, None)
 }
 
 fn integer(value: &Value, role: &str, key: &str) -> Parsed<i64> {
@@ -251,14 +229,4 @@ fn integer(value: &Value, role: &str, key: &str) -> Parsed<i64> {
         .get(key)
         .and_then(Value::as_int)
         .ok_or_else(|| format!("{role}: {key} must be an integer"))
-}
-
-/// The array `key`, empty when absent.
-fn list<'a>(value: &'a Value, role: &str, key: &str) -> Parsed<&'a [Value]> {
-    match optional(value, key) {
-        Some(v) => v
-            .as_array()
-            .ok_or_else(|| format!("{role}: {key} must be an array")),
-        None => Ok(&[]),
-    }
 }

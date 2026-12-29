@@ -174,6 +174,28 @@ struct Parser<'a> {
     omitted: Omissions,
 }
 
+/// Whether `key` opens an `ANTENNA` statement of a routing or cut layer.
+fn is_layer_antenna(key: &Token<'_>) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "ANTENNAMODEL",
+        "ANTENNAAREARATIO",
+        "ANTENNADIFFAREARATIO",
+        "ANTENNACUMAREARATIO",
+        "ANTENNACUMDIFFAREARATIO",
+        "ANTENNAAREAFACTOR",
+        "ANTENNASIDEAREARATIO",
+        "ANTENNADIFFSIDEAREARATIO",
+        "ANTENNACUMSIDEAREARATIO",
+        "ANTENNACUMDIFFSIDEAREARATIO",
+        "ANTENNASIDEAREAFACTOR",
+        "ANTENNACUMROUTINGPLUSCUT",
+        "ANTENNAGATEPLUSDIFF",
+        "ANTENNAAREAMINUSDIFF",
+        "ANTENNAAREADIFFREDUCEPWL",
+    ];
+    KEYWORDS.iter().any(|keyword| key.is_keyword(keyword))
+}
+
 fn set_once<T>(field: &mut Option<T>, key: Token<'_>, value: T) -> Result<()> {
     if field.is_some() {
         return Err(key.span.error(format_args!("duplicate {}", key.text)));
@@ -535,7 +557,7 @@ impl<'a> Parser<'a> {
 
     fn pin(&mut self, name: Token<'a>) -> Result<Pin> {
         let (mut direction, mut purpose) = (None, None);
-        let mut ports = Vec::new();
+        let (mut ports, mut antenna) = (Vec::new(), Vec::new());
         loop {
             let key = self.tokens.next();
             match key.text.to_ascii_uppercase().as_str() {
@@ -569,6 +591,14 @@ impl<'a> Parser<'a> {
                     });
                     continue;
                 }
+                "ANTENNAMODEL"
+                | "ANTENNAPARTIALMETALAREA"
+                | "ANTENNAPARTIALMETALSIDEAREA"
+                | "ANTENNAPARTIALCUTAREA"
+                | "ANTENNAGATEAREA"
+                | "ANTENNADIFFAREA" => {
+                    antenna.push(self.pin_antenna(key)?);
+                }
                 "END" => {
                     if ports.is_empty() {
                         return Err(key.span.error("missing PORT before END"));
@@ -579,6 +609,7 @@ impl<'a> Parser<'a> {
                         direction: direction.unwrap_or(PinDirection::Input),
                         purpose: purpose.unwrap_or_default(),
                         ports,
+                        antenna,
                     });
                 }
                 _ => {
@@ -723,7 +754,8 @@ impl<'a> Parser<'a> {
     fn routing(&mut self) -> Result<RoutingLayer> {
         let (mut direction, mut pitch, mut width, mut offset) = (None, None, None, None);
         let (mut spacing, mut spacing_table) = (Vec::new(), None);
-        let mut min_area = None;
+        let (mut min_area, mut thickness) = (None, None);
+        let mut antenna = Vec::new();
         loop {
             let key = self.tokens.peek();
             if key.is_keyword("END") {
@@ -735,6 +767,8 @@ impl<'a> Parser<'a> {
                     spacing,
                     spacing_table,
                     min_area,
+                    thickness,
+                    antenna,
                 });
             }
             self.tokens.next();
@@ -754,12 +788,14 @@ impl<'a> Parser<'a> {
                 "WIDTH" => set_once(&mut width, key, self.distance()?)?,
                 "OFFSET" => set_once(&mut offset, key, self.axes()?)?,
                 "AREA" => set_once(&mut min_area, key, self.area()?)?,
+                "THICKNESS" => set_once(&mut thickness, key, self.distance()?)?,
                 "SPACING" if self.modelled_spacing(&[]) => spacing.push(self.distance()?),
                 "SPACINGTABLE" if self.tokens.peek().is_keyword("PARALLELRUNLENGTH") => {
                     let table = self.spacing_table()?;
                     table.validate().map_err(|reason| key.span.error(reason))?;
                     set_once(&mut spacing_table, key, table)?
                 }
+                _ if is_layer_antenna(&key) => antenna.push(self.antenna_rule(key, false)?),
                 _ => {
                     let unknown = "expected a routing property or END";
                     self.omit(OmissionContext::RoutingLayer, key, unknown)?;
@@ -784,6 +820,7 @@ impl<'a> Parser<'a> {
                     })
                 }
                 "ENCLOSURE" => cut.enclosures.push(self.enclosure()?),
+                _ if is_layer_antenna(&key) => cut.antenna.push(self.antenna_rule(key, true)?),
                 _ => {
                     let unknown = "expected a cut property or END";
                     self.omit(OmissionContext::CutLayer, key, unknown)?;
@@ -793,6 +830,144 @@ impl<'a> Parser<'a> {
             self.tokens.expect(";")?;
         }
         Ok(cut)
+    }
+
+    /// One `ANTENNA` statement of a layer after its keyword. A side-area
+    /// statement on a cut layer is a diagnostic.
+    fn antenna_rule<'b>(&mut self, key: Token<'b>, cut: bool) -> Result<AntennaRule> {
+        let keyword = key.text.to_ascii_uppercase();
+        let rule = match keyword.as_str() {
+            "ANTENNAMODEL" => AntennaRule::Model(self.oxide_model(LAYER_OXIDES)?),
+            "ANTENNAAREARATIO" => AntennaRule::AreaRatio(self.antenna_ratio()?),
+            "ANTENNADIFFAREARATIO" => AntennaRule::DiffAreaRatio(self.antenna_ratio()?),
+            "ANTENNACUMAREARATIO" => AntennaRule::CumAreaRatio(self.antenna_number()?),
+            "ANTENNACUMDIFFAREARATIO" => AntennaRule::CumDiffAreaRatio(self.antenna_ratio()?),
+            "ANTENNAAREAFACTOR" => AntennaRule::AreaFactor(self.antenna_factor()?),
+            "ANTENNASIDEAREARATIO" => AntennaRule::SideAreaRatio(self.antenna_number()?),
+            "ANTENNADIFFSIDEAREARATIO" => AntennaRule::DiffSideAreaRatio(self.antenna_ratio()?),
+            "ANTENNACUMSIDEAREARATIO" => AntennaRule::CumSideAreaRatio(self.antenna_number()?),
+            "ANTENNACUMDIFFSIDEAREARATIO" => {
+                AntennaRule::CumDiffSideAreaRatio(self.antenna_ratio()?)
+            }
+            "ANTENNASIDEAREAFACTOR" => AntennaRule::SideAreaFactor(self.antenna_factor()?),
+            "ANTENNACUMROUTINGPLUSCUT" => AntennaRule::CumRoutingPlusCut,
+            "ANTENNAGATEPLUSDIFF" => AntennaRule::GatePlusDiff(self.antenna_number()?),
+            "ANTENNAAREAMINUSDIFF" => AntennaRule::AreaMinusDiff(self.antenna_number()?),
+            "ANTENNAAREADIFFREDUCEPWL" => AntennaRule::AreaDiffReduce(self.pwl()?),
+            _ => return Err(key.span.error("expected a layer antenna statement")),
+        };
+        if cut && !rule.on_cut_layer() {
+            return Err(key.span.error("expected a cut property or END"));
+        }
+        Ok(rule)
+    }
+
+    /// One antenna statement of a macro pin after its keyword.
+    fn pin_antenna<'b>(&mut self, key: Token<'b>) -> Result<PinAntenna> {
+        Ok(match key.text.to_ascii_uppercase().as_str() {
+            "ANTENNAMODEL" => PinAntenna::Model(self.oxide_model(PIN_OXIDES)?),
+            "ANTENNAPARTIALMETALAREA" => PinAntenna::PartialMetalArea(self.pin_area()?),
+            "ANTENNAPARTIALMETALSIDEAREA" => PinAntenna::PartialMetalSideArea(self.pin_area()?),
+            "ANTENNAPARTIALCUTAREA" => PinAntenna::PartialCutArea(self.pin_area()?),
+            "ANTENNAGATEAREA" => PinAntenna::GateArea(self.pin_area()?),
+            "ANTENNADIFFAREA" => PinAntenna::DiffArea(self.pin_area()?),
+            _ => return Err(key.span.error("expected a pin antenna statement")),
+        })
+    }
+
+    /// `value [LAYER layerName]`: a pin's antenna area, for one routing
+    /// layer when `LAYER` is named.
+    fn pin_area(&mut self) -> Result<PinArea> {
+        let value = self.antenna_number()?;
+        let layer = if self.tokens.eat("LAYER") {
+            let name = self.tokens.name()?;
+            if self
+                .cell_technology
+                .is_some_and(|tech| declared_layer(&tech.layers, name.text).is_none())
+            {
+                return Err(name
+                    .span
+                    .error(format_args!("undeclared layer {}", name.text)));
+            }
+            Some(name.text.into())
+        } else {
+            None
+        };
+        Ok(PinArea { value, layer })
+    }
+
+    /// An antenna ratio: a number, or `PWL ( ( d1 r1 ) ( d2 r2 ) ... )`
+    /// with at least two points.
+    fn antenna_ratio(&mut self) -> Result<AntennaRatio> {
+        if self.tokens.eat("PWL") {
+            Ok(AntennaRatio::Piecewise(self.pwl()?))
+        } else {
+            Ok(AntennaRatio::Value(self.antenna_number()?))
+        }
+    }
+
+    fn antenna_factor(&mut self) -> Result<AntennaFactor> {
+        let value = self.antenna_number()?;
+        Ok(AntennaFactor {
+            value,
+            diffuse_only: self.tokens.eat("DIFFUSEONLY"),
+        })
+    }
+
+    fn pwl(&mut self) -> Result<Vec<(f64, f64)>> {
+        self.tokens.expect("(")?;
+        let mut points = Vec::new();
+        while self.tokens.peek().text == "(" {
+            self.tokens.next();
+            let at = self.tokens.peek();
+            let first = self.antenna_number()?;
+            if points.last().is_some_and(|&(last, _)| first < last) {
+                return Err(at.span.error("PWL points must be in ascending order"));
+            }
+            let second = self.antenna_number()?;
+            self.tokens.expect(")")?;
+            points.push((first, second));
+        }
+        if points.len() < 2 {
+            return Err(self.tokens.peek().span.error("expected ("));
+        }
+        self.tokens.expect(")")?;
+        Ok(points)
+    }
+
+    /// A finite, nonnegative number: an antenna ratio, factor or area.
+    fn antenna_number(&mut self) -> Result<f64> {
+        let token = self.tokens.next();
+        let number = token
+            .text
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| token.span.error("expected a number"))?;
+        if number < 0.0 {
+            return Err(token.span.error("antenna values must be nonnegative"));
+        }
+        Ok(number)
+    }
+
+    /// `OXIDE1` to `OXIDE` and `last`, with no leading zero.
+    fn oxide_model(&mut self, last: u8) -> Result<OxideModel> {
+        let token = self.tokens.next();
+        token
+            .text
+            .split_at_checked(5)
+            .filter(|(head, number)| {
+                head.eq_ignore_ascii_case("OXIDE") && !number.starts_with(['0', '+'])
+            })
+            .and_then(|(_, number)| number.parse::<u8>().ok())
+            .filter(|n| (1..=last).contains(n))
+            .and_then(NonZeroU8::new)
+            .map(OxideModel)
+            .ok_or_else(|| {
+                token
+                    .span
+                    .error(format_args!("expected OXIDE1 to OXIDE{last}"))
+            })
     }
 
     fn enclosure(&mut self) -> Result<Enclosure> {

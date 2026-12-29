@@ -134,6 +134,8 @@ struct Terminal<'a> {
     node: usize,
     /// Drawn on masterslice layers alone, which DEF wiring does not reach.
     well_only: bool,
+    /// The nodes of the port's shapes.
+    shapes: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -385,16 +387,19 @@ impl<'a> Builder<'a> {
     ) {
         let node = self.sets.add();
         let mut well_only = true;
+        let mut shapes = Vec::with_capacity(drawn.len());
         for (layer, rect) in drawn {
             well_only &= self.technology.layers[*layer].kind == LayerKind::Masterslice;
             let shape = self.draw(at, *layer, *rect);
             self.sets.join(node, shape);
+            shapes.push(shape);
         }
         net.terminals.push(Terminal {
             pin,
             port,
             node,
             well_only,
+            shapes,
         });
     }
 
@@ -1221,6 +1226,60 @@ pub(crate) fn drawn_metal(
         &drawn.nets,
         &drawn.builder.pad_widths,
     ))
+}
+
+/// One net as the antenna check sees it: its metal as `def_geometry` draws
+/// it, and which of those shapes each pin port is.
+pub(super) struct AntennaNet<'a> {
+    pub name: &'a str,
+    pub supply: bool,
+    /// Layer (an index into [`Technology::layers`]) and rectangle.
+    pub shapes: Vec<(usize, Rect)>,
+    /// Each drawn pin port, with its indices into `shapes`.
+    pub pins: Vec<(PinName<'a>, Vec<usize>)>,
+    pub unbuilt: Vec<Finding>,
+    pub unbuilt_beyond: usize,
+}
+
+/// The nets of `design` for the antenna check; `bare_ends` leaves the default
+/// extension off the wire ends at pins.
+pub(super) fn antenna_nets<'a>(
+    design: &'a Design,
+    technology: &'a Technology,
+    limit: usize,
+    bare_ends: bool,
+) -> Result<Vec<AntennaNet<'a>>, (&'static str, String)> {
+    let drawn =
+        draw_metal(design, technology, None, limit, bare_ends, false).map_err(|(_, why)| why)?;
+    let mut nets: Vec<AntennaNet<'a>> = drawn
+        .nets
+        .iter()
+        .map(|net| AntennaNet {
+            name: net.name,
+            supply: net.supply,
+            shapes: Vec::new(),
+            pins: Vec::new(),
+            unbuilt: net.unbuilt.clone(),
+            unbuilt_beyond: net.unbuilt_beyond,
+        })
+        .collect();
+    let mut at_node = HashMap::new();
+    for shape in &drawn.builder.shapes {
+        let shapes = &mut nets[shape.net].shapes;
+        at_node.insert(shape.node, shapes.len());
+        shapes.push((shape.layer, shape.rect));
+    }
+    for (net, judged) in nets.iter_mut().zip(&drawn.nets) {
+        net.pins = judged
+            .terminals
+            .iter()
+            .map(|terminal| {
+                let shapes = terminal.shapes.iter().map(|node| at_node[node]).collect();
+                (terminal.pin, shapes)
+            })
+            .collect();
+    }
+    Ok(nets)
 }
 
 /// The most common root and its population, favouring the first drawn on ties.
