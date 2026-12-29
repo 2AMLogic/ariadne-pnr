@@ -150,6 +150,28 @@ impl Report {
             }
             None => w.null(),
         }
+        if let Some(transition) = &summary.transition {
+            w.key("transition");
+            w.begin_object();
+            w.key("limit_ps");
+            w.float(transition.limit_ps);
+            w.key("worst_ps");
+            w.begin_object();
+            for ((phase, _), worst) in phases.iter().zip(transition.worst_ps) {
+                w.key(phase);
+                w.optional_float(worst);
+            }
+            w.end_object();
+            w.key("root_stage");
+            w.string(if transition.source_modeled {
+                "modeled"
+            } else {
+                "unmodeled"
+            });
+            w.key("unmodeled_pins");
+            w.usize(transition.unmodeled_pins);
+            w.end_object();
+        }
         w.end_object();
 
         w.key("stages");

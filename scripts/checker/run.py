@@ -60,7 +60,10 @@ def openroad_shim(work):
     """An `openroad` that runs the pinned image and, when OPENROAD_CHECKER_PEAK
     names a file, appends the container's cgroup peak memory to it. Timing a
     wrapper from outside would measure only the Docker client."""
-    mounts = [Path("/tmp"), pdk_root().resolve()]
+    mounts = [Path("/tmp")]
+    pdk = pdk_root().resolve()
+    if pdk.is_dir():
+        mounts.append(pdk)
     if not work.is_relative_to("/tmp"):
         mounts.append(work)
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "klt"

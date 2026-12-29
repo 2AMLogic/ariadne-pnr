@@ -35,9 +35,10 @@ Usage: ariadne-cts --lef FILE [--lef FILE ...] --def FILE --request FILE --def-o
   --lef FILE             LEF 5.8 files: the technology first, then the cells
   --def FILE             DEF 5.8 design to buffer, placed
   --request FILE         an ariadne-pnr/cts-request/1 document: the clock net,
-                         the wire parasitics per DBU, the buffer cells and the
-                         sink and port capacitances; the schema is documented
-                         in the ariadne_pnr::cts::request module
+                         the wire parasitics per DBU, the buffer cells, the
+                         sink and port capacitances and optionally a clock
+                         transition limit with its driver models; the schema
+                         is documented in the ariadne_pnr::cts::request module
   --def-out FILE         write the buffered DEF here
   --output FILE          write the report here instead of standard output
   --help                 print this text

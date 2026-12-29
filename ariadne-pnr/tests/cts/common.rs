@@ -67,6 +67,7 @@ pub fn buffer(limit: f64, capacitance: f64, resistance: f64, delay: f64) -> Buff
         drive_resistance_ohm: resistance,
         intrinsic_delay_fs: delay,
         max_load_ff: limit,
+        slew: None,
     }
 }
 
@@ -89,6 +90,8 @@ pub fn request(net: &str, wire: Wire, buffers: Vec<BufferCell>, sink: f64) -> Re
             .into_iter()
             .collect(),
         port_capacitance_ff: HashMap::new(),
+        max_transition_ps: None,
+        source_slew: None,
     }
 }
 
