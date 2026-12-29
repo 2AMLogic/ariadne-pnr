@@ -566,7 +566,7 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
     let expected: Vec<Omission> = expected.iter().map(|&kind| omission(RULES, kind)).collect();
     let tech = lef::parse(RULES).unwrap();
     assert_eq!(tech.omitted.kinds(), expected);
-    assert_eq!(tech.omitted.statements(), 93);
+    assert_eq!(tech.omitted.statements(), 92);
     assert_eq!(
         tech.omitted.statements(),
         expected.iter().map(|kind| kind.count).sum::<usize>()

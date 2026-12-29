@@ -718,6 +718,10 @@ is not checked (DRC spacing, voltage drop, electromigration, well ties, feeding
 a macro whose pins no rail abuts), are in the `ariadne_pnr::power` module
 documentation.
 
+The grid does not model a layer's minimum `AREA`: a layer a via stack only
+passes through can carry metal below it, which `ariadne-check` reports as
+`min_area`.
+
 ## Pin placement
 
 `place::pins::place_pins`, and the `ariadne-place-pins` command over it,
