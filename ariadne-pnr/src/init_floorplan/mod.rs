@@ -8,15 +8,18 @@
 //!
 //! The netlist is read by the engine's own reader of flat structural Verilog
 //! (IEEE Std 1364-2005): one module of `input`, `output`, `inout` and `wire`
-//! declarations, scalar or vector, and instances with named connections to a
-//! scalar or a bit select. An escaped identifier is taken when it holds only
-//! letters, digits, `_`, `$` and `.`. `assign`, constants, concatenations,
-//! part selects, implicit nets, positional connections, parameters and
-//! behavioural code are refused ([`InitError::Unsupported`]). Supply pins are
-//! left to [`crate::power`], so a netlist that connects one is refused.
+//! declarations, scalar or vector, instances with named connections to a
+//! scalar or a bit select, and `assign` statements that tie nets together.
+//! An escaped identifier is taken when it holds only letters, digits, `_`,
+//! `$` and `.`. Constants, expressions, implicit nets, positional
+//! connections, parameters and behavioural code are refused
+//! ([`InitError::Unsupported`]). Supply pins are left to [`crate::power`],
+//! so a netlist that connects one is refused.
 //!
 //! A vector port gives one DEF pin per bit, `name[i]`, and each connected bit
 //! gives a net of its own name. A port with no connection keeps its net.
+//! An `assign` of nets alone is read as one net under one of its names: the
+//! smallest of its port bits, else its smallest bit name.
 //!
 //! # Die, core and rows
 //!
@@ -420,10 +423,11 @@ fn connect(module: &verilog::Module, library: &Technology) -> Result<Connected, 
     let mut pins = Vec::new();
     for port in &module.ports {
         for name in verilog::bit_names(&port.name, port.range) {
-            nets.join(&name, Connection::Pin(name.clone()));
+            let net = module.aliases.net(&name).to_owned();
+            nets.join(&net, Connection::Pin(name.clone()));
             pins.push(Pin {
                 name: name.clone(),
-                net: name,
+                net,
                 special: false,
                 direction: Some(port.direction),
                 purpose: Some(Use::Signal),

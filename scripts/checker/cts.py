@@ -280,6 +280,45 @@ def compare(before, after, port, buffers):
     }
 
 
+# --- The request -------------------------------------------------------------
+
+
+def clock_loads(components, nets, net, port, liberty):
+    """What `net`, the net of the input port `port`, drives: the Liberty input
+    capacitance in fF of each `(master, pin)` on it, the sinks by name and the
+    instances they belong to."""
+    pins, clocked, sinks = {}, set(), []
+    for end in nets[net] - {("PIN", port)}:
+        name, pin = end
+        if name == "PIN":
+            sys.exit(f"clock net {net} drives the port {pin}; no capacitance is chosen for a port")
+        master = components[name]
+        body = pin_group(cell_group(liberty, master), pin)
+        pins[master, pin] = float(attribute(body, "rise_capacitance")) * 1000
+        clocked.add(name)
+        sinks.append(spelling(end))
+    return pins, sorted(sinks), clocked
+
+
+def cts_request(text, net, setup, buffers, pins):
+    """The `ariadne-pnr/cts-request/1` document for `net` of the DEF `text`,
+    with the wire parasitics that the RC script `setup` states."""
+    resistance, capacitance = layer_rc(setup, WIRE_LAYER)
+    dbu = int(re.search(r"^UNITS DISTANCE MICRONS (\d+) ;$", text, re.M)[1])
+    return {
+        "schema": "ariadne-pnr/cts-request/1",
+        "net": net,
+        "wire": {
+            "resistance_ohm_per_dbu": resistance / dbu,
+            "capacitance_ff_per_dbu": capacitance / dbu,
+        },
+        "buffers": buffers,
+        "pin_capacitance_ff": [
+            {"cell": cell, "pin": pin, "capacitance_ff": value} for (cell, pin), value in sorted(pins.items())
+        ],
+    }
+
+
 # --- Timing ------------------------------------------------------------------
 
 
@@ -387,20 +426,13 @@ def run(design, work, cts):
     port = constraints["clock_port"]
     components, ports, nets = netlist(text)
     net = ports[port]
-    ends = nets[net] - {("PIN", port)}
     liberty = (out / "cells.lib").read_text()
-    pins, flops = {}, set()
-    for name, master in components.items():
-        if re.search(r"^\s*ff \(", cell_group(liberty, master), re.M):
-            flops.add(name)
-    for name, pin in ends:
-        if name == "PIN":
-            sys.exit(f"clock net {net} drives the port {pin}; no capacitance is chosen for a port")
-        master = components[name]
-        body = pin_group(cell_group(liberty, master), pin)
-        pins[master, pin] = float(attribute(body, "rise_capacitance")) * 1000
-    sinks = sorted(spelling(end) for end in ends)
-    clocked = {name for name, _ in ends}
+    pins, sinks, clocked = clock_loads(components, nets, net, port, liberty)
+    flops = {
+        name
+        for name, master in components.items()
+        if re.search(r"^\s*ff \(", cell_group(liberty, master), re.M)
+    }
 
     env = {
         "OPENROAD_CHECKER_LEF": " ".join(str(path) for path in lef),
@@ -410,21 +442,8 @@ def run(design, work, cts):
         "OPENROAD_CHECKER_PERIOD": str(constraints["clock_period_ns"]),
     }
     setup = openroad("layer-rc", "cts-rc.tcl", out, work, env)
-    resistance, capacitance = layer_rc(setup, WIRE_LAYER)
-    dbu = int(re.search(r"^UNITS DISTANCE MICRONS (\d+) ;$", text, re.M)[1])
     models = [buffer_model(liberty, cell) for cell in BUFFERS]
-    request = {
-        "schema": "ariadne-pnr/cts-request/1",
-        "net": net,
-        "wire": {
-            "resistance_ohm_per_dbu": resistance / dbu,
-            "capacitance_ff_per_dbu": capacitance / dbu,
-        },
-        "buffers": [entry for entry, _ in models],
-        "pin_capacitance_ff": [
-            {"cell": cell, "pin": pin, "capacitance_ff": value} for (cell, pin), value in sorted(pins.items())
-        ],
-    }
+    request = cts_request(text, net, setup, [entry for entry, _ in models], pins)
     (out / "request.json").write_text(json.dumps(request, indent=2) + "\n")
 
     summary = {

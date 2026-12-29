@@ -1652,8 +1652,12 @@ pub(crate) fn verify_placement_connectivity(
             let new_root = new_roots
                 .get(&(net.name, terminal.pin, terminal.port))
                 .copied();
-            // Keyed by net: a floating rail may already join two of them.
-            let group = groups.entry((net.name, old_root)).or_insert(new_root);
+            // Keyed by net: a floating rail may already join two of them. A
+            // pin no net connects is a name of its own beside the other pins
+            // of its instance, which only abutment may have joined it to.
+            let group = groups
+                .entry((net.name, net.unused, old_root))
+                .or_insert(new_root);
             if new_root.is_none() || *group != new_root {
                 return Err(PlacementError::Open {
                     net: net.name.to_owned(),

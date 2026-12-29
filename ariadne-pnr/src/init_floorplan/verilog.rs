@@ -1,8 +1,8 @@
 //! A reader of flat structural Verilog: the subset of IEEE Std 1364-2005 a
 //! mapped netlist needs. Written from the standard: clause 3 (lexical
 //! conventions, escaped identifiers, attributes), clause 4 (net
-//! declarations and vectors) and clause 12 (modules, ports and named port
-//! connections).
+//! declarations, vectors and continuous assignments) and clause 12 (modules,
+//! ports and named port connections).
 //!
 //! It is the engine's own reader. The checker ([`crate::check`]) reads a
 //! netlist through Yosys and shares no code with this one.
@@ -10,6 +10,14 @@
 //! Everything outside the subset is refused with [`InitError::Unsupported`]
 //! rather than skipped, so that no connection is silently dropped. Only the
 //! `` `timescale `` directive is passed over, since it changes no connection.
+//!
+//! An `assign` whose two sides are nets alone (clause 4.3: a whole net, a bit
+//! or a part select, and a concatenation of those on the right) ties its
+//! bits to the same nets: a flattened netlist names one net once per level
+//! of hierarchy it crossed, and Yosys keeps the other spellings as such
+//! assignments. The DEF holds one name per net, so every bit of a tied
+//! group takes the net's name: the smallest of its port bits, else its
+//! smallest name. An `assign` of a constant or an expression is refused.
 
 use super::InitError;
 use crate::def::PinDirection;
@@ -33,7 +41,7 @@ pub(super) struct Instance {
     pub cell: String,
     pub name: String,
     /// Each named connection in source order; `None` for `.pin()`. The net is
-    /// the bit's name: `net` or `net[i]`.
+    /// that of the bit named: `net` or `net[i]`, after the `assign`s.
     pub connections: Vec<(String, Option<String>)>,
 }
 
@@ -44,6 +52,66 @@ pub(super) struct Module {
     pub instances: Vec<Instance>,
     /// The names of the other modules of the file.
     pub others: HashSet<String>,
+    /// The net of every bit an `assign` tied to another bit.
+    pub aliases: Aliases,
+}
+
+/// The nets of the bits the `assign`s of a module tie together.
+#[derive(Debug, Default)]
+pub(super) struct Aliases {
+    /// Each tied bit and its net.
+    nets: HashMap<String, String>,
+}
+
+impl Aliases {
+    /// The nets of `pairs`, each a bit of an `assign`'s left side and the
+    /// bit of its right side it is tied to. A port bit names its net before
+    /// any other bit does.
+    fn new(pairs: &[(String, String)], ports: &HashSet<String>) -> Self {
+        let mut bits: Vec<&str> = pairs
+            .iter()
+            .flat_map(|(left, right)| [left.as_str(), right.as_str()])
+            .collect();
+        bits.sort_unstable();
+        bits.dedup();
+        let at = |bit: &str| bits.binary_search(&bit).expect("a listed bit");
+        let mut parent: Vec<usize> = (0..bits.len()).collect();
+        fn root(parent: &[usize], mut at: usize) -> usize {
+            while parent[at] != at {
+                at = parent[at];
+            }
+            at
+        }
+        for (left, right) in pairs {
+            let (a, b) = (root(&parent, at(left)), root(&parent, at(right)));
+            parent[a] = b;
+        }
+        let mut names: Vec<Option<usize>> = vec![None; bits.len()];
+        for (index, bit) in bits.iter().enumerate() {
+            let top = root(&parent, index);
+            let better = names[top].is_none_or(|held| {
+                (!ports.contains(*bit), *bit) < (!ports.contains(bits[held]), bits[held])
+            });
+            if better {
+                names[top] = Some(index);
+            }
+        }
+        let nets = bits
+            .iter()
+            .enumerate()
+            .map(|(index, &bit)| {
+                let name = bits[names[root(&parent, index)].expect("a net has a name")];
+                (bit.to_owned(), name.to_owned())
+            })
+            .collect();
+        Self { nets }
+    }
+
+    /// The net the bit `bit` belongs to: its own name unless an `assign`
+    /// tied it to another.
+    pub fn net<'a>(&'a self, bit: &'a str) -> &'a str {
+        self.nets.get(bit).map_or(bit, String::as_str)
+    }
 }
 
 /// The names of the bits of `name`, from the least index up.
@@ -334,6 +402,8 @@ struct Declarations<'a> {
     /// Every declared net, ports included.
     nets: HashMap<&'a str, Range>,
     wires: HashSet<&'a str>,
+    /// Each bit of an `assign`'s left side with the bit of its right side.
+    assigns: Vec<(String, String)>,
 }
 
 impl<'a> Declarations<'a> {
@@ -400,10 +470,60 @@ impl<'a> Declarations<'a> {
             }
         }
     }
+
+    /// The bits, the declaration's left index first, of a net, a bit select or a part
+    /// select of a declared net: one side of an `assign`.
+    fn operand(&self, cursor: &mut Cursor<'a>) -> Result<Vec<String>, InitError> {
+        let line = cursor.peek().line;
+        if cursor.peek().kind == Kind::Number {
+            return Err(unsupported(line, "a constant assignment"));
+        }
+        let name = cursor.name()?;
+        let range = *self
+            .nets
+            .get(name)
+            .ok_or_else(|| unsupported(line, format!("the undeclared net {name}")))?;
+        // Bits pair off by position, so both forms of operand list them in
+        // the declaration's order: its left index first.
+        let ascending = range.is_some_and(|(left, right)| left < right);
+        if !cursor.eat("[") {
+            let mut bits = bit_names(name, range);
+            if !ascending {
+                bits.reverse();
+            }
+            return Ok(bits);
+        }
+        let first = cursor.integer()?;
+        let (low, high) = if cursor.eat(":") {
+            let second = cursor.integer()?;
+            cursor.expect("]")?;
+            (first.min(second), first.max(second))
+        } else {
+            cursor.expect("]")?;
+            (first, first)
+        };
+        let (a, b) = match range {
+            Some((a, b)) => (a, b),
+            None => return Err(syntax(line, format!("{name}[{high}:{low}] is a scalar"))),
+        };
+        if !(a.min(b)..=a.max(b)).contains(&low) || !(a.min(b)..=a.max(b)).contains(&high) {
+            return Err(syntax(
+                line,
+                format!("{name}[{high}:{low}] is outside the declaration of {name}"),
+            ));
+        }
+        let mut bits: Vec<String> = (low..=high)
+            .map(|index| format!("{name}[{index}]"))
+            .collect();
+        if !ascending {
+            bits.reverse();
+        }
+        Ok(bits)
+    }
 }
 
 /// A module from its name to its `endmodule`.
-fn body(cursor: &mut Cursor<'_>) -> Result<Module, InitError> {
+fn body<'a>(cursor: &mut Cursor<'a>) -> Result<Module, InitError> {
     let mut declared = Declarations::default();
     if cursor.peek().is("#") {
         return Err(unsupported(cursor.peek().line, "a module parameter"));
@@ -475,6 +595,36 @@ fn body(cursor: &mut Cursor<'_>) -> Result<Module, InitError> {
                 }
             }
             cursor.expect(";")?;
+        } else if cursor.eat("assign") {
+            let left = declared.operand(cursor)?;
+            cursor.expect("=")?;
+            let mut right = Vec::new();
+            let mut sides = |cursor: &mut Cursor<'a>, end: &[&str]| -> Result<(), InitError> {
+                right.extend(declared.operand(cursor)?);
+                if !end.iter().any(|end| cursor.peek().is(end)) {
+                    return Err(unsupported(token.line, "an assignment of an expression"));
+                }
+                Ok(())
+            };
+            if cursor.eat("{") {
+                loop {
+                    sides(cursor, &[",", "}"])?;
+                    if !cursor.eat(",") {
+                        break;
+                    }
+                }
+                cursor.expect("}")?;
+            } else {
+                sides(cursor, &[";"])?;
+            }
+            cursor.expect(";")?;
+            if left.len() != right.len() {
+                return Err(syntax(
+                    token.line,
+                    format!("an assign of {} bits to {}", right.len(), left.len()),
+                ));
+            }
+            declared.assigns.extend(left.into_iter().zip(right));
         } else {
             let instance = instance(cursor, &declared)?;
             if !instance_names.insert(instance.name.clone()) {
@@ -501,10 +651,23 @@ fn body(cursor: &mut Cursor<'_>) -> Result<Module, InitError> {
             range,
         });
     }
+    let port_bits: HashSet<String> = ports
+        .iter()
+        .flat_map(|port| bit_names(&port.name, port.range))
+        .collect();
+    let aliases = Aliases::new(&declared.assigns, &port_bits);
+    for instance in &mut instances {
+        for (_, net) in &mut instance.connections {
+            if let Some(net) = net {
+                *net = aliases.net(net).to_owned();
+            }
+        }
+    }
     Ok(Module {
         ports,
         instances,
         others: HashSet::new(),
+        aliases,
     })
 }
 
@@ -512,7 +675,6 @@ fn body(cursor: &mut Cursor<'_>) -> Result<Module, InitError> {
 const UNSUPPORTED_ITEMS: &[&str] = &[
     "always",
     "and",
-    "assign",
     "buf",
     "bufif0",
     "bufif1",

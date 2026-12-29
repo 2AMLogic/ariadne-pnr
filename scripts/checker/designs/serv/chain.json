@@ -1,0 +1,25 @@
+{
+  "pins": { "hor_layer": "met3", "ver_layer": "met2" },
+  "tap": { "macro": "sky130_fd_sc_hd__tapvpwrvgnd_1", "max_distance_dbu": 14000 },
+  "fillers": [
+    "sky130_fd_sc_hd__fill_1",
+    "sky130_fd_sc_hd__fill_2",
+    "sky130_fd_sc_hd__fill_4",
+    "sky130_fd_sc_hd__fill_8"
+  ],
+  "power": {
+    "schema": "ariadne-pnr/power-request/1",
+    "supplies": [
+      { "net": "VPWR", "use": "POWER" },
+      { "net": "VGND", "use": "GROUND" }
+    ],
+    "rails": { "layer": "met1", "width": 480 },
+    "straps": [
+      { "net": "VPWR", "layer": "met4", "width": 1600, "pitch": 27140, "offset": 13570 },
+      { "net": "VGND", "layer": "met4", "width": 1600, "pitch": 27140, "offset": 27140 },
+      { "net": "VPWR", "layer": "met5", "width": 1600, "pitch": 27200, "offset": 13600 },
+      { "net": "VGND", "layer": "met5", "width": 1600, "pitch": 27200, "offset": 27200 }
+    ],
+    "vias": ["M1M2_PR", "M2M3_PR", "M3M4_PR", "M4M5_PR"]
+  }
+}

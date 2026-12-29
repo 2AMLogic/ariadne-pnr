@@ -1610,3 +1610,36 @@ fn many_scattered_sinks_build_within_tight_limits() {
         slow_buffers_build(&at);
     }
 }
+
+#[test]
+fn two_unconnected_supply_pins_of_one_cell_may_part() {
+    // Two supply pins of a flip-flop that no net names, joined only through
+    // the one pin of a fixed cell above it, as a well pin and a rail are
+    // through a well tap. Legalization moves `s0` out from under it.
+    let (_, rest) = MACROS.split_once("MACRO CtsFF\n").unwrap();
+    let (flip_flop, _) = rest.split_once("END CtsFF\n").unwrap();
+    let pins = [("WELL", "0.0 1.9 0.1 2.0"), ("TAP", "0.2 1.9 0.3 2.0")]
+        .map(|(name, at)| {
+            format!(
+                "  PIN {name}\n    DIRECTION INOUT ;\n    USE POWER ;\n    PORT\n      \
+                 LAYER M1 ;\n        RECT {at} ;\n    END\n  END {name}\n"
+            )
+        })
+        .concat();
+    let flip_flop = flip_flop.replacen("  PIN VPWR\n", &format!("{pins}  PIN VPWR\n"), 1);
+    let tie = "MACRO CtsTie\n  CLASS CORE ;\n  ORIGIN 0 0 ;\n  SIZE 0.5 BY 2.0 ;\n  \
+               SITE CtsSite ;\n  PIN BOTH\n    DIRECTION INOUT ;\n    USE POWER ;\n    PORT\n      \
+               LAYER M1 ;\n        RECT 0.0 0.0 0.3 0.1 ;\n    END\n  END BOTH\nEND CtsTie\n";
+    let technology = with_cell(&format!("MACRO CtsFFR\n{flip_flop}END CtsFFR\n{tie}"));
+    let mut design = hand_case();
+    design.components[1].model = "CtsFFR".into();
+    design.components.push(fixed("tie", "CtsTie", (5000, 2000)));
+    let design = def::validate(&def::write(&design).unwrap(), &technology).unwrap();
+    let mut request = hand_request(UNIT);
+    request
+        .pin_capacitance_ff
+        .insert(("CtsFFR".into(), "CK".into()), 5.0);
+    let buffered = insert(&design, &technology, &request).unwrap();
+    // The cell did leave the metal that joined its two pins.
+    assert!(at(&buffered.design, "s0").0 > 5300);
+}
