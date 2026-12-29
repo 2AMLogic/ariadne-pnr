@@ -29,9 +29,10 @@
 //!    joins them. The inputs are derived again with moves built in the guides
 //!    and near pins alone ([regions](super::inputs#regions)), and
 //!    [`Inputs::route_guided`] routes each net inside its guide. A terminal
-//!    left unjoined or a conflict left is [`Error::Unrouted`]; no net is
-//!    retried with a wider guide, and none is dropped.
-//! 5. [`wiring`] writes the moves of each net as regular-net `+ ROUTED`
+//!    left unjoined or a conflict left starts one
+//!    [second attempt](#second-attempt). What that leaves is
+//!    [`Error::Unrouted`]; no net is dropped.
+//! 5. [`routed_wiring`] writes the moves of each net as regular-net `+ ROUTED`
 //!    wires, which [`crate::def::write`] emits.
 //!
 //! The flow refuses a signal net left out of routing when its physical
@@ -65,6 +66,24 @@
 //! ([`inputs`](super::inputs#tracks)), so the detour may run on a layer the
 //! coarse grid gives no wire capacity.
 //!
+//! # Second attempt
+//!
+//! Stages 3 and 4 run once more, from new inputs, with two additions. A
+//! design the first attempt routes is not touched by either.
+//!
+//! - *Wider guides.* Each net a finding names (of the first
+//!   [`detailed::MAX_FINDINGS`] findings) opens, over each of its cells, the
+//!   layers a via from the cell's layer occupies. A coarse route may use only
+//!   a layer on which the cells' own metal blocks every turn, as `li1` does
+//!   in SKY130, so that no path inside the guide joins two pins.
+//! - *Pin tracks* ([`Inputs::pin_tracks`]). A pin that only an off-track via
+//!   reaches gets a track through its middle on the second layer above it.
+//!   The layer between runs across, so a via up from it can stand over the
+//!   pin. Without one, neighbouring narrow pins that share one track of the
+//!   layer between can be left with no legal combination of vias.
+//!
+//! The report is of the second attempt.
+//!
 //! # Wiring
 //!
 //! The wires and vias of a net form a graph whose nodes are the track
@@ -84,6 +103,16 @@
 //! Only its wire is a `RECT`: the via reference draws the pads. Attachments
 //! sharing a via write and count it once. Its guides also take the cell of the
 //! via's origin on the pin's layer.
+//!
+//! A notch between two new shapes of one net, closer than the layer's spacing
+//! and facing each other over at least a wire width, is filled by one more
+//! `RECT` across the gap, in a wire of its own, if the fill lies in the net's
+//! layer guide. The search checks the joined conductor at the spacing tier
+//! of its bounding box's short side (or declared width, if larger) against
+//! existing metal, other routed nets and the other proposed fills. This can
+//! overestimate the width of a bent conductor. A failed clearance check
+//! leaves the gap as [`detailed::Finding::SameNetSpacingUnverified`].
+//! [`routed_wiring`] emits the accepted rectangles for the last iteration.
 //!
 //! # Minimum area
 //!
@@ -119,7 +148,7 @@
 //! the same JSON byte for byte.
 
 use super::area;
-use super::detailed::{self, Move, Options as DetailedOptions, Rect, Routing as Detailed};
+use super::detailed::{self, Finding, Move, Options as DetailedOptions, Rect, Routing as Detailed};
 use super::global::{self, Edge, Node as Cell, RouteError, Routing as Coarse, Schedule};
 use super::inputs::{self, AccessKind, Inputs};
 use super::supply::{self, Supply, SupplyError};
@@ -345,7 +374,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// One GCell of a guide, on the layer its coarse edge or candidate used.
+/// One GCell of a guide, on a layer used by the coarse route or opened on retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GuideCell {
     /// The layer in the grid's stack.
@@ -384,7 +413,7 @@ impl Guides {
     }
 
     /// [`Self::layered`], with the graph layers it opened beside each net's
-    /// own.
+    /// own when its coarse cells all lie on one layer.
     #[allow(clippy::type_complexity)]
     fn layered_beside(
         &self,
@@ -428,15 +457,7 @@ impl Guides {
                 .filter(|alone| cells.iter().all(|cell| cell.layer == *alone))
                 .and_then(|alone| layers.get(alone))
                 .and_then(|layer| graph.get(layer.as_str()))
-                .map(|&alone| {
-                    inputs
-                        .vias
-                        .iter()
-                        .filter(move |via| via.bottom <= alone && alone <= via.top)
-                        .flat_map(move |via| via.bottom..=via.top)
-                        .filter(|layer| *layer != alone)
-                        .collect()
-                })
+                .map(|&alone| via_neighbours(inputs, alone))
                 .unwrap_or_default();
             let mut region = Vec::with_capacity(cells.len() * (1 + beside.len()));
             for (rect, cell) in cells.iter().enumerate() {
@@ -459,6 +480,45 @@ impl Guides {
         Ok((regions, extra))
     }
 
+    /// Materialize the retry's extra cells in supply-layer coordinates so
+    /// both the search and consumers of the result use the same guide.
+    fn widen(&mut self, inputs: &Inputs, supply: &Supply, unfinished: &BTreeSet<usize>) {
+        if unfinished.is_empty() {
+            return;
+        }
+        let mut neighbours = vec![Vec::new(); supply.layers().len()];
+        for layer in 0..inputs.layers.len() {
+            if let Some(coarse) = supply.layer(inputs.layer_name(layer)) {
+                neighbours[coarse] = via_neighbours(inputs, layer)
+                    .into_iter()
+                    .filter_map(|other| supply.layer(inputs.layer_name(other)))
+                    .collect();
+            }
+        }
+        for &net in unfinished {
+            let cells = &mut self.nets[net];
+            // Single-layer nets already open their via neighbours in layered().
+            if cells
+                .first()
+                .is_some_and(|first| cells.iter().all(|c| c.layer == first.layer))
+            {
+                continue;
+            }
+            let extra: Vec<_> = cells
+                .iter()
+                .flat_map(|cell| {
+                    neighbours[cell.layer].iter().map(|&layer| GuideCell {
+                        layer,
+                        rect: cell.rect,
+                    })
+                })
+                .collect();
+            cells.extend(extra);
+            cells.sort_unstable();
+            cells.dedup();
+        }
+    }
+
     /// The number of cells by layer name over every net, in stack order.
     pub fn cells_by_layer(&self, layers: &[String]) -> Vec<(String, usize)> {
         let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
@@ -470,6 +530,17 @@ impl Guides {
             .map(|(layer, count)| (layers[layer].clone(), count))
             .collect()
     }
+}
+
+/// The other graph layers a via from graph layer `from` occupies.
+fn via_neighbours(inputs: &Inputs, from: usize) -> BTreeSet<usize> {
+    inputs
+        .vias
+        .iter()
+        .filter(|via| via.bottom <= from && from <= via.top)
+        .flat_map(|via| via.bottom..=via.top)
+        .filter(|layer| *layer != from)
+        .collect()
 }
 
 /// The guides in database units of a coarse route on the GCell grid of
@@ -568,8 +639,17 @@ pub fn guided_inputs(
     technology: &Technology,
     options: &Options,
 ) -> Result<Prepared, Error> {
-    let access = inputs::derive_access(design, technology).map_err(Error::Inputs)?;
-    prepare(design, technology, options, &access)
+    let access = inputs::derive_access(design, technology, &[]).map_err(Error::Inputs)?;
+    prepare(design, technology, options, &access, &Widening::default())
+}
+
+/// What the second attempt of [`route`] adds to the first.
+#[derive(Debug, Default)]
+struct Widening {
+    /// [`Inputs::pin_tracks`] of the first attempt.
+    pin_tracks: Vec<(usize, i64)>,
+    /// The nets whose guides open their via-neighbour layers.
+    open: BTreeSet<usize>,
 }
 
 fn prepare(
@@ -577,6 +657,7 @@ fn prepare(
     technology: &Technology,
     options: &Options,
     near: &Inputs,
+    widening: &Widening,
 ) -> Result<Prepared, Error> {
     let mut design = design.clone();
     let derived = design.gcell_grids.is_empty();
@@ -640,7 +721,8 @@ fn prepare(
                 .collect(),
         });
     }
-    let guides = guides(&supply, &candidates, &coarse)?;
+    let mut guides = guides(&supply, &candidates, &coarse)?;
+    guides.widen(near, &supply, &widening.open);
     let (regions, beside) = guides
         .layered_beside(near, &supply)
         .map_err(Error::Detailed)?;
@@ -668,7 +750,8 @@ fn prepare(
     };
     let union = grown_union(&[]);
     let guide_area = grown_union(&beside);
-    let inputs = inputs::derive_within(&design, technology, &union).map_err(Error::Inputs)?;
+    let inputs = inputs::derive_within(&design, technology, &union, &widening.pin_tracks)
+        .map_err(Error::Inputs)?;
     // The guides are per net of `near`, and hold its candidates. Both hold in
     // the second build because the first has every move at each node a
     // candidate can use.
@@ -691,18 +774,23 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
     if let Some(size) = options.gcell_size {
         supply::check_gcell_size(size).map_err(Error::Supply)?;
     }
-    let access = inputs::derive_access(design, technology).map_err(Error::Inputs)?;
-    check_retained_vias(design, &access.illegal_vias)?;
-    if !access.omitted.nets.is_empty() {
-        let missing = access.omitted;
-        return Err(Error::Unrouted {
-            iterations: 0,
-            dropped_findings: missing.dropped
-                + missing.nets.len().saturating_sub(MAX_ERROR_ITEMS)
-                + missing.terminals.len().saturating_sub(MAX_ERROR_ITEMS),
-            left_out: bounded(missing.nets),
-            findings: bounded(missing.terminals),
-        });
+    let access = whole_access(design, technology, &[])?;
+    let mut prepared = prepare(design, technology, options, &access, &Widening::default())?;
+    let mut routing = prepared
+        .inputs
+        .route_guided(&prepared.regions, &options.detailed)
+        .map_err(Error::Detailed)?;
+    if !routing.success {
+        let widening = Widening {
+            pin_tracks: access.pin_tracks.clone(),
+            open: unfinished(&routing),
+        };
+        let access = whole_access(design, technology, &widening.pin_tracks)?;
+        prepared = prepare(design, technology, options, &access, &widening)?;
+        routing = prepared
+            .inputs
+            .route_guided(&prepared.regions, &options.detailed)
+            .map_err(Error::Detailed)?;
     }
     let Prepared {
         mut design,
@@ -713,14 +801,11 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
         regions,
         inputs,
         ..
-    } = prepare(design, technology, options, &access)?;
-    let routing = inputs
-        .route_guided(&regions, &options.detailed)
-        .map_err(Error::Detailed)?;
+    } = prepared;
     if !routing.success {
         return Err(unrouted(&routing));
     }
-    let mut wiring = wiring(&inputs, &routing.routes)?;
+    let mut wiring = routed_wiring(&inputs, &routing)?;
     // The metal before routing, which no patch is owed to.
     let unrouted_design = design.clone();
     for (net, routes) in inputs.nets.iter().zip(&wiring) {
@@ -731,12 +816,18 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
             record.routes.extend(routes.iter().cloned());
         }
     }
-    let patches = area::patches(&unrouted_design, &design, technology, &inputs, &regions).map_err(
-        |failure| match failure {
-            area::Failure::Undrawable { net, reason } => Error::Undrawable { net, reason },
-            area::Failure::NoPatch { net, layer, bbox } => Error::MinimumArea { net, layer, bbox },
-        },
-    )?;
+    let patches = area::patches(
+        &unrouted_design,
+        &design,
+        technology,
+        &inputs,
+        &regions,
+        &routing.notch_fills,
+    )
+    .map_err(|failure| match failure {
+        area::Failure::Undrawable { net, reason } => Error::Undrawable { net, reason },
+        area::Failure::NoPatch { net, layer, bbox } => Error::MinimumArea { net, layer, bbox },
+    })?;
     for patch in patches {
         let wire = Route {
             status: RouteStatus::Routed,
@@ -763,6 +854,29 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
         guides,
         report,
     })
+}
+
+/// The access candidates of every signal net, with `pin_tracks` added to the
+/// grids; an error where a net is left out or a retained via is illegal.
+fn whole_access(
+    design: &Design,
+    technology: &Technology,
+    pin_tracks: &[(usize, i64)],
+) -> Result<Inputs, Error> {
+    let access = inputs::derive_access(design, technology, pin_tracks).map_err(Error::Inputs)?;
+    check_retained_vias(design, &access.illegal_vias)?;
+    if !access.omitted.nets.is_empty() {
+        let missing = access.omitted;
+        return Err(Error::Unrouted {
+            iterations: 0,
+            dropped_findings: missing.dropped
+                + missing.nets.len().saturating_sub(MAX_ERROR_ITEMS)
+                + missing.terminals.len().saturating_sub(MAX_ERROR_ITEMS),
+            left_out: bounded(missing.nets),
+            findings: bounded(missing.terminals),
+        });
+    }
+    Ok(access)
 }
 
 /// A rejected definition is unavailable for new routing. If the input
@@ -828,6 +942,24 @@ fn unrouted(routing: &Detailed) -> Error {
         findings: bounded(routing.findings.iter().map(|f| format!("{f:?}")).collect()),
         dropped_findings: routing.dropped_findings + omitted,
     }
+}
+
+/// The nets a finding of `routing` names.
+fn unfinished(routing: &Detailed) -> BTreeSet<usize> {
+    let mut nets = BTreeSet::new();
+    for finding in &routing.findings {
+        match finding {
+            Finding::Inaccessible { net, .. }
+            | Finding::SearchExhausted { net, .. }
+            | Finding::SameNetSpacingUnverified { net, .. } => {
+                nets.insert(*net);
+            }
+            Finding::Contested { nets: pair, .. }
+            | Finding::SharedNode { nets: pair, .. }
+            | Finding::Conflict { nets: pair, .. } => nets.extend(pair),
+        }
+    }
+    nets
 }
 
 /// The first `MAX_ERROR_ITEMS` items.
@@ -909,9 +1041,35 @@ fn segment(layer: &str, points: Vec<RoutePoint>) -> RouteSegment {
     }
 }
 
+/// Draw the moves and the exact notch fills accepted by the detailed
+/// search. This also applies to the joined portions of a partial route.
+pub fn routed_wiring(inputs: &Inputs, routing: &Detailed) -> Result<Vec<Vec<Route>>, Error> {
+    let mut wires = wiring(inputs, &routing.routes)?;
+    for fill in &routing.notch_fills {
+        let [x0, y0, x1, y1] = fill.rect;
+        let dbu = |edge: i128| {
+            i64::try_from(edge / 2)
+                .ok()
+                .filter(|_| edge % 2 == 0)
+                .ok_or_else(|| Error::HalfDbu {
+                    net: inputs.nets[fill.net].name.clone(),
+                })
+        };
+        let patch = [0, 0, dbu(x1 - x0)?, dbu(y1 - y0)?];
+        wires[fill.net].push(Route {
+            status: RouteStatus::Routed,
+            segments: vec![segment(
+                inputs.layer_name(fill.layer),
+                vec![point(dbu(x0)?, dbu(y0)?, &[patch])],
+            )],
+        });
+    }
+    Ok(wires)
+}
+
 /// The `+ ROUTED` wiring of the moves of each net, in the order of
-/// [`Inputs::nets`], as [`route`] adds it to the DEF. See
-/// [Wiring](self#wiring).
+/// [`Inputs::nets`]. To draw a search result including its accepted notch
+/// fills, use [`routed_wiring`].
 pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, Error> {
     let mut out = Vec::with_capacity(routes.len());
     for (net, route) in routes.iter().enumerate() {
