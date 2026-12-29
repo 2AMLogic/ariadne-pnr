@@ -81,7 +81,8 @@ files in `<work>/<design>/submission/`.
    reference floorplan DEF: die, rows, tracks and placed ports.
    `run.py place` builds the same DEF, `floorplan()` in `run.py`, and places
    it with the engine and with OpenROAD
-   ([`placement-serv-sky130.md`](placement-serv-sky130.md)).
+   ([`placement-serv-sky130.md`](placement-serv-sky130.md),
+   [`placement-picorv32-sky130.md`](placement-picorv32-sky130.md)).
 4. `klt place-and-route` from that DEF to a routed design.
 5. [`extract-spef.tcl`](../scripts/checker/extract-spef.tcl): OpenRCX with the
    `sky130hd` rules of the OpenROAD image.
