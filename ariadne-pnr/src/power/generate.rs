@@ -1313,14 +1313,18 @@ fn add_ports(
                 pin.name, pin.net, supply.net
             )));
         }
-        // The port is placed at the start of the strap's centre line, so
-        // that every coordinate is one the strap already has.
         let (low, high) = strap.span;
-        let (half, length) = (strap.width / 2, high - low);
+        // A span whose length exceeds i64::MAX must cross zero, where its
+        // endpoints already fit as offsets.
+        let (anchor, from, to) = match high.checked_sub(low) {
+            Some(length) => (low, 0, length),
+            None => (0, low, high),
+        };
+        let half = strap.width / 2;
         let (location, corners) = if strap.horizontal {
-            ((low, strap.at), [(0, -half), (length, half)])
+            ((anchor, strap.at), [(from, -half), (to, half)])
         } else {
-            ((strap.at, low), [(-half, 0), (half, length)])
+            ((strap.at, anchor), [(-half, from), (half, to)])
         };
         design.pins.push(Pin {
             name: supply.net.clone(),

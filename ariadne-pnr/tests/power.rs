@@ -3,7 +3,7 @@
 //! DEF checks of `ariadne-check` from the DEF and LEF alone; the OpenROAD
 //! import runs only where `openroad` is installed.
 use ariadne_pnr::check::{self, Part, Status};
-use ariadne_pnr::def::{self, Design, NetKind};
+use ariadne_pnr::def::{self, Connection, Design, NetKind, PinShape, Placement};
 use ariadne_pnr::lef::{self, Technology};
 use ariadne_pnr::power::{generate, Outcome, PowerError, Request, UNVERIFIED_LIMIT};
 use ariadne_pnr::route::supply::{supply, PlacedObstructions};
@@ -1066,6 +1066,59 @@ fn each_supply_without_a_port_gets_one_on_its_own_strap() {
 }
 
 #[test]
+fn a_generated_port_spans_the_signed_coordinate_range() {
+    let (low, high) = (i64::MIN, i64::MAX);
+    let input = replaced(
+        DESIGN,
+        "DIEAREA ( -1400 -1400 ) ( 9800 9800 ) ;",
+        &format!("DIEAREA ( -1400 {low} ) ( 9800 {high} ) ;"),
+    );
+    let outcome = run(&input, REQUEST).expect("the grid builds");
+    let read = design(&def::write(&outcome.design).unwrap());
+    assert_eq!(read, outcome.design);
+
+    let pin = read.pins.iter().find(|pin| pin.name == "VGND").unwrap();
+    let [port] = pin.ports.as_slice() else {
+        panic!("expected one generated port");
+    };
+    let (Placement::Fixed(position), [PinShape::Rect { layer, corners, .. }]) =
+        (port.placement, port.shapes.as_slice())
+    else {
+        panic!("expected a fixed rectangular port");
+    };
+    let pin_bounds = corners.map(|(x, y)| {
+        let (x, y) = position.orientation.rotate(i128::from(x), i128::from(y));
+        (
+            i128::from(position.location.0) + x,
+            i128::from(position.location.1) + y,
+        )
+    });
+
+    let ground = read
+        .special_nets
+        .iter()
+        .find(|net| net.name == "VGND")
+        .unwrap();
+    let strap = ground.routes[0]
+        .segments
+        .iter()
+        .find(|segment| segment.shape.as_deref() == Some("STRIPE") && segment.points.len() == 2)
+        .expect("the ground strap");
+    assert_eq!(layer, &strap.layer);
+    let (x0, y0) = strap.points[0].location;
+    let (x1, y1) = strap.points[1].location;
+    let half = i128::from(strap.width.unwrap() / 2);
+    assert_eq!((y0, y1), (low, high));
+    assert_eq!(
+        pin_bounds,
+        [
+            (i128::from(x0) - half, i128::from(y0)),
+            (i128::from(x1) + half, i128::from(y1)),
+        ]
+    );
+}
+
+#[test]
 fn a_horizontal_uppermost_strap_carries_the_port() {
     let tech = replaced(
         TECH,
@@ -1134,4 +1187,29 @@ fn a_supply_port_name_taken_by_another_net_is_an_error() {
         matches!(err, PowerError::Conflict(ref why) if why.contains("pin VGND is on net n1")),
         "{err}"
     );
+}
+
+#[test]
+fn an_aliased_supply_port_allows_its_net_name_on_a_signal_pin() {
+    let aliased = replaced(DESIGN, "- VPWR + NET VPWR", "- VDD_PAD + NET VPWR");
+    let aliased = replaced(&aliased, "- in_a + NET n1", "- VPWR + NET n1");
+    let aliased = replaced(&aliased, "( PIN in_a )", "( PIN VPWR )");
+    let input = design(&aliased);
+    let outcome = run(&aliased, REQUEST).unwrap();
+    let read = design(&def::write(&outcome.design).unwrap());
+
+    assert_eq!(read.pins[..input.pins.len()], input.pins);
+    let [added] = &read.pins[input.pins.len()..] else {
+        panic!("expected one new supply pin");
+    };
+    assert_eq!((added.name.as_str(), added.net.as_str()), ("VGND", "VGND"));
+    assert_eq!(read.nets, input.nets);
+    let power = read
+        .special_nets
+        .iter()
+        .find(|net| net.name == "VPWR")
+        .unwrap();
+    assert!(power
+        .connections
+        .contains(&Connection::Pin("VDD_PAD".into())));
 }
