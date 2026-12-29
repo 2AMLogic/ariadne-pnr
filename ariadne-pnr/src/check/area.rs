@@ -64,6 +64,60 @@ pub(crate) fn union_area(rects: &[Rect]) -> i128 {
     union_below(rects, i128::MAX).unwrap_or(i128::MAX)
 }
 
+/// The area of the union of `rects` and the length of its boundary, holes
+/// included. The sweep looks at the rectangles over each slab alone.
+pub(crate) fn area_and_perimeter(rects: &[Rect]) -> (i128, i128) {
+    let mut xs: Vec<i128> = rects.iter().flat_map(|r| [r[0], r[2]]).collect();
+    xs.sort_unstable();
+    xs.dedup();
+    let mut by_x: Vec<&Rect> = rects.iter().collect();
+    by_x.sort_unstable_by_key(|r| r[0]);
+    let mut waiting = by_x.into_iter().peekable();
+    // The rectangles over the slab, in order of their lower edge.
+    let mut active: Vec<&Rect> = Vec::new();
+    let (mut area, mut perimeter) = (0, 0);
+    // The covered y intervals of the slab to the left.
+    let mut before: Vec<(i128, i128)> = Vec::new();
+    for slab in xs.windows(2) {
+        active.retain(|r| r[2] > slab[0]);
+        while let Some(r) = waiting.next_if(|r| r[0] <= slab[0]) {
+            let at = active.partition_point(|known| known[1] <= r[1]);
+            active.insert(at, r);
+        }
+        let mut covered: Vec<(i128, i128)> = Vec::new();
+        for r in &active {
+            match covered.last_mut() {
+                Some(last) if r[1] <= last.1 => last.1 = last.1.max(r[3]),
+                _ => covered.push((r[1], r[3])),
+            }
+        }
+        let width = slab[1] - slab[0];
+        area += width * covered.iter().map(|(low, high)| high - low).sum::<i128>();
+        // Two horizontal edges to each interval, and the vertical edges where
+        // one slab is covered and the other is not.
+        perimeter += 2 * covered.len() as i128 * width;
+        perimeter += uncommon(&before, &covered);
+        before = covered;
+    }
+    (area, perimeter + uncommon(&before, &[]))
+}
+
+/// The length that lies in one of two lists of disjoint intervals and not in
+/// the other.
+fn uncommon(a: &[(i128, i128)], b: &[(i128, i128)]) -> i128 {
+    let length = |list: &[(i128, i128)]| list.iter().map(|(low, high)| high - low).sum::<i128>();
+    let (mut i, mut j, mut common) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        common += (a[i].1.min(b[j].1) - a[i].0.max(b[j].0)).max(0);
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    length(a) + length(b) - 2 * common
+}
+
 /// One rectangle of a net's metal on one layer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Metal {
@@ -182,6 +236,22 @@ mod tests {
         assert_eq!(union_area(&[[0, 0, 4, 4], [2, 0, 6, 4]]), 24);
         assert_eq!(union_area(&[[0, 0, 4, 4], [1, 1, 2, 2]]), 16);
         assert_eq!(union_area(&[[0, 0, 4, 4], [8, 8, 9, 9]]), 17);
+    }
+
+    #[test]
+    fn the_perimeter_is_that_of_the_union() {
+        let union_perimeter = |rects: &[Rect]| {
+            let (area, perimeter) = area_and_perimeter(rects);
+            assert_eq!(area, union_area(rects));
+            perimeter
+        };
+        assert_eq!(union_perimeter(&[[0, 0, 4, 2]]), 12);
+        // Overlapping and abutting pieces count their outline once.
+        assert_eq!(union_perimeter(&[[0, 0, 4, 4], [2, 0, 6, 4]]), 20);
+        assert_eq!(union_perimeter(&[[0, 0, 2, 2], [2, 0, 4, 2]]), 12);
+        // A ring counts the edge of its hole.
+        let ring = [[0, 0, 6, 2], [0, 4, 6, 6], [0, 2, 2, 4], [4, 2, 6, 4]];
+        assert_eq!(union_perimeter(&ring), 32);
     }
 
     #[test]

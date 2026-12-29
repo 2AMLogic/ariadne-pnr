@@ -438,9 +438,19 @@ fn a_floorplan_only_def_fails_routing_and_power() {
             "placement_legal",
             "nets_routed",
             "power_connected",
+            "antenna_ratios",
             "drc_clean"
         ]
     );
+    // The fixture's LEF states no antenna data, so nothing is proven.
+    let antenna = gate(&report, "antenna_ratios");
+    assert_eq!(antenna.status(), Status::Unverified);
+    assert!(has(
+        antenna,
+        Status::Unverified,
+        "antenna_rules_missing",
+        "lef"
+    ));
     let routed = gate(&report, "nets_routed");
     assert_eq!(routed.status(), Status::Fail);
     assert_eq!(codes(routed, Status::Fail, "net_unrouted"), 8);

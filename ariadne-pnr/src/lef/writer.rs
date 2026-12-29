@@ -263,6 +263,12 @@ fn routing(
             .and_then(DbuScale::new)?;
         lines.push(format!("  AREA {} ;", square.format_microns(area)?));
     }
+    if let Some(thickness) = wire.thickness {
+        lines.push(format!(
+            "  THICKNESS {} ;",
+            scale.format_microns(thickness)?
+        ));
+    }
     for &spacing in &wire.spacing {
         lines.push(format!("  SPACING {} ;", scale.format_microns(spacing)?));
     }
@@ -295,7 +301,53 @@ fn routing(
             lines.push(text);
         }
     }
+    antenna_rules(lines, &wire.antenna);
     Ok(())
+}
+
+/// The antenna statements of a layer, each on its own line. A ratio is a
+/// number or `PWL ( ( d r ) ... )`; areas are in square microns and ratios
+/// have no unit, so neither is scaled.
+fn antenna_rules(lines: &mut Vec<String>, rules: &[AntennaRule]) {
+    for rule in rules {
+        let keyword = rule.keyword();
+        let body = match rule {
+            AntennaRule::Model(model) => model.keyword(),
+            AntennaRule::CumAreaRatio(value)
+            | AntennaRule::SideAreaRatio(value)
+            | AntennaRule::CumSideAreaRatio(value)
+            | AntennaRule::GatePlusDiff(value)
+            | AntennaRule::AreaMinusDiff(value) => value.to_string(),
+            AntennaRule::AreaRatio(ratio)
+            | AntennaRule::DiffAreaRatio(ratio)
+            | AntennaRule::CumDiffAreaRatio(ratio)
+            | AntennaRule::DiffSideAreaRatio(ratio)
+            | AntennaRule::CumDiffSideAreaRatio(ratio) => ratio_text(ratio),
+            AntennaRule::AreaFactor(factor) | AntennaRule::SideAreaFactor(factor) => {
+                let mut text = factor.value.to_string();
+                if factor.diffuse_only {
+                    text.push_str(" DIFFUSEONLY");
+                }
+                text
+            }
+            AntennaRule::CumRoutingPlusCut => String::new(),
+            AntennaRule::AreaDiffReduce(points) => point_list(points),
+        };
+        lines.push(format!("  {keyword} {body} ;"));
+    }
+}
+
+fn ratio_text(ratio: &AntennaRatio) -> String {
+    match ratio {
+        AntennaRatio::Value(value) => value.to_string(),
+        AntennaRatio::Piecewise(points) => format!("PWL {}", point_list(points)),
+    }
+}
+
+/// `( ( x1 y1 ) ( x2 y2 ) ... )`
+fn point_list(points: &[(f64, f64)]) -> String {
+    let points: Vec<String> = points.iter().map(|(x, y)| format!("( {x} {y} )")).collect();
+    format!("( {} )", points.join(" "))
 }
 
 fn cut_layer(lines: &mut Vec<String>, cut: &CutLayer, scale: DbuScale) -> Result<(), WriteError> {
@@ -342,6 +394,7 @@ fn cut_layer(lines: &mut Vec<String>, cut: &CutLayer, scale: DbuScale) -> Result
         line.push_str(" ;");
         lines.push(line);
     }
+    antenna_rules(lines, &cut.antenna);
     Ok(())
 }
 
@@ -556,6 +609,30 @@ fn write_pin(lines: &mut Vec<String>, pin: &Pin, scale: DbuScale) -> Result<(), 
     lines.push(format!("  PIN {}", checked_name(&pin.name)?));
     lines.push(format!("    DIRECTION {direction} ;"));
     lines.push(format!("    USE {} ;", pin.purpose.keyword()));
+    for statement in &pin.antenna {
+        let keyword = match statement {
+            PinAntenna::Model(_) => "ANTENNAMODEL",
+            PinAntenna::PartialMetalArea(_) => "ANTENNAPARTIALMETALAREA",
+            PinAntenna::PartialMetalSideArea(_) => "ANTENNAPARTIALMETALSIDEAREA",
+            PinAntenna::PartialCutArea(_) => "ANTENNAPARTIALCUTAREA",
+            PinAntenna::GateArea(_) => "ANTENNAGATEAREA",
+            PinAntenna::DiffArea(_) => "ANTENNADIFFAREA",
+        };
+        let text = match statement.area() {
+            None => match statement {
+                PinAntenna::Model(model) => model.keyword(),
+                _ => unreachable!("an area statement has an area"),
+            },
+            Some(area) => {
+                let mut text = area.value.to_string();
+                if let Some(layer) = &area.layer {
+                    text.push_str(&format!(" LAYER {}", checked_name(layer)?));
+                }
+                text
+            }
+        };
+        lines.push(format!("    {keyword} {text} ;"));
+    }
     for port in &pin.ports {
         if port.geometry.is_empty() {
             return Err(WriteError::EmptyPort(pin.name.clone()));

@@ -282,8 +282,9 @@ For these baselines in particular:
 
 - **One corner.** Placement, routing and the metrics' request are
   `tt_025C_1v80`. No slow or fast corner is judged.
-- **Signal integrity**, crosstalk, IR drop, electromigration and antenna rules
-  outside the curated DRC deck.
+- **Signal integrity**, crosstalk, IR drop and electromigration. Antenna
+  ratios are judged by `antenna_ratios`, which was added after the runs
+  recorded here.
 - **DRC is the curated `klt drc` `sky130` deck**, not the foundry's: it
   enforces a subset of the rules.
 - **The DEF's routing is not compared with the GDS**, which is what the layout

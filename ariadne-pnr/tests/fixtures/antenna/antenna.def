@@ -1,0 +1,19 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN antenna ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 4000 4000 ) ;
+COMPONENTS 4 ;
+- long_gate GATE + PLACED ( 0 0 ) N ;
+- jump_gate GATE + PLACED ( 0 1000 ) N ;
+- diode_gate GATE + PLACED ( 0 2000 ) N ;
+- diode DIODE + PLACED ( 1100 2000 ) N ;
+END COMPONENTS
+NETS 3 ;
+- long ( long_gate A ) + ROUTED M1 ( 50 50 ) ( 2050 50 ) ;
+- jump ( jump_gate A ) + ROUTED M1 ( 50 1050 ) ( 150 1050 ) V12
+  NEW M2 ( 150 1050 ) ( 1050 1050 ) ;
+- diode ( diode_gate A ) ( diode D ) + ROUTED M1 ( 50 2050 ) ( 1150 2050 ) ;
+END NETS
+END DESIGN

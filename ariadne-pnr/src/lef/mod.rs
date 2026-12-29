@@ -31,18 +31,37 @@
 //! |---|---|
 //! | library | `BUSBITCHARS`, `DIVIDERCHAR`, `CLEARANCEMEASURE`, `NOWIREEXTENSIONATPIN`, `USEMINSPACING`, `PROPERTYDEFINITIONS`, `SPACING` |
 //! | `UNITS` | `TIME`, `CAPACITANCE`, `RESISTANCE`, `POWER`, `CURRENT`, `VOLTAGE`, `FREQUENCY` |
-//! | routing layer | `SPACING` with a qualifier, the `SPACINGTABLE` forms `INFLUENCE`, `TWOWIDTHS` and `ORTHOGONAL`, `MINWIDTH`, `MAXWIDTH`, `MINENCLOSEDAREA`, `MINIMUMCUT`, `THICKNESS`, `HEIGHT`, `RESISTANCE`, `CAPACITANCE`, `EDGECAPACITANCE`, `MINIMUMDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP`, `FILLACTIVESPACING`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
-//! | cut layer | `SPACING` with a qualifier other than `CENTERTOCENTER` and `SAMENET`, `SPACINGTABLE`, `ARRAYSPACING`, `PREFERENCLOSURE`, `RESISTANCE`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
+//! | routing layer | `SPACING` with a qualifier, the `SPACINGTABLE` forms `INFLUENCE`, `TWOWIDTHS` and `ORTHOGONAL`, `MINWIDTH`, `MAXWIDTH`, `MINENCLOSEDAREA`, `MINIMUMCUT`, `HEIGHT`, `RESISTANCE`, `CAPACITANCE`, `EDGECAPACITANCE`, `MINIMUMDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP`, `FILLACTIVESPACING`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` |
+//! | cut layer | `SPACING` with a qualifier other than `CENTERTOCENTER` and `SAMENET`, `SPACINGTABLE`, `ARRAYSPACING`, `PREFERENCLOSURE`, `RESISTANCE`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` |
 //! | masterslice layer, overlap layer, fixed via | `PROPERTY` |
-//! | macro `PIN` | `ANTENNAPARTIALMETALAREA`, `ANTENNAPARTIALMETALSIDEAREA`, `ANTENNAGATEAREA`, `ANTENNADIFFAREA`, each `value [LAYER layerName]`; `ANTENNAMODEL {OXIDE1 | OXIDE2 | OXIDE3 | OXIDE4}`; `SHAPE {ABUTMENT | RING | FEEDTHRU}`; `NETEXPR "netExprPropName defaultNetName"` |
+//! | macro `PIN` | `SHAPE {ABUTMENT | RING | FEEDTHRU}`; `NETEXPR "netExprPropName defaultNetName"` |
 //!
-//! Routing and cut layers take `ANTENNAMODEL`, `ANTENNAAREARATIO`,
-//! `ANTENNADIFFAREARATIO`, `ANTENNACUMAREARATIO`, `ANTENNACUMDIFFAREARATIO`,
-//! `ANTENNAAREAFACTOR`, `ANTENNACUMROUTINGPLUSCUT`, `ANTENNAGATEPLUSDIFF`,
-//! `ANTENNAAREAMINUSDIFF` and `ANTENNAAREADIFFREDUCEPWL`. Routing layers also
-//! take `ANTENNASIDEAREARATIO`, `ANTENNADIFFSIDEAREARATIO`,
+//! # Antenna rules
+//!
+//! A routing or cut layer keeps `THICKNESS` and every `ANTENNA` statement
+//! of “Layer (Routing)” and “Layer (Cut)” in
+//! [`antenna`](RoutingLayer::antenna), in declaration order: `ANTENNAMODEL`,
+//! `ANTENNAAREARATIO`, `ANTENNADIFFAREARATIO`, `ANTENNACUMAREARATIO`,
+//! `ANTENNACUMDIFFAREARATIO`, `ANTENNAAREAFACTOR`,
+//! `ANTENNACUMROUTINGPLUSCUT`, `ANTENNAGATEPLUSDIFF`, `ANTENNAAREAMINUSDIFF`
+//! and `ANTENNAAREADIFFREDUCEPWL`, and on a routing layer alone
+//! `ANTENNASIDEAREARATIO`, `ANTENNADIFFSIDEAREARATIO`,
 //! `ANTENNACUMSIDEAREARATIO`, `ANTENNACUMDIFFSIDEAREARATIO` and
-//! `ANTENNASIDEAREAFACTOR`.
+//! `ANTENNASIDEAREAFACTOR`. A macro pin keeps `ANTENNAMODEL`,
+//! `ANTENNAPARTIALMETALAREA`, `ANTENNAPARTIALMETALSIDEAREA`,
+//! `ANTENNAPARTIALCUTAREA`, `ANTENNAGATEAREA` and `ANTENNADIFFAREA`, each `value [LAYER layerName]`,
+//! in [`Pin::antenna`]. An `ANTENNAMODEL` statement, `OXIDE1` to `OXIDE32` on
+//! a layer and `OXIDE1` to `OXIDE4` on a pin, applies to the statements
+//! after it up to the next one; statements before any model belong to
+//! `OXIDE1`. A statement repeated for one model is kept, and the last one is
+//! the one in force (“Layer (Routing)”, `ANTENNAMODEL`). A pin's partial and
+//! diffusion areas do not vary with the model (“Macro Pin”).
+//! Ratios and factors are finite nonnegative numbers, areas are in square
+//! microns, and none is scaled: the model keeps the number the file
+//! states. A diffusion-dependent limit is a number or `PWL` with at least
+//! two points. A side-area statement on a cut layer, an oxide model out of
+//! range, a negative value and a `PWL` of one point are diagnostics at the
+//! offending token.
 //!
 //! The reference gives the library-level `SPACING` block no statement of its
 //! own: “LEF Statement Definitions” has none for it and “Order of LEF
@@ -130,7 +149,7 @@
 
 use crate::geometry::{first_invalid_edge, valid_polygon_edge, Dbu, DbuScale};
 use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU8};
 
 mod omitted;
 mod parser;
@@ -195,13 +214,13 @@ pub enum Symmetry {
     R90,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Layer {
     pub name: String,
     pub kind: LayerKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LayerKind {
     Routing(RoutingLayer),
     Cut(CutLayer),
@@ -223,7 +242,7 @@ pub enum AxisValues {
     Two(Dbu, Dbu),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RoutingLayer {
     pub direction: Direction,
     pub pitch: AxisValues,
@@ -240,6 +259,11 @@ pub struct RoutingLayer {
     /// rounded, as are a negative value and one beyond the signed 64-bit
     /// range.
     pub min_area: Option<i64>,
+    /// The `THICKNESS` statement, in database units, read like any other
+    /// distance. The side-area antenna ratios need it.
+    pub thickness: Option<Dbu>,
+    /// The `ANTENNA` statements, in declaration order.
+    pub antenna: Vec<AntennaRule>,
 }
 
 /// A routing layer's `SPACINGTABLE` of parallel run lengths (*LEF/DEF 5.8
@@ -314,11 +338,148 @@ pub struct SpacingRow {
     pub spacings: Vec<Dbu>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CutLayer {
     pub width: Option<Dbu>,
     pub spacing: Vec<CutSpacing>,
     pub enclosures: Vec<Enclosure>,
+    /// The `ANTENNA` statements, in declaration order. A cut layer holds no
+    /// side-area rule: the reference gives those to routing layers alone.
+    pub antenna: Vec<AntennaRule>,
+}
+
+/// The oxide model an antenna rule applies to, `OXIDE1` to `OXIDE32` on a
+/// layer and `OXIDE1` to `OXIDE4` on a macro pin (*LEF/DEF 5.8 Language
+/// Reference*, “Layer (Routing)” and “Macro Pin”).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OxideModel(pub NonZeroU8);
+
+impl OxideModel {
+    /// `OXIDE1`, the model the antenna statements before any `ANTENNAMODEL`
+    /// apply to.
+    pub const OXIDE1: Self = Self(NonZeroU8::new(1).expect("one is nonzero"));
+
+    fn keyword(self) -> String {
+        format!("OXIDE{}", self.0)
+    }
+}
+
+/// The last oxide model a layer's `ANTENNAMODEL` names.
+pub(crate) const LAYER_OXIDES: u8 = 32;
+/// The last oxide model a pin's `ANTENNAMODEL` names: “Macro Pin” lists
+/// `OXIDE1` to `OXIDE4`.
+pub(crate) const PIN_OXIDES: u8 = 4;
+
+/// An antenna limit: a number, or a piecewise-linear function of the
+/// diffusion area on the net, in square microns, whose points are in
+/// increasing order of area.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AntennaRatio {
+    Value(f64),
+    Piecewise(Vec<(f64, f64)>),
+}
+
+/// An antenna area factor, `value [DIFFUSEONLY]`: `diffuse_only` when the
+/// factor scales the metal area for the diffusion ratios alone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AntennaFactor {
+    pub value: f64,
+    pub diffuse_only: bool,
+}
+
+/// One `ANTENNA` statement of a routing or cut layer (*LEF/DEF 5.8 Language
+/// Reference*, “Layer (Routing)” and “Layer (Cut)”), in declaration order.
+/// The [`AntennaRule::Model`] statement chooses the oxide model of every
+/// statement after it up to the next one; statements before any model
+/// statement belong to `OXIDE1`. The last of a repeated statement is in force.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AntennaRule {
+    Model(OxideModel),
+    AreaRatio(AntennaRatio),
+    DiffAreaRatio(AntennaRatio),
+    CumAreaRatio(f64),
+    CumDiffAreaRatio(AntennaRatio),
+    AreaFactor(AntennaFactor),
+    SideAreaRatio(f64),
+    DiffSideAreaRatio(AntennaRatio),
+    CumSideAreaRatio(f64),
+    CumDiffSideAreaRatio(AntennaRatio),
+    SideAreaFactor(AntennaFactor),
+    CumRoutingPlusCut,
+    GatePlusDiff(f64),
+    AreaMinusDiff(f64),
+    /// `ANTENNAAREADIFFREDUCEPWL`: the piecewise-linear factor.
+    AreaDiffReduce(Vec<(f64, f64)>),
+}
+
+impl AntennaRule {
+    /// Whether the statement is legal in a `LAYER` of `TYPE CUT`: the
+    /// reference gives the five side-area statements to routing layers.
+    pub(crate) fn on_cut_layer(&self) -> bool {
+        !matches!(
+            self,
+            Self::SideAreaRatio(_)
+                | Self::DiffSideAreaRatio(_)
+                | Self::CumSideAreaRatio(_)
+                | Self::CumDiffSideAreaRatio(_)
+                | Self::SideAreaFactor(_)
+        )
+    }
+
+    pub(crate) fn keyword(&self) -> &'static str {
+        match self {
+            Self::Model(_) => "ANTENNAMODEL",
+            Self::AreaRatio(_) => "ANTENNAAREARATIO",
+            Self::DiffAreaRatio(_) => "ANTENNADIFFAREARATIO",
+            Self::CumAreaRatio(_) => "ANTENNACUMAREARATIO",
+            Self::CumDiffAreaRatio(_) => "ANTENNACUMDIFFAREARATIO",
+            Self::AreaFactor(_) => "ANTENNAAREAFACTOR",
+            Self::SideAreaRatio(_) => "ANTENNASIDEAREARATIO",
+            Self::DiffSideAreaRatio(_) => "ANTENNADIFFSIDEAREARATIO",
+            Self::CumSideAreaRatio(_) => "ANTENNACUMSIDEAREARATIO",
+            Self::CumDiffSideAreaRatio(_) => "ANTENNACUMDIFFSIDEAREARATIO",
+            Self::SideAreaFactor(_) => "ANTENNASIDEAREAFACTOR",
+            Self::CumRoutingPlusCut => "ANTENNACUMROUTINGPLUSCUT",
+            Self::GatePlusDiff(_) => "ANTENNAGATEPLUSDIFF",
+            Self::AreaMinusDiff(_) => "ANTENNAAREAMINUSDIFF",
+            Self::AreaDiffReduce(_) => "ANTENNAAREADIFFREDUCEPWL",
+        }
+    }
+}
+
+/// A macro pin's antenna area in square microns, for the routing layer
+/// `layer` names when the statement names one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PinArea {
+    pub value: f64,
+    pub layer: Option<String>,
+}
+
+/// One antenna statement of a macro pin (*LEF/DEF 5.8 Language Reference*,
+/// “Macro Pin”), in declaration order. A model statement chooses the oxide
+/// model of the area statements after it, as on a layer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PinAntenna {
+    Model(OxideModel),
+    PartialMetalArea(PinArea),
+    PartialMetalSideArea(PinArea),
+    PartialCutArea(PinArea),
+    GateArea(PinArea),
+    DiffArea(PinArea),
+}
+
+impl PinAntenna {
+    /// The area statement with its layer and value, or `None` for a model.
+    pub fn area(&self) -> Option<&PinArea> {
+        match self {
+            Self::Model(_) => None,
+            Self::PartialMetalArea(area)
+            | Self::PartialMetalSideArea(area)
+            | Self::PartialCutArea(area)
+            | Self::GateArea(area)
+            | Self::DiffArea(area) => Some(area),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -561,7 +722,7 @@ pub struct ViaRuleCut {
     pub resistance: Option<Ohms>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Macro {
     pub name: String,
     pub class: MacroClass,
@@ -635,12 +796,14 @@ pub struct Foreign {
     pub orientation: Option<Orientation>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Pin {
     pub name: String,
     pub direction: PinDirection,
     pub purpose: PinUse,
     pub ports: Vec<Port>,
+    /// The pin's antenna statements, in declaration order.
+    pub antenna: Vec<PinAntenna>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
