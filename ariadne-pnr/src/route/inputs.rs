@@ -244,8 +244,8 @@
 //! 2²⁰ placed obstacle rectangles, 2²² graph wire/via rectangles,
 //! 2²² candidate access rectangles, 2²⁴ spatial index entries per index,
 //! 2²⁶ index probes to find conflicts, and 2²⁵ shape comparisons each for
-//! same-net cut exclusions, endpoint contacts and reporting potential
-//! same-net spacing gaps. A conflict probe is one index entry of a later move
+//! same-net cut exclusions, endpoint contacts and, in each routing
+//! iteration, potential same-net spacing gaps. A conflict probe is one index entry of a later move
 //! met by a shape's clearance box. A move's own entries and those of earlier
 //! moves are skipped, so only the earlier move of a pair queries the later one;
 //! a shape indexed in several of the queried cells costs a probe for each.

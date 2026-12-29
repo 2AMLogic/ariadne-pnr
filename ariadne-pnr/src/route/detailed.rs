@@ -1299,8 +1299,9 @@ pub struct Iteration {
 /// The result of a run. Each route is ascending in graph order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Routing {
-    /// Whether every terminal is joined, no two nets share a node and no
-    /// conflicting pair is used. If false, [`Routing::findings`] or
+    /// Whether every terminal is joined, no two nets share a node, no
+    /// conflicting pair is used and, from the LEF/DEF inputs router, no net
+    /// has a same-net spacing gap. If false, [`Routing::findings`] or
     /// [`Routing::dropped_findings`] says what is wrong. An unverified rule
     /// does not change the search result.
     pub success: bool,
@@ -1317,8 +1318,8 @@ pub struct Routing {
     /// failed keeps the moves that join its other terminals.
     pub routes: Vec<Vec<Move>>,
     /// At most [`MAX_FINDINGS`]: first every terminal that failed, in net
-    /// and terminal order, then every conflict, in move order. Physical
-    /// checks by the LEF/DEF inputs router may append unverified rules.
+    /// and terminal order, then every conflict, in move order, then, from
+    /// the LEF/DEF inputs router, every same-net spacing gap, in net order.
     pub findings: Vec<Finding>,
     /// The findings beyond [`MAX_FINDINGS`].
     pub dropped_findings: usize,
