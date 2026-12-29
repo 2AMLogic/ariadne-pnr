@@ -957,6 +957,10 @@ impl Inputs {
     fn route_nets(&self, nets: &[Net], options: &Options) -> Result<Routing, DetailedError> {
         let graph = self.graph()?;
         let existing = self.fixed_metal();
+        let guides: Vec<_> = nets
+            .iter()
+            .map(|net| guide_planes(net, self.layers.len(), options.expansion))
+            .collect();
         let mut probes = MAX_SHAPE_PROBES;
         let mut previous = 0;
         let mut routing = detailed::route_checked(&graph, nets, options, &mut |net, route| {
@@ -968,7 +972,7 @@ impl Inputs {
             let fixed = existing
                 .get(self.nets[net].name.as_str())
                 .map_or(&[][..], |shapes| shapes);
-            self.route_gaps(&graph, fixed, route, &mut probes)
+            self.route_gaps(&graph, fixed, route, &guides[net], &mut probes)
         })?;
         for route in &routing.routes {
             routing.vias += self.offset_vias(route).len() as u64;
@@ -1012,7 +1016,8 @@ impl Inputs {
                 .get(net.name.as_str())
                 .map_or(&[][..], |shapes| shapes);
             let mut metal = fixed.to_vec();
-            for &m in route {
+            // As in the search: a reused via is fixed metal already.
+            for &m in route.iter().filter(|m| !self.reused_vias.contains(m)) {
                 self.move_metal(m, &mut metal)?;
             }
             let mut probes = MAX_SHAPE_PROBES;
@@ -1021,6 +1026,7 @@ impl Inputs {
                 fixed.len(),
                 &self.routing_spacing,
                 &self.contacts.widths,
+                &[],
                 &mut probes,
             )?;
             fills.push(found.fills.into_iter().collect());
@@ -1071,6 +1077,7 @@ impl Inputs {
         graph: &Graph,
         fixed: &[LayerRect],
         route: &[usize],
+        guide: &[Vec<Rect>],
         probes: &mut usize,
     ) -> Result<Vec<detailed::Gap>, DetailedError> {
         let mut metal = fixed.to_vec();
@@ -1089,6 +1096,7 @@ impl Inputs {
             fixed.len(),
             &self.routing_spacing,
             &self.contacts.widths,
+            guide,
             probes,
         )?
         .gaps;
@@ -1329,6 +1337,7 @@ fn same_net_gaps(
     old: usize,
     layers: &[(String, RoutingSpacing)],
     widths: &[i64],
+    guide: &[Vec<Rect>],
     remaining: &mut usize,
 ) -> Result<SameNet, DetailedError> {
     let bins = Bins::new(metal.iter().map(LayerRect::extent), &[])
@@ -1379,9 +1388,23 @@ fn same_net_gaps(
             {
                 // Only between two shapes of the route: a gap against the
                 // metal the net already has stays a finding.
-                let fill = (j >= old)
+                let mut fill = (j >= old)
                     .then(|| notch_fill(&shape.rect, other, widths[shape.layer]))
                     .flatten();
+                // Wide enough to need more clearance than either side, the
+                // fill could be too close to metal both sides are clear of.
+                fill = fill.filter(|&fill| {
+                    let needs = rule.for_width(rect_width(fill));
+                    needs <= rule.for_width(shape.rule_width)
+                        && needs <= rule.for_width(metal[j].rule_width)
+                });
+                if let (Some(rect), Some(plane)) = (fill, guide.get(shape.layer)) {
+                    if !covered(plane, rect, remaining)
+                        .map_err(|_| DetailedError::TooManySpacingChecks)?
+                    {
+                        fill = None;
+                    }
+                }
                 match fill {
                     Some(fill) => {
                         fills.insert((shape.layer, fill));
@@ -1402,11 +1425,29 @@ struct SameNet {
     fills: BTreeSet<(usize, Rect)>,
 }
 
+/// The layer guide of `net` per graph layer, grown by `expansion` as the search
+/// grows it, in doubled DBU. Empty for a net without one.
+fn guide_planes(net: &Net, layers: usize, expansion: i64) -> Vec<Vec<Rect>> {
+    if net.layer_guide.is_empty() {
+        return Vec::new();
+    }
+    let margin = 2 * i128::from(expansion);
+    let mut planes = vec![Vec::new(); layers];
+    for &(layer, r) in &net.layer_guide {
+        if let Some(plane) = planes.get_mut(layer) {
+            let [x0, y0, x1, y1] = doubled_rect(r);
+            plane.push([x0 - margin, y0 - margin, x1 + margin, y1 + margin]);
+        }
+    }
+    planes
+}
+
 /// The rectangle that joins two shapes facing each other across a gap on one
 /// axis: the span they share on the other axis, at least a `width` wire wide,
 /// by the gap. Any shape within the spacing of it on both axes is within the
 /// spacing of `a` or of `b`, so where both are legal beside the metal of
-/// others, so is the fill. `None` for shapes that meet only diagonally, share
+/// others, and the fill's width needs no more spacing than theirs (the
+/// caller checks that), so is the fill. `None` for shapes that meet only diagonally, share
 /// less than a wire, or would give a corner off the database grid.
 fn notch_fill(a: &Rect, b: &Rect, width: i64) -> Option<Rect> {
     let shared = [0, 1].map(|axis| (a[axis].max(b[axis]), a[axis + 2].min(b[axis + 2])));

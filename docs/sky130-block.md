@@ -331,7 +331,9 @@ Measured on 2026-12-29 on `a4320d5` with a scratch diagnostic over
   blocks the way. The second attempt of the flow opens those guides.
 - **Same-net notches**, mostly two vias of one net on adjacent tracks, were
   about 25 of some 30 violations left in runs with every guide opened and a
-  stronger history. The wiring now fills those between two shapes of the route.
+  stronger history. The wiring now fills those between two shapes of the route
+  where the fill stays in the guide and needs no wider spacing than either.
+  The figures below predate that restriction and were not measured again.
 - **Pin access.** `A1`, `B1`, `B2` and `C2` of `_58_` share one `met1` track,
   and no combination of their candidates and on-grid vias up was found for
   `B1`. The second attempt adds a `met2` track through each such pin.

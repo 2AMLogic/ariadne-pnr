@@ -106,10 +106,11 @@
 //!
 //! A notch between two new shapes of one net, closer than the layer's spacing
 //! and facing each other over at least a wire width, is filled by one more
-//! `RECT` across the gap, in a wire of its own. The search does not count
-//! such a gap as a violation, since any metal too close to the fill is too
-//! close to one of the two shapes. Shapes that meet only diagonally are
-//! still [`detailed::Finding::SameNetSpacingUnverified`].
+//! `RECT` across the gap, in a wire of its own, if the fill lies in the net's
+//! layer guide and its width needs no more spacing than either shape's. The
+//! search does not count such a gap as a violation, since any metal too close
+//! to the fill is then too close to one of the two shapes. Other gaps, and
+//! shapes that meet only diagonally, are still violations or [`detailed::Finding::SameNetSpacingUnverified`].
 //!
 //! # Minimum area
 //!
@@ -738,19 +739,7 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
     if let Some(size) = options.gcell_size {
         supply::check_gcell_size(size).map_err(Error::Supply)?;
     }
-    let access = inputs::derive_access(design, technology, &[]).map_err(Error::Inputs)?;
-    check_retained_vias(design, &access.illegal_vias)?;
-    if !access.omitted.nets.is_empty() {
-        let missing = access.omitted;
-        return Err(Error::Unrouted {
-            iterations: 0,
-            dropped_findings: missing.dropped
-                + missing.nets.len().saturating_sub(MAX_ERROR_ITEMS)
-                + missing.terminals.len().saturating_sub(MAX_ERROR_ITEMS),
-            left_out: bounded(missing.nets),
-            findings: bounded(missing.terminals),
-        });
-    }
+    let access = whole_access(design, technology, &[])?;
     let mut prepared = prepare(design, technology, options, &access, &Widening::default())?;
     let mut routing = prepared
         .inputs
@@ -761,8 +750,7 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
             pin_tracks: access.pin_tracks.clone(),
             open: unfinished(&routing),
         };
-        let access = inputs::derive_access(design, technology, &widening.pin_tracks)
-            .map_err(Error::Inputs)?;
+        let access = whole_access(design, technology, &widening.pin_tracks)?;
         prepared = prepare(design, technology, options, &access, &widening)?;
         routing = prepared
             .inputs
@@ -825,6 +813,29 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
         guides,
         report,
     })
+}
+
+/// The access candidates of every signal net, with `pin_tracks` added to the
+/// grids; an error where a net is left out or a retained via is illegal.
+fn whole_access(
+    design: &Design,
+    technology: &Technology,
+    pin_tracks: &[(usize, i64)],
+) -> Result<Inputs, Error> {
+    let access = inputs::derive_access(design, technology, pin_tracks).map_err(Error::Inputs)?;
+    check_retained_vias(design, &access.illegal_vias)?;
+    if !access.omitted.nets.is_empty() {
+        let missing = access.omitted;
+        return Err(Error::Unrouted {
+            iterations: 0,
+            dropped_findings: missing.dropped
+                + missing.nets.len().saturating_sub(MAX_ERROR_ITEMS)
+                + missing.terminals.len().saturating_sub(MAX_ERROR_ITEMS),
+            left_out: bounded(missing.nets),
+            findings: bounded(missing.terminals),
+        });
+    }
+    Ok(access)
 }
 
 /// A rejected definition is unavailable for new routing. If the input

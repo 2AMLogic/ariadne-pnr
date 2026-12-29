@@ -71,3 +71,34 @@ fn narrow_neighbouring_pins_in_a_closed_row_are_routed_by_the_second_attempt() {
     // Only `met2` changes row here.
     assert!(text.contains("met2"), "{text}");
 }
+
+/// The second attempt's pin tracks can take away the only access of a pin:
+/// the net must not be left out of a successful result.
+#[test]
+fn a_net_the_second_attempt_cannot_reach_is_not_dropped() {
+    let text = DEF
+        .replace(
+            "COMPONENTS 2 ;",
+            "TRACKS X 3660 DO 1 STEP 460 LAYER met2 ;\nCOMPONENTS 2 ;",
+        )
+        .replace(
+            "NETS 3 ;",
+            "PINS 2 ;
+- p + NET zz + LAYER met1 ( -160 -130 ) ( 160 130 ) + PLACED ( 3660 8500 ) N ;
+- q + NET zz + LAYER met2 ( -70 -70 ) ( 70 70 ) + PLACED ( 3660 6630 ) N ;
+END PINS
+BLOCKAGES 2 ;
+- LAYER met1 RECT ( 3100 8080 ) ( 4200 8210 ) ;
+- LAYER met1 RECT ( 3100 8790 ) ( 4200 8920 ) ;
+END BLOCKAGES
+NETS 4 ;",
+        )
+        .replace("END NETS", "- zz ( PIN p ) ( PIN q ) ;\nEND NETS");
+    let library = lef::parse(LEF).expect("the LEF reads");
+    let design = def::parse(&text).expect("the DEF reads");
+    match flow::route(&design, &library, &Options::default()) {
+        Ok(routed) => assert!(routed.design.nets.iter().all(|net| !net.routes.is_empty())),
+        Err(flow::Error::Unrouted { left_out, .. }) => assert_eq!(left_out, ["zz"]),
+        Err(other) => panic!("{other:?}"),
+    }
+}
