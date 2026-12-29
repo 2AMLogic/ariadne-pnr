@@ -1,4 +1,6 @@
-//! The stage commands on the committed fixtures. `ariadne-place`,
+//! The stage commands on the committed fixtures. `ariadne-repair` is held to
+//! the library on the fixtures of the repair tests, and a flow runs through
+//! `place`, `repair`, `cts` and `route`. `ariadne-place`,
 //! `ariadne-cts` and `ariadne-route` each read a technology LEF beside a
 //! separate cell LEF and a DEF, and write the DEF and the report that the
 //! library call writes on the same inputs, byte for byte; a second run
@@ -15,6 +17,10 @@ use ariadne_pnr::def::{self, RouteStatus};
 use ariadne_pnr::lef;
 use ariadne_pnr::legalize;
 use ariadne_pnr::place::global::{place, GlobalPlaceOptions};
+use ariadne_pnr::repair::request::{
+    RequestError as RepairRequestError, REQUEST_SCHEMA as REPAIR_SCHEMA,
+};
+use ariadne_pnr::repair::{repair, Guidance, RepairOptions};
 use ariadne_pnr::route::detailed::Options as DetailedOptions;
 use ariadne_pnr::route::flow::{self, Options as RouteOptions};
 use ariadne_pnr::route::global::Schedule;
@@ -64,6 +70,8 @@ const PORTS: &str = r#""port_capacitance_ff": [
 
 #[path = "cts/common.rs"]
 mod common;
+#[path = "repair/common.rs"]
+mod repairs;
 
 use common::{buffer, strong_buffer};
 
@@ -1187,4 +1195,386 @@ fn a_replaced_file_keeps_its_permissions() {
     run(&new_def, &new_report);
     assert_eq!(mode(&new_def), 0o644);
     assert_eq!(mode(&new_report), 0o644);
+}
+
+const FLOW_DESIGN: &str = "tests/fixtures/flow/design.def";
+const FLOW_REPAIR: &str = "tests/fixtures/flow/repair.json";
+const FLOW_GUIDANCE: &str = "tests/fixtures/flow/guidance.json";
+const FLOW_CTS: &str = "tests/fixtures/flow/cts.json";
+
+impl CommandLine {
+    /// `ariadne-repair` on `lefs`, `def`, a request and a guidance document.
+    fn repair(lefs: &[&str], def: &Path, request: &Path, guidance: &Path) -> Self {
+        Self {
+            binary: env!("CARGO_BIN_EXE_ariadne-repair"),
+            args: lef_def(lefs, def),
+        }
+        .flag("--request", request)
+        .flag("--guidance", guidance)
+    }
+}
+
+/// The request document that states `repairs::options()`, and the capacitance
+/// of the port `out1`, so that every member is written.
+fn repair_request() -> String {
+    let options = repairs::options();
+    let mut pins: Vec<String> = options
+        .pin_capacitance_ff
+        .iter()
+        .map(|((cell, pin), ff)| {
+            format!(r#"{{"cell":"{cell}","pin":"{pin}","capacitance_ff":{ff}}}"#)
+        })
+        .collect();
+    pins.sort();
+    let mut limits: Vec<String> = options
+        .max_capacitance_ff
+        .iter()
+        .map(|(cell, ff)| format!(r#"{{"cell":"{cell}","capacitance_ff":{ff}}}"#))
+        .collect();
+    limits.sort();
+    format!(
+        r#"{{"schema":"{REPAIR_SCHEMA}","wire_capacitance_ff_per_dbu":{},"pin_capacitance_ff":[{}],"port_capacitance_ff":[{{"pin":"out1","capacitance_ff":1.0}}],"max_capacitance_ff":[{}],"max_wire_length_dbu":{},"max_fanout":8}}"#,
+        options.wire_capacitance_ff_per_dbu,
+        pins.join(","),
+        limits.join(","),
+        repairs::MAX_WIRE,
+    )
+}
+
+/// What [`repair_request`] states.
+fn repair_options() -> RepairOptions {
+    let mut options = repairs::options();
+    options.port_capacitance_ff.insert("out1".to_owned(), 1.0);
+    options.max_fanout = Some(8);
+    options
+}
+
+/// The LEF, DEF, request and guidance of a repair fixture, written to `dir`.
+fn repair_inputs(dir: &Path, design: &def::Design, guidance: &str) -> [PathBuf; 4] {
+    let paths = ["cells.lef", "design.def", "request.json", "guidance.json"].map(|n| dir.join(n));
+    let texts = [
+        repairs::lef_text(),
+        written(design),
+        repair_request(),
+        guidance.to_owned(),
+    ];
+    for (path, text) in paths.iter().zip(texts) {
+        std::fs::write(path, text).unwrap();
+    }
+    paths
+}
+
+#[test]
+fn repair_writes_what_the_library_writes_from_a_request_file() {
+    assert_eq!(
+        RepairOptions::parse_json(&repair_request()),
+        Ok(repair_options())
+    );
+    for (name, design, guidance) in [
+        ("upsizing", repairs::upsizing_design(), repairs::UPSIZING),
+        ("chain", repairs::chain_design(), repairs::CHAIN),
+    ] {
+        let dir = scratch(&format!("repair-{name}"));
+        let [lef, def_in, request, guide] = repair_inputs(&dir, &design, guidance);
+        let lefs = [lef.to_str().unwrap()];
+        let command = || CommandLine::repair(&lefs, &def_in, &request, &guide);
+        let def_out = dir.join("repaired.def");
+        let output = dir.join("repair.json");
+        let run = command().outputs(&def_out, Some(&output)).run();
+        assert_eq!(run.status, 0, "{}", run.stderr);
+        assert!(run.stdout.is_empty());
+
+        let library = repairs::library();
+        let expected = repair(
+            &read_design(&def_in, &library),
+            &library,
+            &Guidance::parse(guidance).unwrap(),
+            &repair_options(),
+        )
+        .expect("the fixture repairs");
+        assert!(expected.report.edits.total() > 0, "{name}");
+        assert_eq!(read(&def_out), written(&expected.design));
+        let report = format!("{}\n", expected.report.to_json());
+        assert_eq!(read(&output), report);
+
+        // Without an output the report goes to standard output.
+        let again = dir.join("stdout.def");
+        let run = command().outputs(&again, None).run();
+        assert_eq!((run.status, run.stderr.as_str()), (0, ""));
+        assert_eq!(run.stdout, report);
+        assert_eq!(read(&again), read(&def_out));
+    }
+}
+
+#[test]
+fn a_repair_input_that_is_not_accepted_exits_1_and_writes_nothing() {
+    let dir = scratch("repair-refused");
+    let [lef, def_in, request, guidance] =
+        repair_inputs(&dir, &repairs::upsizing_design(), repairs::UPSIZING);
+    let lefs = [lef.to_str().unwrap()];
+    let outputs = scratch("repair-refused-outputs");
+    let good = repair_request();
+    let refused = |request_text: &str, guidance_text: &str, message: &str| {
+        std::fs::write(&request, request_text).unwrap();
+        std::fs::write(&guidance, guidance_text).unwrap();
+        let run = CommandLine::repair(&lefs, &def_in, &request, &guidance)
+            .outputs(&outputs.join("out.def"), Some(&outputs.join("report.json")))
+            .run();
+        assert_eq!(run.status, 1, "{message}: {}", run.stderr);
+        assert!(run.stderr.contains(message), "{message}: {}", run.stderr);
+        assert!(run.stdout.is_empty());
+        assert_eq!(entries(&outputs), Vec::<String>::new(), "{message}");
+    };
+    // Each case replaces the first `from` of the request with `to`.
+    let wire = r#""wire_capacitance_ff_per_dbu":0.0001"#;
+    let length = r#""max_wire_length_dbu":10000"#;
+    let fanout = r#""max_fanout":8"#;
+    let port = r#"{"pin":"out1","capacitance_ff":1.0}"#;
+    let limit = r#"{"cell":"RBUF_1","capacitance_ff":6}"#;
+    let pin = r#"{"cell":"RBUF_1","pin":"A","capacitance_ff":2}"#;
+    let cases: &[(&str, &str, &str)] = &[
+        (wire, r#""extra":1"#, "unknown key extra"),
+        (
+            wire,
+            r#""wire_capacitance_ff_per_dbu":0,"wire_capacitance_ff_per_dbu":0"#,
+            "key wire_capacitance_ff_per_dbu appears twice",
+        ),
+        (
+            r#""max_fanout":8"#,
+            r#""max_fanout":"8""#,
+            "max_fanout must be a whole number",
+        ),
+        (
+            fanout,
+            r#""max_fanout":1.5"#,
+            "max_fanout must be a whole number",
+        ),
+        (
+            fanout,
+            r#""max_fanout":-1"#,
+            "max_fanout must be a whole number",
+        ),
+        (
+            fanout,
+            r#""max_fanout":0"#,
+            "option max_fanout is out of range",
+        ),
+        (
+            wire,
+            r#""wire_capacitance_ff_per_dbu":"1""#,
+            "wire_capacitance_ff_per_dbu must be a finite number",
+        ),
+        (
+            wire,
+            r#""wire_capacitance_ff_per_dbu":1e999"#,
+            "wire_capacitance_ff_per_dbu must be a finite number",
+        ),
+        (
+            wire,
+            r#""wire_capacitance_ff_per_dbu":-1"#,
+            "option wire_capacitance_ff_per_dbu is out of range",
+        ),
+        (
+            wire,
+            r#""wire_capacitance_ff_per_dbu":-1e-400"#,
+            "wire_capacitance_ff_per_dbu must not be negative",
+        ),
+        (
+            pin,
+            r#"{"cell":"RBUF_1","pin":"A","capacitance_ff":-1e-400}"#,
+            "must not be negative",
+        ),
+        (
+            port,
+            r#"{"pin":"out1","capacitance_ff":-0.001E-400}"#,
+            "port_capacitance_ff[0]: capacitance_ff must not be negative",
+        ),
+        (
+            limit,
+            r#"{"cell":"RBUF_1","capacitance_ff":-1e-400}"#,
+            "max_capacitance_ff[",
+        ),
+        (
+            length,
+            r#""max_wire_length_dbu":true"#,
+            "max_wire_length_dbu must be a finite number",
+        ),
+        (
+            length,
+            r#""max_wire_length_dbu":0"#,
+            "option max_wire_length_dbu is out of range",
+        ),
+        (
+            port,
+            r#"{"pin":"out1","capacitance_ff":-1}"#,
+            "option port_capacitance_ff is out of range",
+        ),
+        (
+            port,
+            r#"{"pin":"out1","capacitance_ff":1e999}"#,
+            "port_capacitance_ff[0]: capacitance_ff must be a finite number",
+        ),
+        (
+            port,
+            r#"{"pin":"out1","capacitance_ff":1},{"pin":"out1","capacitance_ff":1}"#,
+            "port_capacitance_ff[1]: its pin is named twice",
+        ),
+        (
+            limit,
+            r#"{"cell":"RBUF_1","capacitance_ff":0}"#,
+            "option max_capacitance_ff is out of range",
+        ),
+        (
+            limit,
+            r#"{"cell":"RBUF_2","capacitance_ff":6}"#,
+            "its cell is named twice",
+        ),
+        (limit, "7", "max_capacitance_ff[0] must be an object"),
+        (
+            pin,
+            r#"{"cell":"RBUF_1","pin":"A"}"#,
+            "capacitance_ff must be a finite number",
+        ),
+        (
+            pin,
+            r#"{"cell":"RBUF_1","capacitance_ff":2}"#,
+            "pin must be a string",
+        ),
+        (
+            pin,
+            r#"{"cell":"RBUF_1","pin":"A","capacitance_ff":-2}"#,
+            "option pin_capacitance_ff is out of range",
+        ),
+        (
+            pin,
+            r#"{"cell":"RBUF_1","pin":"A","capacitance_ff":2,"x":0}"#,
+            "unknown key x",
+        ),
+    ];
+    for (from, to, message) in cases {
+        assert!(good.contains(from), "{from}");
+        refused(&good.replacen(from, to, 1), repairs::UPSIZING, message);
+    }
+    refused(
+        &format!(r#"{{"schema":"{REPAIR_SCHEMA}"}}"#),
+        repairs::UPSIZING,
+        "wire_capacitance_ff_per_dbu must be a finite number",
+    );
+    refused("{}", repairs::UPSIZING, "schema must be a string");
+    let later = good.replace("repair-request/1", "repair-request/2");
+    refused(
+        &later,
+        repairs::UPSIZING,
+        "the request schema is ariadne-pnr/repair-request/2",
+    );
+    assert_eq!(
+        RepairOptions::parse_json(&later),
+        Err(RepairRequestError::Schema(
+            "ariadne-pnr/repair-request/2".to_owned()
+        ))
+    );
+    refused(&good, "{", "guidance.json: ");
+
+    // `max_fanout` has the whole range of `usize`, and no more.
+    let fanout_of = |text: String| good.replace(fanout, &format!(r#""max_fanout":{text}"#));
+    assert_eq!(
+        RepairOptions::parse_json(&fanout_of(usize::MAX.to_string()))
+            .map(|options| options.max_fanout),
+        Ok(Some(usize::MAX))
+    );
+    refused(
+        &fanout_of((usize::MAX as u128 + 1).to_string()),
+        repairs::UPSIZING,
+        "max_fanout must be a whole number",
+    );
+
+    // A zero written with a minus sign is zero.
+    for zero in ["-0", "-0.0", "-0e-400", "-0.000E5"] {
+        let text =
+            format!(r#"{{"schema":"{REPAIR_SCHEMA}","wire_capacitance_ff_per_dbu":{zero}}}"#);
+        assert!(RepairOptions::parse_json(&text).is_ok(), "{zero}");
+    }
+
+    // The lists and the limits may be absent or `null`.
+    let bare = format!(
+        r#"{{"schema":"{REPAIR_SCHEMA}","wire_capacitance_ff_per_dbu":0,"pin_capacitance_ff":null,"max_fanout":null}}"#
+    );
+    assert_eq!(
+        RepairOptions::parse_json(&bare),
+        Ok(RepairOptions::default())
+    );
+
+    // A usage error.
+    let run = CommandLine {
+        binary: env!("CARGO_BIN_EXE_ariadne-repair"),
+        args: lef_def(&lefs, &def_in),
+    }
+    .flag("--request", &request)
+    .outputs(&outputs.join("out.def"), None)
+    .run();
+    assert_eq!(run.status, 2, "{}", run.stderr);
+    assert!(run
+        .stderr
+        .contains("ariadne-repair: --guidance is required"));
+    assert!(run.stderr.contains("Usage: ariadne-repair"));
+    let run = CommandLine::repair(&lefs, &def_in, &request, &guidance)
+        .arg("--help")
+        .run();
+    assert_eq!(run.status, 2);
+    assert!(run.stderr.starts_with("ariadne-repair: upsize drivers"));
+
+    // An output that cannot be written leaves no file of the run.
+    std::fs::write(&request, &good).unwrap();
+    std::fs::write(&guidance, repairs::UPSIZING).unwrap();
+    let run = CommandLine::repair(&lefs, &def_in, &request, &guidance)
+        .outputs(
+            &outputs.join("out.def"),
+            Some(&outputs.join("missing/report.json")),
+        )
+        .run();
+    assert_eq!(run.status, 3, "{}", run.stderr);
+    assert_eq!(entries(&outputs), Vec::<String>::new());
+}
+
+#[test]
+fn a_design_goes_through_place_repair_cts_and_route() {
+    let dir = scratch("four-stages");
+    let lefs = [ROUTED_TECH, ROUTED_CELLS];
+    let [placed, repaired, buffered, routed] =
+        ["placed.def", "repaired.def", "buffered.def", "routed.def"].map(|n| dir.join(n));
+    let repair_report = dir.join("repair.json");
+    let stages = [
+        CommandLine {
+            binary: env!("CARGO_BIN_EXE_ariadne-place"),
+            args: lef_def(&lefs, FLOW_DESIGN),
+        }
+        .outputs(&placed, None),
+        CommandLine::repair(
+            &lefs,
+            &placed,
+            Path::new(FLOW_REPAIR),
+            Path::new(FLOW_GUIDANCE),
+        )
+        .outputs(&repaired, Some(&repair_report)),
+        CommandLine {
+            binary: env!("CARGO_BIN_EXE_ariadne-cts"),
+            args: lef_def(&lefs, &repaired),
+        }
+        .flag("--request", FLOW_CTS)
+        .outputs(&buffered, None),
+        CommandLine::route(&buffered).outputs(&routed, None),
+    ];
+    for stage in &stages {
+        let run = stage.run();
+        assert_eq!(run.status, 0, "{}: {}", stage.binary, run.stderr);
+    }
+    // Repair did insert a repeater, and it survives to the routed design.
+    assert!(read(&repair_report).contains(r#""component":"long_rep1""#));
+    let routed = read_design(&routed, &library(ROUTED_TECH, ROUTED_CELLS));
+    let net = routed
+        .nets
+        .iter()
+        .find(|net| net.name == "long_rep1_out")
+        .expect("the repeater's net");
+    assert!(!net.routes.is_empty());
 }

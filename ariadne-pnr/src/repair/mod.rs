@@ -230,6 +230,7 @@ mod edit;
 pub(crate) mod electrical;
 mod guidance;
 mod report;
+pub mod request;
 
 pub use guidance::{CellDrive, Guidance, NetRecord, Violation, ViolationKind};
 
@@ -268,14 +269,12 @@ impl RepairOptions {
         {
             return Err(invalid("wire_capacitance_ff_per_dbu"));
         }
-        for value in self
-            .pin_capacitance_ff
-            .values()
-            .chain(self.port_capacitance_ff.values())
-        {
-            if !(value.is_finite() && *value >= 0.0) {
-                return Err(invalid("pin_capacitance_ff"));
-            }
+        let negative = |value: &f64| !(value.is_finite() && *value >= 0.0);
+        if self.pin_capacitance_ff.values().any(negative) {
+            return Err(invalid("pin_capacitance_ff"));
+        }
+        if self.port_capacitance_ff.values().any(negative) {
+            return Err(invalid("port_capacitance_ff"));
         }
         if self
             .max_capacitance_ff
