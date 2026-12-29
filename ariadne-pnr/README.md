@@ -20,6 +20,50 @@ ARIADNE IMPORT OK regular_nets=4 special_nets=2 connections=20
 
 Recorded with OpenROAD `26Q3-1510-g6cb3f2b704` on the committed fixture: `Created 4 nets and 7 connections.`, `Created 2 special nets and 9 connections.` and `Finished DEF file: design.def.`, with no warning or error lines. `cargo test -p ariadne-pnr --test front_end_roundtrip` runs the same script and fails on any `[WARNING]` or `[ERROR]` line or on a changed net count; without an `openroad` binary the test is skipped. A connection to a pin its macro does not declare (`ODB-0158`), a via that does not touch its wire (`ODB-0108`) and a via whose layers OpenROAD cannot resolve (`ODB-0242`) each produce such a line, so the test also guards the routed topology.
 
+## SG13G2-like set
+
+`tests/fixtures/ihp_sg13g2_like` is an original set for an `ihp-sg13g2`-like
+process: a technology LEF with the seven routing layers `Metal1` to `Metal5`,
+`TopMetal1` and `TopMetal2` and a via between each adjacent pair, six cell
+abstracts on the 0.48 by 3.78 micron site, a placement-ready DEF of an
+eight-stage shift register with its supply wiring, a CTS request, a layer map
+and a DRC deck. Database unit, site, layer directions, pitches, widths,
+spacings, cut sizes and enclosures are those of
+[IHP-Open-PDK](https://github.com/IHP-GmbH/IHP-Open-PDK) revision
+`e73adb4045731ddec21634146d536380057f6a26`
+(`ihp-sg13g2/libs.ref/sg13g2_stdcell/lef/`, Apache-2.0). No file, cell or via
+is copied from it, and no PDK is needed to run the tests:
+
+```
+cargo test -p ariadne-pnr --test sg13g2_flow -- --nocapture
+```
+
+The test round-trips the set; runs `global::place`, `metrics`,
+`cts::buffer::insert`, `legalize::fill` and `route::flow::route`, with
+`legalize::verify` legal after each placement or routing stage; and requires
+the `nets_routed` and `power_connected` gates of `ariadne-check` to pass.
+
+- **OpenROAD** `26Q3-1510-g6cb3f2b704` reads the committed set
+  (`regular_nets=15 special_nets=2 connections=63`) and the routed DEF
+  (`regular_nets=16 special_nets=2 connections=139`) with
+  `tests/routed-import.tcl`, with no warning or error line.
+- **`klt drc`** (`klt 0.10.14.dev872+gb24345ab1309`, KLayout `0.30.12`) on the
+  `gds::route_geometry` stream, which has shapes on all 13 layers, reports
+  zero violations and no skipped rules with `route.drc`. A second
+  `TopMetal2` strap 1 micron from the first is flagged `topmetal2.space.1`.
+
+Limits of this result:
+
+- The test places with seed 3. The router can leave same-net spacing gaps on
+  a multi-sink clock net, which it reports as unverified; of seeds 1 to 8,
+  only seed 3 routes without one (#285).
+- No `TRACKS` statement names `Metal1`, so signals are planned from `Metal2`
+  up. With `Metal1` in the coarse grid the flow does not route the set (#286).
+- Minimum area is in neither the fixture LEF nor the deck: the crate does not
+  read `AREA`, and the landing pads of a via stack are smaller than the
+  published minimum. `MAXWIDTH`, `MINIMUMCUT`, density, antenna and
+  adjacent-cut rules are left out too.
+
 ## Installed PDK pair check
 
 No PDK file is part of this repository. `cargo test -p ariadne-pnr --test lef_installed_pair` reads one unmodified technology LEF and cell LEF pair from an installed PDK through `lef::parse` and `lef::load_cells` when `ARIADNE_LEF_TECHNOLOGY` and `ARIADNE_LEF_CELLS` name the two files, asserts a nonzero macro count and, with `-- --nocapture`, prints the macro count, the macro classes and every omitted statement with the file its span belongs to. With neither variable set the test prints a message and returns; such a run shows only that the test built, not that any library reads.

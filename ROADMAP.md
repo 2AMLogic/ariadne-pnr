@@ -46,6 +46,14 @@ have no code.
   on `PATH` and is skipped otherwise
   ([`ariadne-pnr/README.md`](ariadne-pnr/README.md), #34).
 
+- **An SG13G2-like fixture set.** `tests/fixtures/ihp_sg13g2_like` declares the
+  seven routing layers and goes through placement, clock-tree buffering,
+  filler insertion and routing; OpenROAD `26Q3-1510-g6cb3f2b704` imports the
+  committed and the routed DEF with no warning or error
+  ([`ariadne-pnr/README.md`](ariadne-pnr/README.md), #281). The flow is clean
+  on the set's spacing deck at placement seed 3, not at the default seed
+  (#285).
+
 **Not done:**
 
 - No legalizer, placer, clock-tree synthesizer or router exists:
@@ -53,8 +61,7 @@ have no code.
   `diagnostic`, `geometry`, `lef` and `metrics`.
 - The GF180-like and ASAP7-like fixture sets are not import references yet:
   OpenROAD stops in their `PINS` section on DEF pin polygons
-  ([`ariadne-pnr/README.md`](ariadne-pnr/README.md)). There is no
-  `ihp-sg13g2`-like fixture set.
+  ([`ariadne-pnr/README.md`](ariadne-pnr/README.md)).
 - [`docs/specs/`](docs/specs/README.md) holds no specification, and the
   `docs/sources.md` that [`CONTRIBUTING.md`](CONTRIBUTING.md) names does not
   exist. Nothing has needed the spec route so far.
@@ -131,5 +138,5 @@ Named in [`README.md` §The plan](README.md#the-plan), with no issue filed yet:
 1. Answered on 2026-12-22 (#48): the Steiner wirelength estimates named in step 2 of the plan are part of step 2 and due before the placer (#3). The metrics module now reports them.
 2. Steps 4 and 5 (clock-tree synthesis, global and detailed routing) have no issues. Should they be filed and scoped now, or only after the placer in #3 lands?
 3. Step 3 is titled timing-driven and step 4 buffers against Liberty limits, but the repository has no timing input. Does this crate get its own Liberty reader, or does it take timing data from `chronos` through a shared interchange format, and which step introduces it?
-4. The end-to-end target names four open PDKs, while the fixtures cover SKY130-like, GF180-like and ASAP7-like sets and only the SKY130-like set is an OpenROAD import reference. Which PDK is the first end-to-end target, and should the other fixture sets be made import references before placement work depends on them?
+4. The end-to-end target names four open PDKs, while the fixtures cover SKY130-like, SG13G2-like, GF180-like and ASAP7-like sets and only the first two are OpenROAD import references. Which PDK is the first end-to-end target, and should the other fixture sets be made import references before placement work depends on them?
 5. #38 has ended four builder attempts without a pull request. Should it be split (for example the verifier first, then the legalizer), as #1, #2 and #3 were or are proposed to be, or kept as one issue?
