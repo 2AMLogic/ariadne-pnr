@@ -266,6 +266,7 @@ mod partial;
 mod regions;
 mod tap;
 mod verify;
+mod view;
 
 use abacus::free_intervals;
 pub(crate) use abacus::legalize_with;
@@ -286,6 +287,7 @@ pub use tap::{
 };
 pub(crate) use verify::verify_with;
 pub use verify::{verify, Verification, Violation, ViolationKind, MAX_VIOLATIONS};
+pub(crate) use view::{view, View, ViewCell, ViewRow};
 
 /// A half-open rectangle in DEF database units: the points with
 /// `x0 <= x < x1` and `y0 <= y < y1`.

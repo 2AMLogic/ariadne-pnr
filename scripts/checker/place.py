@@ -83,7 +83,7 @@ def version(work, *command):
         return f"unavailable: {error}"
 
 
-def place_engine(placer, lef, floorplan, directory, out, work, name):
+def place_engine(placer, lef, floorplan, directory, out, work, name, options=()):
     """Run ariadne-place once and read its verified placement report."""
     directory.mkdir()
     step, _ = driver.measured(
@@ -99,12 +99,15 @@ def place_engine(placer, lef, floorplan, directory, out, work, name):
             str(directory / "global.def"),
             "--output",
             str(directory / "telemetry.json"),
+            *options,
         ],
         out,
         work,
     )
     report = json.loads((directory / "telemetry.json").read_text())
     fields = ("movable", "stop", "iterations", "final_overflow", "final_hpwl", "legalization", "verification")
+    if "detailed_placement" in report:
+        fields += ("detailed_placement",)
     return {"elapsed_s": step["seconds"], **{key: report[key] for key in fields}}
 
 
@@ -181,6 +184,20 @@ def run(design, work, placer, metrics):
     if not identical:
         sys.exit("two runs of ariadne-place wrote different DEF files")
 
+    # The same run with the detailed placement pass, twice like the other.
+    detailed = out / "engine-detailed"
+    flags = ["--detailed-placement"]
+    first = place_engine(placer, lef, floorplan, detailed, out, work, "place-detailed", flags)
+    place_engine(placer, lef, floorplan, out / "engine-detailed-repeat", out, work, "place-detailed-repeat", flags)
+    identical = (detailed / "placed.def").read_bytes() == (out / "engine-detailed-repeat" / "placed.def").read_bytes()
+    summary["detailed"] = {
+        "sha256": driver.sha256(detailed / "placed.def"),
+        "repeat_identical": identical,
+        "summary": first,
+    }
+    if not identical:
+        sys.exit("two runs of ariadne-place --detailed-placement wrote different DEF files")
+
     openroad = out / "openroad"
     openroad.mkdir()
     lef_env = {"OPENROAD_CHECKER_LEF": " ".join(str(path) for path in lef)}
@@ -194,7 +211,7 @@ def run(design, work, placer, metrics):
     )
     summary["openroad"] = {"sha256": driver.sha256(openroad / "placed.def"), "reported": openroad_times(log)}
 
-    for name, directory in (("engine", engine), ("openroad", openroad)):
+    for name, directory in (("engine", engine), ("detailed", detailed), ("openroad", openroad)):
         placed = directory / "placed.def"
         components = def_count(placed.read_text(), "COMPONENTS")
         expected = summary["floorplan"]["components"]
@@ -213,7 +230,7 @@ def run(design, work, placer, metrics):
     print(result, end="")
     failed = [
         name
-        for name in ("engine", "openroad")
+        for name in ("engine", "detailed", "openroad")
         if summary[name]["check_placement"]["verdict"] != "passed"
     ]
     if failed:

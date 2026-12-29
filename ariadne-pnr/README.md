@@ -301,6 +301,21 @@ followed by the cell LEFs, measures its HPWL at 16,950,280 DBU against
 ([`docs/placement-serv-sky130.md`](../docs/placement-serv-sky130.md) records
 the settings, versions, hardware and reproducing command).
 
+### Detailed placement
+
+`ariadne_pnr::place::detail::improve` takes a legal placement and applies
+local moves, global swaps and shifts and the reordering of small windows of a
+row, keeping only those that lower the total HPWL that `ariadne-metrics`
+reports. The result passes `legalize::verify`; a move budget bounds the run,
+which is deterministic. The module documentation gives the moves, their
+published sources and the constraints kept. It is off by default in
+`ariadne-place`: `--detailed-placement` runs it after legalization,
+`--detail-move-budget` sets the most moves tried, and the report gains a
+`detailed_placement` object with the moves tried and kept and the HPWL before
+and after. With `--guidance` a move must also not raise the weighted HPWL.
+On the SERV floorplan it lowers HPWL from 16,950,280 to 16,658,070 DBU
+([the record and reproducing command](../docs/placement-serv-sky130.md#detailed-placement)).
+
 ### Timing guidance
 
 `GlobalPlaceOptions::guidance` takes the net criticality a timing analysis

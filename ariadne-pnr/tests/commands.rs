@@ -17,6 +17,7 @@ use ariadne_pnr::def::{self, RouteStatus};
 use ariadne_pnr::gds::{self, LayerMap};
 use ariadne_pnr::lef;
 use ariadne_pnr::legalize;
+use ariadne_pnr::place::detail::{improve, DetailOptions};
 use ariadne_pnr::place::global::{place, GlobalPlaceOptions};
 use ariadne_pnr::repair::request::{
     RequestError as RepairRequestError, REQUEST_SCHEMA as REPAIR_SCHEMA,
@@ -285,6 +286,71 @@ fn place_writes_what_the_library_writes_from_a_technology_and_a_cell_lef() {
     assert_eq!((run.status, run.stderr.as_str()), (0, ""));
     assert_eq!(run.stdout, report);
     assert_eq!(read(&again.join("stdout.def")), read(&def_out));
+}
+
+#[test]
+fn place_runs_detailed_placement_only_when_asked() {
+    let dir = scratch("place-detail");
+    let (def_out, output) = (dir.join("placed.def"), dir.join("place.json"));
+    let run = CommandLine::place()
+        .arg("--detailed-placement")
+        .outputs(&def_out, Some(&output))
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+
+    let library = cts_library();
+    let placed = place(
+        &read_design(CTS_DESIGN, &library),
+        &library,
+        &GlobalPlaceOptions::default(),
+    )
+    .expect("the fixture places");
+    let improved = improve(
+        &placed.legalized.design,
+        &library,
+        &DetailOptions::default(),
+    )
+    .expect("the placement improves");
+    assert_eq!(read(&def_out), written(&improved.design));
+    let checked = legalize::verify(&improved.design, &library).unwrap();
+    let report = read(&output);
+    assert_eq!(
+        report,
+        format!(
+            "{}\n",
+            placed.report_json_with_detail(&checked, &improved.stats)
+        )
+    );
+    assert!(report.contains(r#","detailed_placement":{"move_budget":2000000,"window":3,"#));
+
+    // Without the flag the report has no entry of the pass, and is otherwise
+    // the one the library writes.
+    let run = CommandLine::place()
+        .outputs(&dir.join("plain.def"), None)
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert!(!run.stdout.contains("detailed_placement"));
+
+    let run = CommandLine::place()
+        .flag("--detail-move-budget", "10")
+        .outputs(&dir.join("refused.def"), None)
+        .run();
+    assert_eq!(run.status, 2, "{}", run.stderr);
+    assert!(!dir.join("refused.def").exists());
+
+    let run = CommandLine::place()
+        .arg("--detailed-placement")
+        .flag("--detail-move-budget", "0")
+        .outputs(&dir.join("none.def"), None)
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert_eq!(
+        read(&dir.join("none.def")),
+        written(&placed.legalized.design)
+    );
+    assert!(run
+        .stdout
+        .contains(r#""stop":"move_budget","moves_tried":0,"#));
 }
 
 #[test]

@@ -1,0 +1,335 @@
+//! Detailed placement on designs built here. The wirelength is judged by
+//! `ariadne-metrics`' library, legality by `legalize::verify`, and the window
+//! move against every order of its window.
+
+use ariadne_pnr::def::{self, Design, Orientation, Placement};
+use ariadne_pnr::lef::{self, Technology};
+use ariadne_pnr::legalize::{legalize, verify};
+use ariadne_pnr::metrics::{self, MetricsOptions};
+use ariadne_pnr::place::detail::{improve, DetailError, DetailOptions, DetailStop, Improved};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+/// Pins sit off centre, so that the orientation of a cell counts. `ONLYN`
+/// takes no orientation but `N`.
+const LIBRARY: &str = "\
+    UNITS DATABASE MICRONS 1000 ; END UNITS
+    SITE unit CLASS CORE ; SYMMETRY Y ; SIZE 0.2 BY 2 ; END unit
+    MACRO W1 CLASS CORE ; SIZE 0.2 BY 2 ; SYMMETRY X Y ; SITE unit ;
+      PIN A PORT LAYER m1 ; RECT 0.02 0.2 0.06 0.4 ; END END A END W1
+    MACRO W2 CLASS CORE ; SIZE 0.4 BY 2 ; SYMMETRY X Y ; SITE unit ;
+      PIN A PORT LAYER m1 ; RECT 0.3 1.6 0.38 1.8 ; END END A END W2
+    MACRO W3 CLASS CORE ; SIZE 0.6 BY 2 ; SYMMETRY X Y ; SITE unit ;
+      PIN A PORT LAYER m1 ; RECT 0.04 0.2 0.1 0.4 ; END END A END W3
+    MACRO W4 CLASS CORE ; SIZE 0.8 BY 2 ; SYMMETRY X Y ; SITE unit ;
+      PIN A PORT LAYER m1 ; RECT 0.7 1.0 0.72 1.2 ; END END A END W4
+    MACRO ONLYN CLASS CORE ; SIZE 0.4 BY 2 ; SITE unit ;
+      PIN A PORT LAYER m1 ; RECT 0.0 0.0 0.1 0.1 ; END END A END ONLYN
+    MACRO BLOCK CLASS BLOCK ; SIZE 2 BY 4 ;
+      PIN A PORT LAYER m1 ; RECT 0.9 1.9 1.1 2.1 ; END END A END BLOCK
+    END LIBRARY";
+
+fn library() -> Technology {
+    lef::parse(LIBRARY).unwrap()
+}
+
+/// A SplitMix64 generator.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % bound
+    }
+}
+
+/// A DEF of `rows` rows of `sites` sites with the given statements.
+fn source(rows: u64, sites: u64, sections: &str) -> String {
+    let mut out = format!(
+        "VERSION 5.8 ; DESIGN top ; UNITS DISTANCE MICRONS 1000 ;\n\
+         DIEAREA ( 0 0 ) ( {} {} ) ;\n",
+        sites * 200,
+        rows * 2000
+    );
+    for row in 0..rows {
+        let orientation = if row % 2 == 0 { "N" } else { "FS" };
+        writeln!(
+            out,
+            "ROW r{row} unit 0 {} {orientation} DO {sites} BY 1 STEP 200 0 ;",
+            row * 2000
+        )
+        .unwrap();
+    }
+    out + sections + "END DESIGN\n"
+}
+
+fn section(name: &str, items: &[String]) -> String {
+    let mut out = format!("{name} {} ;\n", items.len());
+    for item in items {
+        writeln!(out, "- {item} ;").unwrap();
+    }
+    out + &format!("END {name}\n")
+}
+
+fn pin(name: &str, x: u64, y: u64) -> String {
+    format!("{name} + NET {name} + LAYER m1 ( 0 0 ) ( 2 2 ) + PLACED ( {x} {y} ) N")
+}
+
+fn parse(text: &str) -> Design {
+    def::parse(text).unwrap_or_else(|error| panic!("{error}\n{text}"))
+}
+
+/// `ariadne-metrics`' total HPWL, in half DBU.
+fn hpwl(design: &Design) -> i128 {
+    metrics::evaluate(design, &library(), &MetricsOptions::default(), None)
+        .unwrap()
+        .total_hpwl()
+        .0
+}
+
+fn options(window: usize) -> DetailOptions {
+    let mut options = DetailOptions::default();
+    options.window = window;
+    options
+}
+
+/// Runs the pass and holds it to what every run promises.
+fn check(design: &Design, options: &DetailOptions) -> Improved {
+    let improved = improve(design, &library(), options).unwrap();
+    let stats = improved.stats;
+    assert!(verify(&improved.design, &library()).unwrap().is_legal());
+    assert_eq!(stats.hpwl_before.0, hpwl(design));
+    assert_eq!(stats.hpwl_after.0, hpwl(&improved.design));
+    assert!(stats.hpwl_after.0 <= stats.hpwl_before.0);
+    assert!(stats.moves_kept <= stats.moves_tried);
+    assert!(stats.moves_tried <= options.move_budget);
+    for (was, is) in design.components.iter().zip(&improved.design.components) {
+        assert_eq!((&was.name, &was.model), (&is.name, &is.model));
+        if matches!(was.placement, Placement::Fixed(_) | Placement::Cover(_)) {
+            assert_eq!(was.placement, is.placement);
+        }
+    }
+    assert_eq!(improve(design, &library(), options).unwrap(), improved);
+    improved
+}
+
+fn orders(items: &[usize]) -> Vec<Vec<usize>> {
+    if items.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut out = Vec::new();
+    for (nth, &first) in items.iter().enumerate() {
+        let mut rest = items.to_vec();
+        rest.remove(nth);
+        for mut order in orders(&rest) {
+            order.insert(0, first);
+            out.push(order);
+        }
+    }
+    out
+}
+
+/// A full row of cells of distinct widths: no swap and no shift exists, so
+/// the window over the whole row must find the best of all its orders.
+#[test]
+fn the_window_move_finds_the_best_order_of_the_window() {
+    const WIDTHS: [u64; 4] = [1, 2, 3, 4];
+    let mut improved_cases = 0;
+    for seed in 0..40 {
+        let mut random = Random(seed);
+        let pins: Vec<String> = (0..4)
+            .map(|i| {
+                let (x, y) = (random.below(1999), random.below(1999));
+                pin(&format!("p{i}"), x, y)
+            })
+            .collect();
+        let mut nets: Vec<String> = (0..4)
+            .map(|i| format!("p{i} ( PIN p{i} ) ( c{i} A )"))
+            .collect();
+        nets.push(format!(
+            "n ( c{} A ) ( c{} A )",
+            random.below(2),
+            2 + random.below(2)
+        ));
+        let row = |order: &[usize]| {
+            let mut x = 0;
+            let mut components = vec![String::new(); 4];
+            for &cell in order {
+                let width = WIDTHS[cell];
+                components[cell] = format!("c{cell} W{width} + PLACED ( {x} 0 ) N");
+                x += width * 200;
+            }
+            let sections = section("COMPONENTS", &components)
+                + &section("PINS", &pins)
+                + &section("NETS", &nets);
+            parse(&source(1, 10, &sections))
+        };
+        let mut start = vec![0, 1, 2, 3];
+        for i in (1..4).rev() {
+            start.swap(i, random.below(i as u64 + 1) as usize);
+        }
+        let design = row(&start);
+        let best = orders(&[0, 1, 2, 3])
+            .iter()
+            .map(|order| hpwl(&row(order)))
+            .min()
+            .unwrap();
+        let result = check(&design, &options(4));
+        assert_eq!(result.stats.hpwl_after.0, best, "seed {seed}");
+        improved_cases += usize::from(best < hpwl(&design));
+    }
+    assert!(improved_cases > 20, "{improved_cases}");
+}
+
+/// Random designs with a fixed macro and its halo, a blockage, a `PARTIAL`
+/// blockage, a fence and cells that take one orientation only.
+fn random_design(seed: u64, extra: bool) -> Design {
+    let mut random = Random(seed);
+    let (rows, sites) = (8_u64, 80_u64);
+    let mut components = vec!["ram BLOCK + FIXED ( 6000 4000 ) N + HALO 200 0 200 0".to_owned()];
+    let mut targets = HashMap::new();
+    for i in 0..90 {
+        let model = ["W1", "W2", "W2", "W3", "W4", "ONLYN"][random.below(6) as usize];
+        components.push(format!("c{i} {model} + UNPLACED"));
+        targets.insert(
+            format!("c{i}"),
+            (
+                random.below(sites * 200) as f64,
+                random.below(rows * 2000) as f64,
+            ),
+        );
+    }
+    let pins: Vec<String> = (0..12)
+        .map(|i| {
+            let (x, y) = (random.below(sites * 200), random.below(rows * 2000));
+            pin(&format!("p{i}"), x, y)
+        })
+        .collect();
+    let mut nets = Vec::new();
+    for i in 0..60 {
+        let mut net = format!("n{i}");
+        for _ in 0..2 + random.below(3) {
+            write!(net, " ( c{} A )", random.below(90)).unwrap();
+        }
+        if i < 12 {
+            write!(net, " ( PIN p{i} )").unwrap();
+        }
+        if i == 0 {
+            net.push_str(" ( ram A )");
+        }
+        nets.push(net);
+    }
+    let mut sections = String::new();
+    if extra {
+        sections += &section(
+            "REGIONS",
+            &["f ( 0 8000 ) ( 6000 16000 ) + TYPE FENCE".into()],
+        );
+    }
+    sections += &section("COMPONENTS", &components);
+    sections += &section("PINS", &pins);
+    if extra {
+        sections += &section(
+            "BLOCKAGES",
+            &[
+                "PLACEMENT RECT ( 12000 0 ) ( 13000 6000 )".into(),
+                "PLACEMENT + PARTIAL 50.0 RECT ( 0 0 ) ( 6000 4000 )".into(),
+            ],
+        );
+    }
+    sections += &section("NETS", &nets);
+    if extra {
+        sections += &section("GROUPS", &["g c0 c1 c2 c3 c4 c5 + REGION f".into()]);
+    }
+    let design = parse(&source(rows, sites, &sections));
+    legalize(&design, &library(), &targets).unwrap().design
+}
+
+#[test]
+fn every_constraint_holds_and_the_wirelength_falls() {
+    for extra in [false, true] {
+        for seed in 0..12 {
+            let design = random_design(seed, extra);
+            let improved = check(&design, &DetailOptions::default());
+            let stats = improved.stats;
+            assert_eq!(stats.stop, DetailStop::Converged, "seed {seed}");
+            // Targets drawn at random leave much to gain.
+            assert!(
+                stats.hpwl_after.0 * 10 < stats.hpwl_before.0 * 9,
+                "seed {seed} {extra}: {stats:?}"
+            );
+            for component in &improved.design.components {
+                if component.model == "ONLYN" {
+                    let Placement::Placed(position) = component.placement else {
+                        panic!("placed")
+                    };
+                    assert_eq!(position.orientation, Orientation::N);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_move_budget_bounds_the_run() {
+    let design = random_design(1, true);
+    for budget in [0, 1, 500] {
+        let mut options = DetailOptions::default();
+        options.move_budget = budget;
+        let stats = check(&design, &options).stats;
+        assert_eq!(stats.moves_tried, budget);
+        assert_eq!(stats.stop, DetailStop::MoveBudget);
+    }
+    let mut none = DetailOptions::default();
+    none.move_budget = 0;
+    assert_eq!(improve(&design, &library(), &none).unwrap().design, design);
+}
+
+#[test]
+fn a_weighted_net_is_not_traded_for_an_unweighted_one() {
+    let design = random_design(2, false);
+    let mut options = DetailOptions::default();
+    options.net_weights = (0..10).map(|i| (format!("n{i}"), 1000.0)).collect();
+    let weighted = |design: &Design| -> f64 {
+        let all = MetricsOptions {
+            top_nets: 100,
+            ..MetricsOptions::default()
+        };
+        metrics::evaluate(design, &library(), &all, None)
+            .unwrap()
+            .wirelength
+            .nets
+            .iter()
+            .map(|net| {
+                let weight = options
+                    .net_weights
+                    .iter()
+                    .find(|(name, _)| *name == net.name)
+                    .map_or(1.0, |(_, weight)| *weight);
+                weight * net.hpwl.to_f64()
+            })
+            .sum()
+    };
+    let improved = check(&design, &options);
+    assert!(weighted(&improved.design) <= weighted(&design));
+}
+
+#[test]
+fn an_illegal_placement_and_a_bad_option_are_refused() {
+    let mut design = random_design(3, false);
+    for window in [0, 1, 7] {
+        assert_eq!(
+            improve(&design, &library(), &options(window)),
+            Err(DetailError::InvalidOption("window"))
+        );
+    }
+    let first = design.components[1].placement;
+    design.components[2].placement = first;
+    assert!(matches!(
+        improve(&design, &library(), &DetailOptions::default()),
+        Err(DetailError::Illegal(_))
+    ));
+}

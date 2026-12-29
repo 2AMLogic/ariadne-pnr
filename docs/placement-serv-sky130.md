@@ -84,6 +84,49 @@ commands individually. They exclude process startup, input loading, both DEF
 writes and the separate legality check. The different timing boundaries and
 shared host load preclude a speed comparison.
 
+## Detailed placement
+
+Measured on 2026-12-29, `ariadne-place --detailed-placement`
+([`place::detail`](../ariadne-pnr/src/place/detail.rs)) shortens the wires
+of the engine's legal placement by 1.7%. It is off by default, and the
+tables above are of runs without it.
+
+| Measured by `ariadne-metrics`, DBU of 1000 per um | Without the pass | With the pass |
+|---|---|---|
+| HPWL over the 696 nets | 16,950,280 | 16,658,070 |
+| Rectilinear Steiner estimate | 19,260,007.5 | 18,968,222.5 |
+| Distance from the global positions, L1 sum over 591 cells | 1,907,698 | 2,250,286 |
+| mean per cell | 3,227.9 | 3,807.6 |
+| p95 (nearest rank) | 6,068 | 7,536 |
+| max | 13,229 | 121,623 |
+| OpenROAD `check_placement` | passes | passes |
+
+The pass keeps 162 of the 20,846 moves it tries and stops after 4 passes,
+the last of which keeps none (`converged`). It wins back 292,210 DBU, less
+than a fifth of the 1.57M DBU between the global result's 15,376,331 (the
+placer's own pin model, so the gap is approximate) and the legalized HPWL.
+The distance from the global positions rises because a swap or a shift goes
+where the nets are short, wherever the global placer had the cell.
+
+This run reproduced the floorplan and the engine placed DEF digests of
+[Determinism](#determinism), so the output without the flag is the same
+byte for byte. The DEF with the pass has SHA-256
+`234931c3fd931350e898f8205dfb578abd1e6bea073b0541331aae593b32100d` in both
+of its runs. The whole command took 0.29 s with the pass and 0.26 s without
+it, one sample each on a shared host, which is no speed comparison.
+
+The host was an Intel Xeon Platinum 8488C, 16 logical CPUs, 30 GiB, Linux
+7.0.0-1021-aws; `klt` `0.10.14`, Yosys `0.67+post`, OpenROAD
+`26Q3-1510-g6cb3f2b704` from the pinned image, `rustc` 1.101.0, the same PDK
+files. The command is the one under [Reproducing](#reproducing):
+`run.py place` now also places with the flag (`placement/engine-detailed/`,
+`detailed` in the summary). By hand, on the same floorplan DEF:
+
+```
+ariadne-place --lef tech.lef --lef cells.lef --def floorplan.def \
+  --def-out placed.def --output telemetry.json --detailed-placement
+```
+
 ## OpenROAD `check_placement`
 
 `check_placement -verbose` of OpenROAD `26Q3-1510-g6cb3f2b704` on each
@@ -200,7 +243,7 @@ and `logs/` with the output of every placement step.
 `<work>/serv/placement.json` is the summary this page's figures come from. It
 is replaced only when a run passes, and its `run_directory` names the attempt.
 Run it twice into two work directories and compare the digests for the
-determinism table. The command exits nonzero when the engine's two DEFs differ, a placed
+determinism table. The command exits nonzero when the engine's two DEFs of either kind differ, a placed
 DEF's component count differs from the floorplan's, or a legality check fails.
 
 ## Files

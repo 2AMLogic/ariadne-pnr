@@ -252,6 +252,7 @@ use crate::legalize::{
 use crate::metrics::json::Writer;
 use crate::metrics::{macro_library, pin_bounds, MetricsError};
 use crate::place::density::{self, Capped, DensityError, Rect};
+use crate::place::detail::DetailStats;
 use crate::place::guidance::{Guidance, GuidanceError};
 use crate::place::wirelength::{self, Net, Pin, WirelengthError};
 use std::collections::{HashMap, VecDeque};
@@ -516,6 +517,29 @@ impl Placed {
     /// The version 3 placement report, with `verification` from checking
     /// [`Self::legalized`]'s design against the placement library.
     pub fn report_json(&self, verification: &legalize::Verification) -> String {
+        self.write_report(verification, None)
+    }
+
+    /// [`Self::report_json`] of a placement that
+    /// [`detail::improve`](crate::place::detail::improve) has changed, with
+    /// `verification` of the improved design and one more object,
+    /// `detailed_placement`: `move_budget`, `window`, `passes`, `stop`
+    /// (`"converged"`, `"move_budget"` or `"pass_limit"`), `moves_tried`,
+    /// `moves_kept`, and `hpwl_before` and `hpwl_after`, the
+    /// `wirelength.total_hpwl` of [`crate::metrics`] in DEF DBU.
+    pub fn report_json_with_detail(
+        &self,
+        verification: &legalize::Verification,
+        detail: &DetailStats,
+    ) -> String {
+        self.write_report(verification, Some(detail))
+    }
+
+    fn write_report(
+        &self,
+        verification: &legalize::Verification,
+        detail: Option<&DetailStats>,
+    ) -> String {
         let stats = &self.legalized.stats;
         let mut out = String::new();
         let mut w = Writer::new(&mut out);
@@ -557,6 +581,27 @@ impl Placed {
         w.key("overlap_tests");
         w.int(i128::from(verification.overlap_tests));
         w.end_object();
+        if let Some(detail) = detail {
+            w.key("detailed_placement");
+            w.begin_object();
+            w.key("move_budget");
+            w.int(i128::from(detail.move_budget));
+            w.key("window");
+            w.usize(detail.window);
+            w.key("passes");
+            w.usize(detail.passes);
+            w.key("stop");
+            w.string(detail.stop.as_str());
+            w.key("moves_tried");
+            w.int(i128::from(detail.moves_tried));
+            w.key("moves_kept");
+            w.int(i128::from(detail.moves_kept));
+            w.key("hpwl_before");
+            w.half(detail.hpwl_before);
+            w.key("hpwl_after");
+            w.half(detail.hpwl_after);
+            w.end_object();
+        }
         w.end_object();
         out
     }

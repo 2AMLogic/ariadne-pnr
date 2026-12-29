@@ -18,7 +18,8 @@ containment, site alignment, orientation and overlaps. An analytical global
 placer (`place::global`) spreads the standard cells around fixed pins and
 macros with Nesterov's method, hands the result to the legalizer and records
 its convergence as bounded JSON. It can weight nets by criticality from
-Chronos timing guidance. On the SERV floorplan of the checker baseline on
+Chronos timing guidance. A detailed-placement pass (`place::detail`, off by
+default) then shortens the wires of the legal placement with local moves. On the SERV floorplan of the checker baseline on
 `sky130A`, the placer's result passes OpenROAD `check_placement`, and
 [`docs/placement-serv-sky130.md`](docs/placement-serv-sky130.md) records its
 HPWL, displacement and run time against an OpenROAD placement of the same
