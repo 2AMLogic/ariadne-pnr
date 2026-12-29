@@ -8,14 +8,14 @@ use crate::def::{
     effective_net_uses, Component, ComponentOptions, ComponentSource, Connection, Design,
     Orientation, Placement, Position, RegionType, Use,
 };
-use crate::lef::{PinUse, Technology};
+use crate::lef::{Macro, PinUse, Technology};
 use crate::metrics::json::Writer;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 
 mod capacity;
-mod names;
+pub(super) mod names;
 use capacity::RemainingCapacity;
 use names::Names;
 
@@ -279,21 +279,21 @@ pub struct Filled {
 }
 
 /// A listed macro that fits the rows.
-struct Filler<'a> {
-    model: &'a str,
-    site: usize,
-    sites: i64,
-    symmetry: [bool; 3],
+pub(super) struct Filler<'a> {
+    pub(super) macro_: &'a Macro,
+    pub(super) site: usize,
+    pub(super) sites: i64,
+    pub(super) symmetry: [bool; 3],
     supply: Vec<(&'a str, Use)>,
 }
 
 impl Filler<'_> {
-    fn orientation(&self, model: &Model<'_>, row: Orientation) -> Option<Orientation> {
+    pub(super) fn orientation(&self, model: &Model<'_>, row: Orientation) -> Option<Orientation> {
         orientation_in_row(row, self.symmetry, model.sites[self.site].symmetric_y)
     }
 }
 
-fn read_fillers<'a>(
+pub(super) fn read_fillers<'a>(
     model: &mut Model<'a>,
     technology: &'a Technology,
     scale: Scale,
@@ -354,7 +354,7 @@ fn read_fillers<'a>(
             return Err(misfit(Misfit::TooWide));
         }
         let filler = Filler {
-            model: &macro_.name,
+            macro_,
             site,
             sites: cell.size.0 / width,
             symmetry: cell.symmetry,
@@ -509,7 +509,7 @@ impl Tiling {
 /// The empty intervals cut into the runs one filler may span, each with the
 /// `FENCE` it lies in. A later fence of the same name still keeps cells out,
 /// but its name can only assign cells to the first declaration.
-fn runs(
+pub(super) fn runs(
     design: &Design,
     declared: &HashMap<&str, usize>,
     free: &[SiteInterval],
@@ -635,7 +635,7 @@ fn bind_supplies(
             let Some(net) = net else {
                 if let Some(&net) = pin_nets.wildcards.first() {
                     return Err(FillError::WildcardSupplyConflict {
-                        model: filler.model.to_owned(),
+                        model: filler.macro_.name.clone(),
                         pin: pin.to_owned(),
                         purpose,
                         net: net.to_owned(),
@@ -644,7 +644,7 @@ fn bind_supplies(
                 unbound_count += names.len() as u64;
                 if unbound.len() < MAX_UNBOUND {
                     unbound.push(Unbound {
-                        model: filler.model.to_owned(),
+                        model: filler.macro_.name.clone(),
                         pin: pin.to_owned(),
                         purpose,
                         count: names.len() as u64,
@@ -753,7 +753,7 @@ pub fn fill(
     let mut capacity = RemainingCapacity::new(&model, &footprints, &owners);
     let free = super::abacus::free_intervals(&model, model.takes_sites(&footprints));
     let declared = design.region_indices();
-    let mut names = Names::new(design, &declared);
+    let mut names = Names::new(design, &declared, names::FILLERS);
     // The widths usable in the rows of one site and orientation.
     let mut tilings: HashMap<(usize, usize), Tiling> = HashMap::new();
     let mut components = Vec::new();
@@ -797,7 +797,7 @@ pub fn fill(
             added[filler_index].push(name.clone());
             components.push(Component {
                 name,
-                model: filler.model.to_owned(),
+                model: filler.macro_.name.clone(),
                 placement: Placement::Placed(Position {
                     location: (footprint.x0, footprint.y0),
                     orientation: filler
@@ -826,7 +826,7 @@ pub fn fill(
         cells: fillers
             .iter()
             .zip(&added)
-            .map(|(filler, names)| (filler.model.to_owned(), names.len() as u64))
+            .map(|(filler, names)| (filler.macro_.name.clone(), names.len() as u64))
             .collect(),
         capped_sites: capacity.capped_sites(&declared, &left),
         empty_sites: left.iter().map(|interval| i128::from(interval.sites)).sum(),

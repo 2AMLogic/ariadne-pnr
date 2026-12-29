@@ -111,7 +111,7 @@ pub(super) fn rects(region: &Region) -> Vec<Rect> {
 type Ranges = Vec<(i64, i64)>;
 
 /// Sorts half-open site ranges and joins those that meet.
-fn join(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+pub(super) fn join(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     ranges.retain(|range| range.0 < range.1);
     ranges.sort_unstable();
     let mut joined: Vec<(i64, i64)> = Vec::with_capacity(ranges.len());
