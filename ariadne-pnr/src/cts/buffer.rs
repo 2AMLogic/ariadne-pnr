@@ -178,7 +178,8 @@
 //!   `instance/pin`). Such signal pins stay apart from each other too, since
 //!   both may be drivers. An unconnected supply pin still conducts: two nets
 //!   that newly meet through one are a [`BufferError::NetShort`], and parting
-//!   what it alone joined is a [`BufferError::NetOpen`]. A buffer
+//!   what it alone joined is a [`BufferError::NetOpen`]; two unconnected pins
+//!   of one instance are not thereby one net, and may part. A buffer
 //!   supply pin must join the one group the supply's terminals formed, by
 //!   route or abutment, or else one of its routes; otherwise it is a
 //!   [`BufferError::NetOpen`].

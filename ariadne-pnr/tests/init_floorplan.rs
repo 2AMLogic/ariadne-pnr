@@ -266,7 +266,6 @@ fn refuses_what_it_cannot_floorplan() {
 fn refuses_netlist_constructs_rather_than_dropping_them() {
     let nor = "sky130_fd_sc_hd__nor2_1";
     for body in [
-        "assign y = a;".to_owned(),
         "wire w = a;".to_owned(),
         "supply1 vdd;".to_owned(),
         "always @(*) y = a;".to_owned(),
@@ -279,6 +278,10 @@ fn refuses_netlist_constructs_rather_than_dropping_them() {
         format!("{nor} u [1:0] (.A(a));"),
         format!("{nor} \\u[0] (.A(a));"),
         format!("wire [1:0] w; {nor} u (.A(w), .B(a), .Y(y));"),
+        "assign y = 1'b0;".to_owned(),
+        "assign y = a & a;".to_owned(),
+        "assign y = {2{a}};".to_owned(),
+        "assign w = a;".to_owned(),
     ] {
         let error = run(&gate(&body), utilization(50.0)).unwrap_err();
         assert!(
@@ -291,9 +294,130 @@ fn refuses_netlist_constructs_rather_than_dropping_them() {
         format!("{nor} u (.A(a), .A(a));"),
         "wire [1:0] a;".to_owned(),
         "/* open".to_owned(),
+        "assign y = {a, a};".to_owned(),
+        "assign y[0] = a;".to_owned(),
     ] {
         let error = run(&gate(&body), utilization(50.0)).unwrap_err();
         assert!(matches!(error, InitError::Syntax { .. }), "{body}: {error}");
+    }
+}
+
+#[test]
+fn an_assign_of_nets_alone_ties_their_bits_into_one_net() {
+    let netlist = "module top(a, y, z, p); input a; output y, z; output [1:0] p;
+        wire n; wire [3:0] bus; wire [3:0] other;
+        sky130_fd_sc_hd__nor2_1 u0 (.A(a), .B(a), .Y(n));
+        assign y = n;
+        assign z = y;
+        assign bus[3:2] = {n, a};
+        assign other = bus;
+        sky130_fd_sc_hd__nor2_1 u1 (.A(bus[3]), .B(other[2]), .Y(p[0]));
+        sky130_fd_sc_hd__nor2_1 u2 (.A(other[1]), .B(a), .Y(p[1]));
+        endmodule";
+    let design = run(netlist, utilization(50.0)).unwrap().design;
+    // A port bit names the net; two ports on one net stay two pins.
+    let nets: Vec<_> = design.pins.iter().map(|pin| pin.net.as_str()).collect();
+    assert_eq!(nets, ["a", "y", "y", "p[0]", "p[1]"]);
+    assert_eq!(
+        net(&design, "y"),
+        [
+            Connection::Pin("y".into()),
+            Connection::Pin("z".into()),
+            on("u0", "Y"),
+            on("u1", "A")
+        ]
+    );
+    assert_eq!(
+        net(&design, "a"),
+        [
+            Connection::Pin("a".into()),
+            on("u0", "A"),
+            on("u0", "B"),
+            on("u1", "B"),
+            on("u2", "B")
+        ]
+    );
+    // Bits no port names take the smallest of their names.
+    assert_eq!(net(&design, "bus[1]"), [on("u2", "A")]);
+    assert_eq!(design.nets.len(), 5);
+    let text = def::write(&design).unwrap();
+    assert_eq!(def::validate(&text, &library()).unwrap(), design);
+}
+
+#[test]
+fn an_assign_pairs_the_bits_of_whole_nets_and_selects_by_position() {
+    // A whole vector beside a part select or a concatenation, on a
+    // descending and on an ascending range: the left index pairs with the
+    // left index.
+    let netlist = "module top(a, b, y); input a, b; output [3:0] y;
+        wire [1:0] down; wire [0:1] up; wire [4:3] part; wire [5:6] rise;
+        assign down = {a, b};
+        assign part[4:3] = down;
+        assign up = {a, b};
+        assign rise[5:6] = up;
+        sky130_fd_sc_hd__nor2_1 u0 (.A(part[4]), .B(part[3]), .Y(y[0]));
+        sky130_fd_sc_hd__nor2_1 u1 (.A(rise[5]), .B(rise[6]), .Y(y[1]));
+        endmodule";
+    let design = run(netlist, utilization(50.0)).unwrap().design;
+    for (net_of, pins) in [("a", "A"), ("b", "B")] {
+        assert_eq!(
+            net(&design, net_of),
+            [
+                Connection::Pin(net_of.into()),
+                on("u0", pins),
+                on("u1", pins)
+            ]
+        );
+    }
+}
+
+#[test]
+fn refuses_an_assign_that_is_not_the_only_driver() {
+    let nor = "sky130_fd_sc_hd__nor2_1 u (.A(a), .B(a), .Y(z));";
+    for assigns in [
+        // Two sources for one bit, directly and through a vector.
+        "assign y = a; assign y = b;",
+        "wire [1:0] w; assign w = {a, b}; assign w[1] = b;",
+        // A port that is driven from outside.
+        "assign a = b;",
+        "assign a = y;",
+        "assign io = a;",
+        // A cell output on the left side, before or after its instance.
+        "assign z = a;",
+        "wire n; assign n = a; sky130_fd_sc_hd__nor2_1 v (.A(a), .B(a), .Y(n));",
+    ] {
+        let netlist = format!(
+            "module top(a, b, io, y, z); input a, b; inout io; output y, z;
+            {nor} {assigns} endmodule"
+        );
+        let error = run(&netlist, utilization(50.0)).unwrap_err();
+        assert!(
+            matches!(error, InitError::Unsupported { .. }),
+            "{assigns}: {error}"
+        );
+    }
+    // The same source again adds no driver.
+    let same = gate("sky130_fd_sc_hd__nor2_1 u (.A(a), .B(a)); assign y = a; assign y = a;");
+    run(&same, utilization(50.0)).unwrap();
+}
+
+#[test]
+fn refuses_a_part_select_written_against_its_declaration() {
+    for (declared, select) in [("[3:0]", "w[0:1]"), ("[0:3]", "w[1:0]")] {
+        for assign in [
+            format!("assign y = {select};"),
+            format!("assign {select} = y;"),
+        ] {
+            let netlist = format!(
+                "module top(a, y); input a; output [1:0] y; wire {declared} w;
+                {assign} endmodule"
+            );
+            let error = run(&netlist, utilization(50.0)).unwrap_err();
+            assert!(
+                matches!(error, InitError::Syntax { .. }),
+                "{declared} {assign}: {error}"
+            );
+        }
     }
 }
 
