@@ -35,6 +35,10 @@ name = "ariadne-place-pins"
 path = "src/bin/place_pins.rs"
 
 [[bin]]
+name = "ariadne-repair"
+path = "src/bin/repair.rs"
+
+[[bin]]
 name = "ariadne-cts"
 path = "src/bin/cts.rs"
 

@@ -63,9 +63,12 @@
 //! runs on each layer state extension 0 at both ends. A via ends its run.
 //! A following run starts with `NEW` and an explicit, flush point on the
 //! destination layer. This draws the rectangle the detailed router checked.
-//! The drawn rectangles of a terminal attachment are `RECT` patches of a one-point
-//! wire on the attachment's layer. A net declared only in `SPECIALNETS` or
-//! `PINS` gets a `NETS` record for its wiring.
+//! The drawn rectangles of the terminal attachments at a node are one
+//! `+ ROUTED` record on the node's layer. Each rectangle is the one `RECT`
+//! patch of its own one-point wire, and each wire after the first starts with
+//! `NEW` at the same point. OpenROAD's detailed-route DRC checks only the last
+//! `RECT` of a wire, so a wire never carries two. A net declared only in
+//! `SPECIALNETS` or `PINS` gets a `NETS` record for its wiring.
 //!
 //! # Report
 //!
@@ -826,12 +829,18 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
         }
         let mut wires = Vec::new();
         for (node, patches) in &access {
+            // One segment per patch: see the module's `# Wiring`. A node with
+            // no patch keeps its bare point.
+            let layer = inputs.layer_name(node.0);
+            let at_node = |patches| segment(layer, vec![point(node.1, node.2, patches)]);
+            let segments = if patches.is_empty() {
+                vec![at_node(&[])]
+            } else {
+                patches.chunks(1).map(at_node).collect()
+            };
             wires.push(Route {
                 status: RouteStatus::Routed,
-                segments: vec![segment(
-                    inputs.layer_name(node.0),
-                    vec![point(node.1, node.2, patches)],
-                )],
+                segments,
             });
         }
         let mut remaining: BTreeSet<(Key, Key)> = links.keys().copied().collect();

@@ -877,6 +877,29 @@ fn openroad_imports_the_routed_def() {
     );
 }
 
+/// OpenROAD's detailed-route DRC checks only the last `RECT` of a wire, so
+/// each patch of a node takes a wire of its own, joined to the others of the
+/// node by `NEW`.
+#[test]
+fn each_patch_of_a_node_is_written_as_its_own_wire() {
+    let text = routed_text();
+    let expected = [
+        "+ ROUTED S1 ( 630 1260 0 ) RECT ( -70 -70 70 140 )",
+        "NEW S1 ( 630 1260 0 ) RECT ( 0 -70 350 70 )",
+        "NEW S1 ( 630 1260 0 ) RECT ( -70 -70 70 70 )",
+        "NEW S1 ( 630 1260 0 ) RECT ( 350 -70 490 140 )",
+    ]
+    .join("\n      ");
+    assert!(text.contains(&expected), "{text}");
+    for net in &design(&text).nets {
+        for segment in net.routes.iter().flat_map(|route| &route.segments) {
+            for point in &segment.points {
+                assert!(point.patches.len() <= 1, "{}: {point:?}", net.name);
+            }
+        }
+    }
+}
+
 /// The stream: every layer of the map carries a rectangle, and `klt layers`
 /// reads the same layers from the file.
 #[test]
