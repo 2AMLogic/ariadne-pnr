@@ -466,13 +466,19 @@ pub struct Access {
 
 impl Access {
     fn layer_rects(&self, layer: usize, wire_width: i64) -> impl Iterator<Item = LayerRect> + '_ {
-        let width = match self.kind {
-            AccessKind::Via => pad_width(&self.shapes),
-            _ => 2 * i128::from(wire_width),
+        let wire = 2 * i128::from(wire_width);
+        // A split pad keeps the width of the whole pad.
+        let (first, rest) = match self.kind {
+            AccessKind::Via => {
+                let pad = pad_width(&self.shapes);
+                (pad, pad)
+            }
+            AccessKind::Offset { .. } => (wire, pad_width(self.shapes.get(1..).unwrap_or(&[]))),
+            _ => (wire, wire),
         };
-        self.shapes
-            .iter()
-            .map(move |&r| LayerRect::new(layer, r).with_width(width))
+        self.shapes.iter().enumerate().map(move |(i, &r)| {
+            LayerRect::new(layer, r).with_width(if i == 0 { first } else { rest })
+        })
     }
 }
 
@@ -599,7 +605,7 @@ impl Inputs {
             &self.vias,
             &self.blocked,
             &self.conflicts,
-            landings(&self.nets, &self.layers)?,
+            landings(&self.nets, &self.layers, &self.contacts.via_pads)?,
             &self.reserved,
         )?;
         graph.wire_widths.clone_from(&self.contacts.widths);
@@ -651,8 +657,29 @@ impl Inputs {
 
     fn route_nets(&self, nets: &[Net], options: &Options) -> Result<Routing, DetailedError> {
         let mut routing = detailed::route(&self.graph()?, nets, options)?;
+        for route in &routing.routes {
+            routing.vias += self.offset_vias(route).len() as u64;
+        }
         self.report_same_net_spacing(&mut routing)?;
         Ok(routing)
+    }
+
+    /// The off-track vias drawn for the moves of one net, as `(node layer, x,
+    /// y, via)`. Attachments sharing a via count it once, as it is written.
+    pub(super) fn offset_vias(&self, route: &[Move]) -> BTreeSet<(usize, i64, i64, usize)> {
+        route
+            .iter()
+            .filter_map(|&m| {
+                let Move::Access(id) = m else {
+                    return None;
+                };
+                let access = self.access(id)?;
+                match access.kind {
+                    AccessKind::Offset { via, x, y } => Some((access.node.layer, x, y, via)),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     /// The LEF name of routing layer `layer` of the graph.
@@ -750,7 +777,11 @@ fn access_length(doubled: u128, layer: usize) -> Result<u64, DetailedError> {
 }
 
 /// Access moves follow the wire and via moves, in input order.
-fn landings(nets: &[NetInput], layers: &[Layer]) -> Result<Vec<Landing>, DetailedError> {
+fn landings(
+    nets: &[NetInput],
+    layers: &[Layer],
+    via_pads: &[[Vec<Rect>; 2]],
+) -> Result<Vec<Landing>, DetailedError> {
     let mut out = Vec::new();
     for (net, input) in nets.iter().enumerate() {
         for (terminal, port) in input.terminals.iter().enumerate() {
@@ -781,8 +812,19 @@ fn landings(nets: &[NetInput], layers: &[Layer]) -> Result<Vec<Landing>, Detaile
                     };
                     access_length(wire[axis + 2].abs_diff(wire[axis]), access.node.layer)?
                 };
+                let below = match access.kind {
+                    AccessKind::Offset { via, x, y } => {
+                        let (x, y) = doubled((x, y));
+                        via_pads[via][0]
+                            .iter()
+                            .map(|&[x0, y0, x1, y1]| [x + x0, y + y0, x + x1, y + y1])
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                };
                 out.push(Landing {
                     id,
+                    below,
                     node: access.node,
                     length,
                     shapes: access.shapes.clone(),
@@ -2218,7 +2260,7 @@ impl<'a> Derive<'a> {
             .into_iter()
             .map(|(m, net)| (graph.get(m).expect("a move of the graph"), net))
             .collect();
-        let landings = landings(&nets, &layers).map_err(Error::Kernel)?;
+        let landings = landings(&nets, &layers, &contacts.via_pads).map_err(Error::Kernel)?;
         drop(graph);
         for landing in &landings {
             let AccessId {
@@ -4232,9 +4274,13 @@ impl<'a> Derive<'a> {
                     }
                     let s = 2 * i128::from(stop);
                     // Toward the stop as far as the pin allows, on a whole
-                    // database unit.
-                    let v = s.clamp(lo[along] + (lo[along] & 1), hi[along] - (hi[along] & 1));
-                    if v < lo[along] || v > hi[along] || s.abs_diff(v) > reach.unsigned_abs() {
+                    // database unit. A tight fit may hold none.
+                    let (min, max) = (lo[along] + (lo[along] & 1), hi[along] - (hi[along] & 1));
+                    if min > max {
+                        continue;
+                    }
+                    let v = s.clamp(min, max);
+                    if s.abs_diff(v) > reach.unsigned_abs() {
                         continue;
                     }
                     let t = 2 * i128::from(track);

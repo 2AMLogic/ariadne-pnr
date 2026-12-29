@@ -68,6 +68,9 @@
 //! `SPECIALNETS` or `PINS` gets a `NETS` record for its wiring.
 //! An off-track via attachment also adds a one-point wire naming the via at
 //! its origin, off the tracks, on the node's layer.
+//! Only its wire is a `RECT`: the via reference draws the pads. Attachments
+//! sharing a via write and count it once. Its guides also take the cell of the
+//! via's origin on the pin's layer.
 //!
 //! # Report
 //!
@@ -462,29 +465,31 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
         let mut cells = BTreeSet::new();
         let mut terminals = Vec::with_capacity(net.terminals.len());
         for terminal in &net.terminals {
-            let mut places = terminal.access.iter().map(|access| {
-                let (x, y) =
-                    supply
-                        .cell(access.node.x, access.node.y)
-                        .ok_or(Error::PinOffGrid {
-                            net: net.name.clone(),
-                            terminal: terminal.label.clone(),
-                        })?;
-                let layer = supply.layer(inputs.layer_name(access.node.layer)).ok_or(
-                    Error::PinOffGrid {
-                        net: net.name.clone(),
-                        terminal: terminal.label.clone(),
-                    },
-                )?;
-                Ok(Cell { x, y, layer })
-            });
-            let first = places.next().ok_or(Error::PinOffGrid {
+            let off_grid = || Error::PinOffGrid {
                 net: net.name.clone(),
                 terminal: terminal.label.clone(),
-            })?;
+            };
+            let place = |x, y, layer| {
+                let (x, y) = supply.cell(x, y).ok_or_else(off_grid)?;
+                let layer = supply
+                    .layer(inputs.layer_name(layer))
+                    .ok_or_else(off_grid)?;
+                Ok(Cell { x, y, layer })
+            };
+            let mut places = terminal
+                .access
+                .iter()
+                .map(|access| place(access.node.x, access.node.y, access.node.layer));
+            let first = places.next().ok_or_else(off_grid)?;
             terminals.push(first?);
             for cell in places {
                 cells.insert(cell?);
+            }
+            // An off-track via also needs the guide on its pin's layer.
+            for access in &terminal.access {
+                if let AccessKind::Offset { x, y, .. } = access.kind {
+                    cells.insert(place(x, y, access.node.layer - 1)?);
+                }
             }
             cells.insert(terminals.last().copied().expect("a terminal"));
         }
@@ -702,8 +707,6 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
         let half = || Error::HalfDbu { net: name.clone() };
         let mut links: BTreeMap<(Key, Key), Link> = BTreeMap::new();
         let mut access: BTreeMap<Key, Vec<[i64; 4]>> = BTreeMap::new();
-        // The vias of off-track attachments, by their node's layer.
-        let mut offset_vias: BTreeSet<(Key, usize)> = BTreeSet::new();
         for &m in route {
             match m {
                 Move::Wire { from, to } => {
@@ -725,9 +728,16 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
                 }
                 Move::Access(id) => {
                     let attachment = inputs.access(id).expect("a move of the graph");
+                    // The via of an off-track attachment draws its own pads,
+                    // which need not be on whole database units.
+                    let drawn = match attachment.kind {
+                        AccessKind::Offset { .. } => 1,
+                        _ => attachment.shapes.len(),
+                    };
                     let patches = attachment
                         .shapes
                         .iter()
+                        .take(drawn)
                         .map(|shape| {
                             let mut patch = [0i64; 4];
                             for (edge, value) in patch.iter_mut().zip(shape) {
@@ -741,14 +751,6 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
                         .collect::<Result<Vec<_>, Error>>()?;
                     let (x, y) = (attachment.node.x, attachment.node.y);
                     let relative = |[x0, y0, x1, y1]: [i64; 4]| [x0 - x, y0 - y, x1 - x, y1 - y];
-                    if let AccessKind::Offset { via, x, y } = attachment.kind {
-                        let at = detailed::Node {
-                            x,
-                            y,
-                            ..attachment.node
-                        };
-                        offset_vias.insert((key(at), via));
-                    }
                     access
                         .entry(key(attachment.node))
                         .or_default()
@@ -777,7 +779,8 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
                 segments,
             });
         }
-        for &(at, via) in &offset_vias {
+        for (layer, x, y, via) in inputs.offset_vias(route) {
+            let at = key(detailed::Node { layer, x, y });
             let mut origin = point(at.1, at.2, &[]);
             origin.vias.push(ViaReference {
                 name: inputs.vias[via].name.clone(),
@@ -1005,12 +1008,12 @@ impl Report {
                         let access = inputs.access(id).expect("a move of the graph");
                         wirelength += access.cost;
                         *by_layer.entry(access.node.layer).or_default() += access.cost;
-                        if let AccessKind::Offset { via, .. } = access.kind {
-                            vias += 1;
-                            *by_via.entry(inputs.vias[via].name.clone()).or_default() += 1;
-                        }
                     }
                 }
+            }
+            for (.., via) in inputs.offset_vias(route) {
+                vias += 1;
+                *by_via.entry(inputs.vias[via].name.clone()).or_default() += 1;
             }
             nets.push(NetReport {
                 name: net.name.clone(),

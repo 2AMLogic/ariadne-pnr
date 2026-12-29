@@ -8,7 +8,7 @@
 use ariadne_pnr::check;
 use ariadne_pnr::def;
 use ariadne_pnr::lef;
-use ariadne_pnr::route::detailed::{Direction, Move, Node, Options};
+use ariadne_pnr::route::detailed::{AccessId, Direction, Move, Node, Options, Rect};
 use ariadne_pnr::route::flow;
 use ariadne_pnr::route::inputs::{
     derive, Access, AccessKind, Error, Inputs, Source, Status, MAX_FINDINGS,
@@ -4383,4 +4383,113 @@ fn an_off_track_via_clears_metal_above_and_stays_inside_the_pin() {
         findings(&inputs, Status::Inaccessible, "pin_inaccessible"),
         ["u1/A", "u2/A"]
     );
+}
+
+#[test]
+fn a_split_pad_of_an_off_track_via_keeps_the_whole_pad_width() {
+    let tech = TECH.replace(
+        "WIDTH 0.14 ; SPACING 0.14 ;",
+        "WIDTH 0.14 ; SPACINGTABLE PARALLELRUNLENGTH 0 WIDTH 0 0.14 WIDTH 0.3 0.28 ;",
+    );
+    let big = "RECT ( -0.25 -0.25 ) ( 0.25 0.25 )";
+    let split = "RECT ( -0.25 -0.25 ) ( 0 0.25 ) ; LAYER M1 ; RECT ( 0 -0.25 ) ( 0.25 0.25 )";
+    // The pad of the via at x = 700 ends at x = 450, 240 from the wire on
+    // the track x = 140; the wider row asks for 280.
+    for pad in [big, split] {
+        let tech = tech.replace(
+            "LAYER M1 ; RECT ( -0.085 -0.085 ) ( 0.085 0.085 )",
+            &format!("LAYER M1 ; {pad}"),
+        );
+        let inputs = derive_from(&format!("{HEADER}{TRACKS}{NARROW}END DESIGN"), &tech).unwrap();
+        let access = &terminal(&inputs, "n", "u1/A").access;
+        let candidate = access
+            .iter()
+            .position(|a| matches!(a.kind, AccessKind::Offset { x: 700, .. }))
+            .expect("a via on the track x = 700");
+        let id = AccessId {
+            net: 0,
+            terminal: 0,
+            candidate,
+        };
+        let pair = [wire(1, 140, 510, 140, 850), Move::Access(id)];
+        assert!(inputs.conflicts.contains(&pair), "{pad}");
+    }
+}
+
+/// [`TECH`] with a generator for vias from `Li` to `M1`, and a DEF via of it
+/// whose pads are 170 by 171, so their edges fall between database units.
+fn generated_narrow(pin: &str) -> (String, lef::Technology) {
+    let tech = TECH.replace(
+        "END LIBRARY",
+        "VIARULE G GENERATE LAYER Li ; ENCLOSURE 0.03 0.03 ; LAYER M1 ; ENCLOSURE 0.03 0.03 ; \
+         LAYER V1 ; RECT ( -0.04 -0.04 ) ( 0.04 0.041 ) ; SPACING 0.25 BY 0.25 ; END G\n\
+         END LIBRARY",
+    );
+    let mut library = library(&tech);
+    let cells = CELLS.replace("RECT 0.42 0.48 1.12 0.70", pin);
+    library.macros = lef::parse(&cells).unwrap().macros;
+    let design = format!(
+        "{HEADER}{TRACKS}VIAS 1 ; - g + VIARULE G + CUTSIZE 80 81 + LAYERS Li V1 M1 \
+         + CUTSPACING 170 170 + ENCLOSURE 45 45 45 45 ; END VIAS {NARROW}END DESIGN"
+    );
+    (design, library)
+}
+
+#[test]
+fn a_pad_with_no_whole_unit_origin_inside_the_pin_is_skipped() {
+    // Height 171 holds the pad only at y = 565.5: the next definition serves.
+    let (design, library) = generated_narrow("RECT 0.42 0.48 1.12 0.651");
+    let inputs = derive(&def::parse(&design).unwrap(), &library).unwrap();
+    assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+    assert!(inputs.vias.iter().any(|via| via.name == "g"));
+    let access = &terminal(&inputs, "n", "u1/A").access;
+    assert!(!access.is_empty());
+    for a in access {
+        let AccessKind::Offset { via, .. } = a.kind else {
+            panic!("only off-track vias reach the pin: {a:?}");
+        };
+        assert_eq!(inputs.vias[via].name, "V1_VIA");
+    }
+}
+
+#[test]
+fn an_off_track_via_with_half_unit_pads_is_written_by_reference() {
+    let (text, mut library) = generated_narrow("RECT 0.42 0.48 1.12 0.70");
+    // Leave the generated via as the only one from `Li`.
+    library.vias.retain(|via| via.name != "V1_VIA");
+    let inputs = derive(&def::parse(&text).unwrap(), &library).unwrap();
+    let routing = inputs.route(&Options::default()).unwrap();
+    assert!(routing.success, "{:?}", routing.findings);
+    assert_eq!(routing.vias, 2, "one via in each pin");
+    for m in routing.routes.iter().flatten() {
+        if let Move::Access(id) = *m {
+            let kind = inputs.access(id).unwrap().kind;
+            let AccessKind::Offset { via, .. } = kind else {
+                panic!("an off-track via: {kind:?}");
+            };
+            assert_eq!(inputs.vias[via].name, "g");
+        }
+    }
+    flow::wiring(&inputs, &routing.routes).expect("the stubs are on whole units");
+}
+
+#[test]
+fn a_layer_guide_must_admit_the_pin_layer_pad_of_an_off_track_via() {
+    let inputs = from_def(&format!("{HEADER}{TRACKS}{NARROW}END DESIGN"));
+    let die = Rect {
+        x0: 0,
+        y0: 0,
+        x1: 3080,
+        y1: 3400,
+    };
+    let upper = inputs
+        .route_guided(&[vec![(1, die)]], &Options::default())
+        .unwrap();
+    assert!(!upper.success);
+    assert_eq!(upper.vias, 0);
+    let both = inputs
+        .route_guided(&[vec![(0, die), (1, die)]], &Options::default())
+        .unwrap();
+    assert!(both.success, "{:?}", both.findings);
+    assert_eq!(both.vias, 2);
 }
