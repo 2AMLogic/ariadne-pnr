@@ -13,7 +13,7 @@ use ariadne_pnr::check::{self, Gate, Status};
 use ariadne_pnr::def::{self, Route, RoutePoint, RouteSegment, RouteStatus};
 use ariadne_pnr::gds::{self, LayerMap, Stream};
 use ariadne_pnr::lef;
-use ariadne_pnr::route::detailed::DetailedError;
+use ariadne_pnr::route::detailed::{self, DetailedError};
 use ariadne_pnr::route::flow::{self, Error, Options, Routed};
 use ariadne_pnr::route::global::{self, Edge, EdgeKind, Node, Routing as Coarse, Schedule};
 use ariadne_pnr::route::{inputs, supply};
@@ -2105,6 +2105,10 @@ fn the_guided_graph_does_not_grow_with_the_die() {
     let [small, large] = [5, 20]
         .map(|by| flow::guided_inputs(&enlarged(by), &library, &options).expect("guides derive"));
     assert_eq!(small.inputs.counts, large.inputs.counts);
+    assert_eq!(
+        small.inputs.conflict_totals(),
+        large.inputs.conflict_totals()
+    );
     // The whole die's graph grows past the kernel's node limit over the same
     // range, and holds more moves at the smaller size already.
     let whole = inputs::derive(&enlarged(5), &library).expect("inputs derive");
@@ -2141,10 +2145,54 @@ fn the_guided_graph_routes_as_the_whole_die_graph_does() {
     assert!(built.success);
     assert_eq!(built, dense);
     assert!(prepared.inputs.counts.moves < whole.counts.moves);
-    assert!(prepared.inputs.counts.conflicts < whole.counts.conflicts);
+    let (different, same) = prepared.inputs.conflict_totals().expect("totals");
+    assert!(Some(different) < whole.counts.conflicts);
+    assert!(Some(same) <= whole.counts.same_net_conflicts);
+    // The guided build lists no pair.
+    assert_eq!(prepared.inputs.counts.conflicts, None);
+    assert!(prepared.inputs.conflicts.is_empty());
     // The graph the inputs hand out holds the built moves alone.
     let graph = prepared.inputs.graph().expect("a graph");
     assert_eq!(graph.move_count(), prepared.inputs.counts.moves);
+    // The conflicts it derives are those the whole die lists, among the moves
+    // it holds.
+    let dense = whole.graph().expect("a graph");
+    let built = prepared.inputs.graph().expect("a graph");
+    let of = |graph: &detailed::Graph, m, same: bool| -> Vec<detailed::Move> {
+        let list = if same {
+            graph.same_net_conflicts_of(m)
+        } else {
+            graph.conflicts_of(m)
+        };
+        list.iter()
+            .map(|&other| graph.get(other).expect("a move"))
+            .filter(|&other| built.move_index(other).is_some())
+            .collect()
+    };
+    let mut seen = 0;
+    for m in 0..graph.move_count() {
+        let id = graph.get(m).expect("a move");
+        let in_dense = dense.move_index(id).expect("a move of the whole die");
+        for same in [false, true] {
+            let found = of(&graph, m, same);
+            seen += found.len();
+            assert_eq!(found, of(&dense, in_dense, same), "{id:?}");
+        }
+    }
+    assert_eq!(seen, 2 * (different + same));
+    // The split by layer and cause accounts for every move and pair.
+    let rows = prepared
+        .inputs
+        .graph_split(&prepared.guide_area)
+        .expect("a split")
+        .expect("a build limited to regions");
+    let sum = |field: fn(&inputs::Split) -> usize| rows.iter().map(field).sum::<usize>();
+    assert_eq!(sum(|r| r.nodes), prepared.inputs.counts.nodes);
+    assert_eq!(sum(|r| r.moves), prepared.inputs.counts.moves);
+    assert_eq!(sum(|r| r.shapes), prepared.inputs.counts.shapes);
+    assert_eq!(sum(|r| r.conflicts), different);
+    assert_eq!(sum(|r| r.same_net_conflicts), same);
+    assert_eq!(whole.graph_split(&prepared.guide_area), Ok(None));
 }
 
 /// The `Min Area` violations OpenROAD's detailed-route DRC finds in `text`.

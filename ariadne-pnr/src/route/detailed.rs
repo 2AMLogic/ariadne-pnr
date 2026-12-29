@@ -64,6 +64,14 @@
 //! The placed-design builder also supplies conflict pairs for moves that
 //! cannot coexist within one net, such as vias with insufficient cut spacing.
 //!
+//! The pairs are either listed when the graph is made, or derived from the
+//! moves' geometry, a move at a time. A search needs to know, for each move it
+//! prices, how many routes of other nets are in conflict with it. The run
+//! keeps that count per move, and raises it over the conflicts of each move a
+//! route takes. So only the moves some route has used ever need their
+//! conflicts, and a derived graph holds those alone: memory follows the
+//! routes, not the area of the guides. The two forms give the same routing.
+//!
 //! # Trees
 //!
 //! A net's tree starts at its first terminal, so a branch may begin at any
@@ -130,6 +138,10 @@
 //! iterations, [`Options::max_expansions`] the nodes one search may settle
 //! and [`Options::expansion`] the guide. A run succeeds when every terminal
 //! is joined, no two nets share a node and no conflicting pair is used.
+//! A graph that derives its conflicts holds them for every move any route of
+//! the run has used, in any iteration: [`MAX_HELD_CONFLICTS`] bounds those
+//! entries and [`MAX_HELD_CONFLICT_PROBES`] the shape comparisons spent on
+//! them, over the whole run, each a typed error.
 //! Otherwise it reports [`Finding`]s, at most [`MAX_FINDINGS`], that name
 //! the nets: the terminals that failed come first, in net and terminal
 //! order, then the violations, in move order. [`Routing::dropped_findings`]
@@ -144,6 +156,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 pub use super::global::Direction;
 
@@ -160,10 +173,18 @@ pub const MAX_COORDINATE: i64 = 1 << 40;
 pub const MAX_NODES: usize = 1 << 20;
 /// The most moves a graph may have: the wire, via and access moves it holds.
 /// The guided flow holds only those built in the guides and near pins.
-pub const MAX_MOVES: usize = 1 << 20;
-/// The most conflict pairs a graph may have, among the moves it holds:
-/// different-net and same-net pairs together.
+pub const MAX_MOVES: usize = 1 << 21;
+/// The most conflict pairs a graph may be given as a list, as [`Graph::new`]
+/// and the whole-die [`super::inputs::derive()`] give them: different-net and
+/// same-net pairs together, over every move of the graph.
 pub const MAX_CONFLICTS: usize = 1 << 22;
+/// The most conflict entries one run may hold for a graph that derives its
+/// conflicts, as the guided flow's does ([work limits](self#work-limits-and-findings)).
+/// An entry is one other move listed for a move that a route of the run has
+/// used, so a pair of two used moves counts twice.
+pub const MAX_HELD_CONFLICTS: usize = 1 << 24;
+/// The most shape comparisons one run may spend deriving those entries.
+pub const MAX_HELD_CONFLICT_PROBES: usize = 1 << 28;
 /// Maximum rectangle comparisons for explicit wire and access guide coverage
 /// per run. A net's guide does not change during a run, so a move's coverage
 /// is compared once per net and the answer is reused by later searches and
@@ -171,7 +192,7 @@ pub const MAX_CONFLICTS: usize = 1 << 22;
 /// searches reach and with the size of their guides, not with the number of
 /// iterations. Only answers that cost a comparison are kept, so this also
 /// bounds how many are held.
-pub const MAX_GUIDE_CHECKS: usize = 8 * MAX_CONFLICTS;
+pub const MAX_GUIDE_CHECKS: usize = 1 << 28;
 /// The most nets one run accepts.
 pub const MAX_NETS: usize = 100_000;
 /// The most terminals, counted over all nets, that one run accepts.
@@ -423,6 +444,12 @@ pub enum DetailedError {
     TooManyMoves,
     /// More than [`MAX_CONFLICTS`] conflict pairs.
     TooManyConflicts,
+    /// The moves the routes of a run used have more than
+    /// [`MAX_HELD_CONFLICTS`] conflict entries.
+    TooManyHeldConflicts,
+    /// Deriving those entries took more than [`MAX_HELD_CONFLICT_PROBES`]
+    /// shape comparisons.
+    TooManyConflictProbes,
     /// The physical endpoints exceeded the contact comparison budget.
     TooManyContactChecks,
     /// Checking the resulting same-net metal exceeded a geometry budget.
@@ -532,6 +559,14 @@ impl fmt::Display for DetailedError {
             Self::TooManyNodes => write!(f, "more than {MAX_NODES} nodes"),
             Self::TooManyMoves => write!(f, "more than {MAX_MOVES} moves"),
             Self::TooManyConflicts => write!(f, "more than {MAX_CONFLICTS} conflict pairs"),
+            Self::TooManyHeldConflicts => write!(
+                f,
+                "more than {MAX_HELD_CONFLICTS} conflict entries of used moves"
+            ),
+            Self::TooManyConflictProbes => write!(
+                f,
+                "more than {MAX_HELD_CONFLICT_PROBES} conflict comparisons of used moves"
+            ),
             Self::TooManyContactChecks => {
                 write!(f, "physical endpoint contact comparison limit exceeded")
             }
@@ -610,6 +645,84 @@ impl Adjacency {
     }
 }
 
+/// The moves one move conflicts with, each list ascending and without
+/// repeats.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Neighbours {
+    /// For two different nets.
+    pub different: Vec<usize>,
+    /// For one net.
+    pub same: Vec<usize>,
+    /// The shape comparisons it took to find them.
+    pub probes: usize,
+}
+
+/// Derives the conflicts of a graph's moves from what they draw. The relation
+/// must be symmetric.
+pub(super) trait ConflictSource: fmt::Debug + Send + Sync {
+    fn neighbours(&self, graph: &Graph, m: usize) -> Neighbours;
+}
+
+/// Where a graph's conflicts come from.
+#[derive(Debug, Clone)]
+enum Conflicts {
+    /// Listed when the graph was made.
+    Listed {
+        /// The moves each move conflicts with, ascending and without repeats.
+        different: Adjacency,
+        /// Conflict pairs that apply between moves of one net.
+        same: Option<Adjacency>,
+    },
+    /// Derived a move at a time, when first asked for.
+    Derived {
+        source: Arc<dyn ConflictSource>,
+        found: Vec<OnceLock<Neighbours>>,
+    },
+}
+
+/// What one run has been charged for the conflicts of a derived graph, against
+/// its two limits. A listed graph was bounded when it was made.
+struct Held {
+    charged: Vec<bool>,
+    entries: usize,
+    probes: usize,
+    max_entries: usize,
+    max_probes: usize,
+}
+
+impl Held {
+    fn new(graph: &Graph, max_entries: usize, max_probes: usize) -> Self {
+        let derived = matches!(graph.conflicts, Conflicts::Derived { .. });
+        Self {
+            charged: vec![false; if derived { graph.move_count() } else { 0 }],
+            entries: 0,
+            probes: 0,
+            max_entries,
+            max_probes,
+        }
+    }
+
+    /// Charge move `m`, which a route has taken, once per run.
+    fn charge(&mut self, graph: &Graph, m: usize) -> Result<(), DetailedError> {
+        let Conflicts::Derived { source, found } = &graph.conflicts else {
+            return Ok(());
+        };
+        if std::mem::replace(&mut self.charged[m], true) {
+            return Ok(());
+        }
+        let found = found[m].get_or_init(|| source.neighbours(graph, m));
+        self.entries += found.different.len() + found.same.len();
+        self.probes = self.probes.saturating_add(found.probes);
+        if self.probes > self.max_probes {
+            return Err(DetailedError::TooManyConflictProbes);
+        }
+        if self.entries > self.max_entries {
+            return Err(DetailedError::TooManyHeldConflicts);
+        }
+        Ok(())
+    }
+}
+
 /// A track graph: its layers, vias and moves, the blocked moves and the
 /// conflict pairs.
 #[derive(Debug, Clone)]
@@ -649,10 +762,7 @@ pub struct Graph {
     blocked: Vec<bool>,
     /// The moves at each node, ascending.
     node_moves: Adjacency,
-    /// The moves each move conflicts with, ascending and without repeats.
-    conflicts: Adjacency,
-    /// Conflict pairs that apply between moves of one net.
-    same_net_conflicts: Option<Adjacency>,
+    conflicts: Conflicts,
 }
 
 /// Each node is one resource for different nets. Within a net, endpoints
@@ -938,8 +1048,10 @@ impl Graph {
             cost,
             blocked: vec![false; move_count],
             node_moves: Adjacency::new(nodes, &pairs),
-            conflicts: Adjacency::new(move_count, &[]),
-            same_net_conflicts: None,
+            conflicts: Conflicts::Listed {
+                different: Adjacency::new(move_count, &[]),
+                same: None,
+            },
         };
         for &(m, net) in reserved {
             let index = graph.move_index(m).ok_or(NoSuchMove(m))?;
@@ -949,7 +1061,10 @@ impl Graph {
             let index = graph.move_index(*m).ok_or(NoSuchMove(*m))?;
             graph.blocked[index] = true;
         }
-        graph.conflicts = graph.conflict_adjacency(conflicts, MAX_CONFLICTS)?;
+        graph.conflicts = Conflicts::Listed {
+            different: graph.conflict_adjacency(conflicts, MAX_CONFLICTS)?,
+            same: None,
+        };
         Ok(graph)
     }
 
@@ -958,10 +1073,24 @@ impl Graph {
         conflicts: &[[Move; 2]],
     ) -> Result<(), DetailedError> {
         if !conflicts.is_empty() {
-            let remaining = MAX_CONFLICTS - self.conflicts.entries.len() / 2;
-            self.same_net_conflicts = Some(self.conflict_adjacency(conflicts, remaining)?);
+            let listed = match &self.conflicts {
+                Conflicts::Listed { different, .. } => different.entries.len() / 2,
+                Conflicts::Derived { .. } => 0,
+            };
+            let found = self.conflict_adjacency(conflicts, MAX_CONFLICTS - listed)?;
+            if let Conflicts::Listed { same, .. } = &mut self.conflicts {
+                *same = Some(found);
+            }
         }
         Ok(())
+    }
+
+    /// Derive the conflicts of this graph from `source`, in place of any list.
+    pub(super) fn derive_conflicts(&mut self, source: Arc<dyn ConflictSource>) {
+        self.conflicts = Conflicts::Derived {
+            source,
+            found: vec![OnceLock::new(); self.move_count],
+        };
     }
 
     pub(super) fn exclude_moves(
@@ -1165,14 +1294,27 @@ impl Graph {
         self.node_moves.slice(node)
     }
 
-    /// The moves a move conflicts with, ascending.
+    /// The moves a move conflicts with, ascending. A graph that derives its
+    /// conflicts finds them on the first call and keeps them.
     pub fn conflicts_of(&self, m: usize) -> &[usize] {
-        self.conflicts.slice(m)
+        match &self.conflicts {
+            Conflicts::Listed { different, .. } => different.slice(m),
+            Conflicts::Derived { source, found } => {
+                &found[m]
+                    .get_or_init(|| source.neighbours(self, m))
+                    .different
+            }
+        }
     }
 
     /// Moves that conflict with this move when used by the same net.
     pub fn same_net_conflicts_of(&self, m: usize) -> &[usize] {
-        self.same_net_conflicts.as_ref().map_or(&[], |c| c.slice(m))
+        match &self.conflicts {
+            Conflicts::Listed { same, .. } => same.as_ref().map_or(&[], |c| c.slice(m)),
+            Conflicts::Derived { source, found } => {
+                &found[m].get_or_init(|| source.neighbours(self, m)).same
+            }
+        }
     }
 }
 
@@ -1547,6 +1689,18 @@ pub(super) fn route_checked(
     options: &Options,
     gaps: &mut GapCheck<'_>,
 ) -> Result<Routing, DetailedError> {
+    let limits = (MAX_HELD_CONFLICTS, MAX_HELD_CONFLICT_PROBES);
+    route_within(graph, nets, options, limits, gaps)
+}
+
+/// [`route_checked`] with the limits on derived conflict entries and probes.
+fn route_within(
+    graph: &Graph,
+    nets: &[Net],
+    options: &Options,
+    limits: (usize, usize),
+    gaps: &mut GapCheck<'_>,
+) -> Result<Routing, DetailedError> {
     options.validate()?;
     let mut guide_budget = MAX_GUIDE_CHECKS;
     let nets = prepare(graph, nets, options.expansion, &mut guide_budget)?;
@@ -1554,6 +1708,9 @@ pub(super) fn route_checked(
     let mut admitted: Vec<Admitted> = nets.iter().map(|_| Admitted::new()).collect();
     let moves = graph.move_count();
     let mut users: Vec<Vec<usize>> = vec![Vec::new(); moves];
+    // For each move, the uses that routes make of the moves it conflicts with.
+    let mut pressure = vec![0u32; moves];
+    let mut held = Held::new(graph, limits.0, limits.1);
     let mut history = vec![0u128; moves];
     let mut routes: Vec<Vec<usize>> = vec![Vec::new(); nets.len()];
     let mut failures: Vec<Finding> = Vec::new();
@@ -1580,10 +1737,14 @@ pub(super) fn route_checked(
                     .position(|&other| other == net)
                     .expect("the net uses the move");
                 users[m].swap_remove(at);
+                for &other in graph.conflicts_of(m) {
+                    pressure[other] -= 1;
+                }
             }
             route.clear();
             let mut ctx = Ctx {
                 users: &users,
+                pressure: &pressure,
                 history: &history,
                 present,
                 guide: &nets[net].guide,
@@ -1602,7 +1763,11 @@ pub(super) fn route_checked(
                 &mut expansions,
             )?;
             for &m in route.iter() {
+                held.charge(graph, m)?;
                 users[m].push(net);
+                for &other in graph.conflicts_of(m) {
+                    pressure[other] += 1;
+                }
             }
         }
         let mut violations = find_violations(graph, &users);
@@ -1913,6 +2078,7 @@ fn finding_of(graph: &Graph, violation: &Violation) -> Finding {
 /// and the limits of one net.
 struct Ctx<'a> {
     users: &'a [Vec<usize>],
+    pressure: &'a [u32],
     history: &'a [u128],
     present: u128,
     guide: &'a Region,
@@ -1942,16 +2108,14 @@ impl Ctx<'_> {
     }
 
     /// The moves of other nets at the nodes of `m` and in conflict with it.
+    /// The net being routed holds no move yet, so every use counted in
+    /// `pressure` is another net's.
     fn contention(&self, graph: &Graph, m: usize) -> u128 {
         let at_nodes = graph
             .nodes_of(m)
             .iter()
             .flat_map(|&node| graph.moves_at(node).iter().copied());
-        other_users(
-            self.users,
-            at_nodes.chain(graph.conflicts_of(m).iter().copied()),
-            self.net,
-        )
+        other_users(self.users, at_nodes, self.net) + u128::from(self.pressure[m])
     }
 
     fn move_cost(&self, graph: &Graph, m: usize, cost: u128) -> u128 {
@@ -2245,4 +2409,149 @@ fn heuristic(graph: &Graph, node: usize, targets: &[Tip], min_wire: u64) -> u128
         })
         .min()
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wires on neighbouring tracks that share more than an end are too close.
+    #[derive(Debug)]
+    struct Adjacent;
+
+    impl ConflictSource for Adjacent {
+        fn neighbours(&self, graph: &Graph, m: usize) -> Neighbours {
+            let wire = |m: usize| {
+                graph
+                    .ends_of(m)
+                    .map(|n| graph.place(n).expect("a move endpoint"))
+            };
+            let [from, to] = wire(m);
+            let different: Vec<usize> = (0..graph.move_count())
+                .filter(|&other| {
+                    let [a, b] = wire(other);
+                    a.y.abs_diff(from.y) == 1 && a.x < to.x && from.x < b.x
+                })
+                .collect();
+            Neighbours {
+                probes: graph.move_count(),
+                different,
+                same: Vec::new(),
+            }
+        }
+    }
+
+    /// Two nets, each in its own guide, on neighbouring tracks: the guides
+    /// share no node, so only a clearance conflict relates them. The second
+    /// net has a further track to move to.
+    fn neighbouring_nets() -> (Graph, Vec<Net>) {
+        let layer = |direction, tracks: &[i64], stops: &[i64]| Layer {
+            direction,
+            tracks: tracks.to_vec(),
+            stops: stops.to_vec(),
+            wire_cost: 1,
+        };
+        let layers = [
+            layer(Direction::Horizontal, &[0, 1, 2], &[0, 1, 2, 3]),
+            layer(Direction::Vertical, &[0, 3], &[0, 1, 2]),
+        ];
+        let via = Via {
+            name: "v".into(),
+            bottom: 0,
+            top: 1,
+            cost: 1,
+        };
+        let graph = Graph::new(&layers, &[via], &[], &[]).unwrap();
+        let net = |y, y1| {
+            let tip = |x| {
+                vec![Candidate {
+                    node: Node { layer: 0, x, y },
+                    cost: 0,
+                }]
+            };
+            let mut net = Net::new(vec![tip(0), tip(3)]);
+            net.guide = vec![Rect {
+                x0: 0,
+                y0: y,
+                x1: 3,
+                y1,
+            }];
+            net
+        };
+        (graph, vec![net(0, 0), net(1, 2)])
+    }
+
+    /// The graph with its conflicts listed, and with them derived.
+    fn both_forms() -> (Graph, Graph, Vec<Net>) {
+        let (graph, nets) = neighbouring_nets();
+        let mut derived = graph.clone();
+        // Vias draw nothing here: the source is asked of wires alone.
+        let wires = graph.wires.len();
+        derived.derive_conflicts(Arc::new(Wires(wires)));
+        let pairs: Vec<_> = (0..wires)
+            .flat_map(|m| {
+                let found = derived.conflicts_of(m).to_vec();
+                found
+                    .into_iter()
+                    .filter(move |&other| other > m)
+                    .map(move |other| (m, other))
+            })
+            .map(|(a, b)| [graph.get(a).unwrap(), graph.get(b).unwrap()])
+            .collect();
+        let listed = Graph::new(graph.layers(), graph.vias(), &[], &pairs).unwrap();
+        derived.derive_conflicts(Arc::new(Wires(wires)));
+        (listed, derived, nets)
+    }
+
+    /// [`Adjacent`] over the first `.0` moves, the wires.
+    #[derive(Debug)]
+    struct Wires(usize);
+
+    impl ConflictSource for Wires {
+        fn neighbours(&self, graph: &Graph, m: usize) -> Neighbours {
+            if m >= self.0 {
+                return Neighbours::default();
+            }
+            let wires = Graph {
+                move_count: self.0,
+                ..graph.clone()
+            };
+            Adjacent.neighbours(&wires, m)
+        }
+    }
+
+    #[test]
+    fn a_derived_conflict_between_two_guides_is_negotiated_as_a_listed_one() {
+        let (listed, derived, nets) = both_forms();
+        let options = Options::default();
+        let routing = route(&derived, &nets, &options).unwrap();
+        assert!(routing.success);
+        assert!(routing.history[0].violations > 0);
+        // The second net left the track beside the first.
+        assert!(routing.routes[1]
+            .iter()
+            .any(|m| matches!(m, Move::Wire { from, .. } if from.y == 2)));
+        assert_eq!(routing, route(&listed, &nets, &options).unwrap());
+        assert_eq!(routing, route(&derived, &nets, &options).unwrap());
+    }
+
+    #[test]
+    fn the_limits_on_derived_conflicts_are_typed_errors() {
+        let (listed, derived, nets) = both_forms();
+        let run = |graph: &Graph, limits| {
+            route_within(graph, &nets, &Options::default(), limits, &mut |_, _| {
+                Ok(Vec::new())
+            })
+        };
+        assert_eq!(
+            run(&derived, (0, usize::MAX)).unwrap_err(),
+            DetailedError::TooManyHeldConflicts
+        );
+        assert_eq!(
+            run(&derived, (usize::MAX, 0)).unwrap_err(),
+            DetailedError::TooManyConflictProbes
+        );
+        // A listed graph was bounded when it was made.
+        assert!(run(&listed, (0, 0)).unwrap().success);
+    }
 }
