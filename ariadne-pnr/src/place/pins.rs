@@ -786,10 +786,7 @@ impl Nets {
                 pins: Vec::new(),
             };
             let locate = |component: &Component, pin: &str, net: &mut Net| {
-                let (Placement::Placed(position)
-                | Placement::Fixed(position)
-                | Placement::Cover(position)) = component.placement
-                else {
+                let Some(position) = component.placement.position() else {
                     return Ok(());
                 };
                 let center = library
