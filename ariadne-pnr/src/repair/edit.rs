@@ -8,7 +8,7 @@ use super::{
     Code, Diagnostic, Edit, Guidance, Items, NetReport, Origin, Outcome, RepairError,
     RepairOptions, Repaired, Report, Standing, ViolationReport,
 };
-use crate::def::{Component, Connection, Design, Net, NetKind, Placement, Position, Use};
+use crate::def::{Component, Connection, Design, Net, NetKind, Placement, Use};
 use crate::lef::Technology;
 use crate::legalize::{self, Stats};
 use crate::metrics::steiner::SteinerError;
@@ -191,14 +191,6 @@ fn configured_limit(slew: &SlewOptions, pin: &Pin) -> Option<f64> {
     match pin {
         Pin::Component { cell, .. } => slew.configured_limit(Some(cell)),
         Pin::Port(_) => slew.configured_limit(None),
-    }
-}
-
-/// Where a component sits, when it is placed.
-fn position_of(placement: Placement) -> Option<Position> {
-    match placement {
-        Placement::Placed(at) | Placement::Fixed(at) | Placement::Cover(at) => Some(at),
-        Placement::Unplaced => None,
     }
 }
 
@@ -1128,7 +1120,7 @@ impl<'a> Plan<'a> {
                 }
             }
         }
-        let position = position_of(self.design.components[component].placement);
+        let position = self.design.components[component].placement.position();
         let load = load(
             &state.endpoints,
             driver,
@@ -1631,7 +1623,7 @@ impl<'a> Plan<'a> {
                 .components
                 .iter()
                 .find(|component| component.name == repeater.name)?;
-            let at = position_of(component.placement)?;
+            let at = component.placement.position()?;
             geometry
                 .shorts(&component.name, &component.model, at)
                 .then(|| component.name.clone())
@@ -1832,7 +1824,7 @@ impl<'a> Plan<'a> {
             .components
             .iter()
             .zip(&design.components)
-            .filter(|(before, after)| position_of(before.placement) != position_of(after.placement))
+            .filter(|(before, after)| before.placement.position() != after.placement.position())
             .map(|(before, _)| before.name.as_str())
             .collect();
         for (index, state) in self.nets.iter().enumerate() {

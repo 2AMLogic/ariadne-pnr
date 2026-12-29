@@ -13,7 +13,7 @@ use super::json::Value;
 use super::{Failure, Finding, Gate, Part, Status};
 use crate::def::{
     effective_net_uses, Component, Connection, Design, PhysicalNet, Pin as DefPin, PinName,
-    PinShape, Placement, Use, EVERY_COMPONENT,
+    PinShape, Use, EVERY_COMPONENT,
 };
 use crate::geometry::on_component;
 use crate::lef::{LayerKind, PinUse, Shape, Technology};
@@ -772,9 +772,7 @@ fn component_points(
             format!("the LEF cell {} has no pin {pin}", component.model),
         );
     };
-    let (Placement::Placed(position) | Placement::Fixed(position) | Placement::Cover(position)) =
-        component.placement
-    else {
+    let Some(position) = component.placement.position() else {
         return stop(
             "pin_unplaced",
             format!(
@@ -829,9 +827,7 @@ fn component_points(
 fn top_points(pin: &DefPin, stack: &Stack) -> Result<Points, Failure> {
     let mut points = Vec::new();
     for port in &pin.ports {
-        let (Placement::Placed(position) | Placement::Fixed(position) | Placement::Cover(position)) =
-            port.placement
-        else {
+        let Some(position) = port.placement.position() else {
             return Err(Failure {
                 code: "pin_unplaced",
                 message: format!("a port of PIN {} is not placed", pin.name),

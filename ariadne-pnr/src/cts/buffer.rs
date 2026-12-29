@@ -1064,18 +1064,11 @@ impl<'a> Pins<'a> {
         }
     }
 
-    fn placement(&self, index: usize) -> Option<Position> {
-        match self.design.components[index].placement {
-            Placement::Placed(at) | Placement::Fixed(at) | Placement::Cover(at) => Some(at),
-            Placement::Unplaced => None,
-        }
-    }
-
     /// The representative point of the placed pin `pin` of `component`, in
     /// DBU.
     fn component_pin(&self, component: &Component, pin: &str) -> Option<(f64, f64)> {
         let index = *self.components.get(component.name.as_str())?;
-        let position = self.placement(index)?;
+        let position = self.design.components[index].placement.position()?;
         let geometry = self.library.macros.get(component.model.as_str())?;
         let (x, y) = geometry.pin_center(pin, position).ok()?;
         Some((x as f64 / 2.0, y as f64 / 2.0))
@@ -2528,13 +2521,10 @@ pub fn insert(
                 .iter()
                 .find(|component| component.name == buffer.name)
                 .expect("the legalizer keeps every component");
-            let at = match component.placement {
-                Placement::Placed(at) | Placement::Fixed(at) | Placement::Cover(at) => at,
-                Placement::Unplaced => {
-                    return Err(BufferError::UnplacedComponent {
-                        component: buffer.name.clone(),
-                    })
-                }
+            let Some(at) = component.placement.position() else {
+                return Err(BufferError::UnplacedComponent {
+                    component: buffer.name.clone(),
+                });
             };
             if placed_routing.shorts(&buffer.name, &component.model, at) {
                 return Err(BufferError::RoutingShort {

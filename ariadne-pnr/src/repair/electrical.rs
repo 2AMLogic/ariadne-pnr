@@ -629,17 +629,13 @@ impl<'a> Geometry<'a> {
         resized: &HashMap<usize, String>,
         legalized: &Design,
     ) -> HashMap<&'d str, Position> {
-        let position = |placement| match placement {
-            Placement::Placed(at) | Placement::Fixed(at) | Placement::Cover(at) => Some(at),
-            Placement::Unplaced => None,
-        };
         design
             .components
             .iter()
             .enumerate()
             .zip(&legalized.components)
             .filter_map(|((index, before), after)| {
-                let (was, now) = (position(before.placement)?, position(after.placement)?);
+                let (was, now) = (before.placement.position()?, after.placement.position()?);
                 if was == now {
                     return None;
                 }
@@ -762,10 +758,7 @@ impl<'a> Geometry<'a> {
         pin: &str,
     ) -> Option<(i128, i128)> {
         let index = *self.components.get(instance)?;
-        let at = match self.design.components[index].placement {
-            Placement::Placed(at) | Placement::Fixed(at) | Placement::Cover(at) => at,
-            Placement::Unplaced => return None,
-        };
+        let at = self.design.components[index].placement.position()?;
         // `self.library` holds the macros the design instantiates, which a
         // stronger cell need not be among.
         let macro_ = self.macros.get(cell).copied().flatten()?;
@@ -783,10 +776,7 @@ impl<'a> Geometry<'a> {
             Connection::Component { component, pin } => {
                 let index = *self.components.get(component.as_str())?;
                 let component = &self.design.components[index];
-                let position = match component.placement {
-                    Placement::Placed(at) | Placement::Fixed(at) | Placement::Cover(at) => at,
-                    Placement::Unplaced => return None,
-                };
+                let position = component.placement.position()?;
                 let macro_ = self.library.macros.get(component.model.as_str())?;
                 let centre = macro_.pin_center(pin, position).ok()?;
                 let capacitance = self

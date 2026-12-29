@@ -9,8 +9,8 @@ use crate::check::wiring::{
 };
 use crate::def::{
     self, Blockage, BlockagePurpose, Component, Connection, Design, Net, NetKind, Orientation,
-    PinName, PinRule, Placement, Position, Route, RoutePoint, RouteSegment, RouteStatus, Use,
-    ViaGeometry, ViaReference, EVERY_COMPONENT,
+    PinName, PinRule, Placement, Route, RoutePoint, RouteSegment, RouteStatus, Use, ViaGeometry,
+    ViaReference, EVERY_COMPONENT,
 };
 use crate::geometry::{on_component, polygon_meets_span};
 use crate::lef::{Direction, LayerKind, Macro, MacroClass, PinUse, Shape, Technology};
@@ -57,13 +57,6 @@ fn bounding(points: impl IntoIterator<Item = (i128, i128)>) -> Option<Rect> {
 
 fn coordinate(value: i128) -> Result<i64> {
     i64::try_from(value).map_err(|_| unsupported("a coordinate exceeds the DEF range"))
-}
-
-fn position(component: &Component) -> Option<Position> {
-    match component.placement {
-        Placement::Unplaced => None,
-        Placement::Placed(p) | Placement::Fixed(p) | Placement::Cover(p) => Some(p),
-    }
 }
 
 /// A row as the grid sees it.
@@ -470,7 +463,7 @@ impl Vias {
 
 /// The footprint of a placed component.
 fn footprint(technology: &Technology, component: &Component) -> Result<Option<Rect>> {
-    let Some(at) = position(component) else {
+    let Some(at) = component.placement.position() else {
         return Ok(None);
     };
     let (width, height) = technology
@@ -793,7 +786,7 @@ fn foreign(design: &Design, technology: &Technology, request: &Request) -> Resul
     let mut found = Vec::new();
     for component in &design.components {
         let (Some(at), Some(macro_)) = (
-            position(component),
+            component.placement.position(),
             technology.macro_by_name(&component.model),
         ) else {
             continue;
@@ -1266,9 +1259,9 @@ fn verify(
                 PinContact::Unreached => {
                     let position = match pin {
                         PinName::Top(_) => None,
-                        PinName::Component(component, _) => {
-                            components.get(component).and_then(|c| position(c))
-                        }
+                        PinName::Component(component, _) => components
+                            .get(component)
+                            .and_then(|c| c.placement.position()),
                     };
                     let row = position.and_then(|p| {
                         rows.iter().find(|row| {

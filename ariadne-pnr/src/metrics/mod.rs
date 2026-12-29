@@ -428,13 +428,9 @@ impl Reference {
         let mut locations: Vec<_> = design
             .components
             .iter()
-            .filter_map(|component| match component.placement {
-                def::Placement::Placed(position)
-                | def::Placement::Fixed(position)
-                | def::Placement::Cover(position) => {
-                    Some((component.name.clone(), position.location))
-                }
-                def::Placement::Unplaced => None,
+            .filter_map(|component| {
+                let position = component.placement.position()?;
+                Some((component.name.clone(), position.location))
             })
             .collect();
         if !locations.is_empty() && design.scale.is_none() {

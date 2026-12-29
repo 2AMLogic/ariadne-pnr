@@ -10,7 +10,7 @@ use super::steiner;
 use super::{
     Code, Collector, GroupSplit, HalfDbu, MetricDiagnostic, NetMetrics, Operations, Wirelength,
 };
-use crate::def::{Connection, Design, Orientation, Pin, Placement, Position};
+use crate::def::{Connection, Design, Orientation, Pin, Position};
 use crate::geometry::DbuScale;
 use crate::lef::{Macro, Shape, Technology};
 use std::collections::{HashMap, HashSet};
@@ -297,12 +297,10 @@ pub(crate) fn by_name<'a>(
 pub fn pin_bounds(pin: &Pin) -> Result<[i128; 4], &'static str> {
     let mut union: Option<Region> = None;
     for port in &pin.ports {
-        let position = match port.placement {
-            Placement::Unplaced => return Err("a port of this pin is not placed"),
-            Placement::Placed(position)
-            | Placement::Fixed(position)
-            | Placement::Cover(position) => position,
-        };
+        let position = port
+            .placement
+            .position()
+            .ok_or("a port of this pin is not placed")?;
         let points = port.shapes.iter().flat_map(|shape| {
             shape
                 .vertices()
@@ -354,18 +352,13 @@ fn component_endpoint(
     net: &str,
     collector: &mut Collector,
 ) -> ControlFlow<(), (i128, i128)> {
-    let position = match component.placement {
-        Placement::Unplaced => {
-            return endpoint_defect(
-                collector,
-                net,
-                Code::UnplacedComponent,
-                format!("({} {pin}): the component is not placed", component.name),
-            )
-        }
-        Placement::Placed(position) | Placement::Fixed(position) | Placement::Cover(position) => {
-            position
-        }
+    let Some(position) = component.placement.position() else {
+        return endpoint_defect(
+            collector,
+            net,
+            Code::UnplacedComponent,
+            format!("({} {pin}): the component is not placed", component.name),
+        );
     };
     let Some(macro_) = library.macros.get(component.model.as_str()) else {
         return ControlFlow::Break(()); // Already reported with the macro.

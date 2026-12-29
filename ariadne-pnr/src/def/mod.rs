@@ -776,9 +776,37 @@ pub enum Placement {
     Cover(Position),
 }
 
+impl Placement {
+    pub(crate) fn position(self) -> Option<Position> {
+        match self {
+            Self::Unplaced => None,
+            Self::Placed(position) | Self::Fixed(position) | Self::Cover(position) => {
+                Some(position)
+            }
+        }
+    }
+}
+
 /// A location and the orientation of what sits there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
     pub location: (Dbu, Dbu),
     pub orientation: Orientation,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Orientation, Placement, Position};
+
+    #[test]
+    fn placement_position() {
+        let position = Position {
+            location: (-13, 27),
+            orientation: Orientation::FE,
+        };
+        assert_eq!(Placement::Placed(position).position(), Some(position));
+        assert_eq!(Placement::Fixed(position).position(), Some(position));
+        assert_eq!(Placement::Cover(position).position(), Some(position));
+        assert_eq!(Placement::Unplaced.position(), None);
+    }
 }

@@ -25,8 +25,8 @@
 use super::layout::{joined, microns, set_aside, Stack};
 use super::{Finding, Part, Status};
 use crate::def::{
-    Design, Net, NetKind, PhysicalNet, Pin as DefPin, PinName, PinShape, Placement, RouteSegment,
-    Taper, ViaDefinition, ViaGeometry, ViaReference,
+    Design, Net, NetKind, PhysicalNet, Pin as DefPin, PinName, PinShape, RouteSegment, Taper,
+    ViaDefinition, ViaGeometry, ViaReference,
 };
 use crate::geometry::{on_component, DbuScale};
 use crate::lef::{LayerKind, Macro, PinUse, Shape, Technology};
@@ -436,9 +436,7 @@ impl<'a> Builder<'a> {
                     format!("the LEF cell {} has no pin {pin}", known.model),
                 )
             })?;
-        let (Placement::Placed(position) | Placement::Fixed(position) | Placement::Cover(position)) =
-            known.placement
-        else {
+        let Some(position) = known.placement.position() else {
             return Err(("pin_unplaced", format!("{component} is not placed")));
         };
         let size = macro_.size.ok_or_else(|| {
@@ -532,10 +530,7 @@ impl<'a> Builder<'a> {
             if self.allow_abstract_pins && port.shapes.is_empty() {
                 continue;
             }
-            let (Placement::Placed(position)
-            | Placement::Fixed(position)
-            | Placement::Cover(position)) = port.placement
-            else {
+            let Some(position) = port.placement.position() else {
                 unplaced = true;
                 continue;
             };

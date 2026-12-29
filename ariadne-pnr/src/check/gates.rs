@@ -129,12 +129,7 @@ fn common(value: Dbu, scale: Dbu) -> i128 {
 
 /// Where a placed record sits, in the common scale of its file.
 fn at(design: &Design, placement: &Placement) -> Option<((i128, i128), Orientation)> {
-    let position = match placement {
-        Placement::Placed(position) | Placement::Fixed(position) | Placement::Cover(position) => {
-            position
-        }
-        Placement::Unplaced => return None,
-    };
+    let position = placement.position()?;
     let scale = design.scale?.dbu_per_micron();
     let (x, y) = position.location;
     Some(((common(x, scale), common(y, scale)), position.orientation))

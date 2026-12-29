@@ -259,8 +259,8 @@ use super::detailed::{
 };
 use crate::def::{
     self, Axis, Blockage, BlockagePurpose, Component, Design, Net as DefNet, PhysicalNet, PinName,
-    PinRule, PinShape, Placement, Position, RoutePoint, RouteSegment, Taper, ViaDefinition,
-    ViaGeometry, ViaReference,
+    PinRule, PinShape, Position, RoutePoint, RouteSegment, Taper, ViaDefinition, ViaGeometry,
+    ViaReference,
 };
 use crate::geometry::on_component;
 use crate::lef::{
@@ -2209,15 +2209,6 @@ fn placement_size(macro_: &lef::Macro, position: Position) -> Option<(i64, i64)>
     })
 }
 
-fn placed(position: Placement) -> Option<Position> {
-    match position {
-        Placement::Placed(position) | Placement::Fixed(position) | Placement::Cover(position) => {
-            Some(position)
-        }
-        Placement::Unplaced => None,
-    }
-}
-
 impl<'a> Derive<'a> {
     fn add(
         &mut self,
@@ -3568,7 +3559,7 @@ impl<'a> Derive<'a> {
                 format!("the LEF cell {} has no pin {pin}", m.name),
             ));
         };
-        let (code, message) = if placed(c.placement).is_none() {
+        let (code, message) = if c.placement.position().is_none() {
             ("pin_unplaced", format!("{component} is not placed"))
         } else {
             (
@@ -3586,7 +3577,7 @@ impl<'a> Derive<'a> {
     }
 
     fn top_port(&mut self, name: &str, port: &def::Port) -> Result<Option<Geometry>, Error> {
-        let Some(position) = placed(port.placement) else {
+        let Some(position) = port.placement.position() else {
             return Ok(None);
         };
         Ok(Some(self.def_geometry(
@@ -3619,15 +3610,12 @@ impl<'a> Derive<'a> {
                     ),
                 );
             }
-            let Some(macro_) = self
-                .macros
-                .get(component.model.as_str())
-                .copied()
-                .filter(|_| placed(component.placement).is_some())
-            else {
+            let Some(position) = component.placement.position() else {
                 continue;
             };
-            let position = placed(component.placement).expect("a placed component");
+            let Some(&macro_) = self.macros.get(component.model.as_str()) else {
+                continue;
+            };
             let Some(size) = placement_size(macro_, position) else {
                 self.add(
                     Status::Unverified,
