@@ -1,0 +1,35 @@
+VERSION 5.8 ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+
+# Two inverters, one tied to the net `tie`, which its USE makes a supply;
+# `SOURCE DIST` physical cells f0, t0 and b0; and the same macros without
+# `SOURCE DIST`, which stay.
+COMPONENTS 8 ;
+    - u INV ;
+    - v INV ;
+    - t INV ;
+    - f0 FILL + SOURCE DIST ;
+    - t0 TAP + SOURCE DIST ;
+    - b0 BARE + SOURCE DIST ;
+    - own FILL ;
+    - bare BARE ;
+END COMPONENTS
+PINS 5 ;
+    - a + NET a + DIRECTION INPUT ;
+    - y + NET y + DIRECTION OUTPUT ;
+    - vdd + NET vdd + DIRECTION INOUT + USE POWER ;
+    - vss + NET vss + DIRECTION INOUT + USE GROUND ;
+    - tie + NET tie + DIRECTION INOUT + USE POWER ;
+END PINS
+NETS 4 ;
+    - a ( PIN a ) ( u A ) ;
+    - n ( u Y ) ( v A ) ;
+    - y ( v Y ) ( PIN y ) ;
+    - tie ( PIN tie ) ( t A ) + USE POWER ;
+END NETS
+SPECIALNETS 2 ;
+    - vdd ( * VPWR ) ( PIN vdd ) + USE POWER ;
+    - vss ( * VGND ) ( PIN vss ) + USE GROUND ;
+END SPECIALNETS
+END DESIGN

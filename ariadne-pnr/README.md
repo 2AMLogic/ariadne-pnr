@@ -971,3 +971,27 @@ filled one:
 ```
 cargo test -p ariadne-pnr --test fill
 ```
+
+**Netlist export.** `ariadne-verilog` writes the structural Verilog (IEEE
+1364-2005) of a DEF design and its LEF library, so a repaired or buffered
+design has a netlist again for `ariadne-check`, equivalence checking and timing
+analysis. It is `verilog::netlist`; the module documentation of
+`ariadne_pnr::verilog` states how names, ports, aliases, bus pins and supplies
+are written.
+
+```
+cargo run -p ariadne-pnr --bin ariadne-verilog -- \
+    --lef tech.lef --lef cells.lef --liberty cells.lib --def filled.def \
+    --verilog-out post.v --output verilog.json
+```
+
+By default the netlist has no supply connections and no `SOURCE DIST` cell
+with supply pins alone; `--include-pg` and `--include-physical` add them. DEF
+identifiers are kept character for character, DEF backslash escapes included.
+LEF does not order the bits of a cell bus, so a connected bus pin of two or
+more bits needs its range from `--liberty` and is refused without it.
+The report is `ariadne-pnr/verilog/1`: port, wire, `assign` and instance
+counts and at most 256 diagnostics, with `omitted` and `truncated`. A design
+it cannot write (an unknown macro or pin, a pin on two nets, two ports or
+instances of one name, two `inout` ports on one net) exits 1 and writes nothing. `ariadne-check` needs a
+Liberty entry for each physical cell of the DEF, emitted or not.

@@ -63,6 +63,87 @@ impl Library {
     }
 }
 
+/// The declared range of one `bus` group of a cell: `from` is the leftmost
+/// (most significant) index and `to` the rightmost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BusRange {
+    pub cell: String,
+    pub pin: String,
+    pub from: u32,
+    pub to: u32,
+}
+
+/// The range of every `bus` group whose `bus_type` names a `type` group of the
+/// cell or of its library that states `bit_from` and `bit_to`, with a
+/// `downto` that agrees with them; a descending range may leave it out. Any
+/// other bus has no entry.
+pub(crate) fn bus_ranges(source: &str) -> Result<Vec<BusRange>, String> {
+    let tokens = lex(source)?;
+    let mut reader = Reader::new(&tokens);
+    let mut ranges = Vec::new();
+    while !reader.done() {
+        let (name, _, body) = reader.group()?;
+        if !name.eq_ignore_ascii_case("library") {
+            continue;
+        }
+        let shared = types(&body)?;
+        let mut library = Reader::new(&body);
+        while !library.done() {
+            let (name, cell, body) = library.group()?;
+            if !name.eq_ignore_ascii_case("cell") {
+                continue;
+            }
+            let own = types(&body)?;
+            let mut groups = Reader::new(&body);
+            while !groups.done() {
+                let (name, pin, body) = groups.group()?;
+                if !name.eq_ignore_ascii_case("bus") {
+                    continue;
+                }
+                let Some(bus_type) = attribute(&body, "bus_type")? else {
+                    continue;
+                };
+                if let Some(&Some((from, to))) =
+                    own.get(&bus_type).or_else(|| shared.get(&bus_type))
+                {
+                    ranges.push(BusRange {
+                        cell: cell.trim().to_owned(),
+                        pin: pin.trim().to_owned(),
+                        from,
+                        to,
+                    });
+                }
+            }
+        }
+    }
+    Ok(ranges)
+}
+
+/// A `type` group's `(bit_from, bit_to)`, or `None` when it states no range.
+type Types = BTreeMap<String, Option<(u32, u32)>>;
+
+/// The `type` groups among a group's direct statements.
+fn types(body: &[Token]) -> Result<Types, String> {
+    let mut reader = Reader::new(body);
+    let mut types = Types::new();
+    while !reader.done() {
+        let (name, argument, body) = reader.group()?;
+        if !name.eq_ignore_ascii_case("type") {
+            continue;
+        }
+        let index = |key: &str| -> Result<Option<u32>, String> {
+            Ok(attribute(&body, key)?.and_then(|value| value.parse().ok()))
+        };
+        let range = index("bit_from")?.zip(index("bit_to")?);
+        let downto = attribute(&body, "downto")?.map(|value| value.eq_ignore_ascii_case("true"));
+        // Yosys reads a type as ascending only from `downto : false`, so an
+        // ascending range that does not say it is not established.
+        let range = range.filter(|&(from, to)| from == to || downto.unwrap_or(true) == (from > to));
+        types.insert(argument.trim().to_owned(), range);
+    }
+    Ok(types)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Token {
     Punct(char),
@@ -448,6 +529,26 @@ mod tests {
         );
         assert!(!library.get("BARE").unwrap().physical_only());
         assert!(library.get("POWER").unwrap().physical_only());
+    }
+
+    #[test]
+    fn reads_the_declared_range_of_a_bus() {
+        let ranges = bus_ranges(
+            "library (L) {\n\
+             type (up) { bit_from : 0; bit_to : 1; downto : false; }\n\
+             type (bad) { bit_from : 0; bit_to : 1; downto : true; }\n\
+             type (silent) { bit_from : 0; bit_to : 1; }\n\
+             cell (A) { bus (D) { bus_type : up; } bus (E) { bus_type : bad; }\n\
+               bus (H) { bus_type : silent; }\n\
+               bus (F) { bus_type : none; } bus (G) { bus_type : own; }\n\
+               type (own) { bit_from : 3; bit_to : 2; } } }\n",
+        )
+        .unwrap();
+        let found: Vec<_> = ranges
+            .iter()
+            .map(|range| (range.pin.as_str(), range.from, range.to))
+            .collect();
+        assert_eq!(found, [("D", 0, 1), ("G", 3, 2)]);
     }
 
     #[test]
