@@ -428,3 +428,52 @@ fn an_unmoved_heavy_net_does_not_hide_a_weighted_loss() {
         assert_eq!(check(&design, &options).design, design);
     }
 }
+
+/// Swapping two cells leaves the `PARTIAL` area as it was, though counting the
+/// arriving cell before the departing one would not fit in an `i128`.
+#[test]
+fn a_swap_updates_a_partial_rectangle_at_once() {
+    const S: i64 = 8_000_000_000_000_000_000;
+    let technology = lef::parse(
+        "VERSION 5.8 ; UNITS DATABASE MICRONS 1000 ; END UNITS
+        LAYER m1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.2 ; WIDTH 0.1 ; END m1
+        SITE big CLASS CORE ; SIZE 8000000000000000 BY 8000000000000000 ; END big
+        MACRO HUGE CLASS CORE ; SIZE 8000000000000000 BY 8000000000000000 ; SITE big ;
+          PIN A PORT LAYER m1 ; RECT 1 1 3 3 ; END END A END HUGE
+        END LIBRARY",
+    )
+    .unwrap();
+    let mut text = format!(
+        "VERSION 5.8 ; DESIGN top ; UNITS DISTANCE MICRONS 1000 ;\n\
+         DIEAREA ( -{S} -{S} ) ( {S} {S} ) ;\n\
+         ROW a big -{S} -{S} N ;\nROW b big 0 -{S} N ;\nROW c big 0 0 N ;\n"
+    );
+    text += &section(
+        "COMPONENTS",
+        &[
+            format!("l HUGE + PLACED ( -{S} -{S} ) N"),
+            format!("r HUGE + PLACED ( 0 -{S} ) N"),
+            "t HUGE + PLACED ( 0 0 ) N".into(),
+        ],
+    );
+    let y = 2000 - S;
+    text += &section(
+        "PINS",
+        &[format!(
+            "p + NET p + LAYER m1 ( 0 0 ) ( 0 0 ) + PLACED ( 2000 {y} ) N"
+        )],
+    );
+    text += &section("NETS", &["p ( PIN p ) ( l A )".into()]);
+    text += &section(
+        "BLOCKAGES",
+        &[format!(
+            "PLACEMENT + PARTIAL 100.0 RECT ( 0 -{S} ) ( {S} {S} )"
+        )],
+    );
+    let design = parse(&(text + "END DESIGN\n"));
+    verify(&design, &technology).unwrap();
+
+    let improved = improve(&design, &technology, &DetailOptions::default()).unwrap();
+    assert_eq!(improved.stats.hpwl_after.0, 0);
+    verify(&improved.design, &technology).unwrap();
+}

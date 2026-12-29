@@ -586,19 +586,24 @@ impl State {
                 }
             }
         }
-        self.caps
+        (0..self.caps.len()).all(|cap| {
+            self.occupancy_after(cap, moves)
+                .is_some_and(|after| after <= self.occupied[cap] || after <= self.caps[cap].1)
+        })
+    }
+
+    /// The occupied area of `PARTIAL` rectangle `cap` once all of `moves` are
+    /// made, unless it is too large to hold. The cells leave before any
+    /// arrives, so no step exceeds the occupancy before or after.
+    fn occupancy_after(&self, cap: usize, moves: &[Place]) -> Option<i128> {
+        let rect = &self.caps[cap].0;
+        let area = |place| shared_area(rect, &self.footprint(place));
+        let left = moves.iter().fold(self.occupied[cap], |total, place| {
+            total - area(self.current(place.cell))
+        });
+        moves
             .iter()
-            .zip(&self.occupied)
-            .all(|((rect, capacity), &occupied)| {
-                let change: i128 = moves
-                    .iter()
-                    .map(|&place| {
-                        shared_area(rect, &self.footprint(place))
-                            - shared_area(rect, &self.footprint(self.current(place.cell)))
-                    })
-                    .sum();
-                change <= 0 || occupied + change <= *capacity
-            })
+            .try_fold(left, |total, &place| total.checked_add(area(place)))
     }
 
     /// The nets on the cells of `moves`, each once.
@@ -639,12 +644,12 @@ impl State {
 
     fn apply(&mut self, moves: &[Place]) {
         let nets = self.nets_of(moves);
+        for cap in 0..self.caps.len() {
+            self.occupied[cap] = self
+                .occupancy_after(cap, moves)
+                .expect("a kept move is legal");
+        }
         for &place in moves {
-            let old = self.footprint(self.current(place.cell));
-            let new = self.footprint(place);
-            for (occupied, (rect, _)) in self.occupied.iter_mut().zip(&self.caps) {
-                *occupied += shared_area(rect, &new) - shared_area(rect, &old);
-            }
             self.delist(place.cell);
         }
         for &place in moves {
