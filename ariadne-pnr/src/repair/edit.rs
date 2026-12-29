@@ -165,6 +165,8 @@ pub(super) struct Plan<'a> {
     origins: Vec<Option<Origin>>,
     /// The components whose cell was replaced, and the new cell.
     resized: HashMap<usize, String>,
+    /// [`Plan::resized`] by instance name.
+    resized_names: HashMap<&'a str, String>,
     /// The least `max_transition` limit the guidance states on each pin.
     pin_limits: HashMap<&'a str, f64>,
 }
@@ -436,6 +438,7 @@ impl<'a> Plan<'a> {
             violation_reports: Items::default(),
             origins: vec![None; design.nets.len()],
             resized: HashMap::new(),
+            resized_names: HashMap::new(),
             pin_limits,
         }
     }
@@ -720,27 +723,25 @@ impl<'a> Plan<'a> {
     /// The endpoints of net `index` with the cells the pass has replaced.
     fn current(&self, index: usize) -> Vec<Endpoint> {
         let mut endpoints = self.nets[index].endpoints.clone();
-        for (&component, to_cell) in &self.resized {
-            let name = &self.design.components[component].name;
-            for endpoint in &mut endpoints {
-                let Pin::Component {
-                    instance,
-                    cell,
-                    pin,
-                } = &mut endpoint.pin
-                else {
-                    continue;
-                };
-                if instance == name {
-                    cell.clone_from(to_cell);
-                    if !endpoint.kind.is_driver() {
-                        endpoint.capacitance = self
-                            .options
-                            .pin_capacitance_ff
-                            .get(&(to_cell.clone(), pin.clone()))
-                            .copied();
-                    }
-                }
+        for endpoint in &mut endpoints {
+            let Pin::Component {
+                instance,
+                cell,
+                pin,
+            } = &mut endpoint.pin
+            else {
+                continue;
+            };
+            let Some(to_cell) = self.resized_names.get(instance.as_str()) else {
+                continue;
+            };
+            cell.clone_from(to_cell);
+            if !endpoint.kind.is_driver() {
+                endpoint.capacitance = self
+                    .options
+                    .pin_capacitance_ff
+                    .get(&(to_cell.clone(), pin.clone()))
+                    .copied();
             }
         }
         endpoints
@@ -1424,6 +1425,8 @@ impl<'a> Plan<'a> {
                     net: net.clone(),
                 });
                 self.resized.insert(*component, to_cell.clone());
+                let name = self.design.components[*component].name.as_str();
+                self.resized_names.insert(name, to_cell.clone());
                 self.origins[index] = Some(Origin::Resized);
             }
             Action::Split { segments } => {

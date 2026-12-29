@@ -137,10 +137,7 @@ pub(super) fn transitions(
             }
         })
         .collect::<Option<Vec<f64>>>()?;
-    let wire = super::electrical::wire(&points, points[root]).ok()?;
-    let total = loads.iter().sum::<f64>() + options.wire_capacitance_ff_per_dbu * wire.length_dbu;
-    let output = drive.intrinsic_slew_ps + drive.slew_ps_per_ff * total;
-    let delays = elmore(
+    let (delays, length_dbu) = elmore(
         &points,
         &loads,
         points[root],
@@ -148,6 +145,8 @@ pub(super) fn transitions(
         options.wire_capacitance_ff_per_dbu,
     )
     .ok()?;
+    let total = loads.iter().sum::<f64>() + options.wire_capacitance_ff_per_dbu * length_dbu;
+    let output = drive.intrinsic_slew_ps + drive.slew_ps_per_ff * total;
     delays
         .into_iter()
         .map(|delay| Some(output.hypot(LN_9 * delay * PS_PER_OHM_FF)).filter(|v| v.is_finite()))

@@ -860,7 +860,7 @@ pub(super) fn wire(points: &[(i128, i128)], root: (i128, i128)) -> Result<Wire, 
 }
 
 /// The Elmore delay of the distributed RC tree from `root` to each of
-/// `points`, in Ω·fF. The tree is [`steiner::tree`] of the points; an edge
+/// `points`, in Ω·fF, and the length of that tree in DBU. The tree is [`steiner::tree`] of the points; an edge
 /// of length `l` DBU is a π segment of resistance `r·l` and capacitance
 /// `c·l`, half at each end. `loads[i]` is the capacitance at `points[i]`, in
 /// fF; those of points that share a location add up.
@@ -870,7 +870,7 @@ pub(super) fn elmore(
     root: (i128, i128),
     resistance_ohm_per_dbu: f64,
     capacitance_ff_per_dbu: f64,
-) -> Result<Vec<f64>, SteinerError> {
+) -> Result<(Vec<f64>, f64), SteinerError> {
     let tree = steiner::tree(points)?;
     let index: HashMap<(i128, i128), usize> = tree
         .points
@@ -917,7 +917,8 @@ pub(super) fn elmore(
         delay[at] =
             delay[parent[at]] + resistance_ohm_per_dbu * length(at) * (wire / 2.0 + downstream[at]);
     }
-    Ok(points.iter().map(|point| delay[index[point]]).collect())
+    let delays = points.iter().map(|point| delay[index[point]]).collect();
+    Ok((delays, tree.length as f64 / 2.0))
 }
 
 /// The input and output of a macro with exactly two signal pins.
