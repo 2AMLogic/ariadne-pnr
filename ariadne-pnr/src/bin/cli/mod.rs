@@ -1,6 +1,6 @@
 //! What the stage commands (`ariadne-place-pins`, `ariadne-place`,
-//! `ariadne-repair`, `ariadne-cts`, `ariadne-route`, `ariadne-fill` and
-//! `ariadne-tap`) share: the arguments every design takes, the reading of its
+//! `ariadne-repair`, `ariadne-cts`, `ariadne-route`, `ariadne-fill`,
+//! `ariadne-tap` and `ariadne-verilog`) share: the arguments every design takes, the reading of its
 //! LEF files and its DEF, and the writing of its outputs as one set.
 //! Each command includes it with `#[path = "cli/mod.rs"] mod cli;`, as the
 //! tests include their `common.rs`.
@@ -118,17 +118,24 @@ impl Common {
             def_out: self.def_out.ok_or_else(|| missing("--def-out"))?,
             output: self.output,
         };
-        let mut names = std::collections::HashMap::new();
-        for (flag, path) in std::iter::once(("--def-out", files.def_out.as_path()))
-            .chain(files.output.as_deref().map(|p| ("--output", p)))
-            .chain(extra)
-        {
-            if let Some(first) = names.insert(destination(path), flag) {
-                return Err(format!("{first} and {flag} must name different files"));
-            }
-        }
+        distinct(
+            std::iter::once(("--def-out", files.def_out.as_path()))
+                .chain(files.output.as_deref().map(|p| ("--output", p)))
+                .chain(extra),
+        )?;
         Ok(files)
     }
+}
+
+/// Refuses two flags that name one destination.
+pub fn distinct<'a>(outputs: impl IntoIterator<Item = (&'a str, &'a Path)>) -> Result<(), String> {
+    let mut names = std::collections::HashMap::new();
+    for (flag, path) in outputs {
+        if let Some(first) = names.insert(destination(path), flag) {
+            return Err(format!("{first} and {flag} must name different files"));
+        }
+    }
+    Ok(())
 }
 
 /// The files a stage command reads and writes.
@@ -257,6 +264,15 @@ pub fn emit(
             .map_err(|error| Failure::Output(format!("cannot write the DEF: {error}")))?;
         outputs.push((path.to_path_buf(), format!("{def}\n")));
     }
+    emit_texts(outputs, output, report)
+}
+
+/// [`emit`] on texts already made: each is written as it stands.
+pub fn emit_texts(
+    mut outputs: Vec<(PathBuf, String)>,
+    output: Option<&Path>,
+    report: &str,
+) -> Result<(), Failure> {
     if let Some(path) = output {
         outputs.push((path.to_path_buf(), format!("{report}\n")));
     }
