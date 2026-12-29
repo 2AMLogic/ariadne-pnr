@@ -138,11 +138,15 @@
 //!   ([`BufferError::UnknownCell`]), with the named pins
 //!   ([`BufferError::UnknownPin`]), exactly one `INPUT` and one `OUTPUT`
 //!   signal pin ([`BufferError::NotABuffer`]). Each master has one electrical
-//!   model ([`BufferError::ConflictingBufferModel`]). Each supply pin of
-//!   the cell is reached by a `( * pin )` connection, or the design connects
-//!   no supply pin of that kind at all
-//!   ([`BufferError::UnconnectedSupply`]): a new instance would otherwise
-//!   leave it unconnected.
+//!   model ([`BufferError::ConflictingBufferModel`]).
+//! - **Supply pins.** A supply pin of a buffer that a `( * pin )` connection
+//!   reaches, or of a kind (power or ground) of which the design connects no
+//!   supply pin at all, gets no connection of its own. Any other is named,
+//!   as `( buffer pin )`, on a net whose `USE` is that kind: the one such net
+//!   that connects a component pin of this name, or, if none does, the only
+//!   such net of the design. With no such net or several, the result is
+//!   [`BufferError::UnconnectedSupply`]. Existing connections are unchanged,
+//!   so supplies may be wired before the tree is built.
 //! - **Names.** The buffers are `net_buf1`, `net_buf2`, ... and drive
 //!   `net_buf1_out`, `net_buf2_out`, ..., in the order of the tree. A name
 //!   taken by a component or a net of the design or of this pass is skipped,
@@ -203,8 +207,8 @@
 use super::{balance, lengthened, topology, Cluster, CtsError, Region, Sink, Wire};
 use crate::check::{verify_placement_connectivity, PlacementError};
 use crate::def::{
-    Component, Connection, Design, Net, NetKind, Orientation, PhysicalNet, PinName, Placement,
-    Position, Use,
+    effective_net_uses, Component, Connection, Design, Net, NetKind, Orientation, PhysicalNet,
+    PinName, Placement, Position, Use,
 };
 use crate::geometry::DbuScale;
 use crate::lef::{Macro, PinDirection, PinUse, Technology};
@@ -213,7 +217,7 @@ use crate::metrics::geometry::{Library, Scale};
 use crate::metrics::{macro_library, pin_bounds, MetricsError};
 use crate::repair::electrical::{buffer_pins, Geometry};
 use crate::repair::{RepairError, RepairOptions};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::ops::RangeInclusive;
 
@@ -533,7 +537,9 @@ pub enum BufferError {
     NotABuffer { cell: String },
     /// Entries for this LEF master disagree on its pins or electrical values.
     ConflictingBufferModel { cell: String },
-    /// A new instance of the cell would leave this supply pin unconnected.
+    /// A new instance of the cell would leave this supply pin unconnected:
+    /// the design connects supplies of its kind, and no one net of them is
+    /// the pin's.
     UnconnectedSupply { cell: String, pin: String },
     /// The net has a `( * pin )` connection.
     WildcardConnection { net: String },
@@ -617,7 +623,8 @@ impl fmt::Display for BufferError {
             }
             Self::UnconnectedSupply { cell, pin } => write!(
                 f,
-                "a new instance of {cell} would leave its supply pin {pin} unconnected"
+                "a new instance of {cell} would leave its supply pin {pin} unconnected: no \
+                 single net of its USE is determined"
             ),
             Self::WildcardConnection { net } => write!(
                 f,
@@ -738,6 +745,8 @@ struct Cell<'a> {
     /// Twice the centre of the input pin, the cell at the origin oriented
     /// `N`, in DEF database units.
     input_offset: (i128, i128),
+    /// The supply pins a new instance names on a net, as `(pin, net)`.
+    supplies: Vec<(String, String)>,
 }
 
 /// The buffer cells of a request, validated against the design and its
@@ -820,12 +829,12 @@ impl<'a> Cells<'a> {
                     cell: cell.to_owned(),
                 });
             }
-            if let Some(pin) = unconnected_supply(design, &macros, macro_) {
-                return Err(BufferError::UnconnectedSupply {
+            let supplies = supply_connections(design, &macros, macro_).map_err(|pin| {
+                BufferError::UnconnectedSupply {
                     cell: cell.to_owned(),
                     pin,
-                });
-            }
+                }
+            })?;
             let geometry = scale.macro_geometry(macro_).map_err(|diagnostic| {
                 BufferError::Library(MetricsError::single(
                     diagnostic.code,
@@ -859,6 +868,7 @@ impl<'a> Cells<'a> {
                 delay: candidate.intrinsic_delay_fs,
                 limit: candidate.max_load_ff,
                 input_offset,
+                supplies,
             });
         }
         let mut by_limit: Vec<usize> = (0..all.len()).collect();
@@ -890,59 +900,76 @@ impl<'a> Cells<'a> {
     }
 }
 
-/// The first supply pin a new instance of `macro_` would leave unconnected:
-/// no `( * pin )` connection reaches it, and the design connects a supply
-/// pin of its kind somewhere, by name or by a wildcard its cells declare.
-fn unconnected_supply(
+/// The supply connections a new instance of `macro_` needs, as `(pin, net)`,
+/// by the module's supply pin policy, or the first pin for which no one net
+/// is determined.
+fn supply_connections(
     design: &Design,
     macros: &HashMap<&str, Option<&Macro>>,
     macro_: &Macro,
-) -> Option<String> {
-    let connections: Vec<&Connection> = design
-        .nets
+) -> Result<Vec<(String, String)>, String> {
+    let models: HashMap<&str, &str> = design
+        .components
         .iter()
-        .chain(&design.special_nets)
-        .flat_map(|net| &net.connections)
+        .map(|component| (component.name.as_str(), component.model.as_str()))
         .collect();
-    let is_supply = |cell: &str, pin: &str, ground: bool| {
-        macros.get(cell).copied().flatten().is_some_and(|macro_| {
-            macro_.pins.iter().any(|declared| {
-                declared.name == pin
-                    && matches!(
-                        (declared.purpose, ground),
-                        (PinUse::Ground, true) | (PinUse::Power, false)
-                    )
-            })
-        })
-    };
-    let models = |ground: bool| {
-        design.components.iter().any(|component| {
-            connections.iter().any(|connection| match connection {
-                Connection::Component {
-                    component: owner,
-                    pin,
-                } if owner == crate::def::EVERY_COMPONENT => {
-                    is_supply(&component.model, pin, ground)
-                }
-                Connection::Component {
-                    component: owner,
-                    pin,
-                } => *owner == component.name && is_supply(&component.model, pin, ground),
-                Connection::Pin(_) => false,
-            })
-        })
-    };
-    macro_
-        .pins
-        .iter()
-        .filter(|declared| matches!(declared.purpose, PinUse::Power | PinUse::Ground))
-        .find(|declared| {
-            !connections
+    let uses = effective_net_uses(&design.nets, &design.special_nets, &design.net_order);
+    let is_supply = |model: &str, pin: &str, kind: PinUse| {
+        macros.get(model).copied().flatten().is_some_and(|macro_| {
+            macro_
+                .pins
                 .iter()
-                .any(|connection| connection.wildcard_pin() == Some(declared.name.as_str()))
-                && models(declared.purpose == PinUse::Ground)
+                .any(|declared| declared.name == pin && declared.purpose == kind)
         })
-        .map(|declared| declared.name.clone())
+    };
+    let mut found = Vec::new();
+    for declared in &macro_.pins {
+        let kind = declared.purpose;
+        let purpose = match kind {
+            PinUse::Power => Use::Power,
+            PinUse::Ground => Use::Ground,
+            _ => continue,
+        };
+        // Whether the design connects any pin of this kind, and the nets of
+        // its use that name a pin of this name.
+        let mut modelled = false;
+        let mut naming = BTreeSet::new();
+        let mut reached = false;
+        for net in design.nets.iter().chain(&design.special_nets) {
+            for connection in &net.connections {
+                let Connection::Component { component, pin } = connection else {
+                    continue;
+                };
+                reached |= connection.wildcard_pin() == Some(declared.name.as_str());
+                modelled = modelled
+                    || if component == crate::def::EVERY_COMPONENT {
+                        models.values().any(|model| is_supply(model, pin, kind))
+                    } else {
+                        models
+                            .get(component.as_str())
+                            .is_some_and(|model| is_supply(model, pin, kind))
+                    };
+                if *pin == declared.name && uses.get(net.name.as_str()) == Some(&purpose) {
+                    naming.insert(net.name.as_str());
+                }
+            }
+        }
+        if reached || !modelled {
+            continue;
+        }
+        if naming.is_empty() {
+            naming = uses
+                .iter()
+                .filter(|(_, use_)| **use_ == purpose)
+                .map(|(&net, _)| net)
+                .collect();
+        }
+        match (naming.pop_first(), naming.is_empty()) {
+            (Some(net), true) => found.push((declared.name.clone(), net.to_owned())),
+            _ => return Err(declared.name.clone()),
+        }
+    }
+    Ok(found)
 }
 
 /// One connection of the clock net, placed.
@@ -2222,6 +2249,19 @@ fn edit(
             placement: Placement::Unplaced,
             options: Default::default(),
         });
+        for (pin, supply) in &cell.supplies {
+            edited
+                .special_nets
+                .iter_mut()
+                .chain(&mut edited.nets)
+                .find(|record| record.name == *supply)
+                .expect("a supply connection names a net of the design")
+                .connections
+                .push(Connection::Component {
+                    component: buffer.name.clone(),
+                    pin: pin.clone(),
+                });
+        }
     }
     for port in &mut edited.pins {
         if let Some(&net) = port_nets.get(port.name.as_str()) {

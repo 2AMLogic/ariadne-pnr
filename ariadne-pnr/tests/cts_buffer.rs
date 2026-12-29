@@ -15,6 +15,7 @@ use ariadne_pnr::def::{
     RouteStatus, RuleLayer, Taper,
 };
 use ariadne_pnr::legalize;
+use ariadne_pnr::power;
 use common::*;
 use std::collections::HashMap;
 
@@ -1609,4 +1610,98 @@ fn many_scattered_sinks_build_within_tight_limits() {
             .collect();
         slow_buffers_build(&at);
     }
+}
+
+/// The `( buffer pin )` entries a pass adds to a supply net, sorted.
+fn of_buffers(design: &Design, net: &str) -> Vec<String> {
+    let mut found = connections(design, net);
+    found.retain(|connection| connection.starts_with("clk_buf"));
+    found
+}
+
+#[test]
+fn supplies_wired_by_the_power_stage_reach_every_buffer() {
+    let technology = library();
+    let mut design = hand_case();
+    design.special_nets.clear();
+    let power = power::Request::parse_json(
+        r#"{
+          "schema": "ariadne-pnr/power-request/1",
+          "supplies": [
+            { "net": "vdd", "use": "POWER" },
+            { "net": "vss", "use": "GROUND" }
+          ],
+          "rails": { "layer": "M2", "width": 150 },
+          "straps": [
+            { "net": "vdd", "layer": "M1", "width": 140, "pitch": 80000, "offset": 38000 },
+            { "net": "vss", "layer": "M1", "width": 140, "pitch": 80000, "offset": 39000 }
+          ],
+          "vias": ["M1_CUT1_M2"]
+        }"#,
+    )
+    .unwrap();
+    let wired = power::generate(&design, &technology, &power)
+        .unwrap()
+        .design;
+    let buffered = insert(&wired, &technology, &hand_request(UNIT)).unwrap();
+    let count = buffered.report.summary.buffers;
+    assert!(count > 0);
+    for (net, pin) in [("vdd", "VPWR"), ("vss", "VGND")] {
+        let expected: Vec<String> = (1..=count).map(|k| format!("clk_buf{k}/{pin}")).collect();
+        assert_eq!(of_buffers(&buffered.design, net), expected);
+        let find = |design: &Design| {
+            design
+                .special_nets
+                .iter()
+                .find(|entry| entry.name == net)
+                .unwrap()
+                .clone()
+        };
+        let (before, after) = (find(&wired), find(&buffered.design));
+        assert_eq!(
+            after.connections[..before.connections.len()],
+            before.connections[..]
+        );
+        assert_eq!(after.routes, before.routes);
+    }
+    let written = def::write(&buffered.design).unwrap();
+    def::validate(&written, &technology).unwrap();
+}
+
+#[test]
+fn a_new_supply_pin_takes_the_net_that_names_it_or_is_refused() {
+    let technology = library();
+    let request = hand_request(UNIT);
+    let supply = |name: &str, use_, connections| {
+        let mut net = net(name, connections);
+        net.purpose = Some(use_);
+        net
+    };
+    let mut design = hand_case();
+    let every = |pin: &str| {
+        ["u_clk", "s0", "s1", "s2", "s3"]
+            .into_iter()
+            .map(|component| comp(component, pin))
+            .collect::<Vec<_>>()
+    };
+    design.special_nets = vec![
+        supply("vdd", def::Use::Power, every("VPWR")),
+        supply("vss", def::Use::Ground, every("VGND")),
+        // A second power net that names no `VPWR` pin does not compete.
+        supply("vaux", def::Use::Power, vec![]),
+    ];
+    let buffered = insert(&design, &technology, &request).unwrap();
+    assert!(!of_buffers(&buffered.design, "vdd").is_empty());
+    assert!(of_buffers(&buffered.design, "vaux").is_empty());
+
+    // Two nets that both name `VPWR` leave the buffer's undetermined.
+    design.special_nets[0].connections.pop();
+    design.special_nets[2].connections.push(comp("s3", "VPWR"));
+    assert_eq!(
+        insert(&design, &technology, &request),
+        Err(BufferError::UnconnectedSupply {
+            cell: "CtsBuf".to_owned(),
+            pin: "VPWR".to_owned()
+        })
+    );
 }
