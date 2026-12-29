@@ -5,13 +5,14 @@ The first exercise of the placement and routing code on a real PDK
 `sky130_fd_sc_hd` by the checker's own steps, placed and routed by this
 engine, and judged by `ariadne-check` if it routes. **The engine places
 the block and stops at routing with a typed error**, recorded below with its
-cause as far as it is known. Three engine defects found on the way are fixed,
+cause as far as it is known. Four engine defects found on the way are fixed,
 each with a regression test; the stop that remains is filed as its own issue.
 
 Recorded on 2026-12-28 with the experiment at `01551cf` (base `23e127d`), on an 8-vCPU AWS dispatch
 worker shared with other work, so the times below are not a performance
 claim about any tool. The router's stops were measured again for #255 (stops
-2 and 3 below); the other rows are from the first run.
+2 and 3 below) and for #267 (stops 3 to 5); the other rows are from the first
+run.
 
 ## Result
 
@@ -22,7 +23,7 @@ claim about any tool. The router's stops were measured again for #255 (stops
 | `place-pins.tcl` | 21 ports placed on `met3`, 142 slots, I/O HPWL 590.13 um |
 | `GCELLGRID` added by the script | `X 0 DO 23 STEP 1840`, `Y 0 DO 16 STEP 2720` |
 | this engine, `place::global::place` | `overflow_reached` after 293 iterations, final overflow 0.09892, HPWL 645 135 DBU, 50 movable cells, 66 fillers, 62 nets, 16 bins |
-| this engine, `route::flow::route` | **stopped**: `Unrouted`, 0 iterations, 15 pins without access (#267) |
+| this engine, `route::flow::route` | **stopped**: `Supply(TrackAxis)`, the coarse supply model refuses the floorplan's non-preferred `TRACKS` (#277) |
 | `ariadne-check`, OpenROAD read, GDS, SPEF | not reached: there is no routed DEF |
 
 The placement is written before routing starts (`placed.def`, 71 placed
@@ -129,8 +130,9 @@ run="$block/counter/$attempt"
     --place-report "$block/place.json" --route-report "$block/route.json"
 ```
 
-The timed command writes `placed.def`, then exits 1 with the `Unrouted` stop
-in [step 3](#3-fifteen-input-pins-have-no-access-remains). The timer reports
+At that revision the timed command writes `placed.def`, then exits 1 with the
+`Unrouted` stop in [step 3](#3-fifteen-input-pins-had-no-access-fixed). The
+timer reports
 elapsed seconds and peak resident memory in KiB. Check that the replay used
 the recorded grid and reproduced the setup run's placement with
 
@@ -216,17 +218,63 @@ to stop at `TooManyConflicts`; none has been tried. Tests:
 `a_dense_conflict_build_exceeds_the_shape_budget_and_completes` in
 `src/route/inputs.rs`.
 
-### 3. Fifteen input pins have no access (remains)
+### 3. Fifteen input pins had no access (fixed)
 
-`Unrouted { iterations: 0, .. }`, with 14 nets left out.
-
-The inputs derive, and no track, via or jog candidate reaches these pins
-(`pin_inaccessible`): `_90_/D`, `_89_/D`, `_88_/D`, `_87_/D`, `_85_/D`,
+`Unrouted { iterations: 0, .. }`, with 14 nets left out: no candidate reached
+(`pin_inaccessible`) `_90_/D`, `_89_/D`, `_88_/D`, `_87_/D`, `_85_/D`,
 `_86_/D`, `_84_/D`, `_83_/D`, `_67_/A2`, `_58_/A1`, `_58_/B1`, `_58_/B2`,
-`_53_/A2`, `_58_/C2` and `_64_/C`. The cause has not been investigated; #267
-tracks it.
+`_53_/A2`, `_58_/C2` and `_64_/C`.
 
-Later stops, in via rules or congestion, are unknown: the search has not run.
+All of them had one cause. Each pin is `li1` metal about as narrow as a via
+pad or not much wider, with other metal at or near the minimum spacing, and no
+vertical `li1` track is close enough to its middle: the 0.17 um square of a
+wire or via centred on the track leaves the pin and comes within 0.17 um of
+that metal. The `D` pin of `dfxtp_1` is 0.28 um wide with the cell's
+obstruction exactly 0.17 um to its right, and the track through it is 0.04 um
+from that edge. Every track, via, jog and pin candidate needs `li1` metal
+centred on a track, so generation produced nothing; the filter in
+`finish_terminals` had nothing to remove.
+
+The pins do hold a via that is not on the track. `route::inputs` now adds, for
+a terminal with no other candidate, a via up to `met1` whose lower pad lies
+inside the pin, on a `met1` track, with a `met1` wire back to a stop
+(`AccessKind::Offset`; its cut, upper pad and wire pass the same clearance
+check as other attachments). All 15 pins now have candidates and all 62
+signal nets enter routing. Tests:
+`a_pin_narrower_than_its_track_wire_is_reached_by_a_via_off_the_track` and
+`an_off_track_via_clears_metal_above_and_stays_inside_the_pin` in
+`tests/detailed_inputs.rs`.
+
+### 4. The supply model refuses the non-preferred tracks (remains)
+
+`Supply(TrackAxis { statement: 1, layer: "li1" })`: the floorplan DEF states
+`TRACKS` in both directions on every layer, which `route::supply` rejects.
+#277 tracks it. It is the next stop of the flow on `floorplan.def`.
+
+### 5. Beyond it, measured on an edited DEF
+
+To see what follows, the non-preferred `TRACKS` statements were removed from a
+copy of the DEF by hand. These are diagnostics, not results of the flow:
+
+- `route::flow::route` stops at `Detailed(TooManyGuideChecks)`.
+- `route::inputs::Inputs::route`, unguided, on all 62 signal nets does not
+  converge: 44 findings (conflicts and shared nodes) after 50 iterations, 36
+  after 500.
+- On the 14 nets of the 15 pins alone (32 nets derived, since other pins
+  assigned to nets remain), 500 iterations leave one conflicting pair, between
+  attachments of neighbouring `_58_` pins, which have one `met1` track to
+  share. Leaving out either `_19_` or `_10_`, the rest routes in 2 or 3
+  iterations. OpenROAD `drt::check_drc` on those two DEFs reports no short and
+  no finding that names two nets or lies on `li1` or `mcon`; it reports
+  same-net `Metal Spacing` notches on `met1` and `met2` between via pads on
+  adjacent tracks, which the engine already lists as unverified same-net
+  spacing. It
+  reads only the last `RECT` of a one-point wire (#278), so an off-track
+  attachment writes its stub last.
+
+So routing the block still needs more than #277: the guide-check limit and
+the convergence of the detailed route are open. Via rules and timing on a
+completely routed block are unknown.
 
 ## The OpenROAD reference
 

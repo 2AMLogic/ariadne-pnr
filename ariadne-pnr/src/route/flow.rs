@@ -61,7 +61,9 @@
 //! A following run starts with `NEW` and an explicit, flush point on the
 //! destination layer. This draws the rectangle the detailed router checked.
 //! The drawn rectangles of a terminal attachment are `RECT` patches of a one-point
-//! wire on the attachment's layer. A net declared only in `SPECIALNETS` or
+//! wire on the attachment's layer. An off-track via attachment adds a
+//! one-point wire naming the via at its origin, off the tracks, on that
+//! layer. A net declared only in `SPECIALNETS` or
 //! `PINS` gets a `NETS` record for its wiring.
 //!
 //! # Report
@@ -82,7 +84,7 @@
 
 use super::detailed::{self, Finding, Move, Options as DetailedOptions, Rect, Routing as Detailed};
 use super::global::{self, Edge, Node as Cell, RouteError, Routing as Coarse, Schedule};
-use super::inputs::{self, Inputs};
+use super::inputs::{self, AccessKind, Inputs};
 use super::supply::{self, Supply, SupplyError};
 use crate::def::{
     self, Design, NetKind, Route, RoutePoint, RouteSegment, RouteStatus, ViaReference,
@@ -697,6 +699,8 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
         let half = || Error::HalfDbu { net: name.clone() };
         let mut links: BTreeMap<(Key, Key), Link> = BTreeMap::new();
         let mut access: BTreeMap<Key, Vec<[i64; 4]>> = BTreeMap::new();
+        // The vias of off-track attachments, by their node's layer.
+        let mut offset_vias: BTreeSet<(Key, usize)> = BTreeSet::new();
         for &m in route {
             match m {
                 Move::Wire { from, to } => {
@@ -734,6 +738,14 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
                         .collect::<Result<Vec<_>, Error>>()?;
                     let (x, y) = (attachment.node.x, attachment.node.y);
                     let relative = |[x0, y0, x1, y1]: [i64; 4]| [x0 - x, y0 - y, x1 - x, y1 - y];
+                    if let AccessKind::Offset { via, x, y } = attachment.kind {
+                        let at = detailed::Node {
+                            x,
+                            y,
+                            ..attachment.node
+                        };
+                        offset_vias.insert((key(at), via));
+                    }
                     access
                         .entry(key(attachment.node))
                         .or_default()
@@ -754,6 +766,17 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
                     inputs.layer_name(node.0),
                     vec![point(node.1, node.2, patches)],
                 )],
+            });
+        }
+        for &(at, via) in &offset_vias {
+            let mut origin = point(at.1, at.2, &[]);
+            origin.vias.push(ViaReference {
+                name: inputs.vias[via].name.clone(),
+                orientation: None,
+            });
+            wires.push(Route {
+                status: RouteStatus::Routed,
+                segments: vec![segment(inputs.layer_name(at.0), vec![origin])],
             });
         }
         let mut remaining: BTreeSet<(Key, Key)> = links.keys().copied().collect();
@@ -973,6 +996,10 @@ impl Report {
                         let access = inputs.access(id).expect("a move of the graph");
                         wirelength += access.cost;
                         *by_layer.entry(access.node.layer).or_default() += access.cost;
+                        if let AccessKind::Offset { via, .. } = access.kind {
+                            vias += 1;
+                            *by_via.entry(inputs.vias[via].name.clone()).or_default() += 1;
+                        }
                     }
                 }
             }
