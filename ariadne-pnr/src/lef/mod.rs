@@ -128,7 +128,7 @@
 //! order. To read a split library, use [`parse`] for the technology file,
 //! then [`load_cells`] for each cell file.
 
-use crate::geometry::{Dbu, DbuScale};
+use crate::geometry::{first_invalid_edge, valid_polygon_edge, Dbu, DbuScale};
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 
@@ -460,10 +460,8 @@ fn validate_polygon(points: &[(Dbu, Dbu)]) -> Result<(), &'static str> {
     if points.len() < 3 {
         return Err("via polygon must have at least three points");
     }
-    for (&start, &end) in points.iter().zip(points.iter().cycle().skip(1)) {
-        if !valid_polygon_edge(start, end) {
-            return Err("via polygon edges must be horizontal, vertical, or 45 degrees");
-        }
+    if first_invalid_edge(points).is_some() {
+        return Err("via polygon edges must be horizontal, vertical, or 45 degrees");
     }
     Ok(())
 }
@@ -713,11 +711,7 @@ impl Shape {
         let Self::Polygon(points) = self else {
             return Ok(());
         };
-        if points
-            .iter()
-            .zip(points.iter().cycle().skip(1))
-            .any(|(&a, &b)| !valid_polygon_edge(a, b))
-        {
+        if first_invalid_edge(points).is_some() {
             return Err(WriteError::InvalidPolygonEdge);
         }
         Ok(())
@@ -752,10 +746,6 @@ fn polygon_has_area(points: &[(Dbu, Dbu)]) -> bool {
         sum = next;
     }
     sum != 0 || wraps != 0
-}
-
-fn valid_polygon_edge((x1, y1): (Dbu, Dbu), (x2, y2): (Dbu, Dbu)) -> bool {
-    x1 == x2 || y1 == y2 || x1.abs_diff(x2) == y1.abs_diff(y2)
 }
 
 // LEF/DEF 5.8, “Units”, table of LEF convert factors. DEF and the shared
