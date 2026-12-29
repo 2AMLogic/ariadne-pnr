@@ -10,6 +10,71 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-29
+
+- **PR #309**: refactor: centralize DEF placement position lookup
+- **PR #302**: CTS: buffer level by level when detour balance overloads every stage
+- **PR #307**: refactor: share octilinear polygon edge validation across LEF and DEF
+- **PR #293**: feat: add ariadne-gds to stream routed DEF wiring and vias to GDSII
+- **PR #306**: fix: compare each net's guide with a move once per routing run
+- **PR #305**: fix(route): negotiate away same-net spacing gaps, or report the net unrouted
+- **PR #298**: Add ariadne-verilog: structural Verilog writer from DEF and LEF
+- **PR #300**: feat(repair): model and repair max_transition with a pre-route Steiner RC slew estimate
+- **PR #299**: feat: create a floorplan DEF from a mapped netlist and LEF
+- **PR #289**: Limit the detailed-routing graph to the global-route guides and pin access regions
+- **PR #297**: fix(route): ignore TRACKS across a layer's direction in coarse supply
+- **PR #288**: Add an SG13G2-like fixture set and verify DEF round-trip and OpenROAD import
+- **PR #292**: fix(route): open via neighbours for single-layer guides
+- **PR #290**: fix(route): reach narrow pins with a via off the track
+- **PR #291**: Insert well-tap cells before placement
+- **PR #284**: fix(route): write one RECT patch per wire so OpenROAD DRC counts all attachment metal
+- **Issue #270** (closed): Share DEF position extraction across routing, power, repair and placement consumers
+- **Issue #282** (closed): CTS: balancing buffer delay with detour wire overloads every stage on a real SKY130 design
+- **Issue #304** (closed): Share octilinear polygon edge validation across LEF and DEF
+- **Issue #280** (closed): Add an ariadne-gds command to stream routed DEF wiring and vias to GDSII from a layer map
+- **Issue #287** (closed): Guided detailed routing of the SKY130 counter stops at TooManyGuideChecks
+- **Issue #285** (closed): route: same-net Metal1/Metal2 spacing gaps are reported as unverified and left in the routed DEF
+- **Issue #295** (closed): Add an ariadne-verilog stage command and structural gate-level Verilog writer from DEF and LEF
+- **Issue #296** (closed): Model and repair max_transition slew violations in ariadne-repair with Steiner RC slew estimation
+- **Issue #192** (closed): Add track assignment and DRC-aware A* detailed router writing DEF 5.8 + ROUTED wiring
+- **Issue #274** (closed): Create a floorplan DEF from a mapped netlist and LEF
+- **Issue #271** (closed): Limit the detailed-routing graph to the global-route guides so SERV-sized blocks fit
+- **Issue #277** (closed): route::supply rejects the non-preferred TRACKS of an OpenROAD floorplan DEF
+- **Issue #281** (closed): Add an IHP SG13G2 fixture set and verify DEF round-trip and OpenROAD import parity
+- **Issue #286** (closed): route: a net whose coarse route uses only its pin layer gets a guide closed to every other layer
+- **Issue #267** (closed): route::inputs finds no access for 15 input pins of the 50-cell SKY130 block
+- **Issue #272** (closed): Insert well-tap cells before placement
+- **Issue #278** (closed): Routed DEF: OpenROAD DRC keeps only the last RECT patch of a wire, dropping attachment metal
+
+### 2026-12-28
+
+- **PR #279**: Add the ariadne-repair command for sizing and repeater insertion
+- **PR #283**: Measure the SERV clock tree on SKY130 against OpenROAD with an outside timer
+- **PR #266**: feat(legalize): fill empty row sites with filler cells (ariadne-fill)
+- **PR #268**: fix(route): admit a real-PDK conflict build within a bounded probe budget
+- **PR #263**: Generate supply rails and straps in the DEF
+- **PR #265**: feat: place top-level pins on the die edge
+- **PR #254**: feat: place the SERV floorplan with the engine, check it with OpenROAD
+- **PR #264**: feat(route): derive a GCell grid when the input DEF has none
+- **PR #257**: feat(route): read SPACINGTABLE, size the routing bins per layer, and run a SKY130 block through the engine
+- **PR #256**: feat(cli): place, buffer and route a design from LEF and DEF files
+- **PR #258**: feat(route): count special-net wiring and placed-cell obstructions in the supply
+- **PR #249**: refactor(metrics): share one diagnostic-error renderer between MetricsError and GuidanceError
+- **PR #246**: feat(cts): insert clock buffers bottom-up, legalize them and split the clock net
+- **Issue #273** (closed): Add an `ariadne-repair` command for sizing and repeater insertion
+- **Issue #275** (closed): Build the SERV clock tree on SKY130 and check its skew with an outside timer
+- **Issue #259** (closed): Fill empty row sites with filler cells after placement
+- **Issue #255** (closed): route::inputs exceeds its conflict-probe budget on a 50-cell SKY130 block
+- **Issue #260** (closed): Generate supply rails and straps in the DEF
+- **Issue #261** (closed): Place top-level pins on the die edge
+- **Issue #251** (closed): Place SERV on SKY130 with the engine and check it with OpenROAD
+- **Issue #262** (closed): Derive a GCell grid when the input DEF has none
+- **Issue #252** (closed): Route a small SKY130 block end to end and judge it with ariadne-check
+- **Issue #250** (closed): Add commands for placement, clock-tree buffering and routing
+- **Issue #253** (closed): Count power wiring and placed-cell obstructions in the routing supply
+- **Issue #248** (closed): Share one diagnostic-error renderer between MetricsError and GuidanceError
+- **Issue #245** (closed): Insert clock buffers in the zero-skew tree and write the tree into the placed DEF
+
 ### 2026-12-27
 
 - **PR #244**: test(check): refuse a fixture name allocated twice in one process
@@ -240,4 +305,5 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **Issue #4** (closed): Enforce the clean-room licence boundary in Cargo and CI
 
 ### 2026-12-19
+
 
