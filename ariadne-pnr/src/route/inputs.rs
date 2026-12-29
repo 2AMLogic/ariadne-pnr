@@ -529,6 +529,19 @@ pub struct Access {
 }
 
 impl Access {
+    /// Coordinate that changes along a track stub or a perpendicular jog.
+    pub(super) fn stub_axis(&self, direction: Direction) -> Option<usize> {
+        match (self.kind, direction) {
+            (AccessKind::Track, Direction::Horizontal) | (AccessKind::Jog, Direction::Vertical) => {
+                Some(0)
+            }
+            (AccessKind::Track, Direction::Vertical) | (AccessKind::Jog, Direction::Horizontal) => {
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+
     fn layer_rects(&self, layer: usize, wire_width: i64) -> impl Iterator<Item = LayerRect> + '_ {
         let wire = 2 * i128::from(wire_width);
         // A split pad keeps the width of the whole pad.
@@ -1251,20 +1264,15 @@ fn landings(
                     terminal,
                     candidate,
                 };
-                let axis = match (access.kind, layer.direction) {
-                    (AccessKind::Track, Direction::Horizontal)
-                    | (AccessKind::Jog, Direction::Vertical) => 0,
-                    _ => 1,
-                };
-                let length = if matches!(access.kind, AccessKind::Via | AccessKind::Pin) {
-                    0
-                } else if matches!(access.kind, AccessKind::Offset { .. }) {
-                    access.cost
-                } else {
+                let length = if let Some(axis) = access.stub_axis(layer.direction) {
                     let [wire, ..] = access.shapes.as_slice() else {
                         return Err(DetailedError::NoSuchMove(Move::Access(id)));
                     };
                     access_length(wire[axis + 2].abs_diff(wire[axis]), access.node.layer)?
+                } else if matches!(access.kind, AccessKind::Offset { .. }) {
+                    access.cost
+                } else {
+                    0
                 };
                 let below = match access.kind {
                     AccessKind::Offset { via, x, y } => {
@@ -1318,7 +1326,8 @@ fn centres_close(a: &LayerRect, b: &LayerRect, spacing: i128) -> bool {
     (a.0 - b.0).abs() < 2 * spacing && (a.1 - b.1).abs() < 2 * spacing
 }
 
-/// Does the allowed same-net metal cover the box between these two edges?
+/// Whether allowed metal fills the opening or forms a single inside corner
+/// between two diagonally separated tiles of the same conductor.
 fn gap_covered(
     a: &LayerRect,
     b: &Rect,
@@ -1328,8 +1337,10 @@ fn gap_covered(
 ) -> Result<bool, DetailedError> {
     let [x0, y0, x1, y1] = a.rect;
     let opening = rect((x0.max(b[0]), y0.max(b[1])), (x1.min(b[2]), y1.min(b[3])));
+    let (dx, dy) = gap(&a.rect, b);
+    let diagonal = dx > 0 && dy > 0;
     let mut pads = BTreeSet::new();
-    for i in bins.near(&LayerRect::new(a.layer, opening), 0) {
+    for i in bins.near(&LayerRect::new(a.layer, opening), i128::from(diagonal)) {
         *remaining = remaining
             .checked_sub(1)
             .ok_or(DetailedError::TooManySpacingChecks)?;
@@ -1338,7 +1349,35 @@ fn gap_covered(
         }
     }
     let pads: Vec<_> = pads.into_iter().collect();
-    super::coverage::covers(&pads, opening, remaining).ok_or(DetailedError::TooManySpacingChecks)
+    let mut covered = |rect| {
+        super::coverage::covers(&pads, rect, remaining).ok_or(DetailedError::TooManySpacingChecks)
+    };
+    if covered(opening)? {
+        return Ok(true);
+    }
+    if !diagonal {
+        return Ok(false);
+    }
+    // Around an inside corner, the nearest corners of the two rectangles
+    // can be joined around the opening by solid metal. Prove both arms and
+    // the outside quadrant of the turn have positive area (one half DBU).
+    let [left, bottom, right, top] = opening;
+    let west = [left - 1, bottom - 1, left, top + 1];
+    let east = [right, bottom - 1, right + 1, top + 1];
+    let south = [left - 1, bottom - 1, right + 1, bottom];
+    let north = [left - 1, top, right + 1, top + 1];
+    let rising = (a.rect[2] < b[0]) == (a.rect[3] < b[1]);
+    let corners = if rising {
+        [(west, north), (east, south)]
+    } else {
+        [(west, south), (east, north)]
+    };
+    for (vertical, horizontal) in corners {
+        if covered(horizontal)? && covered(vertical)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// An uncovered pair of shapes and its candidate fill, if the guide allows one.
@@ -5748,6 +5787,42 @@ fn via_cost(def: &ViaDef, grids: &[Grid]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_inside_corner_requires_continuous_metal_around_the_turn() {
+        let covered = |pads: [Rect; 2], arms: &[Rect]| {
+            let metal: Vec<_> = pads
+                .iter()
+                .chain(arms)
+                .map(|r| LayerRect::new(0, *r))
+                .collect();
+            let bins = Bins::new(metal.iter().map(LayerRect::extent), &[]).unwrap();
+            let mut budget = MAX_SHAPE_PROBES;
+            gap_covered(
+                &metal[0],
+                &pads[1],
+                &bins,
+                |k| Some(metal[k].rect),
+                &mut budget,
+            )
+            .unwrap()
+        };
+        let rising = [[0, 0, 4, 4], [8, 8, 12, 12]];
+        assert!(!covered(rising, &[]));
+        // Metal to the left and above the diagonal opening. An edge at
+        // the elbow conducts, a point contact or a break in either leg does not.
+        assert!(covered(rising, &[[2, 3, 4, 9], [4, 8, 9, 10]]));
+        assert!(!covered(rising, &[[2, 3, 4, 8], [4, 8, 9, 10]]));
+        assert!(!covered(
+            rising,
+            &[[2, 3, 4, 6], [2, 7, 4, 9], [3, 8, 9, 10]]
+        ));
+        // The other elbow and the reflected pair of pads.
+        assert!(covered(rising, &[[3, 2, 9, 4], [8, 3, 10, 9]]));
+        let falling = [[0, 8, 4, 12], [8, 0, 12, 4]];
+        assert!(covered(falling, &[[2, 3, 4, 9], [3, 2, 9, 4]]));
+        assert!(!covered(falling, &[[2, 4, 4, 9], [4, 2, 9, 4]]));
+    }
 
     /// A coarse layer's step floors the cells of that layer alone. With one
     /// floor for every layer, as sky130's met5 at a 3.4 um step beside met1

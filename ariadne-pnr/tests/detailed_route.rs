@@ -2051,17 +2051,15 @@ fn more_distinct_guide_comparisons_than_the_limit_are_a_typed_error() {
 
 /// The middle net has a cheap wire in conflict with a net that cannot move,
 /// and a dear one in conflict with a net that can. Only history moves it off
-/// the cheap one, and one unit per move and iteration does not make up the
-/// difference in wire cost within the iteration limit.
-#[test]
-fn node_history_moves_a_net_off_a_resource_another_cannot_leave() {
+/// the cheap one. The fixed net gives the first route no detour of its own.
+fn forced_detour(dear_cost: u32) -> (Graph, Vec<Net>, Move, Move) {
     let horizontal = |wire_cost| Layer {
         direction: Direction::Horizontal,
         tracks: vec![0, 1, 2],
         stops: vec![0, 1],
         wire_cost,
     };
-    let layers = [horizontal(100), horizontal(200)];
+    let layers = [horizontal(100), horizontal(dear_cost)];
     let on = |layer, y| Move::Wire {
         from: node(layer, 0, y),
         to: node(layer, 1, y),
@@ -2087,19 +2085,82 @@ fn node_history_moves_a_net_off_a_resource_another_cannot_leave() {
     };
     // The first net has one wire. The second has the wire beside it, or one
     // on the dear layer beside the third net's first choice.
-    let nets = [
+    let nets = vec![
         net(&[(0, 0)]),
         net(&[(0, 1), (1, 0)]),
         net(&[(1, 1), (1, 2)]),
     ];
+    (graph, nets, on(1, 0), on(1, 2))
+}
+
+/// An increment measured in move costs pays for the detour even when the
+/// node term is disabled. One DBU per violation cannot do so in three passes.
+#[test]
+fn different_net_move_history_pays_for_the_detour() {
+    let (graph, nets, detour, clear) = forced_detour(200);
+    let options = Options {
+        node_history_increment: 0,
+        max_iterations: 3,
+        ..Options::default()
+    };
+    let routed = route(&graph, &nets, &options).unwrap();
+    assert!(routed.history[0].violations > 0);
+    assert!(routed.success, "{:?}", routed.findings);
+    assert_eq!(routed.routes[1], [detour]);
+    assert_eq!(routed.routes[2], [clear]);
+}
+
+#[test]
+fn node_history_moves_a_net_off_a_resource_another_cannot_leave() {
+    // At this price the move history alone still cannot pay for the detour
+    // within the same iteration limit. The two endpoint increments can.
+    let (graph, nets, detour, clear) = forced_detour(6_000);
     let with = route(&graph, &nets, &Options::default()).unwrap();
     assert!(with.success, "{:?}", with.findings);
-    assert_eq!(with.routes[1], [on(1, 0)]);
-    assert_eq!(with.routes[2], [on(1, 2)]);
+    assert_eq!(with.routes[1], [detour]);
+    assert_eq!(with.routes[2], [clear]);
     assert_eq!(with, route(&graph, &nets, &Options::default()).unwrap());
     let without = Options {
         node_history_increment: 0,
         ..Options::default()
     };
     assert!(!route(&graph, &nets, &without).unwrap().success);
+}
+
+#[test]
+fn the_flow_budget_allows_history_to_overtake_an_expensive_detour() {
+    let (graph, nets, detour, clear) = forced_detour(9_000);
+    let options = ariadne_pnr::route::flow::Options::default().detailed;
+    let routed = route(&graph, &nets, &options).unwrap();
+    assert!(routed.success, "{:?}", routed.findings);
+    assert_eq!(routed.routes[1], [detour]);
+    assert_eq!(routed.routes[2], [clear]);
+}
+
+#[test]
+fn a_negotiated_path_cost_out_of_range_is_reported() {
+    // All wires are legal graph moves at the coordinate and cost limits.
+    // The first wire conflicts with every other net. Its history and its
+    // present-use multiplier both grow with that contention.
+    let tracks: Vec<i64> = (0..=1024).collect();
+    let ends = [-MAX_COORDINATE, MAX_COORDINATE];
+    let layer = horizontal(&tracks, &ends, MAX_FACTOR);
+    let path = |y| wire(ends[0], y, ends[1]);
+    let conflicts: Vec<_> = tracks[1..].iter().map(|&y| [path(0), path(y)]).collect();
+    let graph = Graph::new(&[layer], &[], &[], &conflicts).unwrap();
+    let nets: Vec<_> = tracks
+        .iter()
+        .map(|&y| net(&[(ends[0], y), (ends[1], y)]))
+        .collect();
+    let options = Options {
+        max_iterations: 200,
+        present_factor: MAX_FACTOR,
+        present_max: MAX_FACTOR,
+        history_increment: MAX_FACTOR,
+        ..Options::default()
+    };
+    assert_eq!(
+        route(&graph, &nets, &options),
+        Err(DetailedError::CostOverflow)
+    );
 }

@@ -122,8 +122,11 @@
 //! [`Options::present_factor`] and is multiplied by
 //! [`Options::present_growth`] after each iteration, up to
 //! [`Options::present_max`]. After each iteration with a violation, `h` of
-//! each move in a different-net violation grows by [`Options::history_increment`],
-//! and `n` of each node of those moves (or the shared node) grows by
+//! each move in a different-net violation grows by [`Options::history_increment`]
+//! times its cost (at least one). A via or a long wire can cost hundreds of
+//! database units. A fixed unit of history lets it win the same contested
+//! site for many passes before another route can compete. The history `n`
+//! of each node of those moves (or the shared node) grows by
 //! [`Options::node_history_increment`]. Many moves draw nearly the same metal
 //! at one node, such as the variants of a via, so history on one move alone
 //! lets a net step to a sibling move that conflicts in the same way.
@@ -141,6 +144,8 @@
 //!
 //! # Work limits and findings
 //!
+//! Negotiated path costs use exact `u128` arithmetic. A cost outside that
+//! range returns [`DetailedError::CostOverflow`].
 //! No limit depends on time. [`Options::max_iterations`] bounds the
 //! iterations, [`Options::max_expansions`] the nodes one search may settle
 //! and [`Options::expansion`] the guide. A run succeeds when every terminal
@@ -534,6 +539,8 @@ pub enum DetailedError {
         /// Index of the terminal in the net.
         terminal: usize,
     },
+    /// The negotiated cost of a move or path exceeds the search cost range.
+    CostOverflow,
     /// An option is outside its stated range.
     ParameterOutOfRange(&'static str),
 }
@@ -541,6 +548,7 @@ pub enum DetailedError {
 impl fmt::Display for DetailedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CostOverflow => f.write_str("negotiated routing cost exceeds the u128 range"),
             Self::EmptyGraph => f.write_str("the graph has no layer"),
             Self::TooManyLayers => write!(f, "more than {MAX_LAYERS} layers"),
             Self::EmptyLayer { layer } => write!(f, "layer {layer} has no track or no stop"),
@@ -1341,7 +1349,8 @@ pub struct Options {
     pub present_growth: u32,
     /// The largest present-use factor, at most [`MAX_FACTOR`].
     pub present_max: u32,
-    /// History added per violation and iteration, at most [`MAX_FACTOR`].
+    /// Move-history increment in multiples of the move cost (at least one),
+    /// per violation and iteration, at most [`MAX_FACTOR`].
     pub history_increment: u32,
     /// History added to each node of a different-net violation per iteration,
     /// in cost units (database units for the LEF/DEF inputs router), at most
@@ -1838,12 +1847,11 @@ fn route_within(
             if violation.nets[0] == violation.nets[1] {
                 let side = (iterations % 2) as usize;
                 let m = violation.moves[side];
-                // No present-use factor prices a same-net violation, so its
-                // history counts in the cost of the move itself.
                 history[m] += increment * u128::from(graph.cost(m)).max(1);
             } else {
-                history[violation.moves[0]] += increment;
-                history[violation.moves[1]] += increment;
+                for m in violation.moves {
+                    history[m] += increment * u128::from(graph.cost(m)).max(1);
+                }
                 let mut touched: Vec<usize> = match violation.node {
                     Some(node) => vec![node],
                     None => violation
@@ -2170,17 +2178,21 @@ impl Ctx<'_> {
         other_users(self.users, at_nodes, self.net) + u128::from(self.pressure[m])
     }
 
-    fn move_cost(&self, graph: &Graph, m: usize, cost: u128) -> u128 {
+    fn move_cost(&self, graph: &Graph, m: usize, cost: u128) -> Result<u128, DetailedError> {
         let nodes = graph.nodes_of(m);
         let base =
             cost + self.history[m] + nodes.iter().map(|&n| self.node_history[n]).sum::<u128>();
-        base + base.max(1) * self.present * self.contention(graph, m)
+        let pressure = self.present * self.contention(graph, m);
+        base.max(1)
+            .checked_mul(pressure)
+            .and_then(|penalty| base.checked_add(penalty))
+            .ok_or(DetailedError::CostOverflow)
     }
 
-    fn attachment_cost(&self, graph: &Graph, tip: Tip) -> u128 {
+    fn attachment_cost(&self, graph: &Graph, tip: Tip) -> Result<u128, DetailedError> {
         let base = u128::from(tip.cost);
         tip.attachment
-            .map_or(base, |m| self.move_cost(graph, m, base))
+            .map_or(Ok(base), |m| self.move_cost(graph, m, base))
     }
 }
 
@@ -2325,7 +2337,7 @@ impl Search {
             return Ok(Outcome::Inaccessible);
         }
         for &tip in targets {
-            let access = ctx.attachment_cost(graph, tip);
+            let access = ctx.attachment_cost(graph, tip)?;
             for state in graph.contacts.joined(tip.state) {
                 if self.wanted[state] != stamp || access < self.access[state] {
                     self.wanted[state] = stamp;
@@ -2335,7 +2347,7 @@ impl Search {
             }
         }
         for &node in &tree.nodes {
-            self.enter(graph, node, 0, Previous::Source(None), targets, ctx);
+            self.enter(graph, node, 0, Previous::Source(None), targets, ctx)?;
         }
         for (list, joined) in net.terminals.iter().zip(&tree.joined) {
             if *joined {
@@ -2343,11 +2355,11 @@ impl Search {
                     self.enter(
                         graph,
                         tip.state,
-                        ctx.attachment_cost(graph, tip),
+                        ctx.attachment_cost(graph, tip)?,
                         Previous::Source(tip.attachment),
                         targets,
                         ctx,
-                    );
+                    )?;
                 }
             }
         }
@@ -2369,7 +2381,9 @@ impl Search {
             settled += 1;
             let from = self.cost[at];
             if self.wanted[at] == stamp {
-                let reach = from + self.access[at];
+                let reach = from
+                    .checked_add(self.access[at])
+                    .ok_or(DetailedError::CostOverflow)?;
                 self.enter(
                     graph,
                     sink,
@@ -2377,7 +2391,7 @@ impl Search {
                     Previous::Step(at, self.attachment[at]),
                     targets,
                     ctx,
-                );
+                )?;
             }
             let node = graph.contacts.physical_node(at);
             for &m in graph.moves_at(node) {
@@ -2390,15 +2404,16 @@ impl Search {
                 if graph.contacts.join(at, graph.contacts.at(m, node))
                     && ctx.admits(graph, m, next)?
                 {
-                    let through = ctx.move_cost(graph, m, u128::from(graph.cost[m]));
+                    let through = ctx.move_cost(graph, m, u128::from(graph.cost[m]))?;
                     self.enter(
                         graph,
                         graph.contacts.at(m, next),
-                        from + through,
+                        from.checked_add(through)
+                            .ok_or(DetailedError::CostOverflow)?,
                         Previous::Step(at, Some(m)),
                         targets,
                         ctx,
-                    );
+                    )?;
                 }
             }
         };
@@ -2415,7 +2430,7 @@ impl Search {
         from: Previous,
         targets: &[Tip],
         ctx: &Ctx<'_>,
-    ) {
+    ) -> Result<(), DetailedError> {
         let stamp = self.stamp;
         if self.seen[node] != stamp || cost < self.cost[node] {
             self.seen[node] = stamp;
@@ -2427,8 +2442,10 @@ impl Search {
                 let physical = graph.contacts.physical_node(node);
                 heuristic(graph, physical, targets, ctx.min_wire)
             };
-            self.queue.push(Reverse((cost + h, node)));
+            let priority = cost.checked_add(h).ok_or(DetailedError::CostOverflow)?;
+            self.queue.push(Reverse((priority, node)));
         }
+        Ok(())
     }
 
     /// Walk back from the sink to the node the path starts from.
