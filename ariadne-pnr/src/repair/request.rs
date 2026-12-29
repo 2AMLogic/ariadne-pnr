@@ -17,7 +17,14 @@
 //!   "port_capacitance_ff": [ { "pin": "out", "capacitance_ff": 2.0 } ],
 //!   "max_capacitance_ff": [ { "cell": "BUF", "capacitance_ff": 6.0 } ],
 //!   "max_wire_length_dbu": 10000.0,
-//!   "max_fanout": 16
+//!   "max_fanout": 16,
+//!   "slew": {
+//!     "wire_resistance_ohm_per_dbu": 0.01,
+//!     "cell_drivers": [ { "cell": "BUF", "intrinsic_slew_ps": 10.0, "slew_ps_per_ff": 3.0 } ],
+//!     "port_drivers": [ { "pin": "in", "intrinsic_slew_ps": 20.0, "slew_ps_per_ff": 1.0 } ],
+//!     "max_transition_ps": 100.0,
+//!     "cell_max_transition_ps": [ { "cell": "BUF", "limit_ps": 80.0 } ]
+//!   }
 //! }
 //! ```
 //!
@@ -27,12 +34,18 @@
 //! `(cell, pin)` pair, a port or a cell may be named in its list once at
 //! most. The units are those of [`RepairOptions`].
 //!
+//! `slew` may be absent or `null`, which judges no slew. In it
+//! `wire_resistance_ohm_per_dbu` is required, as is every key of a list
+//! entry; the lists and `max_transition_ps` may be absent or `null`, and a
+//! cell or port is named in its list once at most. The units are those of
+//! [`SlewOptions`](super::SlewOptions).
+//!
 //! Two things are judged on a number as it is written, because reading it
 //! loses them. A capacitance below zero but too small to read as anything
 //! except `-0.0` is [`RequestError::Format`]; a zero written with a minus
 //! sign is zero. `max_fanout` is an integer, without a point or an
 //! exponent, of at most [`usize::MAX`].
-use super::RepairOptions;
+use super::{RepairOptions, SlewDriver, SlewOptions};
 use crate::check::json::{self, Value};
 use crate::cts::request::{list, number, object, optional, text};
 use std::collections::hash_map::{Entry, HashMap};
@@ -91,6 +104,7 @@ fn read(value: &Value, source: &str) -> Result<RepairOptions, RequestError> {
             "max_capacitance_ff",
             "max_wire_length_dbu",
             "max_fanout",
+            "slew",
         ],
     )
     .map_err(RequestError::Format)?;
@@ -112,7 +126,7 @@ fn written<'a>(members: &Written<'a>, name: &str) -> Option<&'a str> {
         .map(|(_, text)| *text)
 }
 
-/// The capacitance `key`. One written below zero that reads as `-0.0`, such
+/// The number `key`, a capacitance or a slew term. One written below zero that reads as `-0.0`, such
 /// as `-1e-400`, is refused here: no later check of the range can tell it
 /// from zero.
 fn capacitance(value: &Value, members: &Written, role: &str, key: &str) -> Result<f64, String> {
@@ -172,19 +186,91 @@ fn body(value: &Value, members: &Written) -> Result<RepairOptions, String> {
                     .ok_or_else(|| format!("{ROLE}: max_fanout must be a whole number"))
             })
             .transpose()?,
+        slew: optional(value, "slew")
+            .map(|found| slew(found, written(members, "slew").unwrap_or_default()))
+            .transpose()?,
     })
 }
 
-/// The list `name` as a map: each entry is an object of the `keys` that
-/// `key` reads and a `capacitance_ff`, and no key is named twice.
-fn capacitances<K: Eq + Hash>(
+/// The `slew` object, `source` its text.
+fn slew(value: &Value, source: &str) -> Result<SlewOptions, String> {
+    const ROLE: &str = "slew";
+    object(
+        value,
+        ROLE,
+        &[
+            "wire_resistance_ohm_per_dbu",
+            "cell_drivers",
+            "port_drivers",
+            "max_transition_ps",
+            "cell_max_transition_ps",
+        ],
+    )?;
+    let members = json::members(source);
+    Ok(SlewOptions {
+        wire_resistance_ohm_per_dbu: capacitance(
+            value,
+            &members,
+            ROLE,
+            "wire_resistance_ohm_per_dbu",
+        )?,
+        cell_drivers: drivers(value, &members, "cell_drivers", "cell")?,
+        port_drivers: drivers(value, &members, "port_drivers", "pin")?,
+        max_transition_ps: optional(value, "max_transition_ps")
+            .map(|_| number(value, ROLE, "max_transition_ps"))
+            .transpose()?,
+        cell_max_transition_ps: entries(
+            value,
+            &members,
+            "cell_max_transition_ps",
+            &["cell"],
+            &["limit_ps"],
+            |entry, _, role| {
+                Ok((
+                    text(entry, role, "cell")?.to_owned(),
+                    number(entry, role, "limit_ps")?,
+                ))
+            },
+        )?,
+    })
+}
+
+/// The list `name` of driver parameters, by the entry's `key`.
+fn drivers(
+    value: &Value,
+    members: &Written,
+    name: &str,
+    key: &str,
+) -> Result<HashMap<String, SlewDriver>, String> {
+    entries(
+        value,
+        members,
+        name,
+        &[key],
+        &["intrinsic_slew_ps", "slew_ps_per_ff"],
+        |entry, members, role| {
+            Ok((
+                text(entry, role, key)?.to_owned(),
+                SlewDriver {
+                    intrinsic_slew_ps: capacitance(entry, members, role, "intrinsic_slew_ps")?,
+                    slew_ps_per_ff: capacitance(entry, members, role, "slew_ps_per_ff")?,
+                },
+            ))
+        },
+    )
+}
+
+/// The list `name` as a map: each entry is an object of `allowed` keys that
+/// `read` turns into a key and a value, and no key is named twice.
+fn entries<K: Eq + Hash, V>(
     value: &Value,
     members: &Written,
     name: &str,
     keys: &[&str],
-    key: impl Fn(&Value, &str) -> Result<K, String>,
-) -> Result<HashMap<K, f64>, String> {
-    let allowed: Vec<&str> = keys.iter().copied().chain(["capacitance_ff"]).collect();
+    values: &[&str],
+    read: impl Fn(&Value, &Written, &str) -> Result<(K, V), String>,
+) -> Result<HashMap<K, V>, String> {
+    let allowed: Vec<&str> = keys.iter().chain(values).copied().collect();
     let mut map = HashMap::new();
     let texts = written(members, name).map_or_else(Vec::new, json::elements);
     for (index, entry) in list(value, ROLE, name)?.iter().enumerate() {
@@ -193,13 +279,36 @@ fn capacitances<K: Eq + Hash>(
         let members = texts
             .get(index)
             .map_or_else(Vec::new, |text| json::members(text));
-        let capacitance = capacitance(entry, &members, &role, "capacitance_ff")?;
-        match map.entry(key(entry, &role)?) {
-            Entry::Vacant(slot) => slot.insert(capacitance),
+        let (key, read) = read(entry, &members, &role)?;
+        match map.entry(key) {
+            Entry::Vacant(slot) => slot.insert(read),
             Entry::Occupied(_) => {
                 return Err(format!("{role}: its {} is named twice", keys.join("/")))
             }
         };
     }
     Ok(map)
+}
+
+/// The list `name` of capacitances: each entry is an object of the `keys`
+/// that `key` reads and a `capacitance_ff`, and no key is named twice.
+fn capacitances<K: Eq + Hash>(
+    value: &Value,
+    members: &Written,
+    name: &str,
+    keys: &[&str],
+    key: impl Fn(&Value, &str) -> Result<K, String>,
+) -> Result<HashMap<K, f64>, String> {
+    let values = ["capacitance_ff"];
+    entries(
+        value,
+        members,
+        name,
+        keys,
+        &values,
+        |entry, members, role| {
+            let capacitance = capacitance(entry, members, role, "capacitance_ff")?;
+            Ok((key(entry, role)?, capacitance))
+        },
+    )
 }

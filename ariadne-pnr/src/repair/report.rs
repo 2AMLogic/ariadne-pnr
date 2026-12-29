@@ -97,8 +97,26 @@ impl Items<NetReport> {
             w.end_object();
             w.key("slew");
             w.begin_object();
+            if let Some(estimate) = &net.slew_estimate {
+                w.key("worst_ps");
+                w.optional_float(estimate.worst_ps);
+                w.key("critical");
+                match &estimate.critical {
+                    Some(critical) => {
+                        w.begin_object();
+                        w.key("pin");
+                        w.string(&critical.pin);
+                        w.key("slew_ps");
+                        w.float(critical.slew_ps);
+                        w.key("limit_ps");
+                        w.float(critical.limit_ps);
+                        w.end_object();
+                    }
+                    None => w.null(),
+                }
+            }
             w.key("status");
-            w.string(Standing::Unverified.as_str());
+            net.slew.write(w);
             w.end_object();
             w.end_object();
         }

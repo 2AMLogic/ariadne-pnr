@@ -17,7 +17,7 @@ mod common;
 
 use ariadne_pnr::def::{Connection, Design, PinDirection};
 use ariadne_pnr::legalize;
-use ariadne_pnr::repair::{Edit, Guidance, Origin, Standing};
+use ariadne_pnr::repair::{Edit, Guidance, Origin, SlewDriver, SlewOptions, Standing};
 use common::*;
 use std::path::PathBuf;
 use std::process::Command;
@@ -323,6 +323,56 @@ fn the_edited_netlist_is_equivalent_and_a_broken_copy_is_not() {
     assert_eq!(broken, "not_equivalent");
     // The original netlist against itself is the control.
     assert_eq!(equivalent(&gold, &gold, "control"), "equivalent");
+}
+
+/// The same proof for edits the slew model alone asks for: the guidance
+/// states no violation and no overload, and a transition limit drives both
+/// the upsizing and the repeaters.
+#[test]
+fn a_netlist_edited_for_slew_is_equivalent() {
+    if !tools() {
+        return;
+    }
+    let design = design();
+    let mut options = options();
+    let driver = |slew_ps_per_ff| SlewDriver {
+        intrinsic_slew_ps: 10.0,
+        slew_ps_per_ff,
+    };
+    options.max_wire_length_dbu = None;
+    options.slew = Some(SlewOptions {
+        wire_resistance_ohm_per_dbu: 1.0,
+        cell_drivers: [("RBUF_1", 20.0), ("RBUF_2", 2.0), ("RBUF_4", 1.0)]
+            .into_iter()
+            .map(|(cell, per_ff)| (cell.to_owned(), driver(per_ff)))
+            .collect(),
+        port_drivers: [("p".to_owned(), driver(1.0))].into_iter().collect(),
+        max_transition_ps: Some(120.0),
+        ..SlewOptions::default()
+    });
+    let text = concat!(
+        "{\"design\":\"equiv\",\"summary\":{\"nets_truncated\":false},\"nets\":[],",
+        "\"violations\":[],",
+        "\"cell_groups\":[{\"cells\":[{\"name\":\"RBUF_1\",\"drive_ps_per_ff\":50.0,\"footprint\":\"RBUF\"},",
+        "{\"name\":\"RBUF_2\",\"drive_ps_per_ff\":25.0,\"footprint\":\"RBUF\"}]}],",
+        "\"buffer_cells\":[{\"name\":\"RBUF_2\",\"drive_ps_per_ff\":25.0,\"footprint\":\"RBUF\"}]}"
+    );
+    let guidance = Guidance::parse(text).unwrap();
+    let repaired = ariadne_pnr::repair::repair(&design, &library(), &guidance, &options).unwrap();
+    assert_eq!(model(&repaired.design, "b0"), "RBUF_2");
+    assert!(repaired
+        .report
+        .edits
+        .kept
+        .iter()
+        .any(|edit| matches!(edit, Edit::Repeater { .. })));
+    let status = equivalent(
+        &verilog(&design, ""),
+        &verilog(&repaired.design, ""),
+        "slew",
+    );
+    eprintln!("RESULT slew: {status}");
+    assert_eq!(status, "equivalent");
 }
 
 fn model<'a>(design: &'a Design, component: &str) -> &'a str {

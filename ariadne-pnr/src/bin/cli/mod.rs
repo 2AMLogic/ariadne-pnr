@@ -1,6 +1,7 @@
 //! What the stage commands (`ariadne-place-pins`, `ariadne-place`,
-//! `ariadne-repair`, `ariadne-cts`, `ariadne-route`, `ariadne-fill` and
-//! `ariadne-tap`) share: the arguments every design takes, the reading of its
+//! `ariadne-repair`, `ariadne-cts`, `ariadne-route`, `ariadne-fill`,
+//! `ariadne-tap` and `ariadne-verilog`) share: the arguments every design
+//! takes, the reading of its
 //! LEF files and its DEF, and the writing of its outputs as one set.
 //! `ariadne-init-floorplan` reads no DEF and uses the library, output and
 //! usage parts.
@@ -130,7 +131,7 @@ impl Common {
 }
 
 /// Checks that each flag's output is a different destination.
-pub fn distinct<'a>(outputs: impl Iterator<Item = (&'a str, &'a Path)>) -> Result<(), String> {
+pub fn distinct<'a>(outputs: impl IntoIterator<Item = (&'a str, &'a Path)>) -> Result<(), String> {
     let mut names = std::collections::HashMap::new();
     for (flag, path) in outputs {
         if let Some(first) = names.insert(destination(path), flag) {
@@ -266,6 +267,15 @@ pub fn emit(
             .map_err(|error| Failure::Output(format!("cannot write the DEF: {error}")))?;
         outputs.push((path.to_path_buf(), format!("{def}\n")));
     }
+    emit_texts(outputs, output, report)
+}
+
+/// [`emit`] on texts already made: each is written as it stands.
+pub fn emit_texts(
+    mut outputs: Vec<(PathBuf, String)>,
+    output: Option<&Path>,
+    report: &str,
+) -> Result<(), Failure> {
     if let Some(path) = output {
         outputs.push((path.to_path_buf(), format!("{report}\n")));
     }

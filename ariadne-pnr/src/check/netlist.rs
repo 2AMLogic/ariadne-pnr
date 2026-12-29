@@ -114,7 +114,7 @@ impl Netlist {
         let list = module.get("ports").ok_or("the module has no ports")?;
         for (name, port) in list.as_object().ok_or("ports must be an object")? {
             ports.push(Port {
-                name: name.clone(),
+                name: source_name(name),
                 direction: port.string("direction", "port")?.to_ascii_lowercase(),
                 numbering: Numbering::of(module, name, port)?,
                 bits: bits(port.get("bits").ok_or("port has no bits")?)?,
@@ -155,13 +155,13 @@ impl Netlist {
                     None => Numbering::default(),
                 };
                 connections.push(Pin {
-                    name: pin.clone(),
+                    name: source_name(pin),
                     numbering,
                     bits: bits(value)?,
                 });
             }
             instances.push(Instance {
-                name: name.clone(),
+                name: source_name(name),
                 cell: cell_type.to_owned(),
                 connections,
             });
@@ -221,6 +221,16 @@ impl Netlist {
                 .enumerate()
                 .map(move |(index, bit)| (bit, numbering.endpoint(&stem, index, bits.len())))
         })
+    }
+}
+
+/// A name as the source spells it. Yosys reports a user's identifier that
+/// begins with `$` or `\` with one more `\` before it, which tells it from
+/// the names Yosys makes itself.
+fn source_name(name: &str) -> String {
+    match name.strip_prefix('\\') {
+        Some(rest) if rest.starts_with(['$', '\\']) => rest.to_owned(),
+        _ => name.to_owned(),
     }
 }
 
@@ -337,6 +347,19 @@ mod tests {
             );
             let error = Netlist::from_yosys(&json::parse(&text).unwrap(), "top").unwrap_err();
             assert!(error.contains(complaint), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_name_yosys_marks_reads_as_the_source_spells_it() {
+        for (reported, name) in [
+            (r"\$abc$1$u0", "$abc$1$u0"),
+            (r"\\lead", r"\lead"),
+            (r"a\[0\]", r"a\[0\]"),
+            (r"\plain", r"\plain"),
+            ("$paramod", "$paramod"),
+        ] {
+            assert_eq!(source_name(reported), name);
         }
     }
 
