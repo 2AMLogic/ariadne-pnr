@@ -47,6 +47,13 @@ class Publication(unittest.TestCase):
         stage = json.loads(published.read_text())["stages"]["power"]
         self.assertEqual((stage["openroad_errors"], len(stage["openroad_diagnostics"])), (0, 20))
 
+    def test_a_failed_power_grid_prevents_publication(self):
+        verdicts = {"supplies": {"VPWR": "passed", "VGND": "failed: PSM-0069"}}
+        with patch.object(chain, "power_grid", return_value=verdicts):
+            with self.assertRaisesRegex(SystemExit, "check_power_grid VGND"):
+                chain.run("serv", self.work, None)
+        self.assertFalse((self.work / "serv" / "chain.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

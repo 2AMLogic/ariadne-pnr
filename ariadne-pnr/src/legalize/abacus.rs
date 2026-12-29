@@ -256,21 +256,59 @@ pub(crate) fn legalize_with(
         &movables,
         &obstacles,
         &barriers,
+        false,
         &mut stats,
     );
     if result.is_err() && !barriers.is_empty() {
         // Separate runs commit earlier cells to one side. A second attempt
         // in the original runs can move a cluster across the separator or
         // identify the rectangle and charge that prevented that move.
-        let retry = assign(&model, &confinement, &movables, &obstacles, &[], &mut stats);
-        if !matches!(
-            retry,
-            Err(LegalizeError::Unassigned { .. } | LegalizeError::UnassignedInRegion { .. })
-        ) {
+        let retry = assign(
+            &model,
+            &confinement,
+            &movables,
+            &obstacles,
+            &[],
+            false,
+            &mut stats,
+        );
+        if !unassigned(&retry) {
+            result = retry;
+        }
+    }
+    if unassigned(&result) {
+        // Narrow cells taken in x order can use up the only runs that hold a
+        // wide one. A last attempt takes the widest first; as that leaves x
+        // order, a cell may also go in ahead of cells already assigned. A
+        // failure here reports the first attempt's error.
+        movables.sort_by(|a, b| {
+            b.sites
+                .cmp(&a.sites)
+                .then_with(|| a.x.cmp(&b.x))
+                .then_with(|| a.y.cmp(&b.y))
+                .then_with(|| key(a).cmp(key(b)))
+        });
+        let retry = assign(
+            &model,
+            &confinement,
+            &movables,
+            &obstacles,
+            &barriers,
+            true,
+            &mut stats,
+        );
+        if retry.is_ok() {
             result = retry;
         }
     }
     result.map(|design| Legalized { design, stats })
+}
+
+fn unassigned(result: &Result<Design, LegalizeError>) -> bool {
+    matches!(
+        result,
+        Err(LegalizeError::Unassigned { .. } | LegalizeError::UnassignedInRegion { .. })
+    )
 }
 
 fn assign(
@@ -279,6 +317,7 @@ fn assign(
     movables: &[Movable],
     obstacles: &[Rect],
     barriers: &[Rect],
+    insert: bool,
     stats: &mut Stats,
 ) -> Result<Design, LegalizeError> {
     let design = model.design;
@@ -423,7 +462,7 @@ fn assign(
                         let (mut chosen, gaps) = match fitted {
                             Ok(trial) => {
                                 let relocated = trial.relocated;
-                                (Some(trial), relocated)
+                                (Some(trial), relocated || insert)
                             }
                             Err(error) => {
                                 blocked = blocked.take().or(error);
@@ -811,13 +850,6 @@ impl CapBudgets<'_> {
         caps: &[usize],
         mut appended: Appended,
     ) -> Result<Fitted, Option<Shortfall>> {
-        if caps.is_empty() {
-            return Ok(Fitted {
-                appended,
-                occupancy: Vec::new(),
-                relocated: false,
-            });
-        }
         let cluster = &mut appended.cluster;
         let low = segment.clusters[..appended.replace.start]
             .last()
@@ -829,6 +861,15 @@ impl CapBudgets<'_> {
             - cluster.w;
         if low > high {
             return Err(None);
+        }
+        // An append merged as far as it must go is already between its
+        // neighbours; a cluster put into a gap need not be.
+        if caps.is_empty() && (low..=high).contains(&segment.snap(&cluster.start)) {
+            return Ok(Fitted {
+                appended,
+                occupancy: Vec::new(),
+                relocated: false,
+            });
         }
         let remaining: Vec<(usize, i128)> = caps
             .iter()

@@ -2796,3 +2796,44 @@ fn a_cap_collision_moves_abutting_cells_together() {
     }
     assert!(verify(&legal.design, &library).unwrap().is_legal());
 }
+
+#[test]
+fn a_wide_cell_that_comes_late_still_gets_the_only_run_that_holds_it() {
+    // Well taps cut rows like this: runs of three and six sites. In x order
+    // the narrow cell takes the wider run, leaving no four sites anywhere.
+    let input = design(
+        (10 * SITE, ROW),
+        rows(1, 10),
+        vec![
+            fixed("tap", "W1", 3 * SITE, 0, N),
+            placed("narrow", "W3", 4 * SITE, 0, N),
+            placed("wide", "W4", 6 * SITE, 0, N),
+        ],
+    );
+    let legal = legalize(&input, &library(), &HashMap::new())
+        .expect("there is a legal placement")
+        .design;
+    audit(&legal);
+    assert_eq!(location(&legal, "narrow").location, (0, 0));
+    assert_eq!(location(&legal, "wide").location, (6 * SITE, 0));
+}
+
+#[test]
+fn a_cell_put_ahead_of_assigned_ones_overlaps_none_of_them() {
+    // Runs of 9 and 12 sites around a tap. The wide cells go first, and the
+    // narrow ones are wanted left of, inside and between them.
+    let mut components = vec![
+        fixed("tap", "W1", 9 * SITE, 0, N),
+        placed("wide0", "W4", 3 * SITE, 0, N),
+        placed("wide1", "W4", 14 * SITE, 0, N),
+        placed("late", "W4", 18 * SITE, 0, N),
+    ];
+    for (index, x) in [0, 4, 8, 12].into_iter().enumerate() {
+        components.push(placed(&format!("n{index}"), "W2", x * SITE, 0, N));
+    }
+    let input = design((22 * SITE, ROW), rows(1, 22), components);
+    let legal = legalize(&input, &library(), &HashMap::new())
+        .expect("there is a legal placement")
+        .design;
+    audit(&legal);
+}

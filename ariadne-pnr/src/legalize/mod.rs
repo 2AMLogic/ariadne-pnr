@@ -198,8 +198,11 @@
 //! # Limitations
 //!
 //! - The row assignment is greedy. Cluster trials keep previously assigned
-//!   cells in their intervals. A feasible design can fail when a late cell
-//!   needs a wider free run or more of a rectangle's budget than remains.
+//!   cells in their intervals. When a cell finds no run, one further attempt
+//!   takes the cells widest first, then by target, and also tries the gaps
+//!   between clusters; its displacement is usually larger. A feasible design
+//!   can still fail when a late cell needs a wider free run or more of a
+//!   rectangle's budget than remains.
 //! - Movable cells are one row high, a whole number of sites wide, and their
 //!   macro names its `SITE`. Taller movable cells are
 //!   [`LegalizeError::UnsupportedMultiHeight`]. Tall `FIXED` and `COVER`

@@ -44,10 +44,18 @@
 //!   `width`. The die must be a rectangle that holds every strap across.
 //! - **Vias** join two wires of one net that cross on different layers, when
 //!   each wire's centre line lies within the other's extent. `vias` names LEF
-//!   `VIA`s, at most one for each pair of conductor layers; layers further
-//!   apart are joined by the chain of them, stacked at the crossing. A via no
-//!   chain uses is an error. At each crossing, the stack's pads and cuts must
-//!   provide a continuous metal connection between those two wires.
+//!   `VIA`s or `VIARULE ... GENERATE` rules, at most one for each pair of
+//!   conductor layers; layers further apart are joined by the chain of them,
+//!   stacked at the crossing. A name no chain uses is an error. At each
+//!   crossing, the stack's pads and cuts must provide a continuous metal
+//!   connection between those two wires. A name that is both is the `VIA`.
+//! - **Generated vias.** A rule gives each crossing the most cut columns and
+//!   rows that fit, with its enclosures, inside the vertical wire's width and
+//!   the horizontal wire's width, and at least one of each (at most 64). The
+//!   two `ENCLOSURE` values of a layer are read as x then y, so of a rule's
+//!   orientations the request picks one by name. The via is written to the
+//!   DEF `VIAS` section as `<rule>_<rows>x<columns>` with `+ VIARULE`. A rule
+//!   with a `WIDTH` range is an error. `ARRAYSPACING` is not applied.
 //!
 //! # Obstructions
 //!
@@ -135,7 +143,7 @@ pub struct Request {
     pub supplies: Vec<Supply>,
     pub rails: Rails,
     pub straps: Vec<Strap>,
-    /// LEF `VIA` names.
+    /// LEF `VIA` or `VIARULE ... GENERATE` names.
     pub vias: Vec<String>,
 }
 
@@ -179,7 +187,7 @@ pub enum PowerError {
     UnknownLayer(String),
     /// A layer that cannot carry what the request puts on it.
     IncompatibleLayer { layer: String, reason: &'static str },
-    /// A via the request names is not a LEF `VIA`.
+    /// A via the request names is not a LEF `VIA` or generate rule.
     UnknownVia(String),
     /// Vias that do not join the layers the request needs joined.
     IncompatibleVia(String),
@@ -221,7 +229,10 @@ impl fmt::Display for PowerError {
             Self::IncompatibleLayer { layer, reason } => {
                 write!(f, "incompatible layer {layer}: {reason}")
             }
-            Self::UnknownVia(via) => write!(f, "unknown via: the LEF declares no VIA {via}"),
+            Self::UnknownVia(via) => write!(
+                f,
+                "unknown via: the LEF declares no VIA or VIARULE GENERATE {via}"
+            ),
             Self::IncompatibleVia(message) => write!(f, "incompatible via layers: {message}"),
             Self::InvalidDimension(message) => write!(f, "invalid dimension: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported design: {message}"),

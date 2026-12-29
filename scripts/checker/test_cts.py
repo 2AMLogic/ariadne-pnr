@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -272,6 +273,25 @@ class Model(unittest.TestCase):
     def test_layer_rc_units(self):
         setup = "set_layer_rc -layer met3 -capacitance 2e-04 -resistance 1.5e-04\n"
         resistance, capacitance = cts.layer_rc(setup, "met3")
+        self.assertAlmostEqual(resistance, 0.15)
+        self.assertAlmostEqual(capacitance, 0.2)
+
+
+class OtherLibraryStyle(unittest.TestCase):
+    """GF180MCU spells group names bare, states one `capacitance` per input
+    and writes its RC values resistance first."""
+
+    def test_bare_names_and_a_single_capacitance(self):
+        liberty = re.sub(r'\b(cell|pin) \("([^"]+)"\)', r"\1(\2)", LIBERTY)
+        liberty = liberty.replace("rise_capacitance :", "capacitance :")
+        self.assertNotEqual(liberty, LIBERTY)
+        self.assertEqual(
+            cts.buffer_model(liberty, "buf", slew=0.2), cts.buffer_model(LIBERTY, "buf", slew=0.2)
+        )
+
+    def test_rc_values_in_either_order(self):
+        setup = "set_layer_rc -layer Metal4 -resistance 1.5e-04 -capacitance 2e-04\n"
+        resistance, capacitance = cts.layer_rc(setup, "Metal4")
         self.assertAlmostEqual(resistance, 0.15)
         self.assertAlmostEqual(capacitance, 0.2)
 

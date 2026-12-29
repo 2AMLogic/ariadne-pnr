@@ -45,24 +45,33 @@ def group(text, header):
     sys.exit(f"the Liberty group {header} does not close")
 
 
+# Liberty group names may be quoted or bare: the SKY130 and GF180MCU libraries
+# differ.
 def cell_group(liberty, cell):
-    return group(liberty, rf'\bcell \("{re.escape(cell)}"\)')
+    return group(liberty, rf'\bcell\s*\(\s*"?{re.escape(cell)}"?\s*\)')
 
 
 def pin_group(cell, pin):
-    return group(cell, rf'\bpin \("{re.escape(pin)}"\)')
+    return group(cell, rf'\bpin\s*\(\s*"?{re.escape(pin)}"?\s*\)')
 
 
 def attribute(body, name):
-    match = re.search(rf'^\s*{name} : "?([^";]+)"?;', body, re.M)
+    match = re.search(rf'^\s*{name}\s*:\s*"?([^";]+?)"?\s*;', body, re.M)
     if not match:
         sys.exit(f"the Liberty group has no attribute {name}")
     return match[1]
 
 
+def input_capacitance(pin):
+    """The rising-edge capacitance of an input pin, in the library's unit. A
+    library that states no edge-specific value states `capacitance`."""
+    named = "rise_capacitance" if re.search(r"^\s*rise_capacitance :", pin, re.M) else "capacitance"
+    return float(attribute(pin, named))
+
+
 def table(timing, name):
     """A two-axis table: the input transitions, the loads and the rows."""
-    body = group(timing, rf'\b{name} \("[^"]*"\)')
+    body = group(timing, rf'\b{name}\s*\([^)]*\)')
 
     def numbers(text):
         return [float(value) for value in text.split(",")]
@@ -118,7 +127,7 @@ def buffer_model(liberty, cell, matched=False, slew=SLEW_NS):
     body = cell_group(liberty, cell)
     directions = {
         name: attribute(pin_group(body, name), "direction")
-        for name in re.findall(r'^\s*pin \("([^"]+)"\)', body, re.M)
+        for name in re.findall(r'^\s*pin\s*\(\s*"?([^")\s]+)"?\s*\)', body, re.M)
     }
     inputs = [name for name, direction in directions.items() if direction == "input"]
     outputs = [name for name, direction in directions.items() if direction == "output"]
@@ -126,9 +135,9 @@ def buffer_model(liberty, cell, matched=False, slew=SLEW_NS):
         sys.exit(f"{cell} is not a buffer")
     (input_pin,), (output_pin,) = inputs, outputs
     output = pin_group(body, output_pin)
-    if attribute(output, "function") != f"({input_pin})":
+    if attribute(output, "function") not in (input_pin, f"({input_pin})"):
         sys.exit(f"{cell} does not have a non-inverting function")
-    timing = group(output, r"\btiming \(\)")
+    timing = group(output, r"\btiming\s*\(\)")
     limit = float(attribute(output, "max_capacitance"))
     if matched:
         loads, transitions = at_slew(table(timing, "rise_transition"), slew)
@@ -142,7 +151,7 @@ def buffer_model(liberty, cell, matched=False, slew=SLEW_NS):
         "cell": cell,
         "input": input_pin,
         "output": output_pin,
-        "input_capacitance_ff": float(attribute(pin_group(body, input_pin), "rise_capacitance")) * 1000,
+        "input_capacitance_ff": input_capacitance(pin_group(body, input_pin)) * 1000,
         "drive_resistance_ohm": slope * 1000,
         "intrinsic_delay_fs": intercept * 1e6,
         "max_load_ff": limit * 1000,
@@ -170,7 +179,7 @@ def slew_model(liberty, cell, slew=SLEW_NS):
     entry, _ = buffer_model(liberty, cell, slew=slew)
     output = pin_group(cell_group(liberty, cell), entry["output"])
     limit = entry["max_load_ff"] / 1000
-    loads, transitions = at_slew(table(group(output, r"\btiming \(\)"), "rise_transition"), slew)
+    loads, transitions = at_slew(table(group(output, r"\btiming\s*\(\)"), "rise_transition"), slew)
     points = [(x, y) for x, y in zip(loads, transitions) if x < limit]
     points.append((limit, interpolate(loads, transitions, limit)))
     intercept, slope = fit(points)
@@ -184,12 +193,11 @@ def slew_model(liberty, cell, slew=SLEW_NS):
 def layer_rc(setup, layer):
     """The resistance (ohm/um) and capacitance (fF/um) that an OpenROAD RC
     script sets for a layer, its values in kohm/um and pF/um."""
-    match = re.search(
-        rf"^set_layer_rc -layer {layer} -capacitance (\S+) -resistance (\S+)\s*$", setup, re.M
-    )
-    if not match:
+    match = re.search(rf"^set_layer_rc -layer {layer} (.+?)\s*$", setup, re.M)
+    values = dict(re.findall(r"-(resistance|capacitance) (\S+)", match[1])) if match else {}
+    if len(values) != 2:
         sys.exit(f"the RC script sets no layer {layer}")
-    return float(match[2]) * 1000, float(match[1]) * 1000
+    return float(values["resistance"]) * 1000, float(values["capacitance"]) * 1000
 
 
 # --- DEF connectivity --------------------------------------------------------
@@ -326,16 +334,16 @@ def clock_loads(components, nets, net, port, liberty):
             sys.exit(f"clock net {net} drives the port {pin}; no capacitance is chosen for a port")
         master = components[name]
         body = pin_group(cell_group(liberty, master), pin)
-        pins[master, pin] = float(attribute(body, "rise_capacitance")) * 1000
+        pins[master, pin] = input_capacitance(body) * 1000
         clocked.add(name)
         sinks.append(spelling(end))
     return pins, sorted(sinks), clocked
 
 
-def cts_request(text, net, setup, buffers, pins):
+def cts_request(text, net, setup, buffers, pins, wire_layer=WIRE_LAYER):
     """The `ariadne-pnr/cts-request/1` document for `net` of the DEF `text`,
     with the wire parasitics that the RC script `setup` states."""
-    resistance, capacitance = layer_rc(setup, WIRE_LAYER)
+    resistance, capacitance = layer_rc(setup, wire_layer)
     dbu = int(re.search(r"^UNITS DISTANCE MICRONS (\d+) ;$", text, re.M)[1])
     return {
         "schema": "ariadne-pnr/cts-request/1",

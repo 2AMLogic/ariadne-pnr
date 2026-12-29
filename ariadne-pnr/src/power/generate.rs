@@ -11,10 +11,10 @@ use crate::check::wiring::{
 use crate::def::{
     self, Blockage, BlockagePurpose, Component, Connection, Design, Net, NetKind, Orientation, Pin,
     PinDirection, PinName, PinRule, PinShape, Placement, Port, Position, Route, RoutePoint,
-    RouteSegment, RouteStatus, Use, ViaGeometry, ViaReference, EVERY_COMPONENT,
+    RouteSegment, RouteStatus, Use, ViaDefinition, ViaGeometry, ViaReference, EVERY_COMPONENT,
 };
 use crate::geometry::{on_component, polygon_meets_span};
-use crate::lef::{Direction, LayerKind, Macro, MacroClass, PinUse, Shape, Technology};
+use crate::lef::{Direction, LayerKind, Macro, MacroClass, PinUse, Shape, Technology, ViaRule};
 use crate::route::{patch_candidates, ShapeIndex, ShapeIndexEntry};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -98,12 +98,29 @@ impl Wire {
     }
 }
 
-/// A LEF via by its two conductor layers, lower first, with the shapes about
-/// its origin in doubled units.
+/// A requested name: a fixed via, or a rule to generate vias from.
+struct ViaSource<'a> {
+    name: String,
+    conductors: (usize, usize),
+    form: ViaForm<'a>,
+}
+
+enum ViaForm<'a> {
+    Fixed(Vec<(usize, Rect)>),
+    Rule(&'a ViaRule),
+}
+
+/// The most cut rows or columns of a generated via.
+const MAX_ARRAY_SIDE: i64 = 64;
+
+/// A via by its two conductor layers, lower first, with the shapes about its
+/// origin in doubled units.
 struct ViaKind {
     name: String,
     conductors: (usize, usize),
     shapes: Vec<(usize, Rect)>,
+    /// The DEF `VIAS` entry of a via generated from a rule.
+    definition: Option<def::Via>,
 }
 
 /// One via placed in the grid.
@@ -356,33 +373,59 @@ impl ViaChain {
     }
 }
 
+/// The layer pair of a crossing, lower first, and the x and y extent its
+/// wires share: the vertical wire's width and the horizontal wire's.
+type Crossing = (usize, usize, i64, i64);
+
+fn crossing(horizontal: &Wire, vertical: &Wire) -> Crossing {
+    let (a, b) = (horizontal.layer, vertical.layer);
+    (a.min(b), a.max(b), vertical.width, horizontal.width)
+}
+
 /// The via chains the request's vias form, and their checks.
 struct Vias {
     kinds: Vec<ViaKind>,
-    /// The kinds that join a layer pair, lower layer first.
-    chains: BTreeMap<(usize, usize), ViaChain>,
+    /// The kinds that join the layers of a crossing, stacked from the lower.
+    chains: BTreeMap<Crossing, ViaChain>,
 }
 
-fn vias(design: &Design, technology: &Technology, request: &Request) -> Result<Vec<ViaKind>> {
-    let mut kinds: Vec<ViaKind> = Vec::new();
+fn via_sources<'a>(
+    design: &Design,
+    technology: &'a Technology,
+    request: &Request,
+) -> Result<Vec<ViaSource<'a>>> {
+    let mut sources: Vec<ViaSource> = Vec::new();
     for name in &request.vias {
-        let via = technology
-            .vias
-            .iter()
-            .find(|via| via.name == *name)
-            .ok_or_else(|| PowerError::UnknownVia(name.clone()))?;
-        if design.vias.iter().any(|via| via.name == *name) {
-            return Err(conflict(format!(
-                "the DEF defines its own via {name}, which would replace the LEF via"
-            )));
-        }
-        let shapes = lef_via_shapes(via, technology, design.scale)
-            .map_err(|(_, message)| PowerError::IncompatibleVia(message))?;
-        let mut conductors: Vec<usize> = shapes
-            .iter()
-            .map(|&(layer, _)| layer)
-            .filter(|&layer| !matches!(technology.layers[layer].kind, LayerKind::Cut(_)))
-            .collect();
+        let (mut conductors, form) =
+            if let Some(via) = technology.vias.iter().find(|via| via.name == *name) {
+                if design.vias.iter().any(|via| via.name == *name) {
+                    return Err(conflict(format!(
+                        "the DEF defines its own via {name}, which would replace the LEF via"
+                    )));
+                }
+                let shapes = lef_via_shapes(via, technology, design.scale)
+                    .map_err(|(_, message)| PowerError::IncompatibleVia(message))?;
+                let conductors: Vec<usize> = shapes
+                    .iter()
+                    .map(|&(layer, _)| layer)
+                    .filter(|&layer| !matches!(technology.layers[layer].kind, LayerKind::Cut(_)))
+                    .collect();
+                (conductors, ViaForm::Fixed(shapes))
+            } else if let Some(rule) = technology.via_rules.iter().find(|r| r.name == *name) {
+                if rule.routing.iter().any(|side| side.width.is_some()) {
+                    return Err(PowerError::IncompatibleVia(format!(
+                        "{name} has a WIDTH range, which the stage does not apply"
+                    )));
+                }
+                let conductors = rule
+                    .routing
+                    .iter()
+                    .map(|side| layer_index(technology, &side.name))
+                    .collect::<Result<_>>()?;
+                (conductors, ViaForm::Rule(rule))
+            } else {
+                return Err(PowerError::UnknownVia(name.clone()));
+            };
         conductors.sort_unstable();
         conductors.dedup();
         let &[low, high] = conductors.as_slice() else {
@@ -390,30 +433,122 @@ fn vias(design: &Design, technology: &Technology, request: &Request) -> Result<V
                 "{name} does not join two conductor layers"
             )));
         };
-        if let Some(other) = kinds.iter().find(|k| k.conductors == (low, high)) {
+        if let Some(other) = sources.iter().find(|k| k.conductors == (low, high)) {
             return Err(PowerError::IncompatibleVia(format!(
                 "{} and {name} join the same layers",
                 other.name
             )));
         }
-        kinds.push(ViaKind {
+        sources.push(ViaSource {
             name: name.clone(),
             conductors: (low, high),
-            shapes,
+            form,
         });
     }
-    Ok(kinds)
+    Ok(sources)
+}
+
+/// The array a rule gives a crossing of `width` by `height`: as many cuts
+/// each way as fit with the rule's enclosures on both conductors, and at
+/// least one.
+fn generated_via(
+    rule: &ViaRule,
+    technology: &Technology,
+    (width, height): (i64, i64),
+) -> Result<(def::Via, Vec<(usize, Rect)>)> {
+    let invalid = || {
+        PowerError::IncompatibleVia(format!(
+            "{} gives no cut array: its cut RECT, SPACING or ENCLOSURE cannot be built",
+            rule.name
+        ))
+    };
+    let [a, b] = [&rule.routing[0], &rule.routing[1]];
+    let (bottom, top) = if layer_index(technology, &a.name)? < layer_index(technology, &b.name)? {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let [(x0, y0), (x1, y1)] = rule.cut.rect;
+    let cut = (
+        x1.checked_sub(x0).ok_or_else(invalid)?.saturating_abs(),
+        y1.checked_sub(y0).ok_or_else(invalid)?.saturating_abs(),
+    );
+    let enclosure = [bottom.enclosure, top.enclosure];
+    // The count along one side and the edge-to-edge spacing of its cuts.
+    let side = |length: i64, cut: i64, pitch: i64, enclosure: i64| {
+        let sizes = 1..=MAX_LENGTH;
+        if !sizes.contains(&cut)
+            || !sizes.contains(&pitch)
+            || pitch < cut
+            || cut % 2 != 0
+            || !(0..=MAX_LENGTH).contains(&enclosure)
+        {
+            return Err(invalid());
+        }
+        let spare = length - 2 * enclosure - cut;
+        let count = (spare.max(0) / pitch + 1).min(MAX_ARRAY_SIDE);
+        Ok((count, pitch - cut))
+    };
+    let (columns, space_x) = side(
+        width,
+        cut.0,
+        rule.cut.spacing.0,
+        enclosure[0].0.max(enclosure[1].0),
+    )?;
+    let (rows, space_y) = side(
+        height,
+        cut.1,
+        rule.cut.spacing.1,
+        enclosure[0].1.max(enclosure[1].1),
+    )?;
+    let layers = [&bottom.name, &rule.cut.name, &top.name];
+    let definition = def::Via {
+        name: format!("{}_{rows}x{columns}", rule.name),
+        definition: ViaDefinition::Generated(Box::new(def::GeneratedVia {
+            rule: rule.name.clone(),
+            cut_size: cut,
+            layers: layers.map(Clone::clone),
+            cut_spacing: (space_x, space_y),
+            enclosure,
+            row_col: Some((rows, columns)),
+            origin: None,
+            offset: None,
+            pattern: None,
+        })),
+    };
+    // Doubled units: the array's half extent is its full extent in DBU.
+    let half_x =
+        i128::from(columns) * i128::from(cut.0) + i128::from(columns - 1) * i128::from(space_x);
+    let half_y = i128::from(rows) * i128::from(cut.1) + i128::from(rows - 1) * i128::from(space_y);
+    let mut shapes = Vec::new();
+    let cut_layer = layer_index(technology, &rule.cut.name)?;
+    for row in 0..i128::from(rows) {
+        for column in 0..i128::from(columns) {
+            let x = -half_x + 2 * column * i128::from(rule.cut.spacing.0);
+            let y = -half_y + 2 * row * i128::from(rule.cut.spacing.1);
+            shapes.push((
+                cut_layer,
+                [x, y, x + 2 * i128::from(cut.0), y + 2 * i128::from(cut.1)],
+            ));
+        }
+    }
+    for (conductor, (ex, ey)) in [bottom, top].into_iter().zip(enclosure) {
+        let x = half_x + 2 * i128::from(ex);
+        let y = half_y + 2 * i128::from(ey);
+        shapes.push((layer_index(technology, &conductor.name)?, [-x, -y, x, y]));
+    }
+    Ok((definition, shapes))
 }
 
 /// The vias that lead from `low` up to `high`, stepping upwards only.
-fn chain(kinds: &[ViaKind], low: usize, high: usize) -> Option<Vec<usize>> {
+fn chain(sources: &[ViaSource], low: usize, high: usize) -> Option<Vec<usize>> {
     if low == high {
         return Some(Vec::new());
     }
-    for (index, kind) in kinds.iter().enumerate() {
-        let (from, to) = kind.conductors;
+    for (index, source) in sources.iter().enumerate() {
+        let (from, to) = source.conductors;
         if from == low && to <= high {
-            if let Some(mut rest) = chain(kinds, to, high) {
+            if let Some(mut rest) = chain(sources, to, high) {
                 rest.insert(0, index);
                 return Some(rest);
             }
@@ -423,32 +558,70 @@ fn chain(kinds: &[ViaKind], low: usize, high: usize) -> Option<Vec<usize>> {
 }
 
 impl Vias {
-    /// Chains for every pair of layers on which wires of one net may cross.
+    /// Chains for every crossing of wires of one net.
     fn new(
-        kinds: Vec<ViaKind>,
-        pairs: &BTreeSet<(usize, usize)>,
+        sources: &[ViaSource],
+        crossings: &BTreeSet<Crossing>,
+        design: &Design,
         technology: &Technology,
     ) -> Result<Self> {
+        let mut kinds: Vec<ViaKind> = Vec::new();
+        let mut names: HashMap<String, usize> = HashMap::new();
         let mut chains = BTreeMap::new();
-        let mut used = vec![false; kinds.len()];
-        for &key in pairs {
-            let found = chain(&kinds, key.0, key.1).ok_or_else(|| {
+        let mut used = vec![false; sources.len()];
+        for &key in crossings {
+            let (low, high, width, height) = key;
+            let found = chain(sources, low, high).ok_or_else(|| {
                 PowerError::IncompatibleVia(format!(
                     "no chain of the requested vias joins {} and {}",
-                    technology.layers[key.0].name, technology.layers[key.1].name
+                    technology.layers[low].name, technology.layers[high].name
                 ))
             })?;
-            for &index in &found {
+            let mut stack = Vec::with_capacity(found.len());
+            for index in found {
                 used[index] = true;
+                let source = &sources[index];
+                let (definition, shapes) = match &source.form {
+                    ViaForm::Fixed(shapes) => (None, shapes.clone()),
+                    ViaForm::Rule(rule) => {
+                        let (via, shapes) = generated_via(rule, technology, (width, height))?;
+                        (Some(via), shapes)
+                    }
+                };
+                let name = definition
+                    .as_ref()
+                    .map_or_else(|| source.name.clone(), |via| via.name.clone());
+                let kind = match names.get(&name) {
+                    Some(&kind) => kind,
+                    None => {
+                        if definition.is_some()
+                            && (design.vias.iter().any(|via| via.name == name)
+                                || technology.vias.iter().any(|via| via.name == name))
+                        {
+                            return Err(conflict(format!(
+                                "a via named {name} already exists, so none can be generated"
+                            )));
+                        }
+                        names.insert(name.clone(), kinds.len());
+                        kinds.push(ViaKind {
+                            name,
+                            conductors: source.conductors,
+                            shapes,
+                            definition,
+                        });
+                        kinds.len() - 1
+                    }
+                };
+                stack.push(kind);
             }
             let components = via_stack_components(
-                found.iter().map(|&i| kinds[i].shapes.as_slice()),
+                stack.iter().map(|&i| kinds[i].shapes.as_slice()),
                 technology,
             );
             chains.insert(
                 key,
                 ViaChain {
-                    kinds: found,
+                    kinds: stack,
                     components,
                 },
             );
@@ -456,7 +629,7 @@ impl Vias {
         if let Some(index) = used.iter().position(|used| !used) {
             return Err(PowerError::IncompatibleVia(format!(
                 "{} joins no layers that the rails and straps need joined",
-                kinds[index].name
+                sources[index].name
             )));
         }
         Ok(Self { kinds, chains })
@@ -738,8 +911,7 @@ fn connect(wires: &[Wire], vias: &Vias, request: &Request) -> Result<Vec<Placed>
             if a.layer == b.layer {
                 continue;
             }
-            let key = (a.layer.min(b.layer), a.layer.max(b.layer));
-            let stack = &vias.chains[&key];
+            let stack = &vias.chains[&crossing(a, b)];
             if !stack.joins(a, b) {
                 let names: Vec<_> = stack
                     .kinds
@@ -1566,7 +1738,7 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
         [(a, b), (c, d)]
     }))
     .expect("there is a row");
-    let kinds = vias(design, technology, request)?;
+    let sources = via_sources(design, technology, request)?;
     let obstacles = obstacles(design, technology)?;
     let bottom = bottom_supply(design, technology, request, &rows)?;
     let mut wires = rail_wires(&rows, bottom, rail_layer, request, &obstacles)?;
@@ -1576,25 +1748,26 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
     }
     // A cut strap is reported as such, ahead of what it leaves unconnected.
     check_clear(&wires[rails..], &[], &[], &obstacles, &[], request)?;
-    // The layer pairs on which a horizontal and a vertical wire may cross.
-    let layers = |horizontal| -> BTreeSet<(usize, usize)> {
+    // The crossings of a horizontal and a vertical wire of one supply, by
+    // the distinct layers and widths.
+    let forms = |horizontal| -> BTreeSet<(usize, usize, i64)> {
         wires
             .iter()
             .filter(|w| w.horizontal == horizontal)
-            .map(|w| (w.supply, w.layer))
+            .map(|w| (w.supply, w.layer, w.width))
             .collect()
     };
-    let (flat, upright) = (layers(true), layers(false));
-    let pairs: BTreeSet<(usize, usize)> = flat
+    let (flat, upright) = (forms(true), forms(false));
+    let crossings: BTreeSet<Crossing> = flat
         .iter()
-        .flat_map(|&(supply, a)| {
+        .flat_map(|&(supply, a, height)| {
             upright
                 .iter()
-                .filter(move |&&(other, b)| other == supply && a != b)
-                .map(move |&(_, b)| (a.min(b), a.max(b)))
+                .filter(move |&&(other, b, _)| other == supply && a != b)
+                .map(move |&(_, b, width)| (a.min(b), a.max(b), width, height))
         })
         .collect();
-    let vias = Vias::new(kinds, &pairs, technology)?;
+    let vias = Vias::new(&sources, &crossings, design, technology)?;
     let placed = connect(&wires, &vias, request)?;
     let foreign = foreign(design, technology, request)?;
     check_clear(&wires, &placed, &vias.kinds, &obstacles, &foreign, request)?;
@@ -1636,6 +1809,13 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
         }
     }
     install(&mut output, records);
+    // Only the vias the grid places are defined.
+    let drawn: BTreeSet<usize> = placed.iter().map(|via| via.kind).collect();
+    output.vias.extend(
+        drawn
+            .iter()
+            .filter_map(|&kind| vias.kinds[kind].definition.clone()),
+    );
     verify(&output, technology, request, &rows, &wires, &mut report)?;
     Ok(Outcome {
         design: output,
