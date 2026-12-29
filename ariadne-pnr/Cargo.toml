@@ -23,6 +23,10 @@ name = "ariadne-floorplan"
 path = "src/bin/floorplan.rs"
 
 [[bin]]
+name = "ariadne-init-floorplan"
+path = "src/bin/init_floorplan.rs"
+
+[[bin]]
 name = "ariadne-fill"
 path = "src/bin/fill.rs"
 

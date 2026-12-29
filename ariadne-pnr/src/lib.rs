@@ -7,6 +7,7 @@ pub mod diagnostic;
 pub mod floorplan;
 pub mod gds;
 pub mod geometry;
+pub mod init_floorplan;
 pub mod lef;
 pub mod legalize;
 pub mod metrics;

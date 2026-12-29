@@ -1,7 +1,10 @@
 //! What the stage commands (`ariadne-place-pins`, `ariadne-place`,
 //! `ariadne-repair`, `ariadne-cts`, `ariadne-route`, `ariadne-fill`,
-//! `ariadne-tap` and `ariadne-verilog`) share: the arguments every design takes, the reading of its
+//! `ariadne-tap` and `ariadne-verilog`) share: the arguments every design
+//! takes, the reading of its
 //! LEF files and its DEF, and the writing of its outputs as one set.
+//! `ariadne-init-floorplan` reads no DEF and uses the library, output and
+//! usage parts.
 //! Each command includes it with `#[path = "cli/mod.rs"] mod cli;`, as the
 //! tests include their `common.rs`.
 #![allow(dead_code)]
@@ -127,7 +130,7 @@ impl Common {
     }
 }
 
-/// Refuses two flags that name one destination.
+/// Checks that each flag's output is a different destination.
 pub fn distinct<'a>(outputs: impl IntoIterator<Item = (&'a str, &'a Path)>) -> Result<(), String> {
     let mut names = std::collections::HashMap::new();
     for (flag, path) in outputs {

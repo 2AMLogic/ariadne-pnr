@@ -214,7 +214,7 @@ Two changes, since neither is enough alone:
 
 The build stays bounded by a count, and the pair limit of 2²² is unchanged.
 This block uses 85 percent of it, so a somewhat larger block would be expected
-to stop at `TooManyConflicts`; none has been tried. Tests:
+to stop at `TooManyConflicts` (the guided flow now builds less, [below](#the-graph-limited-to-the-guides-271)). Tests:
 `conflict_probes_are_charged_for_later_moves_alone` and
 `a_dense_conflict_build_exceeds_the_shape_budget_and_completes` in
 `src/route/inputs.rs`.
@@ -284,6 +284,61 @@ diagnostics, not results of the flow:
 So routing the block still needs the guide-check limit (#287) and the
 convergence of the detailed route. Via rules and timing on a
 completely routed block are unknown.
+
+## The graph limited to the guides (#271)
+
+Since #271 the guided flow builds moves in the nets' guides and in pin
+access regions. These regions cover 16 track steps on each pin's layer
+(more where a via pad or a jog reaches farther) and the upper-layer stops of possible off-track vias
+(`route::inputs`, *Regions*). The kernel limits are unchanged and count
+what is built. Measured on 2026-12-29 at `77d1c93` with rustc 1.100.0 on a
+16-vCPU shared dispatch worker, on the engine's `placed.def`:
+
+| Counter, 62 nets | Whole die (before) | Guided (after) | Limit |
+|---|---|---|---|
+| nodes | 68,424 | 50,708 | 1,048,576 |
+| moves | 225,456 | 91,742 | 1,048,576 |
+| shapes | 538,446 | 224,902 | 4,194,304 |
+| conflict pairs, different-net | 2,963,110 | 859,305 | |
+| conflict pairs, same-net | 605,235 | 323,180 | |
+| conflict pairs, total | 3,568,345 | 1,182,485 | 4,194,304 |
+
+All 62 nets have access at every terminal. The graph's size on the counter
+no longer stands between it and a routed DEF, but the guided detailed search
+over those nets stops at `TooManyGuideChecks`, on the whole-die graph and on
+the built one alike.
+
+**SERV does not fit yet.** On the placement of
+[SERV on SKY130](placement-serv-sky130.md) (591 cells, a 146.79 um die),
+access derivation and the global route finish, and the guided input
+derivation stops with the typed `Inputs(Kernel(TooManyMoves))`: its guides
+cover more than 2^20 moves. The whole-die derivation stops with
+`Kernel(TooManyMoves)`. Both runs of each block printed the same bytes.
+
+To reproduce, from a checkout of that revision with the prerequisites under
+[Reproducing](#reproducing):
+
+```sh
+cargo build --release -p ariadne-pnr --bin ariadne-place --bin ariadne-metrics \
+    --example place_route --example route_graph --target-dir target
+work=$(mktemp -d /tmp/ariadne-271.XXXXXX)
+python3 scripts/checker/run.py engine counter --work "$work/counter-run" \
+    --engine target/release/examples/place_route
+python3 scripts/checker/run.py place serv --work "$work/serv-run" \
+    --placer target/release/ariadne-place --metrics target/release/ariadne-metrics
+
+counter=$(echo "$work"/counter-run/counter/engine-runs/attempt-*)
+serv=$(echo "$work"/serv-run/serv/placement-runs/attempt-*)
+for pair in "$counter $counter/build/placed.def" "$serv $serv/placement/engine/placed.def"; do
+    set -- $pair
+    target/release/examples/route_graph \
+        "$1/submission/tech.lef" "$1/submission/cells.lef" "$2"
+done
+```
+
+On the committed routing fixture the DEF and report of `ariadne-route` are
+byte for byte those of the whole-die build at `01bd911`: no change in
+wirelength or via count.
 
 ## The OpenROAD reference
 
