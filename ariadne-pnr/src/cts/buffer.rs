@@ -70,11 +70,13 @@
 //!   Each level takes the zero-skew tree over the previous level's buffer
 //!   inputs (the sinks at first), cuts it at the smallest depth whose
 //!   subtrees have at least two leaves and can be given one delay within
-//!   the limits, and buffers the root of each. Levels end when the source can
-//!   drive what is left within the smallest limit. Every sink then has the
-//!   same number of buffers above it. A faster buffer of a level is slowed
-//!   by *load wire*: detour on its own output, ahead of the wire it drives,
-//!   whose capacitance the buffer's resistance turns into delay
+//!   the limits, and buffers the root of each. It takes the earliest delay
+//!   that lies in a cell's achievable delay range for every group. Levels
+//!   end when the source can drive what is left within the smallest limit.
+//!   Every sink then has the same number of buffers above it. A faster
+//!   buffer of a level is slowed by *load wire*: detour on its own output,
+//!   ahead of the wire it drives, whose capacitance the buffer's resistance
+//!   turns into delay
 //!   (`R * c * p + r * p * (c * p / 2 + C)` for `p` DBU ahead of `C`). It
 //!   counts in the stage load. In the trees it is a junction at the
 //!   buffer's output, one for every buffer of a level, of no length for the
@@ -213,6 +215,7 @@ use crate::repair::electrical::{buffer_pins, Geometry};
 use crate::repair::{RepairError, RepairOptions};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::RangeInclusive;
 
 /// The compatibility contract of the reports, as the JSON spells it.
 pub const SCHEMA: &str = "ariadne-pnr/cts/1";
@@ -1525,6 +1528,68 @@ fn build_groups(
     Ok(roots)
 }
 
+/// The delays achievable with a cell that can drive the unpadded stage
+/// while reserving `headroom` for legalization.
+fn delay_range(
+    stage: Unpadded,
+    cell: &Cell<'_>,
+    wire: Wire,
+    headroom: f64,
+) -> Result<RangeInclusive<f64>, BufferError> {
+    if wire.resistance == 0.0 {
+        // The zero-resistance policy keeps the skew, so every cell can
+        // satisfy the same placeholder target without padding.
+        return Ok(0.0..=0.0);
+    }
+    let earliest = driven_delay(stage, cell, wire, 0.0)?;
+    let latest = if wire.capacitance > 0.0 {
+        let extra_load = (cell.limit - headroom - stage.load).max(0.0);
+        let pad = extra_load / wire.capacitance;
+        // An overflowing upper bound does not rule out a finite target.
+        // The concrete pad and its delay are checked when selected.
+        driven_delay(stage, cell, wire, pad).unwrap_or(f64::INFINITY)
+    } else if stage.load > 0.0 {
+        // A resistive wire with no capacitance can be added without limit.
+        f64::INFINITY
+    } else {
+        earliest
+    };
+    Ok(earliest..=latest)
+}
+
+/// The first delay covered by at least one cell's range in every group.
+fn common_delay(groups: &[Vec<(usize, RangeInclusive<f64>)>]) -> Option<f64> {
+    let mut events = Vec::new();
+    for (group, ranges) in groups.iter().enumerate() {
+        for (_, range) in ranges {
+            events.push((*range.start(), false, group));
+            events.push((*range.end(), true, group));
+        }
+    }
+    // Process starts before ends at the same delay: a stage may
+    // reach a shared endpoint exactly at its load limit.
+    events.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut active = vec![0; groups.len()];
+    let mut covered = 0;
+    for (delay, is_end, group) in events {
+        if is_end {
+            active[group] -= 1;
+            if active[group] == 0 {
+                covered -= 1;
+            }
+        } else {
+            if active[group] == 0 {
+                covered += 1;
+                if covered == groups.len() {
+                    return Some(delay);
+                }
+            }
+            active[group] += 1;
+        }
+    }
+    None
+}
+
 /// The cell of each group of a level and the group as its parent level sees
 /// it, all with one delay to their sinks; `None` when no cells give the
 /// groups a common delay within their limits.
@@ -1538,55 +1603,42 @@ fn choose(
         below: cluster.delay,
         load: cluster.capacitance,
     };
-    let holding = |load: f64| {
-        cells
-            .by_limit
-            .iter()
-            .map(|&index| cells.get(index))
-            .filter(move |cell| load + headroom <= cell.limit)
-    };
-    // The earliest delay every group can be slowed to.
-    let mut target = 0.0f64;
+    let mut ranges = Vec::with_capacity(groups.len());
     for &(_, cluster) in groups {
-        let mut earliest = f64::INFINITY;
-        for cell in holding(cluster.capacitance) {
-            earliest = earliest.min(driven_delay(stage(cluster), cell, wire, 0.0)?);
-        }
-        if earliest.is_infinite() {
-            return Ok(None);
-        }
-        target = target.max(earliest);
-    }
-    let mut chosen = Vec::with_capacity(groups.len());
-    for &(id, cluster) in groups {
-        let mut found = None;
-        for cell in holding(cluster.capacitance) {
-            let unpadded = stage(cluster);
-            let fastest = driven_delay(unpadded, cell, wire, 0.0)?;
-            // Without resistance no wire adds delay, and skew stays.
-            let reaches = wire.resistance == 0.0
-                || (fastest <= target
-                    && (wire.capacitance == 0.0 || {
-                        let room = (cell.limit - headroom - unpadded.load) / wire.capacitance;
-                        driven_delay(unpadded, cell, wire, room)? >= target
-                    }));
-            if reaches {
-                let pad = pad_to(unpadded, cell, wire, target, id)?;
-                found = Some((
-                    cell,
-                    Cluster {
-                        region: cluster.region,
-                        capacitance: cell.capacitance,
-                        delay: driven_delay(unpadded, cell, wire, pad)?,
-                    },
-                ));
-                break;
+        let unpadded = stage(cluster);
+        let mut group_ranges = Vec::new();
+        for &index in &cells.by_limit {
+            let cell = cells.get(index);
+            if unpadded.load + headroom <= cell.limit {
+                group_ranges.push((index, delay_range(unpadded, cell, wire, headroom)?));
             }
         }
-        let Some((cell, buffered)) = found else {
+        if group_ranges.is_empty() {
             return Ok(None);
-        };
-        chosen.push((cell.index, buffered));
+        }
+        ranges.push(group_ranges);
+    }
+    let Some(target) = common_delay(&ranges) else {
+        return Ok(None);
+    };
+    let mut chosen = Vec::with_capacity(groups.len());
+    for (&(id, cluster), group_ranges) in groups.iter().zip(ranges) {
+        // Ranges are in ascending load limit, with ties in request order.
+        let (index, _) = group_ranges
+            .into_iter()
+            .find(|(_, range)| range.contains(&target))
+            .expect("every group can reach the common delay");
+        let cell = cells.get(index);
+        let unpadded = stage(cluster);
+        let pad = pad_to(unpadded, cell, wire, target, id)?;
+        chosen.push((
+            index,
+            Cluster {
+                region: cluster.region,
+                capacitance: cell.capacitance,
+                delay: driven_delay(unpadded, cell, wire, pad)?,
+            },
+        ));
     }
     Ok(Some(chosen))
 }

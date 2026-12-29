@@ -232,11 +232,12 @@ python3 -m unittest discover -s scripts/checker
 Each attempt writes `<work>/serv/cts-runs/attempt-*/cts/`: the requests, the
 input and output DEF files, the engine report, `arrivals-engine.json`,
 `arrivals-openroad.json`, `per-pin.json` (each sink's three Elmore arrivals
-beside both external ones), `cts.json` and `logs/`. `<work>/serv/cts.json` is
-replaced only when a run passes. The engine report lists all 163 sinks, none
-omitted. No PDK file is committed. With the transition-matched
-limits it also holds `engine-matched.def`, its report and
-`arrivals-engine-matched.json`.
+beside both external ones), `cts.json` and `logs/`. The transition-matched
+tree adds `engine-matched.def`, its report and `arrivals-engine-matched.json`.
+If the transition-matched request fails, the command exits with the
+diagnostic in the attempt's `cts.json` and `engine-matched.err`.
+`<work>/serv/cts.json` is replaced only when a run passes. The engine report
+lists all 163 sinks, none omitted. No PDK file is committed.
 
 ## Limitations
 

@@ -356,7 +356,7 @@ def time_tree(name, placed, sinks, out, work, env):
 
 def run(design, work, cts):
     """One attempt in a fresh directory. Publishes `<work>/<design>/cts.json`
-    once both trees are legal, connected and timed at every sink."""
+    after checking the trees. SERV requires the transition-matched tree."""
     published = work / design / "placement.json"
     if not published.exists():
         sys.exit(f"no {published}: run `run.py place {design}` into this work directory first")
@@ -457,8 +457,7 @@ def run(design, work, cts):
         (out / "cts.json").write_text(json.dumps(summary, indent=2) + "\n")
         sys.exit(f"{reason}; see {out}")
 
-    # The same request with the tighter load limits, recorded whatever the
-    # engine makes of it; a tree it does build is checked and timed below.
+    # The SERV benchmark requires the tighter load limits to work.
     matched = request | {"buffers": [buffer_model(liberty, cell, matched=True)[0] for cell in BUFFERS]}
     (out / "request-matched.json").write_text(json.dumps(matched, indent=2) + "\n")
     command = [
@@ -467,13 +466,17 @@ def run(design, work, cts):
         "--def-out", str(out / "engine-matched.def"),
         "--output", str(out / "engine-matched-report.json"),
     ]  # fmt: skip
-    status = subprocess.run(command, capture_output=True, text=True, env=driver.environment(work))
-    (out / "engine-matched.err").write_text(status.stderr)
+    matched_status = subprocess.run(command, capture_output=True, text=True, env=driver.environment(work))
+    (out / "engine-matched.err").write_text(matched_status.stderr)
+    diagnostic = matched_status.stderr.strip()
     summary["transition_matched_limits"] = {
         "max_load_ff": {entry["cell"]: entry["max_load_ff"] for entry in matched["buffers"]},
-        "exit": status.returncode,
-        "diagnostic": status.stderr.strip(),
+        "exit": matched_status.returncode,
+        "diagnostic": diagnostic,
     }
+    matched_built = matched_status.returncode == 0
+    if design == "serv" and not matched_built:
+        stop(f"ariadne-cts refused the transition-matched design (exit {matched_status.returncode}): {diagnostic}")
 
     # The engine, twice: equal inputs must give equal bytes.
     for suffix in ("", "-repeat"):
@@ -504,7 +507,6 @@ def run(design, work, cts):
     buffer_pins = {entry["cell"]: (entry["input"], entry["output"]) for entry in request["buffers"]}
     report = json.loads((out / "engine-report.json").read_text())
     timed = {}
-    matched_built = summary["transition_matched_limits"]["exit"] == 0
     names = ("engine", "openroad") + (("engine-matched",) if matched_built else ())
     for name in names:
         tree = out / f"{name}.def"

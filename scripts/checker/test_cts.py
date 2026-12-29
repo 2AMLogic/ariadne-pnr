@@ -1,7 +1,14 @@
-"""Checks the Liberty reduction, the connectivity comparison and the arrival
-parser of `cts.py`, which need no tool."""
+"""Checks the CTS runner, Liberty reduction, connectivity and arrival parsing
+without invoking external tools."""
 
+import contextlib
+import io
+import json
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import cts
 
@@ -59,6 +66,97 @@ def after(clock_nets, extra=(("b", "buf"),), signal="( f1 Q ) ( f2 D )"):
 
 
 GOOD = [("clk", "( PIN clk ) ( b A )"), ("n", "( b X ) ( f1 CLK ) ( f2 CLK )")]
+
+
+class CtsCommand(unittest.TestCase):
+    def test_failed_matched_serv_run_keeps_last_passing_summary(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        serv = work / "serv"
+        previous = serv / "placement-run"
+        placed = previous / "placement" / "engine" / "placed.def"
+        placed.parent.mkdir(parents=True)
+        placed.write_text("UNITS DISTANCE MICRONS 1000 ;\n" + BEFORE)
+        (serv / "placement.json").write_text(json.dumps({
+            "run_directory": previous.name,
+            "engine": {"sha256": cts.driver.sha256(placed)},
+        }))
+        submission = previous / "submission"
+        submission.mkdir()
+        liberty = LIBERTY + '''
+cell ("ff") {
+    ff ("IQ", "IQ_N") {}
+    pin ("CLK") {
+        rise_capacitance : 0.002;
+    }
+}
+'''
+        files = {}
+        for name, content in (("tech.lef", ""), ("cells.lef", ""), ("cells.lib", liberty)):
+            path = submission / name
+            path.write_text(content)
+            files[name] = {"sha256": cts.driver.sha256(path)}
+
+        buffered_def = after(GOOD)
+        report = {
+            "summary": dict(buffers=1, sinks=2, latency_fs={}, skew_fs={},
+                            wirelength_dbu={}, detour_dbu={}, largest_load_ff=4.0),
+            "sinks": {
+                "omitted": 0,
+                "items": [
+                    {"pin": pin, "arrival_fs": dict.fromkeys(("designed", "legalized", "rebalanced"), 1e5)}
+                    for pin in ("f1/CLK", "f2/CLK")
+                ],
+            },
+            "buffers": {"items": [{"cell": "buf"}]},
+        }
+        fail_matched = False
+
+        def engine(command, **_):
+            matched = Path(command[command.index("--request") + 1]).name == "request-matched.json"
+            if fail_matched and matched:
+                return subprocess.CompletedProcess(command, 101, stderr="matched engine failure\n")
+            Path(command[command.index("--def-out") + 1]).write_text(buffered_def)
+            Path(command[command.index("--output") + 1]).write_text(json.dumps(report))
+            return subprocess.CompletedProcess(command, 0, stderr="")
+
+        def openroad(name, script, out, work, env):
+            if name == "layer-rc":
+                return "set_layer_rc -layer met3 -capacitance 2e-04 -resistance 1.5e-04\n"
+            if name == "cts-openroad":
+                Path(env["OPENROAD_CHECKER_OUT"]).write_text(buffered_def)
+                return ""
+            if name.startswith("check-"):
+                return "ARIADNE CHECK_PLACEMENT passed\n"
+            self.assertTrue(name.startswith("time-"), name)
+            return "ARIADNE ARRIVAL f1/CLK 0.5 0.5 0.1\nARIADNE ARRIVAL f2/CLK 0.5 0.5 0.1\n"
+
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        pdk = cts.driver.MANIFEST["pdk"] | {"files": files}
+        self.enterContext(patch.dict(cts.driver.MANIFEST, pdk=pdk))
+        self.enterContext(patch.object(cts.driver, "openroad_shim"))
+        self.enterContext(patch.object(cts.place, "version", return_value="test"))
+        self.enterContext(patch.object(cts, "BUFFERS", ["buf"]))
+        self.enterContext(patch.object(cts, "openroad", side_effect=openroad))
+        self.enterContext(patch.object(cts.subprocess, "run", side_effect=engine))
+
+        cts.run("serv", work, "ariadne-cts")
+        published = serv / "cts.json"
+        passing = published.read_bytes()
+        summary = json.loads(passing)
+        self.assertEqual(summary["engine-matched"]["connectivity"]["verdict"], "passed")
+        self.assertEqual(summary["transition_matched_limits"]["exit"], 0)
+
+        fail_matched = True
+        with self.assertRaisesRegex(SystemExit, "exit 101.*matched engine failure"):
+            cts.run("serv", work, "ariadne-cts")
+        self.assertEqual(published.read_bytes(), passing)
+        failed, = (attempt for attempt in (serv / "cts-runs").iterdir()
+                   if attempt != serv / summary["run_directory"])
+        attempt_summary = json.loads((failed / "cts" / "cts.json").read_text())
+        matched = attempt_summary["transition_matched_limits"]
+        self.assertEqual(matched["exit"], 101)
+        self.assertEqual(matched["diagnostic"], "matched engine failure")
+        self.assertEqual((failed / "cts" / "engine-matched.err").read_text(), "matched engine failure\n")
 
 
 class Model(unittest.TestCase):

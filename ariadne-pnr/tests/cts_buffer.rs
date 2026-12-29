@@ -1527,6 +1527,69 @@ fn buffer_delay_large_against_wire_delay_is_balanced_by_equal_depths() {
 }
 
 #[test]
+fn level_uses_a_later_common_delay_across_buffer_cells() {
+    let components = vec![
+        cell("u_clk", "CtsDrv", (0, 0)),
+        cell("s0", "CtsFF", (5000, 0)),
+        cell("s1", "CtsFF", (35000, 0)),
+        cell("s2", "CtsFFL", (50000, 0)),
+        cell("s3", "CtsFFL", (54000, 0)),
+    ];
+    let clk = components.iter().map(|c| comp(&c.name, "CK")).collect();
+    let design = sized(
+        "delay_ranges",
+        1,
+        120,
+        components,
+        vec![],
+        vec![net("clk", clk)],
+    );
+    let wire = Wire {
+        resistance: 0.1,
+        capacitance: 0.0005,
+    };
+    let mut request = request(
+        "clk",
+        wire,
+        vec![
+            buffer(20.0, 1.0, 20.0, 20000.0),
+            strong_buffer(35.0, 2.0, 100.0, 200000.0),
+        ],
+        2.0,
+    );
+    request
+        .pin_capacitance_ff
+        .insert(("CtsFFL".into(), "CK".into()), 10.0);
+
+    // The heavy pair starts at 204300 fs, in the gap between the light
+    // pair's two cells. Both can reach 210525 fs with CtsBufStrong.
+    let library = library();
+    let buffered = insert(&design, &library, &request).unwrap();
+    verify(&buffered, &request, &[2.0, 2.0, 10.0, 10.0]);
+    let designed = &buffered.trees[0];
+    assert_eq!(depths(designed), [1, 1, 1, 1]);
+    let buffers: Vec<_> = designed
+        .nodes
+        .iter()
+        .filter_map(|node| match node.kind {
+            Kind::Buffer { cell } => Some(cell),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(buffers, [1, 1]);
+    assert!(legalize::verify(&buffered.design, &library)
+        .unwrap()
+        .is_legal());
+
+    // With only 1 fF of spare load, the heavy pair cannot bridge the gap.
+    request.buffers[1].max_load_ff = 23.0;
+    assert!(matches!(
+        insert(&design, &library, &request),
+        Err(BufferError::LoadExceeded { merge: 2 })
+    ));
+}
+
+#[test]
 fn many_scattered_sinks_build_within_tight_limits() {
     // A multiplicative scatter over distinct sites, the same every run.
     // At 24 and 32 sinks the slowest buffer of a level is not the same one
