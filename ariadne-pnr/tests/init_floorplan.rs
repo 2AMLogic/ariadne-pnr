@@ -371,6 +371,56 @@ fn an_assign_pairs_the_bits_of_whole_nets_and_selects_by_position() {
     }
 }
 
+#[test]
+fn refuses_an_assign_that_is_not_the_only_driver() {
+    let nor = "sky130_fd_sc_hd__nor2_1 u (.A(a), .B(a), .Y(z));";
+    for assigns in [
+        // Two sources for one bit, directly and through a vector.
+        "assign y = a; assign y = b;",
+        "wire [1:0] w; assign w = {a, b}; assign w[1] = b;",
+        // A port that is driven from outside.
+        "assign a = b;",
+        "assign a = y;",
+        "assign io = a;",
+        // A cell output on the left side, before or after its instance.
+        "assign z = a;",
+        "wire n; assign n = a; sky130_fd_sc_hd__nor2_1 v (.A(a), .B(a), .Y(n));",
+    ] {
+        let netlist = format!(
+            "module top(a, b, io, y, z); input a, b; inout io; output y, z;
+            {nor} {assigns} endmodule"
+        );
+        let error = run(&netlist, utilization(50.0)).unwrap_err();
+        assert!(
+            matches!(error, InitError::Unsupported { .. }),
+            "{assigns}: {error}"
+        );
+    }
+    // The same source again adds no driver.
+    let same = gate("sky130_fd_sc_hd__nor2_1 u (.A(a), .B(a)); assign y = a; assign y = a;");
+    run(&same, utilization(50.0)).unwrap();
+}
+
+#[test]
+fn refuses_a_part_select_written_against_its_declaration() {
+    for (declared, select) in [("[3:0]", "w[0:1]"), ("[0:3]", "w[1:0]")] {
+        for assign in [
+            format!("assign y = {select};"),
+            format!("assign {select} = y;"),
+        ] {
+            let netlist = format!(
+                "module top(a, y); input a; output [1:0] y; wire {declared} w;
+                {assign} endmodule"
+            );
+            let error = run(&netlist, utilization(50.0)).unwrap_err();
+            assert!(
+                matches!(error, InitError::Syntax { .. }),
+                "{declared} {assign}: {error}"
+            );
+        }
+    }
+}
+
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ariadne-init-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

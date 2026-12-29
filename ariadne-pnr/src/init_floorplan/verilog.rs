@@ -13,11 +13,16 @@
 //!
 //! An `assign` whose two sides are nets alone (clause 4.3: a whole net, a bit
 //! or a part select, and a concatenation of those on the right) ties its
-//! bits to the same nets: a flattened netlist names one net once per level
+//! left bits to the nets of its right ones: a flattened netlist names one net once per level
 //! of hierarchy it crossed, and Yosys keeps the other spellings as such
 //! assignments. The DEF holds one name per net, so every bit of a tied
 //! group takes the net's name: the smallest of its port bits, else its
 //! smallest name. An `assign` of a constant or an expression is refused.
+//!
+//! An `assign` drives one way (clause 6.1), so its two bits are one conductor
+//! only when nothing else drives the left one. An `assign` to an `input` or
+//! `inout` port bit, a second source for an assigned bit, and (checked against
+//! the library, in [`super`]) a cell output on an assigned bit are refused.
 
 use super::InitError;
 use crate::def::PinDirection;
@@ -41,7 +46,8 @@ pub(super) struct Instance {
     pub cell: String,
     pub name: String,
     /// Each named connection in source order; `None` for `.pin()`. The net is
-    /// that of the bit named: `net` or `net[i]`, after the `assign`s.
+    /// that of the bit named: `net` or `net[i]`, before the `assign`s; see
+    /// [`Aliases::net`].
     pub connections: Vec<(String, Option<String>)>,
 }
 
@@ -61,16 +67,50 @@ pub(super) struct Module {
 pub(super) struct Aliases {
     /// Each tied bit and its net.
     nets: HashMap<String, String>,
+    /// Each bit an `assign` drives from another, and the line of the `assign`.
+    assigned: HashMap<String, usize>,
 }
 
 impl Aliases {
     /// The nets of `pairs`, each a bit of an `assign`'s left side and the
     /// bit of its right side it is tied to. A port bit names its net before
     /// any other bit does.
-    fn new(pairs: &[(String, String)], ports: &HashSet<String>) -> Self {
+    ///
+    /// Refused unless the right bit is all that drives the left one, as far as
+    /// the netlist alone tells: `driven` holds the `input` and `inout` port
+    /// bits.
+    fn new(
+        pairs: &[(String, String, usize)],
+        ports: &HashSet<String>,
+        driven: &HashSet<String>,
+    ) -> Result<Self, InitError> {
+        let mut sources: HashMap<&str, &str> = HashMap::new();
+        let mut assigned = HashMap::new();
+        for (left, right, line) in pairs {
+            // A bit assigned to itself adds no driver.
+            if left == right {
+                continue;
+            }
+            if driven.contains(left) {
+                return Err(unsupported(
+                    *line,
+                    format!("an assign to the input or inout port bit {left}"),
+                ));
+            }
+            if sources
+                .insert(left, right)
+                .is_some_and(|earlier| earlier != right)
+            {
+                return Err(unsupported(
+                    *line,
+                    format!("a second source assigned to {left}"),
+                ));
+            }
+            assigned.insert(left.clone(), *line);
+        }
         let mut bits: Vec<&str> = pairs
             .iter()
-            .flat_map(|(left, right)| [left.as_str(), right.as_str()])
+            .flat_map(|(left, right, _)| [left.as_str(), right.as_str()])
             .collect();
         bits.sort_unstable();
         bits.dedup();
@@ -82,7 +122,7 @@ impl Aliases {
             }
             at
         }
-        for (left, right) in pairs {
+        for (left, right, _) in pairs {
             let (a, b) = (root(&parent, at(left)), root(&parent, at(right)));
             parent[a] = b;
         }
@@ -104,7 +144,12 @@ impl Aliases {
                 (bit.to_owned(), name.to_owned())
             })
             .collect();
-        Self { nets }
+        Ok(Self { nets, assigned })
+    }
+
+    /// The line of the `assign` that drives the bit `bit`, if one does.
+    pub fn assigned(&self, bit: &str) -> Option<usize> {
+        self.assigned.get(bit).copied()
     }
 
     /// The net the bit `bit` belongs to: its own name unless an `assign`
@@ -402,8 +447,9 @@ struct Declarations<'a> {
     /// Every declared net, ports included.
     nets: HashMap<&'a str, Range>,
     wires: HashSet<&'a str>,
-    /// Each bit of an `assign`'s left side with the bit of its right side.
-    assigns: Vec<(String, String)>,
+    /// Each bit of an `assign`'s left side with the bit of its right side,
+    /// and the line of the `assign`.
+    assigns: Vec<(String, String, usize)>,
 }
 
 impl<'a> Declarations<'a> {
@@ -494,14 +540,14 @@ impl<'a> Declarations<'a> {
             return Ok(bits);
         }
         let first = cursor.integer()?;
-        let (low, high) = if cursor.eat(":") {
-            let second = cursor.integer()?;
-            cursor.expect("]")?;
-            (first.min(second), first.max(second))
+        let second = if cursor.eat(":") {
+            Some(cursor.integer()?)
         } else {
-            cursor.expect("]")?;
-            (first, first)
+            None
         };
+        cursor.expect("]")?;
+        let last = second.unwrap_or(first);
+        let (low, high) = (first.min(last), first.max(last));
         let (a, b) = match range {
             Some((a, b)) => (a, b),
             None => return Err(syntax(line, format!("{name}[{high}:{low}] is a scalar"))),
@@ -510,6 +556,13 @@ impl<'a> Declarations<'a> {
             return Err(syntax(
                 line,
                 format!("{name}[{high}:{low}] is outside the declaration of {name}"),
+            ));
+        }
+        // Clause 4.2.1: a part select is written the way its net is declared.
+        if first != last && (first < last) != ascending {
+            return Err(syntax(
+                line,
+                format!("{name}[{first}:{last}] runs against the declaration of {name}"),
             ));
         }
         let mut bits: Vec<String> = (low..=high)
@@ -624,7 +677,11 @@ fn body<'a>(cursor: &mut Cursor<'a>) -> Result<Module, InitError> {
                     format!("an assign of {} bits to {}", right.len(), left.len()),
                 ));
             }
-            declared.assigns.extend(left.into_iter().zip(right));
+            declared.assigns.extend(
+                left.into_iter()
+                    .zip(right)
+                    .map(|(left, right)| (left, right, token.line)),
+            );
         } else {
             let instance = instance(cursor, &declared)?;
             if !instance_names.insert(instance.name.clone()) {
@@ -651,18 +708,17 @@ fn body<'a>(cursor: &mut Cursor<'a>) -> Result<Module, InitError> {
             range,
         });
     }
-    let port_bits: HashSet<String> = ports
-        .iter()
-        .flat_map(|port| bit_names(&port.name, port.range))
-        .collect();
-    let aliases = Aliases::new(&declared.assigns, &port_bits);
-    for instance in &mut instances {
-        for (_, net) in &mut instance.connections {
-            if let Some(net) = net {
-                *net = aliases.net(net).to_owned();
+    let mut port_bits = HashSet::new();
+    let mut driven = HashSet::new();
+    for port in &ports {
+        for bit in bit_names(&port.name, port.range) {
+            if port.direction != PinDirection::Output {
+                driven.insert(bit.clone());
             }
+            port_bits.insert(bit);
         }
     }
+    let aliases = Aliases::new(&declared.assigns, &port_bits, &driven)?;
     Ok(Module {
         ports,
         instances,

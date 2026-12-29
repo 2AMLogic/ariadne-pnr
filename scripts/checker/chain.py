@@ -209,6 +209,7 @@ def run(design, work, binaries):
             "sha256": driver.sha256(first / def_name(stage)),
             "components": place.def_count(text, "COMPONENTS"),
             "openroad_read": imported[1] if imported else "failed",
+            "openroad_errors": sum(line.startswith("[ERROR") for line in findings),
             "openroad_diagnostics": findings[:20],
         }
         if stage in PLACED:
@@ -232,7 +233,7 @@ def run(design, work, binaries):
     failed = [
         f"OpenROAD did not read the {stage} DEF cleanly"
         for stage, found in summary["stages"].items()
-        if found["openroad_read"] == "failed" or any("[ERROR" in line for line in found["openroad_diagnostics"])
+        if found["openroad_read"] == "failed" or found["openroad_errors"]
     ]
     if summary["stages"]["power"]["check_placement"]["verdict"] != "passed":
         failed.append("check_placement found violations in the final DEF")

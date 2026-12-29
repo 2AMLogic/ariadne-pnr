@@ -19,7 +19,9 @@
 //! A vector port gives one DEF pin per bit, `name[i]`, and each connected bit
 //! gives a net of its own name. A port with no connection keeps its net.
 //! An `assign` of nets alone is read as one net under one of its names: the
-//! smallest of its port bits, else its smallest bit name.
+//! smallest of its port bits, else its smallest bit name. One that is not the
+//! only driver of its left side is refused, since one DEF net cannot keep the
+//! drivers apart.
 //!
 //! # Die, core and rows
 //!
@@ -461,9 +463,21 @@ fn connect(module: &verilog::Module, library: &Technology) -> Result<Connected, 
                     pin: pin.clone(),
                 });
             }
+            // Only an input leaves an `assign` the sole driver of its bit.
+            if found.direction != PinDirection::Input {
+                if let Some(line) = module.aliases.assigned(net) {
+                    return Err(InitError::Unsupported {
+                        line,
+                        what: format!(
+                            "an assign to {net}, which pin {pin} of instance {} also drives,",
+                            instance.name
+                        ),
+                    });
+                }
+            }
             joined.insert(pin.as_str());
             nets.join(
-                net,
+                module.aliases.net(net),
                 Connection::Component {
                     component: instance.name.clone(),
                     pin: pin.clone(),
