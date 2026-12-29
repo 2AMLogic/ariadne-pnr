@@ -168,6 +168,8 @@ fn grid_case() -> (Design, Request, Vec<f64>) {
         ],
         pin_capacitance_ff: pin_capacitance,
         port_capacitance_ff: HashMap::new(),
+        max_transition_ps: None,
+        source_slew: None,
     };
     (design("grid", 8, components, vec![], nets), request, caps)
 }
@@ -1704,4 +1706,79 @@ fn a_new_supply_pin_takes_the_net_that_names_it_or_is_refused() {
             pin: "VPWR".to_owned()
         })
     );
+}
+
+#[test]
+fn a_wildcard_of_the_other_supply_is_overridden_or_refused() {
+    let technology = library();
+    let request = hand_request(UNIT);
+    let supply = |name: &str, use_, pin: &str| {
+        let components = ["u_clk", "s0", "s1", "s2", "s3"];
+        let mut net = net(name, components.map(|c| comp(c, pin)).to_vec());
+        net.purpose = Some(use_);
+        net
+    };
+    let mut design = hand_case();
+    design.special_nets = vec![
+        supply("vdd", def::Use::Power, "VPWR"),
+        supply("vss", def::Use::Ground, "VGND"),
+    ];
+    // Every original `VPWR` is named outright, so this reaches only buffers.
+    design.special_nets[1].connections.push(wildcard("VPWR"));
+    let buffered = insert(&design, &technology, &request).unwrap();
+    let count = buffered.report.summary.buffers;
+    assert!(count > 0);
+    let written = def::write(&buffered.design).unwrap();
+    let read = def::validate(&written, &technology).unwrap();
+    for (net, pin) in [("vdd", "VPWR"), ("vss", "VGND")] {
+        let expected: Vec<String> = (1..=count).map(|k| format!("clk_buf{k}/{pin}")).collect();
+        assert_eq!(of_buffers(&read, net), expected);
+    }
+
+    // With no power net to name the pin on, the wildcard does not serve it.
+    design.special_nets[0].purpose = None;
+    assert_eq!(
+        insert(&design, &technology, &request),
+        Err(BufferError::UnconnectedSupply {
+            cell: "CtsBuf".to_owned(),
+            pin: "VPWR".to_owned()
+        })
+    );
+}
+
+#[test]
+fn a_routed_supply_is_bound_though_only_buffers_have_its_pin() {
+    // The fixture's library with `VGND` on no cell but the buffers.
+    let mut technology = library();
+    for macro_ in &mut technology.macros {
+        if !macro_.name.starts_with("CtsBuf") {
+            macro_.pins.retain(|pin| pin.name != "VGND");
+        }
+    }
+    let mut design = hand_case();
+    design.special_nets.clear();
+    let power = power::Request::parse_json(
+        r#"{
+          "schema": "ariadne-pnr/power-request/1",
+          "supplies": [
+            { "net": "vdd", "use": "POWER" },
+            { "net": "vss", "use": "GROUND" }
+          ],
+          "rails": { "layer": "M2", "width": 150 },
+          "straps": [
+            { "net": "vdd", "layer": "M1", "width": 140, "pitch": 80000, "offset": 38000 },
+            { "net": "vss", "layer": "M1", "width": 140, "pitch": 80000, "offset": 39000 }
+          ],
+          "vias": ["M1_CUT1_M2"]
+        }"#,
+    )
+    .unwrap();
+    let wired = power::generate(&design, &technology, &power)
+        .unwrap()
+        .design;
+    let buffered = insert(&wired, &technology, &hand_request(UNIT)).unwrap();
+    let count = buffered.report.summary.buffers;
+    assert!(count > 0);
+    let expected: Vec<String> = (1..=count).map(|k| format!("clk_buf{k}/VGND")).collect();
+    assert_eq!(of_buffers(&buffered.design, "vss"), expected);
 }

@@ -78,7 +78,8 @@ the same wire.
 
 ### Load limits
 
-`ariadne-cts` has one limit per cell and no transition model. The measured run
+Without `max_transition_ps`, `ariadne-cts` has one load limit per cell and no
+transition model. The measured run
 uses the Liberty `max_capacitance` of each cell: 517.3, 909.1 and 1531.7 fF
 for `clkbuf_4`, `_8` and `_16`. Those allow the single `clkbuf_8` to drive all
 163 sinks, far past the loads at which the model's assumed transition holds.
@@ -110,6 +111,34 @@ OpenSTA's estimated tree does not include it, and the skew and latency it
 reports are not those of the tree the engine balanced. The moved instances are
 the legalizer's answer to eleven buffers on this placement; the effect on
 signal timing and wirelength is not measured here.
+
+### Transition limit
+
+On 2026-12-29, `ariadne-cts` at commit `04b0b6c`, with the transition limit of
+[#328](https://github.com/2AMLogic/ariadne-pnr/issues/328), ran the same placed
+DEF twice: with the Liberty-limit request above (cap-only), and with that
+request plus `max_transition_ps` 150 and the transition models described under
+[Method](#the-slew-bounded-request) (slew-bounded). OpenSTA timed both as
+above.
+
+| | Cap-only | Slew-bounded |
+|---|---|---|
+| Added clock buffers | 1 `clkbuf_8` | 21 |
+| Original instances moved or reoriented, of 591 | 3 | 366 |
+| `check_placement -verbose` and connectivity comparison | passed | passed |
+| OpenSTA largest rise transition at a `CLK` pin, ps, 20–80 % (library thresholds) | 789.006 | 65.038 |
+| The same, converted to 10–90 %, ps | 1052.0 | 86.7 |
+| Engine's largest modeled transition, rebalanced, ps, 10–90 % | not judged | 139.3 |
+| OpenSTA skew, ps | 13.232 | 20.017 |
+| OpenSTA smallest and largest arrival, ps | 641.533, 654.765 | 435.277, 455.294 |
+
+The limit holds for the engine's modeled rebalanced tree, not for the external
+timer's result. Here the timer's transition is lower than the model's: its
+estimated wire does not include the tree's detour (1312.9 of 3522.2 um), and
+it computes wire transition differently. Another placement or library may
+differ in either direction. External skew is recorded beside it and is not
+bounded: it rose by 6.8 ps. The effect of moving 366 instances on signal timing
+and wirelength was not measured.
 
 ## Method
 
@@ -154,6 +183,32 @@ its resistances and delays differ; #282 lists them.
 image, the layer that script assigns to clock wire: 1.66281e-4 kohm/um and
 2.14962e-4 pF/um, which are 1.66281e-4 ohm/DBU and 2.14962e-4 fF/DBU. The
 script reads the two values from the image.
+
+### The slew-bounded request
+
+`request-slew.json` is `request.json` with three additions. Each cell's pair is
+a least-squares line through `rise_transition` at the same input transition and
+the loads up to `max_capacitance`, converted from the library's 20–80 %
+thresholds to 10–90 % by the factor 80/60, a linear-edge approximation. The
+source driver's pair is zero, as the timer drives the clock port ideally. The
+limit is `max_transition_ps` 150.
+
+| Cell | intrinsic, ps | slope, ps/fF | largest fit error, ps |
+|---|---|---|---|
+| `clkbuf_4` | 25.12 | 3.826 | 5.0 |
+| `clkbuf_8` | 26.66 | 2.183 | 4.2 |
+| `clkbuf_16` | 30.59 | 1.290 | 4.6 |
+
+The run used the OpenROAD image, PDK files and placed DEF listed below, with
+`rustc` 1.100.0 and a release build of the change that added the limit.
+`request-slew.json` has SHA-256
+`bd10c7562da71d0c27836b6180a72149ae6be71f8fd5d2eab7404dbb1332e637`,
+`engine-slew.def`
+`cd972312353d436efd7a09abc40660c75b231098cf98a2e09aaba75033e18eb7` and
+`engine-slew-report.json`
+`8e56a321052c13ade87b95fc12f8f972d083cecc364abb6090f8a419789386b7`. The
+cap-only and transition-matched outputs of this run have the hashes listed
+below.
 
 ### OpenROAD's tree
 
@@ -235,9 +290,16 @@ input and output DEF files, the engine report, `arrivals-engine.json`,
 beside both external ones), `cts.json` and `logs/`. The transition-matched
 tree adds `engine-matched.def`, its report and `arrivals-engine-matched.json`.
 If the transition-matched request fails, the command exits with the
-diagnostic in the attempt's `cts.json` and `engine-matched.err`.
-`<work>/serv/cts.json` is replaced only when a run passes. The engine report
-lists all 163 sinks, none omitted. No PDK file is committed.
+diagnostic in the attempt's `cts.json` and `engine-matched.err`. The
+slew-bounded tree adds `request-slew.json`, `engine-slew.def`, its report and
+`arrivals-engine-slew.json`. A CTS refusal is recorded in `engine-slew.err`.
+`run.py cts` needs Docker, the pinned OpenROAD image and the saved placed DEF,
+LEFs and Liberty from the selected `placement.json`. It prints `SKIPPED` if
+any of these are missing and fails if a saved input's digest has changed.
+`<work>/serv/cts.json` is replaced only after the checks pass, including a
+rebalanced transition within the configured limit for the modeled tree. The
+OpenSTA measurements are reported separately. The engine report lists all
+163 sinks, none omitted. No PDK file is committed.
 
 ## Limitations
 
@@ -245,6 +307,8 @@ lists all 163 sinks, none omitted. No PDK file is committed.
 - No routing, extracted parasitics, crosstalk, tap cells or power grid.
 - The wire is estimated by one tool, which is also the reference tree's
   builder.
+- The transition models are lines at one input transition, and only the one
+  limit of 150 ps was measured.
 - The engine's linear model ignores input transition, and its tree at the
   loads used runs far from the transition it was fitted at.
 - The Liberty reading in `cts.py` covers only the attributes and tables named

@@ -450,8 +450,9 @@ metal for shorts. Every buffer of a returned design holds its limit
 after placement: an excess is planned around by reserving it under the
 limits, and if it remains the result is an error naming the stage.
 Supplies may be wired first: a new buffer's power and ground pins are named
-on the supply nets the design already connects, such as those of
-`ariadne-power`, and where no one net is determined the result is an error.
+on the design's supply nets, such as those of `ariadne-power`, overriding a
+`( * pin )` connection of the other kind, and where no one net is determined
+the result is an error.
 It takes the wire's resistance and capacitance per DBU, the capacitance of
 every sink pin by `(cell, pin)`, and the buffer cells that may be inserted,
 each with its pins, input capacitance, drive resistance, intrinsic delay and
@@ -934,6 +935,16 @@ the LEF state what the request names, is for `cts::buffer::insert` to judge.
 `tests/fixtures/cts/request.json` states the request of the fixture section
 above, with the `clk` port's capacitance as well, which that tree does not
 read and which changes nothing; the report is `ariadne-pnr/cts/1`.
+
+An optional `max_transition_ps` also bounds the modeled 10–90 % transition at
+every clock sink and buffer input, before routing. It needs
+`intrinsic_slew_ps` and `slew_ps_per_ff` on each buffer cell that may be
+inserted, and takes the same pair as `source_driver` to judge the source's own
+stage; without it the report says that stage is unmodeled. The report then
+adds `summary.transition` with the worst modeled transition of each phase.
+The estimate, how a tree is planned under it and its errors are in the
+`cts::buffer` module documentation. Without the limit the DEF and the report
+are unchanged.
 
 ```
 cargo run -p ariadne-pnr --bin ariadne-cts -- \
