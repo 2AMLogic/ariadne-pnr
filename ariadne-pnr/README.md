@@ -587,6 +587,52 @@ it with:
 cargo test -p ariadne-pnr --test floorplan
 ```
 
+## Floorplan from a netlist
+
+`ariadne-init-floorplan` writes the DEF the other commands start from: die
+area, rows, tracks, unplaced components, top-level pins and nets. It takes a
+mapped, flat Verilog netlist, LEF, a top name, a site, and either a target
+utilization or explicit boxes in microns.
+
+```sh
+cargo run -p ariadne-pnr --bin ariadne-init-floorplan -- \
+  --lef ariadne-pnr/tests/fixtures/init_floorplan/technology.lef \
+  --lef ariadne-pnr/tests/fixtures/init_floorplan/cells.lef \
+  --netlist ariadne-pnr/tests/fixtures/init_floorplan/counter_mapped.v \
+  --top counter --site unithd --utilization 40 --core-margin 5 \
+  --def-out floorplan.def --output floorplan.json
+```
+
+Use `--die X0 Y0 X1 Y1 --core X0 Y0 X1 Y1` instead of `--utilization`,
+`--aspect-ratio` (height over width) and `--core-margin` to give the boxes.
+The `ariadne_pnr::init_floorplan` module documents the Verilog subset, row
+snapping, the track rule and the typed errors. The netlist reader is the
+engine's own; `ariadne-check` reads netlists through Yosys and shares no code
+with it. Supply wiring is added afterwards by `ariadne-power`, and well taps
+and `GCELLGRID` are not written.
+
+On the SKY130 counter of [`docs/sky130-block.md`](../docs/sky130-block.md)
+at 40 % utilization, aspect ratio 1 and a 5 um margin, the die, the 11 rows,
+the 12 `TRACKS` statements, the 50 components, 21 pins and 62 nets equal
+those of `klt place-and-route` to `floorplan` (klt 0.10.15.dev615, OpenROAD
+26Q3-1510). The reference also has placed pins, which `ariadne-place-pins`
+adds here. With a die away from the origin the two differ: this command
+counts track offsets from the design origin, and that OpenROAD build from the
+die's lower left corner. For a layer without `OFFSET` this command uses half
+the pitch, and that build a whole pitch from the die corner.
+
+The test of the same comparison, and of `ariadne-check`'s `def_netlist_agree`
+on the placed counter, needs the installed PDK and Yosys and is skipped
+without them:
+
+```sh
+P=$PDK_ROOT/sky130A/libs.ref/sky130_fd_sc_hd
+ARIADNE_LEF_TECHNOLOGY=$P/techlef/sky130_fd_sc_hd__nom.tlef \
+ARIADNE_LEF_CELLS=$P/lef/sky130_fd_sc_hd.lef \
+ARIADNE_LIBERTY_CELLS=$P/lib/sky130_fd_sc_hd__tt_025C_1v80.lib \
+  cargo test -p ariadne-pnr --test init_floorplan
+```
+
 ## Power grid
 
 `ariadne-power` adds supply wiring to a floorplanned or placed DEF before

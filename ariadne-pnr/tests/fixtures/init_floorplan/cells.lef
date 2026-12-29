@@ -1,0 +1,1182 @@
+# Original stand-ins for the cells of counter_mapped.v: the names and pins of
+# the netlist on made-up sizes and pin shapes. No PDK data.
+VERSION 5.8 ;
+MACRO sky130_fd_sc_hd__a21oi_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.76 BY 2.72 ;
+  SITE unithd ;
+  PIN A1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A1
+  PIN A2
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END A2
+  PIN B1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END B1
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 2.76 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 2.76 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__a21oi_1
+MACRO sky130_fd_sc_hd__a221oi_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.68 BY 2.72 ;
+  SITE unithd ;
+  PIN A1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A1
+  PIN A2
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END A2
+  PIN B1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END B1
+  PIN B2
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END B2
+  PIN C1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 2.3 1.00 2.47 1.17 ;
+    END
+  END C1
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 2.76 1.00 2.93 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 3.68 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 3.68 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__a221oi_1
+MACRO sky130_fd_sc_hd__a222oi_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 4.14 BY 2.72 ;
+  SITE unithd ;
+  PIN A1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A1
+  PIN A2
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END A2
+  PIN B1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END B1
+  PIN B2
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END B2
+  PIN C1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 2.3 1.00 2.47 1.17 ;
+    END
+  END C1
+  PIN C2
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 2.76 1.00 2.93 1.17 ;
+    END
+  END C2
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 3.22 1.00 3.39 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 4.14 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 4.14 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__a222oi_1
+MACRO sky130_fd_sc_hd__a22oi_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.22 BY 2.72 ;
+  SITE unithd ;
+  PIN A1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A1
+  PIN A2
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END A2
+  PIN B1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END B1
+  PIN B2
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END B2
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 2.3 1.00 2.47 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 3.22 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 3.22 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__a22oi_1
+MACRO sky130_fd_sc_hd__a2bb2oi_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.22 BY 2.72 ;
+  SITE unithd ;
+  PIN A1_N
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A1_N
+  PIN A2_N
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END A2_N
+  PIN B1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END B1
+  PIN B2
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END B2
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 2.3 1.00 2.47 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 3.22 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 3.22 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__a2bb2oi_1
+MACRO sky130_fd_sc_hd__a31oi_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.22 BY 2.72 ;
+  SITE unithd ;
+  PIN A1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A1
+  PIN A2
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END A2
+  PIN A3
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END A3
+  PIN B1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END B1
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 2.3 1.00 2.47 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 3.22 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 3.22 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__a31oi_1
+MACRO sky130_fd_sc_hd__a41o_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.68 BY 2.72 ;
+  SITE unithd ;
+  PIN A1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A1
+  PIN A2
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END A2
+  PIN A3
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END A3
+  PIN A4
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END A4
+  PIN B1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 2.3 1.00 2.47 1.17 ;
+    END
+  END B1
+  PIN X
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 2.76 1.00 2.93 1.17 ;
+    END
+  END X
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 3.68 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 3.68 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__a41o_1
+MACRO sky130_fd_sc_hd__and3_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.76 BY 2.72 ;
+  SITE unithd ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END B
+  PIN C
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END C
+  PIN X
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END X
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 2.76 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 2.76 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__and3_1
+MACRO sky130_fd_sc_hd__and4_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.22 BY 2.72 ;
+  SITE unithd ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END B
+  PIN C
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END C
+  PIN D
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END D
+  PIN X
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 2.3 1.00 2.47 1.17 ;
+    END
+  END X
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 3.22 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 3.22 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__and4_1
+MACRO sky130_fd_sc_hd__clkbuf_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.84 BY 2.72 ;
+  SITE unithd ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A
+  PIN X
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END X
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 1.84 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 1.84 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__clkbuf_1
+MACRO sky130_fd_sc_hd__dfxtp_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.3 BY 2.72 ;
+  SITE unithd ;
+  PIN CLK
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END CLK
+  PIN D
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END D
+  PIN Q
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END Q
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 2.3 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 2.3 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__dfxtp_1
+MACRO sky130_fd_sc_hd__inv_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 1.84 BY 2.72 ;
+  SITE unithd ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 1.84 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 1.84 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__inv_1
+MACRO sky130_fd_sc_hd__nand2_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.3 BY 2.72 ;
+  SITE unithd ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END B
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 2.3 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 2.3 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__nand2_1
+MACRO sky130_fd_sc_hd__nand3_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.76 BY 2.72 ;
+  SITE unithd ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END B
+  PIN C
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END C
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 2.76 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 2.76 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__nand3_1
+MACRO sky130_fd_sc_hd__nand4_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.22 BY 2.72 ;
+  SITE unithd ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END B
+  PIN C
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END C
+  PIN D
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END D
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 2.3 1.00 2.47 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 3.22 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 3.22 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__nand4_1
+MACRO sky130_fd_sc_hd__nor2_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.3 BY 2.72 ;
+  SITE unithd ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END B
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 2.3 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 2.3 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__nor2_1
+MACRO sky130_fd_sc_hd__nor2b_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.3 BY 2.72 ;
+  SITE unithd ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A
+  PIN B_N
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END B_N
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 2.3 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 2.3 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__nor2b_1
+MACRO sky130_fd_sc_hd__nor3_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.76 BY 2.72 ;
+  SITE unithd ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END B
+  PIN C
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END C
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 2.76 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 2.76 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__nor3_1
+MACRO sky130_fd_sc_hd__o211ai_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.22 BY 2.72 ;
+  SITE unithd ;
+  PIN A1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A1
+  PIN A2
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END A2
+  PIN B1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END B1
+  PIN C1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END C1
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 2.3 1.00 2.47 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 3.22 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 3.22 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__o211ai_1
+MACRO sky130_fd_sc_hd__o21a_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.76 BY 2.72 ;
+  SITE unithd ;
+  PIN A1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A1
+  PIN A2
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END A2
+  PIN B1
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END B1
+  PIN X
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END X
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 2.76 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 2.76 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__o21a_1
+MACRO sky130_fd_sc_hd__or4_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 3.22 BY 2.72 ;
+  SITE unithd ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END B
+  PIN C
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END C
+  PIN D
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.84 1.00 2.01 1.17 ;
+    END
+  END D
+  PIN X
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 2.3 1.00 2.47 1.17 ;
+    END
+  END X
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 3.22 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 3.22 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__or4_1
+MACRO sky130_fd_sc_hd__xnor2_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.3 BY 2.72 ;
+  SITE unithd ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END B
+  PIN Y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END Y
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 2.3 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 2.3 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__xnor2_1
+MACRO sky130_fd_sc_hd__xor2_1
+  CLASS CORE ;
+  ORIGIN 0 0 ;
+  SIZE 2.3 BY 2.72 ;
+  SITE unithd ;
+  PIN A
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.46 1.00 0.63 1.17 ;
+    END
+  END A
+  PIN B
+    DIRECTION INPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 0.92 1.00 1.09 1.17 ;
+    END
+  END B
+  PIN X
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER li1 ;
+        RECT 1.38 1.00 1.55 1.17 ;
+    END
+  END X
+  PIN VGND
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met1 ;
+        RECT 0 0 2.3 0.24 ;
+    END
+  END VGND
+  PIN VPWR
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met1 ;
+        RECT 0 2.48 2.3 2.72 ;
+    END
+  END VPWR
+END sky130_fd_sc_hd__xor2_1
+END LIBRARY

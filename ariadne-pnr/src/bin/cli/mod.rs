@@ -2,6 +2,8 @@
 //! `ariadne-repair`, `ariadne-cts`, `ariadne-route`, `ariadne-fill` and
 //! `ariadne-tap`) share: the arguments every design takes, the reading of its
 //! LEF files and its DEF, and the writing of its outputs as one set.
+//! `ariadne-init-floorplan` reads no DEF and uses the library, output and
+//! usage parts.
 //! Each command includes it with `#[path = "cli/mod.rs"] mod cli;`, as the
 //! tests include their `common.rs`.
 #![allow(dead_code)]
@@ -118,17 +120,24 @@ impl Common {
             def_out: self.def_out.ok_or_else(|| missing("--def-out"))?,
             output: self.output,
         };
-        let mut names = std::collections::HashMap::new();
-        for (flag, path) in std::iter::once(("--def-out", files.def_out.as_path()))
-            .chain(files.output.as_deref().map(|p| ("--output", p)))
-            .chain(extra)
-        {
-            if let Some(first) = names.insert(destination(path), flag) {
-                return Err(format!("{first} and {flag} must name different files"));
-            }
-        }
+        distinct(
+            std::iter::once(("--def-out", files.def_out.as_path()))
+                .chain(files.output.as_deref().map(|p| ("--output", p)))
+                .chain(extra),
+        )?;
         Ok(files)
     }
+}
+
+/// Checks that each flag's output is a different destination.
+pub fn distinct<'a>(outputs: impl Iterator<Item = (&'a str, &'a Path)>) -> Result<(), String> {
+    let mut names = std::collections::HashMap::new();
+    for (flag, path) in outputs {
+        if let Some(first) = names.insert(destination(path), flag) {
+            return Err(format!("{first} and {flag} must name different files"));
+        }
+    }
+    Ok(())
 }
 
 /// The files a stage command reads and writes.
