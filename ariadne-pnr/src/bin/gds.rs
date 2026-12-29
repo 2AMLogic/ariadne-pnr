@@ -111,10 +111,17 @@ fn run(args: &Args) -> Result<(), Refusal> {
         args.inputs.output.as_deref(),
         &report,
     )
-    .map_err(|failure| Refusal {
-        category: "output",
-        reason: failure.to_string(),
-        status: cli::EXIT_OUTPUT,
+    .map_err(|failure| match failure {
+        cli::Failure::SharedDestination(_) => Refusal {
+            category: "usage",
+            reason: "--gds and --output must name different files".to_owned(),
+            status: cli::EXIT_USAGE,
+        },
+        _ => Refusal {
+            category: "output",
+            reason: failure.to_string(),
+            status: cli::EXIT_OUTPUT,
+        },
     })
 }
 

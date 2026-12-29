@@ -38,6 +38,8 @@ pub enum Failure {
     Stage(String),
     /// An output that could not be written.
     Output(String),
+    /// A destination that is a hard link to another output in the set.
+    SharedDestination(PathBuf),
 }
 
 impl fmt::Display for Failure {
@@ -45,6 +47,13 @@ impl fmt::Display for Failure {
         match self {
             Self::Input(message) | Self::Stage(message) | Self::Output(message) => {
                 f.write_str(message)
+            }
+            Self::SharedDestination(path) => {
+                write!(
+                    f,
+                    "cannot write {}: outputs must name different files",
+                    show(path)
+                )
             }
         }
     }
@@ -56,7 +65,7 @@ impl Failure {
     pub fn exit(&self, program: &str) -> ExitCode {
         let status = match self {
             Self::Input(_) | Self::Stage(_) => EXIT_FAILURE,
-            Self::Output(_) => EXIT_OUTPUT,
+            Self::Output(_) | Self::SharedDestination(_) => EXIT_OUTPUT,
         };
         eprintln!("{program}: {self}");
         ExitCode::from(status)
@@ -422,10 +431,7 @@ pub fn publish<T: AsRef<[u8]>>(
         for (path, _) in outputs {
             let existing = metadata(path).map_err(|e| Failure::Output(cannot_write(path, &e)))?;
             if existing.is_some_and(|m| !files.insert((m.dev(), m.ino()))) {
-                return Err(Failure::Output(cannot_write(
-                    path,
-                    &"outputs must name different files",
-                )));
+                return Err(Failure::SharedDestination(path.clone()));
             }
         }
     }

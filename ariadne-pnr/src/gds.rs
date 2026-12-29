@@ -522,7 +522,7 @@ fn wire_rectangles(
     Ok([join, Some(wire)])
 }
 
-/// The width in DEF database units of a wire of `segment` on `layer`.
+/// The positive width in DEF database units of a wire of `segment` on `layer`.
 fn wire_width(
     record: &Net,
     segment: &RouteSegment,
@@ -531,38 +531,41 @@ fn wire_width(
     scale: DbuScale,
     layer: usize,
 ) -> Result<i64, StreamError> {
-    let subject = format!("net {}", record.name);
-    if special {
-        return segment.width.ok_or(StreamError::Unsupported(
-            "a special wire without width",
-            subject,
-        ));
-    }
-    match (&segment.taper, &record.non_default_rule) {
-        (None | Some(Taper::Default), None) => {}
-        _ => {
+    let layer = &technology.layers[layer];
+    let subject = || format!("net {}, layer {}", record.name, layer.name);
+    let width = if special {
+        segment
+            .width
+            .ok_or_else(|| StreamError::Unsupported("a special wire without width", subject()))?
+    } else {
+        if !matches!(
+            (&segment.taper, &record.non_default_rule),
+            (None | Some(Taper::Default), None)
+        ) {
             return Err(StreamError::Unsupported(
                 "a wire under a nondefault rule",
-                subject,
+                subject(),
             ));
         }
-    }
-    match &technology.layers[layer].kind {
-        LayerKind::Routing(routing) => technology
+        let LayerKind::Routing(routing) = &layer.kind else {
+            return Err(StreamError::Unsupported(
+                "a wire on a layer that is not routing",
+                subject(),
+            ));
+        };
+        technology
             .scale
             .convert_to(scale, i128::from(routing.width))
             .and_then(|width| i64::try_from(width).ok())
-            .ok_or_else(|| {
-                StreamError::Inexact(
-                    "the wire width",
-                    format!("{subject}, layer {}", technology.layers[layer].name),
-                )
-            }),
-        _ => Err(StreamError::Unsupported(
-            "a wire on a layer that is not routing",
-            subject,
-        )),
+            .ok_or_else(|| StreamError::Inexact("the wire width", subject()))?
+    };
+    if width <= 0 {
+        return Err(StreamError::Unsupported(
+            "a wire with nonpositive width",
+            format!("{}, width {width}", subject()),
+        ));
     }
+    Ok(width)
 }
 
 /// The rectangles of via `name` about its origin, by LEF layer index, and

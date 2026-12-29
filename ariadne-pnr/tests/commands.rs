@@ -1767,6 +1767,18 @@ fn gds_refuses_inputs_and_geometry_and_keeps_the_earlier_outputs() {
             &["via poly: a polygon of a via"],
         ),
         (
+            "unsupported_geometry",
+            design("S2 140", "S2 -140"),
+            map.clone(),
+            &["net vdd", "layer S2", "width", "-140"],
+        ),
+        (
+            "unsupported_geometry",
+            design("S2 140", "S2 0"),
+            map.clone(),
+            &["net vdd", "layer S2", "width", "nonpositive"],
+        ),
+        (
             "inexact_geometry",
             design("S2 140", "S2 141"),
             map.clone(),
@@ -1875,6 +1887,37 @@ fn gds_usage_errors_exit_2() {
         assert!(run.stderr.contains("Usage: ariadne-gds"), "{}", run.stderr);
     }
     assert_eq!(entries(&dir), ["design.def"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn hard_linked_gds_and_report_are_a_usage_error() {
+    let dir = scratch("gds-hard-link");
+    let def = gds_design(&dir, GDS_DESIGN);
+    let gds = dir.join("out.gds");
+    let report = dir.join("report.json");
+    std::fs::write(&gds, "earlier contents").unwrap();
+    std::fs::hard_link(&gds, &report).unwrap();
+
+    let run = gds_command(&def, Path::new(ROUTED_MAP))
+        .flag("--gds", &gds)
+        .flag("--output", &report)
+        .run();
+    assert_eq!(run.status, 2, "{}", run.stderr);
+    assert!(
+        run.stderr.starts_with("ariadne-gds: usage: "),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("must name different files"),
+        "{}",
+        run.stderr
+    );
+    assert!(run.stdout.is_empty());
+    assert_eq!(read(&gds), "earlier contents");
+    assert_eq!(read(&report), "earlier contents");
+    assert_eq!(entries(&dir), ["design.def", "out.gds", "report.json"]);
 }
 
 #[test]
