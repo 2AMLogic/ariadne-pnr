@@ -85,8 +85,8 @@
 //! potential same-net conductor spacing gaps left by selected shapes, on
 //! each affected layer, after checking whether the net's other metal fills
 //! the gap. A gap between two shapes of the route that one rectangle closes
-//! ([wiring](super::flow#wiring)) is not reported: [`super::flow::wiring`]
-//! draws it. These findings leave the result of the connectivity search intact.
+//! ([wiring](super::flow#wiring)) is cleared only after the joined metal passes
+//! its spacing check. [`super::flow::routed_wiring`] draws the accepted fill. These findings leave the result of the connectivity search intact.
 //!
 //! Two cuts on one cut layer are too close when their edge gap is less than
 //! the layer's edge-to-edge `SPACING` on both axes, or their centre gap less
@@ -270,6 +270,8 @@
 //! visits. Cut grouping, pad connectivity and enclosure checks share a
 //! 4,000,000-comparison budget. Exceeding a budget returns [`Error::WorkLimit`].
 
+pub(super) mod notch;
+
 use super::detailed::{
     self, wire_rect, AccessId, Candidate, ConflictSource, DetailedError, Direction, Graph, Landing,
     Layer, Move, Neighbours, Net, Node, Options, Routing, Via, MAX_CANDIDATES, MAX_FACTOR,
@@ -305,7 +307,7 @@ const MAX_MOVE_SHAPES: usize = 4 * detailed::MAX_MOVES;
 const MAX_BIN_ENTRIES: usize = 4 * MAX_MOVE_SHAPES;
 /// Maximum broad-phase shape comparisons in one build of same-net cut
 /// exclusions, endpoint contacts or same-net spacing gaps.
-const MAX_SHAPE_PROBES: usize = 8 * detailed::MAX_CONFLICTS;
+pub(super) const MAX_SHAPE_PROBES: usize = 8 * detailed::MAX_CONFLICTS;
 /// Maximum index entries of later moves visited in one conflict build. A
 /// 50-cell block on sky130 visits 47 million to find 3.6 million pairs (#255).
 const MAX_CONFLICT_PROBES: usize = 16 * detailed::MAX_CONFLICTS;
@@ -956,23 +958,19 @@ impl Inputs {
 
     fn route_nets(&self, nets: &[Net], options: &Options) -> Result<Routing, DetailedError> {
         let graph = self.graph()?;
-        let existing = self.fixed_metal();
+        let obstacles = self.obstacle_metal();
+        let mut fixed = HashMap::<&str, MoveShapes>::new();
+        for &(net, shape) in &obstacles {
+            if let Some(name) = net {
+                fixed.entry(name).or_default().push(shape);
+            }
+        }
         let guides: Vec<_> = nets
             .iter()
             .map(|net| guide_planes(net, self.layers.len(), options.expansion))
             .collect();
-        let mut probes = MAX_SHAPE_PROBES;
-        let mut previous = 0;
-        let mut routing = detailed::route_checked(&graph, nets, options, &mut |net, route| {
-            // The probe budget covers one iteration over the nets.
-            if net <= previous {
-                probes = MAX_SHAPE_PROBES;
-            }
-            previous = net;
-            let fixed = existing
-                .get(self.nets[net].name.as_str())
-                .map_or(&[][..], |shapes| shapes);
-            self.route_gaps(&graph, fixed, route, &guides[net], &mut probes)
+        let mut routing = detailed::route_checked(&graph, nets, options, &mut |routes| {
+            self.check_routes(&graph, routes, &fixed, &obstacles, &guides)
         })?;
         for route in &routing.routes {
             routing.vias += self.offset_vias(route).len() as u64;
@@ -980,58 +978,24 @@ impl Inputs {
         Ok(routing)
     }
 
-    /// The routing metal each net already has, by net name.
-    fn fixed_metal(&self) -> HashMap<&str, MoveShapes> {
+    /// Existing obstacles on routing layers, with their graph-layer indices.
+    fn obstacle_metal(&self) -> Vec<(Option<&str>, LayerRect)> {
         let layers: HashMap<_, _> = self
             .routing_spacing
             .iter()
             .enumerate()
-            .map(|(layer, (name, _))| (name.as_str(), layer))
+            .map(|(i, (name, _))| (name.as_str(), i))
             .collect();
-        let mut existing = HashMap::<&str, MoveShapes>::new();
-        for obstacle in &self.obstacles {
-            if let (Some(net), Some(&layer)) =
-                (obstacle.net.as_deref(), layers.get(obstacle.layer.as_str()))
-            {
-                existing
-                    .entry(net)
-                    .or_default()
-                    .push(LayerRect::new(layer, obstacle.rect).with_width(obstacle.rule_width));
-            }
-        }
-        existing
-    }
-
-    /// The rectangles that close the notches of each net's routed metal, as
-    /// `(graph layer, rectangle)` in doubled DBU, per net of `routes`. The
-    /// search counts such a notch as filled, so the wiring has to draw it.
-    pub(super) fn notch_fills(
-        &self,
-        routes: &[Vec<Move>],
-    ) -> Result<Vec<Vec<(usize, Rect)>>, DetailedError> {
-        let existing = self.fixed_metal();
-        let mut fills = Vec::with_capacity(routes.len());
-        for (net, route) in self.nets.iter().zip(routes) {
-            let fixed = existing
-                .get(net.name.as_str())
-                .map_or(&[][..], |shapes| shapes);
-            let mut metal = fixed.to_vec();
-            // As in the search: a reused via is fixed metal already.
-            for &m in route.iter().filter(|m| !self.reused_vias.contains(m)) {
-                self.move_metal(m, &mut metal)?;
-            }
-            let mut probes = MAX_SHAPE_PROBES;
-            let found = same_net_gaps(
-                &metal,
-                fixed.len(),
-                &self.routing_spacing,
-                &self.contacts.widths,
-                &[],
-                &mut probes,
-            )?;
-            fills.push(found.fills.into_iter().collect());
-        }
-        Ok(fills)
+        self.obstacles
+            .iter()
+            .filter_map(|obstacle| {
+                let &layer = layers.get(obstacle.layer.as_str())?;
+                Some((
+                    obstacle.net.as_deref(),
+                    LayerRect::new(layer, obstacle.rect).with_width(obstacle.rule_width),
+                ))
+            })
+            .collect()
     }
 
     /// Append the routing metal the move `m` draws.
@@ -1070,45 +1034,71 @@ impl Inputs {
         Ok(())
     }
 
-    /// The same-net gaps of one net's selected moves, beside each other and
-    /// beside its `fixed` metal.
-    fn route_gaps(
+    /// Find the gaps in this iteration's selected geometry, then check the
+    /// proposed fills together against all the metal that would be drawn.
+    fn check_routes(
         &self,
         graph: &Graph,
-        fixed: &[LayerRect],
-        route: &[usize],
-        guide: &[Vec<Rect>],
-        probes: &mut usize,
-    ) -> Result<Vec<detailed::Gap>, DetailedError> {
-        let mut metal = fixed.to_vec();
-        // The move that draws each shape after the fixed ones.
-        let mut owners = Vec::new();
-        for &index in route {
-            let m = graph.get(index).expect("a move of the graph");
-            // A reused via is fixed metal already.
-            if !matches!(m, Move::Via { .. } if graph.cost(index) == 0) {
-                self.move_metal(m, &mut metal)?;
+        routes: &[Vec<usize>],
+        fixed: &HashMap<&str, MoveShapes>,
+        obstacles: &[(Option<&str>, LayerRect)],
+        guides: &[Vec<Vec<Rect>>],
+    ) -> Result<detailed::SpacingCheck, DetailedError> {
+        let mut result = detailed::SpacingCheck::default();
+        let mut candidates = BTreeMap::<detailed::NotchFill, Vec<detailed::Gap>>::new();
+        let mut selected = Vec::new();
+        let mut probes = MAX_SHAPE_PROBES;
+        for (net, route) in routes
+            .iter()
+            .enumerate()
+            .filter(|(_, route)| !route.is_empty())
+        {
+            let name = self.nets[net].name.as_str();
+            let mut metal = fixed.get(name).cloned().unwrap_or_default();
+            let old = metal.len();
+            let mut owners = Vec::new();
+            for &index in route {
+                let m = graph.get(index).expect("a move of the graph");
+                // A reused via is in the fixed metal already.
+                if !matches!(m, Move::Via { .. } if graph.cost(index) == 0) {
+                    self.move_metal(m, &mut metal)?;
+                }
+                owners.resize(metal.len() - old, index);
             }
-            owners.resize(metal.len() - fixed.len(), index);
+            for (i, j, fill) in same_net_gaps(
+                &metal,
+                old,
+                &self.routing_spacing,
+                &self.contacts.widths,
+                &guides[net],
+                &mut probes,
+            )? {
+                let layer = metal[i].layer;
+                let a = owners[i - old];
+                let b = j.checked_sub(old).map_or(a, |j| owners[j]);
+                let gap = (net, layer, a.min(b), a.max(b));
+                if let Some(rect) = fill {
+                    candidates
+                        .entry(detailed::NotchFill { net, layer, rect })
+                        .or_default()
+                        .push(gap);
+                } else {
+                    result.gaps.insert(gap);
+                }
+            }
+            selected.extend(metal.into_iter().skip(old).map(|shape| (Some(name), shape)));
         }
-        let gaps = same_net_gaps(
-            &metal,
-            fixed.len(),
-            &self.routing_spacing,
-            &self.contacts.widths,
-            guide,
-            probes,
-        )?
-        .gaps;
-        let moves: BTreeSet<_> = gaps
-            .into_iter()
-            .map(|(i, j)| {
-                let a = owners[i - fixed.len()];
-                let b = j.checked_sub(fixed.len()).map_or(a, |j| owners[j]);
-                (metal[i].layer, a.min(b), a.max(b))
-            })
-            .collect();
-        Ok(moves.into_iter().collect())
+        if !candidates.is_empty() {
+            notch::check(
+                self,
+                obstacles,
+                &selected,
+                candidates,
+                &mut result,
+                &mut probes,
+            )?;
+        }
+        Ok(result)
     }
 
     /// The off-track vias drawn for the moves of one net, as `(node layer, x,
@@ -1328,8 +1318,33 @@ fn centres_close(a: &LayerRect, b: &LayerRect, spacing: i128) -> bool {
     (a.0 - b.0).abs() < 2 * spacing && (a.1 - b.1).abs() < 2 * spacing
 }
 
-/// Find the pairs `(i, j)`, `j < i`, of a selected rectangle `i` and another
-/// with an uncovered gap between them.
+/// Does the allowed same-net metal cover the box between these two edges?
+fn gap_covered(
+    a: &LayerRect,
+    b: &Rect,
+    bins: &Bins,
+    allowed: impl Fn(usize) -> Option<Rect>,
+    remaining: &mut usize,
+) -> Result<bool, DetailedError> {
+    let [x0, y0, x1, y1] = a.rect;
+    let opening = rect((x0.max(b[0]), y0.max(b[1])), (x1.min(b[2]), y1.min(b[3])));
+    let mut pads = BTreeSet::new();
+    for i in bins.near(&LayerRect::new(a.layer, opening), 0) {
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or(DetailedError::TooManySpacingChecks)?;
+        if let Some(pad) = allowed(i) {
+            pads.insert(pad);
+        }
+    }
+    let pads: Vec<_> = pads.into_iter().collect();
+    super::coverage::covers(&pads, opening, remaining).ok_or(DetailedError::TooManySpacingChecks)
+}
+
+/// An uncovered pair of shapes and its candidate fill, if the guide allows one.
+type Opening = (usize, usize, Option<Rect>);
+
+/// Find pairs of a selected rectangle and an earlier one with a gap.
 /// A rectangle pair alone cannot establish a notch: other pieces of the
 /// same net can fill its gap, including a continuation of either shape.
 fn same_net_gaps(
@@ -1339,11 +1354,10 @@ fn same_net_gaps(
     widths: &[i64],
     guide: &[Vec<Rect>],
     remaining: &mut usize,
-) -> Result<SameNet, DetailedError> {
+) -> Result<Vec<Opening>, DetailedError> {
     let bins = Bins::new(metal.iter().map(LayerRect::extent), &[])
         .map_err(|_| DetailedError::TooManySpacingChecks)?;
     let mut gaps = Vec::new();
-    let mut fills = BTreeSet::new();
     let mut seen = BTreeSet::new();
     for (i, shape) in metal.iter().enumerate().skip(old) {
         let rule = &layers[shape.layer].1;
@@ -1364,40 +1378,15 @@ fn same_net_gaps(
             if (dx <= 0 && dy <= 0) || dx >= spacing || dy >= spacing {
                 continue;
             }
-            let [x0, y0, x1, y1] = shape.rect;
-            let opening = rect(
-                (x0.max(other[0]), y0.max(other[1])),
-                (x1.min(other[2]), y1.min(other[3])),
-            );
-            let mut neighbors = BTreeSet::new();
-            for near in bins.near(&LayerRect::new(shape.layer, opening), 0) {
-                *remaining = remaining
-                    .checked_sub(1)
-                    .ok_or(DetailedError::TooManySpacingChecks)?;
-                neighbors.insert(near);
-            }
-            // Wiring alone must be free of a gap between two of its own
-            // shapes: a stream of it holds no pin to fill one.
-            let pads: Vec<_> = neighbors
-                .into_iter()
-                .filter(|&k| j < old || k >= old)
-                .map(|k| metal[k].rect)
-                .collect();
-            if !covered(&pads, opening, remaining)
-                .map_err(|_| DetailedError::TooManySpacingChecks)?
-            {
+            // Between two new shapes, only wiring present in a stream can
+            // close the gap. An existing pin can close a gap against itself.
+            let allowed = |k: usize| (j < old || k >= old).then(|| metal[k].rect);
+            if !gap_covered(shape, other, &bins, allowed, remaining)? {
                 // Only between two shapes of the route: a gap against the
                 // metal the net already has stays a finding.
                 let mut fill = (j >= old)
                     .then(|| notch_fill(&shape.rect, other, widths[shape.layer]))
                     .flatten();
-                // Wide enough to need more clearance than either side, the
-                // fill could be too close to metal both sides are clear of.
-                fill = fill.filter(|&fill| {
-                    let needs = rule.for_width(rect_width(fill));
-                    needs <= rule.for_width(shape.rule_width)
-                        && needs <= rule.for_width(metal[j].rule_width)
-                });
                 if let (Some(rect), Some(plane)) = (fill, guide.get(shape.layer)) {
                     if !covered(plane, rect, remaining)
                         .map_err(|_| DetailedError::TooManySpacingChecks)?
@@ -1405,24 +1394,11 @@ fn same_net_gaps(
                         fill = None;
                     }
                 }
-                match fill {
-                    Some(fill) => {
-                        fills.insert((shape.layer, fill));
-                    }
-                    None => gaps.push((i, j)),
-                }
+                gaps.push((i, j, fill));
             }
         }
     }
-    Ok(SameNet { gaps, fills })
-}
-
-/// What [`same_net_gaps`] finds between the shapes of one net.
-struct SameNet {
-    /// The pairs of shapes that bound a gap no rectangle closes.
-    gaps: Vec<(usize, usize)>,
-    /// The `(layer, rectangle)` of each notch filled, in doubled DBU.
-    fills: BTreeSet<(usize, Rect)>,
+    Ok(gaps)
 }
 
 /// The layer guide of `net` per graph layer, grown by `expansion` as the search
@@ -1444,10 +1420,7 @@ fn guide_planes(net: &Net, layers: usize, expansion: i64) -> Vec<Vec<Rect>> {
 
 /// The rectangle that joins two shapes facing each other across a gap on one
 /// axis: the span they share on the other axis, at least a `width` wire wide,
-/// by the gap. Any shape within the spacing of it on both axes is within the
-/// spacing of `a` or of `b`, so where both are legal beside the metal of
-/// others, and the fill's width needs no more spacing than theirs (the
-/// caller checks that), so is the fill. `None` for shapes that meet only diagonally, share
+/// by the gap. `None` for shapes that meet only diagonally, share
 /// less than a wire, or would give a corner off the database grid.
 fn notch_fill(a: &Rect, b: &Rect, width: i64) -> Option<Rect> {
     let shared = [0, 1].map(|axis| (a[axis].max(b[axis]), a[axis + 2].min(b[axis + 2])));

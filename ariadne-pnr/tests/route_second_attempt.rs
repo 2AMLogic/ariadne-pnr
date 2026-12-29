@@ -4,6 +4,9 @@
 //! leave `li1` no way out of the cell: the pins share one `met1` track, and a
 //! net can change row only on `met2`.
 
+#[path = "route/guide_containment.rs"]
+mod guide_containment;
+
 use ariadne_pnr::def;
 use ariadne_pnr::lef;
 use ariadne_pnr::route::flow::{self, Options};
@@ -68,6 +71,7 @@ fn narrow_neighbouring_pins_in_a_closed_row_are_routed_by_the_second_attempt() {
     assert_eq!(text, def::write(&second.design).expect("the DEF writes"));
     assert_eq!(first.report.to_json(), second.report.to_json());
     assert!(first.design.nets.iter().all(|net| !net.routes.is_empty()));
+    guide_containment::check(&first, &design, &library);
     // Only `met2` changes row here.
     assert!(text.contains("met2"), "{text}");
 }

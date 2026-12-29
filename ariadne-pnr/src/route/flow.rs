@@ -32,7 +32,7 @@
 //!    left unjoined or a conflict left starts one
 //!    [second attempt](#second-attempt). What that leaves is
 //!    [`Error::Unrouted`]; no net is dropped.
-//! 5. [`wiring`] writes the moves of each net as regular-net `+ ROUTED`
+//! 5. [`routed_wiring`] writes the moves of each net as regular-net `+ ROUTED`
 //!    wires, which [`crate::def::write`] emits.
 //!
 //! The flow refuses a signal net left out of routing when its physical
@@ -107,10 +107,12 @@
 //! A notch between two new shapes of one net, closer than the layer's spacing
 //! and facing each other over at least a wire width, is filled by one more
 //! `RECT` across the gap, in a wire of its own, if the fill lies in the net's
-//! layer guide and its width needs no more spacing than either shape's. The
-//! search does not count such a gap as a violation, since any metal too close
-//! to the fill is then too close to one of the two shapes. Other gaps, and
-//! shapes that meet only diagonally, are still violations or [`detailed::Finding::SameNetSpacingUnverified`].
+//! layer guide. The search checks the joined conductor at the spacing tier
+//! of its bounding box's short side (or declared width, if larger) against
+//! existing metal, other routed nets and the other proposed fills. This can
+//! overestimate the width of a bent conductor. A failed clearance check
+//! leaves the gap as [`detailed::Finding::SameNetSpacingUnverified`].
+//! [`routed_wiring`] emits the accepted rectangles for the last iteration.
 //!
 //! # Minimum area
 //!
@@ -372,7 +374,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// One GCell of a guide, on the layer its coarse edge or candidate used.
+/// One GCell of a guide, on a layer used by the coarse route or opened on retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GuideCell {
     /// The layer in the grid's stack.
@@ -406,19 +408,17 @@ impl Guides {
         inputs: &Inputs,
         supply: &Supply,
     ) -> Result<Vec<Vec<(usize, Rect)>>, detailed::DetailedError> {
-        self.layered_beside(inputs, supply, &BTreeSet::new())
+        self.layered_beside(inputs, supply)
             .map(|(regions, _)| regions)
     }
 
     /// [`Self::layered`], with the graph layers it opened beside each net's
-    /// own, and with every cell of each net of `open` also opening the layers
-    /// a via from the cell's layer occupies.
+    /// own when its coarse cells all lie on one layer.
     #[allow(clippy::type_complexity)]
     fn layered_beside(
         &self,
         inputs: &Inputs,
         supply: &Supply,
-        open: &BTreeSet<usize>,
     ) -> Result<(Vec<Vec<(usize, Rect)>>, Vec<BTreeSet<usize>>), detailed::DetailedError> {
         inputs.check_guide_count(self.nets.len())?;
         // The via spans choose the layers to open below, and a caller may
@@ -472,17 +472,51 @@ impl Guides {
                     for &other in &beside {
                         region.push((other, grown));
                     }
-                    if open.contains(&net) {
-                        for other in via_neighbours(inputs, layer) {
-                            region.push((other, grown));
-                        }
-                    }
                 }
             }
             regions.push(region);
             extra.push(beside);
         }
         Ok((regions, extra))
+    }
+
+    /// Materialize the retry's extra cells in supply-layer coordinates so
+    /// both the search and consumers of the result use the same guide.
+    fn widen(&mut self, inputs: &Inputs, supply: &Supply, unfinished: &BTreeSet<usize>) {
+        if unfinished.is_empty() {
+            return;
+        }
+        let mut neighbours = vec![Vec::new(); supply.layers().len()];
+        for layer in 0..inputs.layers.len() {
+            if let Some(coarse) = supply.layer(inputs.layer_name(layer)) {
+                neighbours[coarse] = via_neighbours(inputs, layer)
+                    .into_iter()
+                    .filter_map(|other| supply.layer(inputs.layer_name(other)))
+                    .collect();
+            }
+        }
+        for &net in unfinished {
+            let cells = &mut self.nets[net];
+            // Single-layer nets already open their via neighbours in layered().
+            if cells
+                .first()
+                .is_some_and(|first| cells.iter().all(|c| c.layer == first.layer))
+            {
+                continue;
+            }
+            let extra: Vec<_> = cells
+                .iter()
+                .flat_map(|cell| {
+                    neighbours[cell.layer].iter().map(|&layer| GuideCell {
+                        layer,
+                        rect: cell.rect,
+                    })
+                })
+                .collect();
+            cells.extend(extra);
+            cells.sort_unstable();
+            cells.dedup();
+        }
     }
 
     /// The number of cells by layer name over every net, in stack order.
@@ -614,7 +648,7 @@ pub fn guided_inputs(
 struct Widening {
     /// [`Inputs::pin_tracks`] of the first attempt.
     pin_tracks: Vec<(usize, i64)>,
-    /// The nets whose guides [`Guides::layered_beside`] opens.
+    /// The nets whose guides open their via-neighbour layers.
     open: BTreeSet<usize>,
 }
 
@@ -687,9 +721,10 @@ fn prepare(
                 .collect(),
         });
     }
-    let guides = guides(&supply, &candidates, &coarse)?;
+    let mut guides = guides(&supply, &candidates, &coarse)?;
+    guides.widen(near, &supply, &widening.open);
     let (regions, beside) = guides
-        .layered_beside(near, &supply, &widening.open)
+        .layered_beside(near, &supply)
         .map_err(Error::Detailed)?;
     // The union of the guides, each distinct rectangle once, with the margin
     // the detailed search adds. An out-of-range margin is its error to give.
@@ -770,7 +805,7 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
     if !routing.success {
         return Err(unrouted(&routing));
     }
-    let mut wiring = wiring(&inputs, &routing.routes)?;
+    let mut wiring = routed_wiring(&inputs, &routing)?;
     // The metal before routing, which no patch is owed to.
     let unrouted_design = design.clone();
     for (net, routes) in inputs.nets.iter().zip(&wiring) {
@@ -781,12 +816,18 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
             record.routes.extend(routes.iter().cloned());
         }
     }
-    let patches = area::patches(&unrouted_design, &design, technology, &inputs, &regions).map_err(
-        |failure| match failure {
-            area::Failure::Undrawable { net, reason } => Error::Undrawable { net, reason },
-            area::Failure::NoPatch { net, layer, bbox } => Error::MinimumArea { net, layer, bbox },
-        },
-    )?;
+    let patches = area::patches(
+        &unrouted_design,
+        &design,
+        technology,
+        &inputs,
+        &regions,
+        &routing.notch_fills,
+    )
+    .map_err(|failure| match failure {
+        area::Failure::Undrawable { net, reason } => Error::Undrawable { net, reason },
+        area::Failure::NoPatch { net, layer, bbox } => Error::MinimumArea { net, layer, bbox },
+    })?;
     for patch in patches {
         let wire = Route {
             status: RouteStatus::Routed,
@@ -1000,13 +1041,38 @@ fn segment(layer: &str, points: Vec<RoutePoint>) -> RouteSegment {
     }
 }
 
+/// Draw the moves and the exact notch fills accepted by the detailed
+/// search. This also applies to the joined portions of a partial route.
+pub fn routed_wiring(inputs: &Inputs, routing: &Detailed) -> Result<Vec<Vec<Route>>, Error> {
+    let mut wires = wiring(inputs, &routing.routes)?;
+    for fill in &routing.notch_fills {
+        let [x0, y0, x1, y1] = fill.rect;
+        let dbu = |edge: i128| {
+            i64::try_from(edge / 2)
+                .ok()
+                .filter(|_| edge % 2 == 0)
+                .ok_or_else(|| Error::HalfDbu {
+                    net: inputs.nets[fill.net].name.clone(),
+                })
+        };
+        let patch = [0, 0, dbu(x1 - x0)?, dbu(y1 - y0)?];
+        wires[fill.net].push(Route {
+            status: RouteStatus::Routed,
+            segments: vec![segment(
+                inputs.layer_name(fill.layer),
+                vec![point(dbu(x0)?, dbu(y0)?, &[patch])],
+            )],
+        });
+    }
+    Ok(wires)
+}
+
 /// The `+ ROUTED` wiring of the moves of each net, in the order of
-/// [`Inputs::nets`], as [`route`] adds it to the DEF. See
-/// [Wiring](self#wiring).
+/// [`Inputs::nets`]. To draw a search result including its accepted notch
+/// fills, use [`routed_wiring`].
 pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, Error> {
-    let fills = inputs.notch_fills(routes).map_err(Error::Detailed)?;
     let mut out = Vec::with_capacity(routes.len());
-    for ((net, route), fills) in routes.iter().enumerate().zip(fills) {
+    for (net, route) in routes.iter().enumerate() {
         let name = &inputs.nets[net].name;
         let half = || Error::HalfDbu { net: name.clone() };
         let mut links: BTreeMap<(Key, Key), Link> = BTreeMap::new();
@@ -1137,22 +1203,6 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
             wires.push(Route {
                 status: RouteStatus::Routed,
                 segments,
-            });
-        }
-        // The notches the search counted as filled, one `RECT` each. Their
-        // edges are even: whole database units.
-        for (layer, rect) in fills {
-            let half = |value: i128| {
-                i64::try_from(value / 2).map_err(|_| Error::HalfDbu { net: name.clone() })
-            };
-            let (x, y) = (half(rect[0])?, half(rect[1])?);
-            let patch = [0, 0, half(rect[2])? - x, half(rect[3])? - y];
-            wires.push(Route {
-                status: RouteStatus::Routed,
-                segments: vec![segment(
-                    inputs.layer_name(layer),
-                    vec![point(x, y, &[patch])],
-                )],
             });
         }
         out.push(wires);

@@ -370,6 +370,7 @@ pub(super) fn patches(
     technology: &Technology,
     inputs: &Inputs,
     regions: &[Vec<(usize, detailed::Rect)>],
+    notch_fills: &[detailed::NotchFill],
 ) -> Result<Vec<Patch>, Failure> {
     let Some(scale) = routed.scale else {
         return Ok(Vec::new());
@@ -444,6 +445,21 @@ pub(super) fn patches(
             });
         }
     }
+    // The individual rectangles in the area index may be narrower than
+    // the conductor a notch joined. Preserve its spacing as patches grow.
+    let first_routed = index.shapes.len();
+    let mut notches = HashMap::<usize, Vec<(usize, Rect)>>::new();
+    for fill in notch_fills {
+        let layer = layer_of[inputs.layer_name(fill.layer)];
+        if rules
+            .get(&layer)
+            .is_some_and(|r| r.spacing.for_width(0) < r.spacing.for_width(i128::MAX))
+        {
+            let net = net_of[inputs.nets[fill.net].name.as_str()];
+            notches.entry(layer).or_default().push((net, fill.rect));
+        }
+    }
+    let mut notch_budget = super::inputs::MAX_SHAPE_PROBES;
     let mut by_net: HashMap<usize, Vec<Metal>> = HashMap::new();
     for &m in &metal {
         index.push(Shape {
@@ -536,7 +552,24 @@ pub(super) fn patches(
                     )
                     .into_iter()
                     .map(|(.., patch)| patch)
-                    .find(|&patch| field.legal(net, layer, rules, patch))
+                    .find(|&patch| {
+                        field.legal(net, layer, rules, patch)
+                            && notches.get(&layer).is_none_or(|fills| {
+                                super::inputs::notch::area_patch_clear(
+                                    &field.index.shapes,
+                                    first_routed,
+                                    fills,
+                                    Shape {
+                                        layer,
+                                        rect: patch,
+                                        rule_width: short_side(patch),
+                                        net: Some(net),
+                                    },
+                                    &rules.spacing,
+                                    &mut notch_budget,
+                                )
+                            })
+                    })
                 })
             });
             if found.is_none() {
