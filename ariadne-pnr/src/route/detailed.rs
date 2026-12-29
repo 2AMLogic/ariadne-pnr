@@ -156,7 +156,13 @@ pub const MAX_MOVES: usize = 1 << 20;
 /// The most conflict pairs a graph may have, among the moves it holds:
 /// different-net and same-net pairs together.
 pub const MAX_CONFLICTS: usize = 1 << 22;
-/// Maximum rectangle comparisons for explicit wire and access guide coverage per run.
+/// Maximum rectangle comparisons for explicit wire and access guide coverage
+/// per run. A net's guide does not change during a run, so a move's coverage
+/// is compared once per net and the answer is reused by later searches and
+/// negotiation iterations. The count therefore grows with the moves the nets'
+/// searches reach and with the size of their guides, not with the number of
+/// iterations. Only answers that cost a comparison are kept, so this also
+/// bounds how many are held.
 pub const MAX_GUIDE_CHECKS: usize = 8 * MAX_CONFLICTS;
 /// The most nets one run accepts.
 pub const MAX_NETS: usize = 100_000;
@@ -1327,6 +1333,10 @@ struct NetData {
     guide: Region,
 }
 
+/// Which moves one net's explicit guide admits, for the moves whose check
+/// cost a comparison. Only looked up, so its order never reaches the output.
+type Admitted = HashMap<usize, bool>;
+
 /// The implicit guide bounds track nodes. An explicit guide constrains the
 /// whole wire and each emitted terminal patch on its layer.
 enum Region {
@@ -1508,6 +1518,8 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
     options.validate()?;
     let mut guide_budget = MAX_GUIDE_CHECKS;
     let nets = prepare(graph, nets, options.expansion, &mut guide_budget)?;
+    // Per net, the moves its explicit guide has already been compared with.
+    let mut admitted: Vec<Admitted> = nets.iter().map(|_| Admitted::new()).collect();
     let moves = graph.move_count();
     let mut users: Vec<Vec<usize>> = vec![Vec::new(); moves];
     let mut history = vec![0u128; moves];
@@ -1544,6 +1556,7 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
                 present,
                 guide: &nets[net].guide,
                 guide_budget: &mut guide_budget,
+                admitted: &mut admitted[net],
                 net,
                 min_wire,
                 max_expansions: options.max_expansions,
@@ -1844,12 +1857,30 @@ struct Ctx<'a> {
     present: u128,
     guide: &'a Region,
     guide_budget: &'a mut usize,
+    admitted: &'a mut Admitted,
     net: usize,
     min_wire: u64,
     max_expansions: u32,
 }
 
 impl Ctx<'_> {
+    /// Whether the guide admits the move `m` towards the node `next`.
+    fn admits(&mut self, graph: &Graph, m: usize, next: usize) -> Result<bool, DetailedError> {
+        // Under explicit guides the answer is the same towards either end.
+        // Under bounds it depends on `next`, and costs no comparison.
+        if let Some(&answer) = self.admitted.get(&m) {
+            return Ok(answer);
+        }
+        let before = *self.guide_budget;
+        let answer = self
+            .guide
+            .contains_move(graph, m, next, self.guide_budget)?;
+        if *self.guide_budget < before {
+            self.admitted.insert(m, answer);
+        }
+        Ok(answer)
+    }
+
     /// The moves of other nets at the nodes of `m` and in conflict with it.
     fn contention(&self, graph: &Graph, m: usize) -> u128 {
         let at_nodes = graph
@@ -2079,7 +2110,7 @@ impl Search {
                     continue;
                 };
                 if graph.contacts.join(at, graph.contacts.at(m, node))
-                    && ctx.guide.contains_move(graph, m, next, ctx.guide_budget)?
+                    && ctx.admits(graph, m, next)?
                 {
                     let through = ctx.move_cost(graph, m, u128::from(graph.cost[m]));
                     self.enter(
