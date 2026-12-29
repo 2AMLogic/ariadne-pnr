@@ -5,14 +5,15 @@ The first exercise of the placement and routing code on a real PDK
 `sky130_fd_sc_hd` by the checker's own steps, placed and routed by this
 engine, and judged by `ariadne-check` if it routes. **The engine places
 the block and stops at routing with a typed error**, recorded below with its
-cause as far as it is known. Four engine defects found on the way are fixed,
+cause as far as it is known. Five engine defects found on the way are fixed,
 each with a regression test; the stop that remains is filed as its own issue.
 
 Recorded on 2026-12-28 with the experiment at `01551cf` (base `23e127d`), on an 8-vCPU AWS dispatch
 worker shared with other work, so the times below are not a performance
 claim about any tool. The router's stops were measured again for #255 (stops
-2 and 3 below) and for #267 (stops 3 to 5); the other rows are from the first
-run.
+2 and 3 below) and for #267 (stops 3 to 5); the block was run again on
+2026-12-29 for #277 (the routing row and stops 4 and 5); the other rows are
+from the first run.
 
 ## Result
 
@@ -23,7 +24,7 @@ run.
 | `place-pins.tcl` | 21 ports placed on `met3`, 142 slots, I/O HPWL 590.13 um |
 | `GCELLGRID` added by the script | `X 0 DO 23 STEP 1840`, `Y 0 DO 16 STEP 2720` |
 | this engine, `place::global::place` | `overflow_reached` after 293 iterations, final overflow 0.09892, HPWL 645 135 DBU, 50 movable cells, 66 fillers, 62 nets, 16 bins |
-| this engine, `route::flow::route` | **stopped**: `Supply(TrackAxis)`, the coarse supply model refuses the floorplan's non-preferred `TRACKS` (#277) |
+| this engine, `route::flow::route` | **stopped**: `Detailed(TooManyGuideChecks)`, the detailed router's route guide comparison limit (#287) |
 | `ariadne-check`, OpenROAD read, GDS, SPEF | not reached: there is no routed DEF |
 
 The placement is written before routing starts (`placed.def`, 71 placed
@@ -245,18 +246,29 @@ signal nets enter routing. Tests:
 `an_off_track_via_clears_metal_above_and_stays_inside_the_pin` in
 `tests/detailed_inputs.rs`.
 
-### 4. The supply model refuses the non-preferred tracks (remains)
+### 4. The supply model refused the non-preferred tracks (fixed)
 
 `Supply(TrackAxis { statement: 1, layer: "li1" })`: the floorplan DEF states
-`TRACKS` in both directions on every layer, which `route::supply` rejects.
-#277 tracks it. It is the next stop of the flow on `floorplan.def`.
+`TRACKS` in both directions on every layer, which `route::supply` rejected.
+Supply now takes a layer's capacity from the tracks across its direction and
+ignores the others (#277). Test: `tracks_on_the_other_axis_supply_nothing` in
+`tests/route_supply.rs`.
 
-### 5. Beyond it, measured on an edited DEF
+### 5. The route guide comparison limit (remains)
 
-To see what follows, the non-preferred `TRACKS` statements were removed from a
-copy of the DEF by hand. These are diagnostics, not results of the flow:
+`Detailed(TooManyGuideChecks)`: the detailed router refuses the design. #287
+tracks it. It is the next stop of the flow on `floorplan.def`, unedited, in a
+run of the command under [Reproducing](#reproducing) on 2026-12-29 (release
+build, rustc 1.100.0, `klt 0.10.15.dev615+ga14b44f11295`, a shared 16-vCPU
+dispatch worker). Its placement stopped after the same 293 iterations, at the
+overflow and HPWL of the table above.
 
-- `route::flow::route` stops at `Detailed(TooManyGuideChecks)`.
+### Beyond it, measured before the supply fix
+
+These were measured for #267 on a copy of the DEF with the non-preferred
+`TRACKS` statements removed by hand, and were not measured again. They are
+diagnostics, not results of the flow:
+
 - `route::inputs::Inputs::route`, unguided, on all 62 signal nets does not
   converge: 18 conflicts and shared nodes after 50 iterations, 11 after 500
   (unverified-rule notices not counted).
@@ -269,8 +281,8 @@ copy of the DEF by hand. These are diagnostics, not results of the flow:
   between via pads on adjacent tracks, which the engine already lists as
   unverified same-net spacing.
 
-So routing the block still needs more than #277: the guide-check limit and
-the convergence of the detailed route are open. Via rules and timing on a
+So routing the block still needs the guide-check limit (#287) and the
+convergence of the detailed route. Via rules and timing on a
 completely routed block are unknown.
 
 ## The graph limited to the guides (#271)
@@ -382,7 +394,7 @@ there is one.
   `route::supply::derived_gcell_grids` and writes it into `routed.def`; the
   engine's input is `floorplan.def` as OpenROAD wrote it. The run in the
   table above predates this: its script added a 1.84 by 2.72 um grid. The
-  block has not been run again with the derived grid.
+  runs for #267 and #277 pass `floorplan.def` as written.
 - **No power.** The floorplan has no supply wiring and no `SPECIALNETS`,
   and the engine routes signal nets alone, so a routed DEF would have
   carried no supply. `power_connected` would have been judged as found.
