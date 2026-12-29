@@ -40,7 +40,8 @@ pub enum Failure {
     Stage(String),
     /// An output that could not be written.
     Output(String),
-    /// A destination that is a hard link to another output in the set.
+    /// A destination that is the same file as another of the set: a hard link
+    /// to it, or the file a report on standard output goes to.
     SharedDestination(PathBuf),
 }
 
@@ -308,7 +309,8 @@ pub fn emit(
     emit_files(outputs, output, report)
 }
 
-/// [`emit`] for artifacts that are already bytes.
+/// [`emit`] for artifacts that are already bytes. A report bound for standard
+/// output must not go to a file that an output replaces.
 pub fn emit_files(
     mut outputs: Vec<(PathBuf, Vec<u8>)>,
     output: Option<&Path>,
@@ -316,6 +318,9 @@ pub fn emit_files(
 ) -> Result<(), Failure> {
     if let Some(path) = output {
         outputs.push((path.to_path_buf(), format!("{report}\n").into_bytes()));
+    } else if let Some((path, _)) = outputs.iter().find(|(path, _)| is_stdout(path)) {
+        // Replacing the file would take the report away with what it held.
+        return Err(Failure::SharedDestination(path.clone()));
     }
     let published = publish(&outputs, |from, to| std::fs::rename(from, to))?;
     if output.is_none() {
@@ -327,6 +332,26 @@ pub fn emit_files(
     }
     published.commit();
     Ok(())
+}
+
+/// Whether standard output is the regular file that `path` itself names.
+#[cfg(unix)]
+fn is_stdout(path: &Path) -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let stdout = std::io::stdout().as_fd().try_clone_to_owned();
+    let Ok(stdout) = stdout.and_then(|fd| File::from(fd).metadata()) else {
+        return false;
+    };
+    stdout.is_file()
+        && matches!(metadata(path), Ok(Some(named))
+            if (named.dev(), named.ino()) == (stdout.dev(), stdout.ino()))
+}
+
+#[cfg(not(unix))]
+fn is_stdout(_: &Path) -> bool {
+    false
 }
 
 /// One output of a set, and the files this run owns for it.

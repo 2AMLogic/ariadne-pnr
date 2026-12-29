@@ -114,7 +114,11 @@ fn run(args: &Args) -> Result<(), Refusal> {
     .map_err(|failure| match failure {
         cli::Failure::SharedDestination(_) => Refusal {
             category: "usage",
-            reason: "--gds and --output must name different files".to_owned(),
+            reason: match args.inputs.output {
+                Some(_) => "--gds and --output must name different files",
+                None => "--gds and standard output must name different files",
+            }
+            .to_owned(),
             status: cli::EXIT_USAGE,
         },
         _ => Refusal {

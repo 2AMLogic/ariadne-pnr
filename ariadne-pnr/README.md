@@ -765,7 +765,7 @@ The `ariadne-pnr/gds/1` report has these fields:
 
 Exit status is 0 for a written stream, 1 for an input that does not read or
 geometry that is refused, 2 for a usage error (including one file named as both
-outputs) and 3 for an output that could not be written. A failure prints
+outputs, or as `--gds` with standard output redirected to it) and 3 for an output that could not be written. A failure prints
 `ariadne-gds: <category>: <reason>` on standard error, with category `usage`,
 `lef`, `def`, `layer_map`, `unmapped_layer`, `unsupported_geometry`,
 `inexact_geometry` (an edge on half a database unit) or `output`. Outputs are
@@ -789,7 +789,8 @@ back and leaves no file of the run; a run that is killed while publishing is
 not rolled back, and text a failing standard output already accepted cannot
 be taken back. An output path must be absent or a regular file (a directory,
 FIFO, device or symbolic link is refused). All requested output paths must
-be distinct, including hard links to the same file on Unix. A file
+be distinct, including hard links to the same file on Unix, and without
+`--output` none may be the file standard output is redirected to. A file
 that replaces another keeps its permission bits and group (access control
 lists and ownership are not carried over). While a run publishes, it holds an
 advisory lock beside each output path, and a second run that would write one

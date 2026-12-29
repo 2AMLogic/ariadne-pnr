@@ -1665,6 +1665,34 @@ fn gds_writes_the_library_stream_and_reports_it() {
     assert_eq!(std::fs::read(&again).unwrap(), bytes);
 }
 
+#[cfg(unix)]
+#[test]
+fn gds_refuses_standard_output_appended_to_the_gds_file() {
+    let dir = scratch("gds-stdout");
+    let def = gds_design(&dir, GDS_DESIGN);
+    let gds_out = dir.join("out.gds");
+    std::fs::write(&gds_out, "old GDS").unwrap();
+    // What a shell's `>>out.gds` hands the command.
+    let appended = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&gds_out)
+        .unwrap();
+    let command = gds_command(&def, Path::new(ROUTED_MAP)).flag("--gds", &gds_out);
+    let run = Command::new(command.binary)
+        .args(&command.args)
+        .stdout(appended)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("usage: --gds and standard output must name different files"),
+        "{stderr}"
+    );
+    assert_eq!(read(&gds_out), "old GDS");
+    assert_eq!(entries(&dir), ["design.def", "out.gds"]);
+}
+
 #[test]
 fn gds_refuses_inputs_and_geometry_and_keeps_the_earlier_outputs() {
     let dir = scratch("gds-refused");
