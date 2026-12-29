@@ -67,6 +67,11 @@ Limits of this result:
 
 No PDK file is part of this repository. `cargo test -p ariadne-pnr --test lef_installed_pair` reads one unmodified technology LEF and cell LEF pair from an installed PDK through `lef::parse` and `lef::load_cells` when `ARIADNE_LEF_TECHNOLOGY` and `ARIADNE_LEF_CELLS` name the two files, asserts a nonzero macro count and, with `-- --nocapture`, prints the macro count, the macro classes and every omitted statement with the file its span belongs to. With neither variable set the test prints a message and returns; such a run shows only that the test built, not that any library reads.
 
+On the installed `gf180mcuD` seven-track library, the reader loads 229 cells.
+The engine places the 55-cell counter and OpenROAD accepts its placement.
+See the [GF180MCU counter run](../docs/counter-gf180mcu.md) for the file pins,
+omitted statements and reproduction command.
+
 ### Polygons in vias and pins
 
 DEF 5.8 and LEF 5.8 allow `POLYGON` shapes, which this crate reads and writes. OpenROAD `26Q3-1510-g6cb3f2b704` treats the three placements below differently, so the SKY130-like set uses a `RECT` of the same extents in each and keeps polygons everywhere else:

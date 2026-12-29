@@ -26,6 +26,24 @@
       }
     }
   },
+  "gf180mcu_pdk": {
+    "name": "gf180mcuD",
+    "open_pdks": "f6eeac7dad085ffcc829ccfd721f7b4ce39edcf7",
+    "files": {
+      "tech.lef": {
+        "path": "libs.ref/gf180mcu_fd_sc_mcu7t5v0/techlef/gf180mcu_fd_sc_mcu7t5v0__nom.tlef",
+        "sha256": "842b186318d53844561af4ec530b4e30d8ba519bcc58d512a363ef255acc7abd"
+      },
+      "cells.lef": {
+        "path": "libs.ref/gf180mcu_fd_sc_mcu7t5v0/lef/gf180mcu_fd_sc_mcu7t5v0.lef",
+        "sha256": "47dadf84c21b20f558d043c36271632f07b1c2c2a595b118e2e1050ebb74349b"
+      },
+      "cells.lib": {
+        "path": "libs.ref/gf180mcu_fd_sc_mcu7t5v0/lib/gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib",
+        "sha256": "330aa9439255e3870ad7adfb987cd4d7bcfa7b6f9fb0cd0a712400e9bd80e38a"
+      }
+    }
+  },
   "designs": {
     "serv": {
       "top": "serv_top",

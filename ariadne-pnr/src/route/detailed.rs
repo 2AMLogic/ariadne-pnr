@@ -154,7 +154,7 @@
 //! the same graph, nets and options give the same routing.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -1444,6 +1444,18 @@ pub struct Iteration {
     pub violations: usize,
 }
 
+/// A rectangle accepted by the LEF/DEF spacing check and drawn alongside
+/// the selected moves. Edges are in twice the DEF database units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NotchFill {
+    /// Net index in the input order.
+    pub net: usize,
+    /// Routing layer in graph order.
+    pub layer: usize,
+    /// Absolute `[x0, y0, x1, y1]` edges in doubled DBU, all even.
+    pub rect: [i128; 4],
+}
+
 /// The result of a run. Each route is ascending in graph order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Routing {
@@ -1465,6 +1477,8 @@ pub struct Routing {
     /// The new moves of each net, in input order. A net whose terminal
     /// failed keeps the moves that join its other terminals.
     pub routes: Vec<Vec<Move>>,
+    /// Fills accepted for these moves in the last iteration, in net order.
+    pub notch_fills: Vec<NotchFill>,
     /// At most [`MAX_FINDINGS`]: first every terminal that failed, in net
     /// and terminal order, then every conflict, in move order, then, from
     /// the LEF/DEF inputs router, every same-net spacing gap, in net order.
@@ -1669,17 +1683,22 @@ struct Violation {
 /// Route every net. A bad graph, net or option is an error; a net that
 /// cannot be joined is a [`Finding`] in the result.
 pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, DetailedError> {
-    route_checked(graph, nets, options, &mut |_, _| Ok(Vec::new()))
+    route_checked(graph, nets, options, &mut |_| Ok(SpacingCheck::default()))
 }
 
-/// A spacing gap one net's metal leaves against itself: the routing layer and
-/// the two moves whose shapes bound it, in graph order. Where only one side is
-/// a move of the route, the other being fixed metal, the two are equal.
-pub(super) type Gap = (usize, usize, usize);
+/// A same-net gap: net, routing layer and the two graph moves that bound
+/// it. A gap against fixed metal repeats the move on its routed side.
+pub(super) type Gap = (usize, usize, usize, usize);
 
-/// The same-net gaps of one net's moves. It is called for every routed net in
-/// input order at the end of each iteration.
-pub(super) type GapCheck<'a> = dyn FnMut(usize, &[usize]) -> Result<Vec<Gap>, DetailedError> + 'a;
+#[derive(Default)]
+pub(super) struct SpacingCheck {
+    pub gaps: BTreeSet<Gap>,
+    pub fills: Vec<NotchFill>,
+}
+
+/// Check all selected routes together, once per iteration. A fill can
+/// change the spacing required beside another net's selected metal.
+type GapCheck<'a> = dyn FnMut(&[Vec<usize>]) -> Result<SpacingCheck, DetailedError> + 'a;
 
 /// [`route`], with the gaps `gaps` finds counted as violations: they are
 /// negotiated away like conflicts, and a run that ends with one fails.
@@ -1726,7 +1745,7 @@ fn route_within(
     let mut present = u128::from(options.present_factor);
     let mut trace: Vec<Iteration> = Vec::new();
     let mut history_dropped = 0;
-    let violations = loop {
+    let (violations, notch_fills) = loop {
         iterations += 1;
         failures.clear();
         for net in 0..nets.len() {
@@ -1771,18 +1790,18 @@ fn route_within(
             }
         }
         let mut violations = find_violations(graph, &users);
-        for (net, route) in routes.iter().enumerate().filter(|(_, r)| !r.is_empty()) {
-            violations.extend(
-                gaps(net, route)?
-                    .into_iter()
-                    .map(|(layer, a, b)| Violation {
-                        moves: [a, b],
-                        node: None,
-                        nets: [net, net],
-                        gap: Some(layer),
-                    }),
-            );
-        }
+        let spacing = gaps(&routes)?;
+        violations.extend(
+            spacing
+                .gaps
+                .into_iter()
+                .map(|(net, layer, a, b)| Violation {
+                    moves: [a, b],
+                    node: None,
+                    nets: [net, net],
+                    gap: Some(layer),
+                }),
+        );
         if trace.len() == MAX_FINDINGS {
             history_dropped += 1;
         } else {
@@ -1793,7 +1812,7 @@ fn route_within(
             });
         }
         if violations.is_empty() || iterations == options.max_iterations {
-            break violations;
+            break (violations, spacing.fills);
         }
         let increment = u128::from(options.history_increment);
         for violation in &violations {
@@ -1826,7 +1845,7 @@ fn route_within(
                 .map(|violation| finding_of(graph, violation)),
         )
         .collect();
-    Ok(report(
+    let mut routing = report(
         graph,
         routes,
         findings,
@@ -1834,7 +1853,9 @@ fn route_within(
         expansions,
         trace,
         history_dropped,
-    ))
+    );
+    routing.notch_fills = notch_fills;
+    Ok(routing)
 }
 
 /// Check the nets, resolve their candidates to node indices and grow their
@@ -2044,6 +2065,7 @@ fn report(
         history_dropped,
         routes,
         findings,
+        notch_fills: Vec::new(),
         dropped_findings: dropped,
         wirelength,
         vias,
@@ -2539,8 +2561,8 @@ mod tests {
     fn the_limits_on_derived_conflicts_are_typed_errors() {
         let (listed, derived, nets) = both_forms();
         let run = |graph: &Graph, limits| {
-            route_within(graph, &nets, &Options::default(), limits, &mut |_, _| {
-                Ok(Vec::new())
+            route_within(graph, &nets, &Options::default(), limits, &mut |_| {
+                Ok(SpacingCheck::default())
             })
         };
         assert_eq!(

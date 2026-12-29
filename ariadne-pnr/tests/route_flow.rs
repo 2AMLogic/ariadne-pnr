@@ -6,6 +6,9 @@
 //! [`with_drc`] need those tools on `PATH`; without them they print `SKIPPED`
 //! and return, which is not evidence of a verdict.
 
+#[path = "route/guide_containment.rs"]
+mod guide_containment;
+
 #[path = "json/mod.rs"]
 mod json;
 
@@ -1118,46 +1121,7 @@ fn klt_drc_passes_the_routed_stream_and_fails_a_seeded_fault() {
 
 #[test]
 fn emitted_metal_stays_in_the_union_of_its_layers_guide_cells() {
-    let first = routed();
-    let supply = supply::supply(
-        &design(DEF),
-        &library(),
-        1,
-        supply::PlacedObstructions::Included,
-    )
-    .unwrap();
-    let inputs = inputs::derive(&design(DEF), &library()).unwrap();
-    let guides = first.guides.layered(&inputs, &supply).unwrap();
-    let geometry = stream(&written(&first.design));
-    let xs = supply.x_lines();
-    let ys = supply.y_lines();
-    for (net, guide) in inputs.nets.iter().zip(&guides) {
-        for shape in geometry.of_net(&net.name) {
-            let Some(&(_, layer)) = SIGNAL_LAYERS
-                .iter()
-                .find(|(number, _)| *number == shape.layer)
-            else {
-                continue; // Cut layers have no GCell plane.
-            };
-            let [x0, y0, x1, y1] = shape.rect;
-            assert!(xs[0] <= x0 && x1 <= xs[xs.len() - 1]);
-            assert!(ys[0] <= y0 && y1 <= ys[ys.len() - 1]);
-            // Guides follow grid lines. Every GCell whose interior meets
-            // this metal must be open on this layer, even between stops.
-            for x in xs.windows(2).filter(|x| x[0] < x1 && x0 < x[1]) {
-                for y in ys.windows(2).filter(|y| y[0] < y1 && y0 < y[1]) {
-                    assert!(
-                        guide
-                            .iter()
-                            .any(|(on, rect)| inputs.layer_name(*on) == layer
-                                && rect.contains(x[0], y[0])
-                                && rect.contains(x[1], y[1])),
-                        "{shape:?} outside the {layer} guide in {x:?} x {y:?}"
-                    );
-                }
-            }
-        }
-    }
+    guide_containment::check(&routed(), &design(DEF), &library());
 }
 
 /// `DEF` with `n4` declared in `SPECIALNETS` alone, `regular` in its former
