@@ -593,6 +593,10 @@ fn prepare(
         .map(|(layer, [x0, y0, x1, y1])| (layer, Rect { x0, y0, x1, y1 }.grown(margin)))
         .collect();
     let inputs = inputs::derive_within(&design, technology, &union).map_err(Error::Inputs)?;
+    // The guides are per net of `near`, and hold its candidates. Both hold in
+    // the second build because the first has every move at each node a
+    // candidate can use.
+    debug_assert_eq!(near.nets, inputs.nets);
     Ok(Prepared {
         design,
         derived,

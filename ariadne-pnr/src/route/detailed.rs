@@ -415,6 +415,9 @@ pub enum DetailedError {
     TooManySpacingChecks,
     /// Checking explicit route guides exceeded the rectangle comparison budget.
     TooManyGuideChecks,
+    /// The layers or vias of inputs built in regions alone were changed
+    /// after they were derived.
+    StaleGraph,
     /// A blocked move or a move of a conflict pair is not in the graph.
     NoSuchMove(Move),
     /// A conflict pair names the same move twice.
@@ -520,6 +523,9 @@ impl fmt::Display for DetailedError {
             }
             Self::TooManySpacingChecks => f.write_str("same-net spacing comparison limit exceeded"),
             Self::TooManyGuideChecks => f.write_str("route guide comparison limit exceeded"),
+            Self::StaleGraph => {
+                f.write_str("the layers or vias changed after the inputs were derived")
+            }
             Self::NoSuchMove(m) => write!(f, "the graph has no move {m:?}"),
             Self::SelfConflict(m) => write!(f, "move {m:?} conflicts with itself"),
             Self::TooManyNets => write!(f, "more than {MAX_NETS} nets"),

@@ -115,14 +115,16 @@
 //! the nets' guides, each already one GCell wider than the coarse route and
 //! widened by [`Options::expansion`], and the pin access regions, the metal
 //! of each signal port grown by [`ACCESS_REACH`] track steps of its layer.
-//! For off-track vias the regions also cover the reachable stops on the
+//! They are widened to the reach of the via pads and across the tracks to the
+//! longest jog, so they hold every node an access candidate can use. For
+//! off-track vias they also cover the reachable stops on the
 //! layer above, within two track steps of a via origin that fits the pin.
 //! A move is built if every node it occupies is in the union of the guides on
 //! its layer, or any node is in an access region of its layer, or it is a via
 //! the design already draws. The router still requires a net's metal to lie
 //! in that net's own guide. Stubs stop at the access reach. Each layer's
-//! tracks are cut to the bounding box of those regions, keeping the nearest
-//! track of a layer that has none inside, so node and move counts follow the
+//! tracks are cut to the bounding box of those regions, keeping the next track
+//! on each side (and at least two), so node and move counts follow the
 //! routes and not the die. What still grows with the die is the list of
 //! track positions expanded before the cut, and two far-apart regions keep
 //! the nodes, but not the moves, between them.
@@ -642,7 +644,17 @@ impl Inputs {
     /// The kernel graph. Net, terminal and candidate indices refer to
     /// [`Self::nets`] in their original order. [`Self::route`] also checks
     /// the resulting metal for potential same-net routing spacing gaps.
+    ///
+    /// Inputs whose moves were built in regions alone, as the guided flow's
+    /// are, give [`DetailedError::StaleGraph`] once the tracks, stops or
+    /// direction of [`Self::layers`], or the name or layers of [`Self::vias`],
+    /// no longer are the ones derived.
     pub fn graph(&self) -> Result<Graph, DetailedError> {
+        if let Some(built) = &self.built {
+            if !built.matches(&self.layers, &self.vias) {
+                return Err(DetailedError::StaleGraph);
+            }
+        }
         let mut graph = Graph::with_access(
             &self.layers,
             &self.vias,
@@ -1454,8 +1466,8 @@ struct Built {
     region: Vec<bool>,
     /// The nodes inside a pin access region of their layer.
     access: Vec<bool>,
-    /// The bottom and top layer of each via.
-    stacks: Vec<(usize, usize)>,
+    /// The vias the marks were made for.
+    vias: Vec<Via>,
     /// The positions of already drawn vias, by via definition.
     drawn: BTreeSet<(usize, i64, i64)>,
 }
@@ -1472,7 +1484,7 @@ impl Built {
             node_base,
             region: vec![false; nodes],
             access: vec![false; nodes],
-            stacks: vias.iter().map(|via| (via.bottom, via.top)).collect(),
+            vias: vias.to_vec(),
             drawn: BTreeSet::new(),
         }
     }
@@ -1494,6 +1506,19 @@ impl Built {
             let first = self.node_base[layer] + track * grid.stops.len();
             marks[first + stops.start..first + stops.end.max(stops.start)].fill(true);
         }
+    }
+
+    /// Whether the marks still describe these layers and vias. Costs are free
+    /// to differ: they do not change which moves there are.
+    fn matches(&self, layers: &[Layer], vias: &[Via]) -> bool {
+        let layer = |a: &Layer, b: &Layer| {
+            a.direction == b.direction && a.tracks == b.tracks && a.stops == b.stops
+        };
+        let via = |a: &Via, b: &Via| a.name == b.name && a.bottom == b.bottom && a.top == b.top;
+        self.layers.len() == layers.len()
+            && self.layers.iter().zip(layers).all(|(a, b)| layer(a, b))
+            && self.vias.len() == vias.len()
+            && self.vias.iter().zip(vias).all(|(a, b)| via(a, b))
     }
 
     fn node(&self, layer: usize, x: i64, y: i64) -> Option<usize> {
@@ -1524,7 +1549,7 @@ impl Built {
                 inside(&mut [from, to].into_iter().map(|n| self.node(n.layer, n.x, n.y)))
             }
             Move::Via { via, x, y } => {
-                let (bottom, top) = self.stacks[via];
+                let Via { bottom, top, .. } = self.vias[via];
                 self.drawn.contains(&(via, x, y))
                     || inside(&mut (bottom..=top).map(|layer| self.node(layer, x, y)))
             }
@@ -1532,23 +1557,29 @@ impl Built {
     }
 }
 
-/// Keep the tracks of each grid inside `bounds`, in doubled DBU, and the
-/// nearest one of a grid with none there.
+/// Keep the tracks of each grid inside `bounds`, in doubled DBU, and the next
+/// one on each side, so no move leaving a node inside is lost and every track
+/// interval a pin there straddles is kept. A grid of two or more tracks keeps
+/// at least two.
 fn crop(grids: &mut [Grid], [x0, y0, x1, y1]: Rect) {
     for grid in grids {
         let (lo, hi) = match grid.direction {
             Direction::Horizontal => (y0, y1),
             Direction::Vertical => (x0, x1),
         };
-        let mut kept = coordinate_range(&grid.tracks, lo, hi);
-        if kept.is_empty() && !grid.tracks.is_empty() {
-            let at = kept.start.min(grid.tracks.len() - 1);
-            kept = at..at + 1;
+        let inside = coordinate_range(&grid.tracks, lo, hi);
+        let len = grid.tracks.len();
+        let mut start = inside.start.saturating_sub(1);
+        let mut end = (inside.end.max(inside.start) + 1).min(len);
+        // Beyond the first or last track, one neighbour is not an interval.
+        if end - start < 2 {
+            start = start.min(len.saturating_sub(2));
+            end = (start + 2).min(len);
         }
-        if !kept.is_empty() {
-            grid.first_track_step = grid.offset_step(kept.start);
+        if start < end {
+            grid.first_track_step = grid.offset_step(start);
         }
-        grid.tracks = grid.tracks[kept].to_vec();
+        grid.tracks = grid.tracks[start..end].to_vec();
     }
 }
 
@@ -2371,6 +2402,19 @@ impl<'a> Derive<'a> {
                 lower_pads[bottom].extend(via.pad_bounds(grids[bottom].tech));
             }
         }
+        // How far the pads of any via reach from its origin, per layer and
+        // axis: a via can attach to a pin from a stop that far outside it.
+        let mut pad_reach = vec![[0; 2]; grids.len()];
+        for via in self.vias.iter().filter(|via| via.stack.is_some()) {
+            for shape in &via.shapes {
+                if let Some(layer) = self.routing(shape.layer) {
+                    let [x0, y0, x1, y1] = shape.rect;
+                    let [x, y] = &mut pad_reach[layer];
+                    *x = (*x).max(-x0).max(x1);
+                    *y = (*y).max(-y0).max(y1);
+                }
+            }
+        }
         let mut found = Vec::new();
         let mut done = BTreeSet::new();
         for net in &self.signal_nets {
@@ -2385,9 +2429,10 @@ impl<'a> Derive<'a> {
                         let Some(layer) = self.routing(shape.layer) else {
                             continue;
                         };
-                        let reach = access_reach(&grids[layer]);
-                        let [x0, y0, x1, y1] = shape.rect;
-                        found.push((layer, [x0 - reach, y0 - reach, x1 + reach, y1 + reach]));
+                        found.push((
+                            layer,
+                            access_region(&grids[layer], shape.rect, pad_reach[layer]),
+                        ));
                         if let Some(window) = grids.get(layer + 1).and_then(|upper| {
                             offset_exit_region(upper, shape.rect, &lower_pads[layer])
                         }) {
@@ -5013,6 +5058,28 @@ pub(super) fn existing_wire(
 /// The reach of a pin access region beyond the pin, in doubled DBU.
 fn access_reach(grid: &Grid) -> i128 {
     2 * i128::from(ACCESS_REACH) * i128::from(grid.step)
+}
+
+/// The region holding every node an access candidate of `pin` can use: the
+/// pin grown by [`access_reach`], by the reach of the via pads, and across the
+/// tracks by the longest jog.
+fn access_region(grid: &Grid, pin: Rect, pads: [i128; 2]) -> Rect {
+    let half = i128::from(grid.width);
+    let reach = access_reach(grid).max(half);
+    let mut grow = pads.map(|pad| reach.max(pad));
+    let across = match grid.direction {
+        Direction::Horizontal => 1,
+        Direction::Vertical => 0,
+    };
+    let crossing = coordinate_range(
+        &grid.tracks,
+        pin[across] - half + 1,
+        pin[across + 2] + half - 1,
+    );
+    let jog = |split| 2 * i128::from(grid.local_step(split));
+    grow[across] = grow[across].max(jog(crossing.start)).max(jog(crossing.end));
+    let [x, y] = grow;
+    [pin[0] - x, pin[1] - y, pin[2] + x, pin[3] + y]
 }
 
 /// Via origins whose translated lower pad fits inside the pin.

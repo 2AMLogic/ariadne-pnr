@@ -277,7 +277,7 @@ completely routed block are unknown.
 
 Since #271 the guided flow builds moves in the nets' guides and in pin
 access regions. These regions cover 16 track steps on each pin's layer
-and the upper-layer stops of possible off-track vias
+(more where a via pad or a jog reaches farther) and the upper-layer stops of possible off-track vias
 (`route::inputs`, *Regions*). The kernel limits are unchanged and count
 what is built. Measured on 2026-12-28 at `1f8b83a` with rustc 1.100.0 on a
 16-vCPU shared dispatch worker, on the engine's `placed.def`:

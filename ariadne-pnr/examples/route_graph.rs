@@ -8,9 +8,10 @@
 //!     TECH.lef CELLS.lef PLACED.def
 //! ```
 //!
-//! `nets` are the nets the counts cover: those whose every terminal has
-//! access. A net left out has no part in the guides or the graph of the
-//! guided build, and `route::flow::route` refuses such a design.
+//! `nets` counts the nets the inputs hold: those whose every terminal has
+//! access, and the only ones with a guide. The graph counters cover more: the
+//! guided build also has moves in the access regions of the placed pins of a
+//! net left out. `route::flow::route` refuses a design with such a net.
 
 use ariadne_pnr::route::flow::{self, Options};
 use ariadne_pnr::route::inputs::{self, Inputs};
