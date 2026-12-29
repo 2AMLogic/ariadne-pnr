@@ -319,6 +319,31 @@ So routing the block still needs the convergence of the detailed route. Via
 rules and timing on a
 completely routed block are unknown.
 
+### Diagnosed and partly fixed (#315)
+
+Measured on 2026-12-29 on `a4320d5` with a scratch diagnostic over
+`flow::guided_inputs` and `Inputs::route_guided`.
+
+- **The three inaccessible terminals: the guide excludes them.** Each of nets
+  29, 54 and 57 joins without its guide and fails alone inside it. The guide
+  holds `li1` or `met1` where the path needs `met2`, and the cells' own `li1`
+  blocks the way. The second attempt of the flow opens those guides.
+- **Same-net notches**, mostly two vias of one net on adjacent tracks, were
+  about 25 of some 30 violations left in runs with every guide opened and a
+  stronger history. The wiring now fills those between two shapes of the route.
+- **Pin access.** `A1`, `B1`, `B2` and `C2` of `_58_` share one `met1` track,
+  and no combination of their candidates and on-grid vias up was found for
+  `B1`. The second attempt adds a `met2` track through each such pin.
+- **Cost schedule (remains).** With the three changes and the default
+  schedule, the run still stops after 50 iterations with 112 findings and no
+  inaccessible terminal (two runs, same output). The 20 listed are 13
+  `SharedNode` and 7 `Conflict`; the other 92 were not classified. In scratch
+  runs with all guides opened, stronger history and 300 iterations, 2 to 5
+  conflicts remained, so no setting tried routes the block.
+
+The DEF is therefore not routed, and `ariadne-check` and OpenROAD's DRC check
+were not run on it.
+
 ## The graph limited to the guides (#271)
 
 Since #271 the guided flow builds moves in the nets' guides and in pin
