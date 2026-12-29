@@ -89,6 +89,25 @@ pub fn usage(program: &str, message: &str, usage: &str) -> ExitCode {
     ExitCode::from(EXIT_USAGE)
 }
 
+/// The entry point of a command: runs `run` on the arguments when they
+/// parsed, and reports a usage error or the failure of the run under
+/// `program`.
+pub fn command<A>(
+    program: &str,
+    help: &str,
+    args: Result<A, String>,
+    run: impl FnOnce(&A) -> Result<(), Failure>,
+) -> ExitCode {
+    let args = match args {
+        Ok(args) => args,
+        Err(message) => return usage(program, &message, help),
+    };
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => failure.exit(program),
+    }
+}
+
 /// The common arguments of a stage command while they are parsed.
 #[derive(Default)]
 pub struct Common {

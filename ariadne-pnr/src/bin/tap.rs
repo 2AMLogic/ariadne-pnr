@@ -89,12 +89,5 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args() {
-        Ok(args) => args,
-        Err(message) => return cli::usage(PROGRAM, &message, USAGE),
-    };
-    match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(failure) => failure.exit(PROGRAM),
-    }
+    cli::command(PROGRAM, USAGE, parse_args(), run)
 }
