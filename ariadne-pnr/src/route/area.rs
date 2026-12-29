@@ -7,7 +7,8 @@
 //! patch a metal obstacle to those after it. A patch is one rectangle that
 //! overlaps the piece, along the layer's direction first and across it
 //! otherwise; of the legal candidates of a direction the one adding the
-//! least metal wins. Candidates are the only search: no net is rerouted.
+//! least metal wins. Only where no patch a wire or the piece wide is legal are
+//! wider ones tried. Candidates are the only search: no net is rerouted.
 
 use super::coverage::covers;
 use super::detailed;
@@ -221,12 +222,15 @@ impl Field<'_> {
 
     /// The candidate patches of a piece, best first: whether each runs
     /// across the layer's direction, the area of the grown piece and the
-    /// rectangle.
+    /// rectangle. Thin candidates are a wire or the piece wide; `wide` ones
+    /// grow both dimensions, and may lie against the edges of a guide.
     fn candidates(
         &self,
+        layer: usize,
         rules: &Rules,
         rects: &[Rect],
         island: &Island,
+        wide: bool,
     ) -> Vec<(bool, i128, Rect)> {
         let grid = self.grid;
         let down = |v: i128| v.div_euclid(grid) * grid;
@@ -251,11 +255,55 @@ impl Field<'_> {
             let cross = 1 - axis;
             for base in &bases {
                 let size = base[cross + 2] - base[cross];
-                let centred = down((base[cross] + base[cross + 2] - least_width).div_euclid(2));
-                let mut spans = vec![(centred, centred + least_width)];
-                if size >= least_width {
-                    spans.push((base[cross], base[cross + 2]));
-                }
+                let centre =
+                    |wide: i128| down((base[cross] + base[cross + 2] - wide).div_euclid(2));
+                // The guides about the base, in DBU and on the grid.
+                let guides: Vec<Rect> = self
+                    .guides
+                    .get(&layer)
+                    .into_iter()
+                    .flatten()
+                    .map(|g| {
+                        [
+                            up((g[0] + 1).div_euclid(2)),
+                            up((g[1] + 1).div_euclid(2)),
+                            down(g[2].div_euclid(2)),
+                            down(g[3].div_euclid(2)),
+                        ]
+                    })
+                    .filter(|g| {
+                        let (dx, dy) = gap(g, base);
+                        wide && dx <= 0 && dy <= 0
+                    })
+                    .collect();
+                let spans = if wide {
+                    // Widths an eighth apart, up to where the length is one wire.
+                    let most = up(island.required / (4 * least_width.max(1)) + 1);
+                    let mut widths = BTreeSet::new();
+                    let mut next = least_width.max(grid);
+                    while next < most {
+                        widths.insert(next);
+                        next += down(next / 8).max(grid);
+                    }
+                    widths.insert(most);
+                    widths.extend(guides.iter().map(|g| g[cross + 2] - g[cross]));
+                    let mut spans = BTreeSet::new();
+                    for width in widths.into_iter().filter(|&w| w > least_width) {
+                        let mut starts = vec![centre(width), base[cross], base[cross + 2] - width];
+                        for g in &guides {
+                            starts.extend([g[cross], g[cross + 2] - width]);
+                        }
+                        spans.extend(starts.into_iter().map(|low| (low, low + width)));
+                    }
+                    spans.into_iter().collect()
+                } else {
+                    let low = centre(least_width);
+                    let mut spans = vec![(low, low + least_width)];
+                    if size >= least_width {
+                        spans.push((base[cross], base[cross + 2]));
+                    }
+                    spans
+                };
                 for (low, high) in spans {
                     let across = high - low;
                     if across <= 0 {
@@ -264,9 +312,18 @@ impl Field<'_> {
                     let length = base[axis + 2] - base[axis];
                     // Alone this long, a patch covers the minimum.
                     let longest = up(island.required / (4 * across) + 1) + length + least_width;
-                    for eighths in ALIGNMENTS {
+                    // Where it starts along the axis, for a length.
+                    let mut starts: Vec<(i128, Option<i128>)> =
+                        ALIGNMENTS.iter().map(|&eighths| (eighths, None)).collect();
+                    for g in &guides {
+                        starts.extend([(0, Some(g[axis])), (8, Some(g[axis + 2]))]);
+                    }
+                    for (eighths, edge) in starts {
                         let at = |long: i128| {
-                            let start = base[axis] - down((long - length) * eighths / 8);
+                            let start = match edge {
+                                Some(edge) => edge - long * eighths / 8,
+                                None => base[axis] - down((long - length) * eighths / 8),
+                            };
                             let mut patch = [0; 4];
                             patch[axis] = 2 * start;
                             patch[axis + 2] = 2 * (start + long);
@@ -396,7 +453,7 @@ pub(super) fn patches(
         index.push(Shape {
             layer: m.layer,
             rect: m.rect,
-            rule_width: short_side(m.rect),
+            rule_width: m.rule_width,
             net: Some(m.net),
         });
         by_net.entry(m.net).or_default().push(m);
@@ -468,12 +525,15 @@ pub(super) fn patches(
         {
             let layer = island.layer;
             let rects: Vec<Rect> = island.members.iter().map(|&i| route[i].rect).collect();
+            // Thin patches first: the wider search is only for where none fits.
             let found = rules.get(&layer).and_then(|rules| {
-                field
-                    .candidates(rules, &rects, &island)
-                    .into_iter()
-                    .map(|(.., patch)| patch)
-                    .find(|&patch| field.legal(net, layer, rules, patch))
+                [false, true].into_iter().find_map(|wide| {
+                    field
+                        .candidates(layer, rules, &rects, &island, wide)
+                        .into_iter()
+                        .map(|(.., patch)| patch)
+                        .find(|&patch| field.legal(net, layer, rules, patch))
+                })
             });
             if found.is_none() {
                 let short_with_pins = area::small_islands(&own, minimum).iter().any(|whole| {
@@ -503,6 +563,7 @@ pub(super) fn patches(
                 net,
                 layer,
                 rect: patch,
+                rule_width: short_side(patch),
                 wired: true,
             };
             own.push(metal);

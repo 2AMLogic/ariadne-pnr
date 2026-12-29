@@ -460,3 +460,62 @@ fn the_under_area_findings_are_bounded_and_counted() {
     assert!(part.findings[0].message.contains("( -0.01 -0.01 )"));
     assert!(part.findings[1].message.contains("( 0.99 -0.01 )"));
 }
+
+/// Runs the check with a minimum `AREA` of `area` um2 on `M1`.
+fn run_area(name: &str, area: &str, library: &str, body: &str) -> Report {
+    let dir = std::env::temp_dir().join(format!("ariadne-wiring-{name}-{}", std::process::id()));
+    let report = run_with(name, library, body, "");
+    let lef = std::fs::read_to_string(dir.join("cells.lef"))
+        .expect("the LEF reads")
+        .replace("END M1", &format!("AREA {area} ; END M1"));
+    drop(report);
+    std::fs::write(dir.join("cells.lef"), lef).expect("the LEF writes");
+    let request = r#"{ "schema": "ariadne-pnr/check-request/1", "top": "t",
+         "inputs": { "netlist": "none.v", "def": "none.def",
+                     "lef": ["cells.lef"], "liberty": ["none.lib"] },
+         "submission": { "def": "t.def", "netlist": "none.v" },
+         "tools": { "yosys": { "binary": "ariadne-no-yosys" },
+                    "klt": { "binary": "ariadne-no-klt" },
+                    "openroad": { "binary": "ariadne-no-openroad" } } }"#;
+    check::run(&check::parse_request(request, &dir).expect("the request reads"))
+}
+
+fn codes(report: &Report) -> Vec<(Status, &str, &str)> {
+    found(part(report, "nets_routed"))
+}
+
+#[test]
+fn the_minimum_area_measures_coincident_points_and_special_bends() {
+    let body = pins(&[("a", "M1", 0, 0)])
+        + &nets(&["- n ( PIN a ) + ROUTED M1 ( 0 0 ) ( 0 0 )"]).replace("\nEND", " ;\nEND");
+    assert_eq!(
+        codes(&run_area("coincident", "0.04", "", &body)),
+        [(Status::Fail, "min_area", "n")]
+    );
+    // The arms and the joining square cover exactly 0.04 um2.
+    let bend =
+        "SPECIALNETS 1 ;\n- n + ROUTED M1 100 ( 0 0 ) ( 200 0 ) ( 200 200 ) ;\nEND SPECIALNETS\n";
+    passes(&run_area("bend", "0.04", "", bend));
+    assert_eq!(
+        codes(&run_area("bend-short", "0.041", "", bend)),
+        [(Status::Fail, "min_area", "n")]
+    );
+}
+
+#[test]
+fn an_area_that_depends_on_a_wire_extension_at_a_pin_is_unverified() {
+    let library = "NOWIREEXTENSIONATPIN ON ;\n";
+    let run = |name: &str, wire: &str| {
+        let body = pins(&[("a", "M1", 0, 0), ("b", "M1", 200, 0)])
+            + &nets(&[&format!("- n ( PIN a ) ( PIN b ) + ROUTED M1 {wire} ;")]);
+        run_area(name, "0.025", library, &body)
+    };
+    assert_eq!(
+        codes(&run("area-omitted", "( 0 0 ) ( 200 0 )")),
+        [(Status::Unverified, "wire_extension_at_pin", "n")]
+    );
+    assert_eq!(
+        codes(&run("area-stated", "( 0 0 0 ) ( 200 0 0 )")),
+        [(Status::Fail, "min_area", "n")]
+    );
+}

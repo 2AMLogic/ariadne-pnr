@@ -95,7 +95,8 @@
 //! clear of obstacles and of other nets' metal and patches by the layer's
 //! spacing and leaving no gap below it beside metal of its own net. Pin
 //! metal is not counted, so the piece also passes in a stream of the route
-//! alone. When no candidate is legal, a piece the pins it touches bring up
+//! alone. A patch a wire or the piece wide is preferred; a wider one is
+//! tried where none of those is legal. When no candidate is legal, a piece the pins it touches bring up
 //! to the minimum stays as routed, as `ariadne-check` counts them, and
 //! otherwise the result is [`Error::MinimumArea`] and nothing is
 //! written; no net is rerouted to make room. A design whose layers declare

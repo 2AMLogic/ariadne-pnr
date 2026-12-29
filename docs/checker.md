@@ -275,10 +275,13 @@ therefore fails here unless the DEF joins them.
 `unverified`: an unknown cell, pin, component, via or rule, an unplaced
 component or port, a polygon or wire that is not rectilinear, a via with a
 `PATTERN` or more than 4 096 cuts, or a via that does not lead from the
-wire's layer. With `NOWIREEXTENSIONATPIN` in the LEF, whose value the reader
+wire's layer. Wires are drawn as the GDS stream draws them: a special wire's
+bend is joined by a square, and coincident points draw that square when both
+ends reach half the width. A bend with an arm shorter than that, or coincident
+points with other nonzero reaches, are `shape_unsupported`. With `NOWIREEXTENSIONATPIN` in the LEF, whose value the reader
 does not keep, each net is also judged without the default extension of its
 regular wire ends, and is `unverified` as `wire_extension_at_pin` where the
-two differ. A supply pin's shapes on a `MASTERSLICE` layer named in
+two differ in an open, a short or a piece's area. A supply pin's shapes on a `MASTERSLICE` layer named in
 `stack.wells` are set aside and counted `well_pins_set_aside`; without that,
 a net left apart only at well shapes is `unverified` as `well_unjudged`, not
 `fail`. A design of more than 20 000 000 shapes is `unverified` as

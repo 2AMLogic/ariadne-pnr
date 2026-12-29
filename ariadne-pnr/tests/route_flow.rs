@@ -2280,3 +2280,65 @@ fn a_piece_no_patch_can_bring_up_to_the_minimum_is_an_error_naming_it() {
         error
     );
 }
+
+#[test]
+fn a_patch_keeps_the_spacing_of_a_via_pad_drawn_as_two_rectangles() {
+    let spaced = TECH.replace("AREA 0.06 ;", "AREA 0.065 ;").replace(
+        "SPACING 0.07 ;\nEND S1",
+        "SPACINGTABLE PARALLELRUNLENGTH 0.0 WIDTH 0.0 0.07 WIDTH 0.16 0.17 ;\nEND S1",
+    );
+    let halves = spaced.replace(
+        "LAYER S1 ;\n    RECT ( -0.085 -0.085 ) ( 0.085 0.085 ) ;",
+        "LAYER S1 ;\n    RECT ( -0.085 -0.085 ) ( 0 0.085 ) ;\n    \
+         RECT ( 0 -0.085 ) ( 0.085 0.085 ) ;",
+    );
+    assert!(spaced.contains("WIDTH 0.16 0.17") && halves != spaced);
+    let two = STACK
+        .replace("PINS 2 ;", "PINS 4 ;")
+        .replace(
+            "END PINS",
+            "- c + NET m + LAYER Lok ( -85 -85 ) ( 85 85 ) + PLACED ( 1050 700 ) N ;
+             - d + NET m + LAYER S2 ( -70 -70 ) ( 70 70 ) + PLACED ( 1050 700 ) N ;
+             END PINS",
+        )
+        .replace("NETS 1 ;", "NETS 2 ; - m ( PIN c ) ( PIN d ) ;");
+    // Both pads are 170 wide, so 170 apart: n's from y 1175 up, m's up to 785.
+    for tech in [&spaced, &halves] {
+        let library = library_with_tech(tech);
+        let routed = flow::route(&design(&two), &library, &Options::default()).expect("routes");
+        let mut patched = 0;
+        for net in &routed.design.nets {
+            for segment in net.routes.iter().flat_map(|route| &route.segments) {
+                for point in segment.points.iter().filter(|_| segment.layer == "S1") {
+                    for [_, y0, _, y1] in &point.patches {
+                        let (low, high) = (point.location.1 + y0, point.location.1 + y1);
+                        if net.name == "n" {
+                            assert!(low - 785 >= 170, "n's patch starts at {low}");
+                        } else {
+                            assert!(1175 - high >= 170, "m's patch ends at {high}");
+                        }
+                        patched += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(patched, 2);
+    }
+}
+
+#[test]
+fn a_patch_grows_in_both_dimensions_where_a_thin_one_does_not_fit() {
+    let library = library_with_tech(&TECH.replacen(
+        "AREA 0.06 ;\n  SPACING 0.07 ;\nEND S1",
+        "AREA 0.6 ;\n  SPACING 0.07 ;\nEND S1",
+        1,
+    ));
+    let routed = flow::route(&design(STACK), &library, &Options::default()).expect("routes");
+    assert!(routed.design.nets[0]
+        .routes
+        .iter()
+        .flat_map(|route| &route.segments)
+        .flat_map(|segment| &segment.points)
+        .flat_map(|point| &point.patches)
+        .any(|[x0, y0, x1, y1]| (x1 - x0).min(y1 - y0) > 300));
+}

@@ -30,7 +30,7 @@ use crate::def::{
     Design, Net, NetKind, PhysicalNet, Pin as DefPin, PinName, PinShape, Placement, RouteSegment,
     Taper, ViaDefinition, ViaGeometry, ViaReference,
 };
-use crate::geometry::{on_component, DbuScale};
+use crate::geometry::{on_component, stroke_metal, DbuScale};
 use crate::lef::{LayerKind, Macro, PinUse, Shape, Technology};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -272,6 +272,8 @@ struct Builder<'a> {
     limit: usize,
     /// Whether the default extension of regular wire ends is left out.
     bare_ends: bool,
+    /// The width of the whole pad a via's node is part of.
+    pad_widths: HashMap<usize, i128>,
     /// Abstract pins with no shapes contribute no placement metal.
     allow_abstract_pins: bool,
     layers: HashMap<&'a str, usize>,
@@ -300,6 +302,7 @@ impl<'a> Builder<'a> {
             stack,
             limit,
             bare_ends,
+            pad_widths: HashMap::new(),
             allow_abstract_pins: false,
             layers: technology
                 .layers
@@ -760,6 +763,21 @@ impl<'a> Builder<'a> {
             ));
         }
         let mut drawn = Vec::with_capacity(shapes.len());
+        // A wide pad may be drawn as several narrow rectangles.
+        let mut bounds: BTreeMap<usize, Rect> = BTreeMap::new();
+        for &(layer, shape) in shapes.iter().filter(|(layer, _)| !self.is_cut(*layer)) {
+            bounds
+                .entry(layer)
+                .and_modify(|b| {
+                    *b = [
+                        b[0].min(shape[0]),
+                        b[1].min(shape[1]),
+                        b[2].max(shape[2]),
+                        b[3].max(shape[3]),
+                    ];
+                })
+                .or_insert(shape);
+        }
         for (layer, shape) in shapes {
             let turn = |x, y| {
                 let (x, y) = via
@@ -774,6 +792,11 @@ impl<'a> Builder<'a> {
                 rect: placed,
                 node: self.draw(at, layer, placed),
             });
+            if let (Some(b), Some(shape)) = (bounds.get(&layer), drawn.last()) {
+                let width = (b[2] - b[0]).min(b[3] - b[1]);
+                let known = self.pad_widths.entry(shape.node).or_insert(width);
+                *known = (*known).max(width);
+            }
         }
         join_via_cuts(&mut self.sets, &drawn, self.technology);
         Ok(conductors
@@ -844,12 +867,15 @@ impl<'a> Builder<'a> {
     ) -> Result<(), Unbuilt> {
         let mut layer = self.layer(&segment.layer)?;
         let mut previous: Option<&crate::def::RoutePoint> = None;
+        // The direction of the preceding stroke in the same run.
+        let mut incoming = None;
+        let mut unsupported = None;
         for (index, point) in segment.points.iter().enumerate() {
             let here = (
                 2 * i128::from(point.location.0),
                 2 * i128::from(point.location.1),
             );
-            if let Some(from) = previous.filter(|from| from.location != point.location) {
+            if let Some(from) = previous {
                 let (width, rule_extension) = self.wire_size(record, special, segment, layer)?;
                 // Half the width, in doubled units.
                 let half = i128::from(width);
@@ -857,12 +883,6 @@ impl<'a> Builder<'a> {
                     2 * i128::from(from.location.0),
                     2 * i128::from(from.location.1),
                 );
-                if here.0 != there.0 && here.1 != there.1 {
-                    return Err((
-                        "shape_unsupported",
-                        "a wire runs neither horizontally nor vertically".to_owned(),
-                    ));
-                }
                 let reach = |extension, at_pin_end: bool| match extension {
                     Some(extension) => 2 * i128::from(extension),
                     None if special => 0,
@@ -877,27 +897,21 @@ impl<'a> Builder<'a> {
                     point.extension,
                     index + 1 == segment.points.len() && point.vias.is_empty(),
                 );
-                let wire = if here.1 == there.1 {
-                    let (low, high) = if there.0 < here.0 {
-                        (there.0 - before, here.0 + after)
-                    } else {
-                        (here.0 - after, there.0 + before)
-                    };
-                    [low, here.1 - half, high, here.1 + half]
-                } else {
-                    let (low, high) = if there.1 < here.1 {
-                        (there.1 - before, here.1 + after)
-                    } else {
-                        (here.1 - after, there.1 + before)
-                    };
-                    [here.0 - half, low, here.0 + half, high]
-                };
-                if has_area(&wire) {
+                let metal = stroke_metal(
+                    [there, here],
+                    half,
+                    [before, after],
+                    special && from.extension.is_none(),
+                    &mut incoming,
+                );
+                for wire in metal.rects.into_iter().flatten().filter(has_area) {
                     self.draw(at, layer, wire);
                 }
+                unsupported = unsupported.or(metal.unsupported);
             }
             for via in &point.vias {
                 layer = self.via(at, via, here, layer)?;
+                incoming = None;
             }
             for [x1, y1, x2, y2] in &point.patches {
                 let patch = rect(
@@ -910,7 +924,11 @@ impl<'a> Builder<'a> {
             }
             previous = Some(point);
         }
-        Ok(())
+        // The rest of the wire is drawn and judged all the same.
+        match unsupported {
+            Some(reason) => Err(("shape_unsupported", reason.to_owned())),
+            None => Ok(()),
+        }
     }
 
     fn wiring(&mut self, at: usize, net: &mut Judged<'a>, physical: &PhysicalNet<'a>) {
@@ -1108,15 +1126,15 @@ fn bound(rects: &[Rect]) -> Rect {
 
 impl Tree {
     /// Sorted into vertical slices by x, then by y within each.
-    fn new(shapes: &[Drawn], mut order: Vec<usize>) -> Self {
+    fn new(rect: impl Fn(usize) -> Rect, mut order: Vec<usize>) -> Self {
         let leaves = order.len().div_ceil(FAN);
         let slices = (leaves as f64).sqrt().ceil().max(1.0) as usize;
         let slice = (order.len().div_ceil(slices)).div_ceil(FAN).max(1) * FAN;
-        order.sort_by_key(|&i| (shapes[i].rect[0] + shapes[i].rect[2], i));
+        order.sort_by_key(|&i| (rect(i)[0] + rect(i)[2], i));
         for chunk in order.chunks_mut(slice) {
-            chunk.sort_by_key(|&i| (shapes[i].rect[1] + shapes[i].rect[3], i));
+            chunk.sort_by_key(|&i| (rect(i)[1] + rect(i)[3], i));
         }
-        let first: Vec<Rect> = order.iter().map(|&i| shapes[i].rect).collect();
+        let first: Vec<Rect> = order.iter().map(|&i| rect(i)).collect();
         let mut levels = vec![first];
         while levels.last().is_some_and(|level| level.len() > FAN) {
             let next = levels[levels.len() - 1].chunks(FAN).map(bound).collect();
@@ -1147,6 +1165,18 @@ impl Tree {
     }
 }
 
+/// Visit each pair of `rects`, as indices in increasing order, that touches.
+pub(crate) fn touching_pairs(rects: &[Rect], mut visit: impl FnMut(usize, usize)) {
+    let tree = Tree::new(|i| rects[i], (0..rects.len()).collect());
+    for (at, rect) in rects.iter().enumerate() {
+        tree.meeting(rect, |other| {
+            if other > at {
+                visit(at, other);
+            }
+        });
+    }
+}
+
 /// Where two nets first meet: the layer and the intersection.
 type Contact = (usize, Rect);
 
@@ -1161,7 +1191,11 @@ struct Drawing<'a> {
 }
 
 /// The shapes as [`area::Metal`], told apart by whether wiring draws them.
-fn as_metal(shapes: &[Drawn], nets: &[Judged<'_>]) -> Vec<area::Metal> {
+fn as_metal(
+    shapes: &[Drawn],
+    nets: &[Judged<'_>],
+    pad_widths: &HashMap<usize, i128>,
+) -> Vec<area::Metal> {
     let routed: HashSet<usize> = nets.iter().flat_map(|net| &net.routed).copied().collect();
     shapes
         .iter()
@@ -1170,6 +1204,10 @@ fn as_metal(shapes: &[Drawn], nets: &[Judged<'_>]) -> Vec<area::Metal> {
             layer: shape.layer,
             rect: shape.rect,
             wired: routed.contains(&shape.node),
+            rule_width: pad_widths.get(&shape.node).copied().unwrap_or(0).max({
+                let [x0, y0, x1, y1] = shape.rect;
+                (x1 - x0).min(y1 - y0)
+            }),
         })
         .collect()
 }
@@ -1183,7 +1221,11 @@ pub(crate) fn drawn_metal(
 ) -> Result<Vec<area::Metal>, (String, String)> {
     let drawn = draw_metal(design, technology, None, 1, false, false)
         .map_err(|(net, (_, reason))| (net.to_owned(), reason))?;
-    Ok(as_metal(&drawn.builder.shapes, &drawn.nets))
+    Ok(as_metal(
+        &drawn.builder.shapes,
+        &drawn.nets,
+        &drawn.builder.pad_widths,
+    ))
 }
 
 /// The most common root and its population, favouring the first drawn on ties.
@@ -1223,7 +1265,7 @@ fn contacts(shapes: &[Drawn], mut visit: impl FnMut(&Drawn, &Drawn, Rect)) {
         by_layer.entry(shape.layer).or_default().push(at);
     }
     for members in by_layer.into_values() {
-        let tree = Tree::new(shapes, members.clone());
+        let tree = Tree::new(|i| shapes[i].rect, members.clone());
         for at in members {
             let a = &shapes[at];
             tree.meeting(&a.rect, |other| {
@@ -1368,7 +1410,10 @@ fn draw<'a>(
     let MetalDrawing { builder, nets } =
         draw_metal(design, technology, stack, limit, bare_ends, false).map_err(|(_, why)| why)?;
     let Builder {
-        mut sets, shapes, ..
+        mut sets,
+        shapes,
+        pad_widths,
+        ..
     } = builder;
     let mut shorts = vec![BTreeMap::new(); nets.len()];
     contacts(&shapes, |a, b, rect| {
@@ -1382,7 +1427,7 @@ fn draw<'a>(
             }
         }
     });
-    let metal = as_metal(&shapes, &nets);
+    let metal = as_metal(&shapes, &nets, &pad_widths);
     Ok(Drawing {
         nets,
         sets,
@@ -1665,9 +1710,27 @@ pub(crate) fn def_geometry(
             .map(|least| area::required(least, technology.scale, scale)),
         _ => None,
     };
-    let mut small = area::small_islands(&drawing.metal, minimum)
+    let found = area::small_islands(&drawing.metal, minimum);
+    // The bare-end metal lies within the extended, so a piece found there is
+    // under area under both readings. A bare piece within none of them passes
+    // only if its wire is extended.
+    let doubtful_area: BTreeSet<usize> = bare
+        .as_ref()
+        .map(|bare| area::small_islands(&bare.metal, minimum))
+        .unwrap_or_default()
         .into_iter()
-        .peekable();
+        .filter(|piece| {
+            !found.iter().any(|whole| {
+                (whole.net, whole.layer) == (piece.net, piece.layer)
+                    && whole.bbox[0] <= piece.bbox[0]
+                    && whole.bbox[1] <= piece.bbox[1]
+                    && whole.bbox[2] >= piece.bbox[2]
+                    && whole.bbox[3] >= piece.bbox[3]
+            })
+        })
+        .map(|piece| piece.net)
+        .collect();
+    let mut small = found.into_iter().peekable();
     for at in 0..drawing.nets.len() {
         let (apart, rest, wells) = drawing.apart(at);
         let doubtful = bare.as_mut().is_some_and(|bare| {
@@ -1708,13 +1771,15 @@ pub(crate) fn def_geometry(
                 ),
             ));
         }
-        if doubtful {
+        if doubtful || (net.regular_wiring && doubtful_area.contains(&at)) {
             part.add(Finding::new(
                 Status::Unverified,
                 "wire_extension_at_pin",
                 net.name,
                 "the LEF states NOWIREEXTENSIONATPIN and the net's result depends on a wire's end extension",
             ));
+        }
+        if doubtful {
             continue;
         }
         // Metal that was not built could join an open net.

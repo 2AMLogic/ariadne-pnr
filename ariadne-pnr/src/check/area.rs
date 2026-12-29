@@ -70,6 +70,9 @@ pub(crate) struct Metal {
     pub net: usize,
     pub layer: usize,
     pub rect: Rect,
+    /// The width spacing rules take it to have: its short side, or that of
+    /// the whole via pad it is part of.
+    pub rule_width: i128,
     /// Whether DEF wiring draws it, and not a pin alone.
     pub wired: bool,
 }
@@ -87,8 +90,8 @@ pub(crate) struct Island {
 }
 
 /// The pieces of `metal` that hold wiring and are below the area `minimum`
-/// gives their layer, sorted by net, layer, then bounding box. `contacts`
-/// pairs are found by a sweep in `x`.
+/// gives their layer, sorted by net, layer, then bounding box. Contacts are
+/// found with a two-dimensional index.
 ///
 /// A piece of pin metal alone is not judged: no wiring draws it, so its area
 /// is a property of the cell or floorplan that declares the pin.
@@ -116,20 +119,13 @@ pub(crate) fn small_islands(
             }
             at
         }
-        for a in 0..group.len() {
-            let first = &metal[group[a]].rect;
-            for b in a + 1..group.len() {
-                let second = &metal[group[b]].rect;
-                // Sorted by left edge: nothing later reaches back.
-                if second[0] > first[2] {
-                    break;
-                }
-                if super::wiring::metal_contact(first, second) {
-                    let (x, y) = (root(&mut roots, a), root(&mut roots, b));
-                    roots[x.max(y)] = x.min(y);
-                }
+        let rects: Vec<Rect> = group.iter().map(|&i| metal[i].rect).collect();
+        super::wiring::touching_pairs(&rects, |a, b| {
+            if super::wiring::metal_contact(&rects[a], &rects[b]) {
+                let (x, y) = (root(&mut roots, a), root(&mut roots, b));
+                roots[x.max(y)] = x.min(y);
             }
-        }
+        });
         let mut pieces = std::collections::BTreeMap::<usize, Vec<usize>>::new();
         for (at, &index) in group.iter().enumerate() {
             pieces.entry(root(&mut roots, at)).or_default().push(index);
@@ -176,6 +172,7 @@ mod tests {
             net: 0,
             layer: 0,
             rect,
+            rule_width: 0,
             wired: true,
         }
     }
@@ -194,6 +191,14 @@ mod tests {
         assert_eq!(small_islands(&metal, |_| Some(9))[0].area, 8);
         let corner = [wired([0, 0, 2, 2]), wired([2, 2, 4, 4])];
         assert_eq!(small_islands(&corner, |_| Some(8)).len(), 2);
+    }
+
+    #[test]
+    fn rails_stacked_over_one_span_stay_apart() {
+        let metal: Vec<Metal> = (0..20_000)
+            .map(|at| wired([0, 4 * at, 100, 4 * at + 2]))
+            .collect();
+        assert_eq!(small_islands(&metal, |_| Some(201)).len(), metal.len());
     }
 
     #[test]
