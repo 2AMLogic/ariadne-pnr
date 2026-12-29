@@ -10,8 +10,8 @@ use ariadne_pnr::route::{flow, inputs};
 const WIDE_RULE: &str = "SPACINGTABLE PARALLELRUNLENGTH 0.0 WIDTH 0.0 0.16 WIDTH 0.10 0.28 ;";
 const ONE_RULE: &str = "SPACING 0.16 ;";
 
-fn lef(m2: &str) -> lef::Technology {
-    let text = format!(
+fn library(m2: &str) -> String {
+    format!(
         "VERSION 5.8 ;
 UNITS DATABASE MICRONS 1000 ; END UNITS
 LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.50 ; WIDTH 0.02 ; SPACING 0.02 ; END M1
@@ -31,8 +31,11 @@ VIA W DEFAULT
  LAYER M3 ; RECT -0.01 -0.01 0.01 0.01 ;
 END W
 END LIBRARY"
-    );
-    lef::parse(&text).expect("the LEF reads")
+    )
+}
+
+fn lef(m2: &str) -> lef::Technology {
+    lef::parse(&library(m2)).expect("the LEF reads")
 }
 
 /// The design, with or without an `M2` blockage 210 DBU beyond the notch.
@@ -219,4 +222,36 @@ fn a_fill_outside_the_layer_guide_is_not_accepted() {
     assert!(!written(wires).contains(FILL));
     // The moves-only interface has no accepted fills to draw.
     assert!(!written(flow::wiring(&inputs, &split.routes).unwrap()).contains(FILL));
+}
+
+#[test]
+fn a_wire_continuing_past_a_filled_pad_does_not_make_a_second_notch() {
+    // The fourth layer supplies stops on the outgoing M2 wire. Its narrow
+    // tiles meet the pad around the corner of the proposed 90-DBU fill.
+    let fourth_layer = "LAYER M4 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.15 ;
+        WIDTH 0.02 ; SPACING 0.02 ; END M4";
+    let source = library("SPACING 0.10 ;")
+        .replace("VIA V DEFAULT", &format!("{fourth_layer}\nVIA V DEFAULT"))
+        .replace("-0.01 -0.2 0.01 0.2", "-0.03 -0.2 0.03 0.2");
+    let lib = lef::parse(&source).unwrap();
+    let pin = "- s + NET n + LAYER M2 ( -10 -10 ) ( 10 10 ) + PLACED ( 1000 1550 ) N ;";
+    let source = def::write(&design(false))
+        .unwrap()
+        .replace(
+            "PINS 3 ;",
+            &format!("TRACKS Y 1250 DO 3 STEP 150 LAYER M4 ;\nPINS 4 ;\n{pin}"),
+        )
+        .replace("( PIN r )", "( PIN r ) ( PIN s )");
+    let routed = flow::route(
+        &def::parse(&source).unwrap(),
+        &lib,
+        &flow::Options::default(),
+    )
+    .unwrap();
+    assert_eq!(routed.report.nets[0].terminals, 4);
+    let text = def::write(&routed.design).unwrap();
+    assert!(
+        text.contains("( 1030 800 0 ) RECT ( 0 0 90 400 )"),
+        "{text}"
+    );
 }

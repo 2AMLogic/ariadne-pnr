@@ -898,13 +898,37 @@ fn each_patch_of_a_node_is_written_as_its_own_wire() {
     ]
     .join("\n      ");
     assert!(text.contains(&expected), "{text}");
+    let mut checked_order = false;
     for net in &design(&text).nets {
+        let has_edge = |r: &Route| {
+            r.segments
+                .iter()
+                .any(|s| s.points.len() > 1 || s.points.iter().any(|p| !p.vias.is_empty()))
+        };
+        let patch = net.routes.iter().position(|r| {
+            r.segments
+                .iter()
+                .any(|s| s.points.iter().any(|p| !p.patches.is_empty()))
+        });
+        if let (Some(last_edge), Some(first_patch)) = (net.routes.iter().rposition(has_edge), patch)
+        {
+            assert!(
+                last_edge < first_patch,
+                "{} starts a patch before its paths",
+                net.name
+            );
+            checked_order = true;
+        }
         for segment in net.routes.iter().flat_map(|route| &route.segments) {
             for point in &segment.points {
                 assert!(point.patches.len() <= 1, "{}: {point:?}", net.name);
             }
         }
     }
+    assert!(
+        checked_order,
+        "the fixture has a net with both paths and terminal patches"
+    );
 }
 
 /// The stream: every layer of the map carries a rectangle, and `klt layers`

@@ -92,6 +92,8 @@
 //! runs on each layer state extension 0 at both ends. A via ends its run.
 //! A following run starts with `NEW` and an explicit, flush point on the
 //! destination layer. This draws the rectangle the detailed router checked.
+//! Paths and vias precede the one-point terminal patches so OpenRCX can
+//! start ordering a net on its connected wiring.
 //! The drawn rectangles of the terminal attachments at a node are one
 //! `+ ROUTED` record on the node's layer. Each rectangle is the one `RECT`
 //! patch of its own one-point wire, and each wire after the first starts with
@@ -180,7 +182,7 @@ pub struct Options {
     pub gcell_size: Option<(Dbu, Dbu)>,
     /// The negotiation schedule of the coarse router.
     pub global: Schedule,
-    /// The settings of the detailed router.
+    /// Settings for each detailed attempt. The flow defaults to 100 iterations.
     pub detailed: DetailedOptions,
 }
 
@@ -190,7 +192,10 @@ impl Default for Options {
             via_cost: 1,
             gcell_size: None,
             global: Schedule::default(),
-            detailed: DetailedOptions::default(),
+            detailed: DetailedOptions {
+                max_iterations: 100,
+                ..DetailedOptions::default()
+            },
         }
     }
 }
@@ -1134,21 +1139,6 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
             at.entry(link.1).or_default().push(link);
         }
         let mut wires = Vec::new();
-        for (node, patches) in &access {
-            // One segment per patch: see the module's `# Wiring`. A node with
-            // no patch keeps its bare point.
-            let layer = inputs.layer_name(node.0);
-            let at_node = |patches| segment(layer, vec![point(node.1, node.2, patches)]);
-            let segments = if patches.is_empty() {
-                vec![at_node(&[])]
-            } else {
-                patches.chunks(1).map(at_node).collect()
-            };
-            wires.push(Route {
-                status: RouteStatus::Routed,
-                segments,
-            });
-        }
         for (layer, x, y, via) in inputs.offset_vias(route) {
             let at = key(detailed::Node { layer, x, y });
             let mut origin = point(at.1, at.2, &[]);
@@ -1200,6 +1190,23 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
             if points.len() > 1 {
                 segments.push(segment(inputs.layer_name(current.0), straightened(points)));
             }
+            wires.push(Route {
+                status: RouteStatus::Routed,
+                segments,
+            });
+        }
+        // OpenRCX orders a net starting from its first path. Write its
+        // connected wires and vias before the one-point terminal patches.
+        for (node, patches) in &access {
+            // One segment per patch: see the module's `# Wiring`. A node with
+            // no patch keeps its bare point.
+            let layer = inputs.layer_name(node.0);
+            let at_node = |patches| segment(layer, vec![point(node.1, node.2, patches)]);
+            let segments = if patches.is_empty() {
+                vec![at_node(&[])]
+            } else {
+                patches.chunks(1).map(at_node).collect()
+            };
             wires.push(Route {
                 status: RouteStatus::Routed,
                 segments,
