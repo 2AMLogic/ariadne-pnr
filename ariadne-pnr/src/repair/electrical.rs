@@ -859,6 +859,67 @@ pub(super) fn wire(points: &[(i128, i128)], root: (i128, i128)) -> Result<Wire, 
     })
 }
 
+/// The Elmore delay of the distributed RC tree from `root` to each of
+/// `points`, in Ω·fF. The tree is [`steiner::tree`] of the points; an edge
+/// of length `l` DBU is a π segment of resistance `r·l` and capacitance
+/// `c·l`, half at each end. `loads[i]` is the capacitance at `points[i]`, in
+/// fF; those of points that share a location add up.
+pub(super) fn elmore(
+    points: &[(i128, i128)],
+    loads: &[f64],
+    root: (i128, i128),
+    resistance_ohm_per_dbu: f64,
+    capacitance_ff_per_dbu: f64,
+) -> Result<Vec<f64>, SteinerError> {
+    let tree = steiner::tree(points)?;
+    let index: HashMap<(i128, i128), usize> = tree
+        .points
+        .iter()
+        .enumerate()
+        .map(|(at, &point)| (point, at))
+        .collect();
+    let mut adjacent: Vec<Vec<usize>> = vec![Vec::new(); tree.points.len()];
+    for &(a, b) in &tree.edges {
+        adjacent[a].push(b);
+        adjacent[b].push(a);
+    }
+    // Every point after its parent, from the root.
+    let start = index[&root];
+    let mut order = vec![start];
+    let mut parent = vec![usize::MAX; tree.points.len()];
+    parent[start] = start;
+    let mut next = 0;
+    while let Some(&at) = order.get(next) {
+        next += 1;
+        for &child in &adjacent[at] {
+            if parent[child] == usize::MAX {
+                parent[child] = at;
+                order.push(child);
+            }
+        }
+    }
+    // The length of the edge from the parent, in DBU: the tree's points are
+    // in twice DEF database units.
+    let length = |at: usize| {
+        let (a, b) = (tree.points[at], tree.points[parent[at]]);
+        ((a.0 - b.0).abs() + (a.1 - b.1).abs()) as f64 / 2.0
+    };
+    let mut downstream = vec![0.0; tree.points.len()];
+    for (point, load) in points.iter().zip(loads) {
+        downstream[index[point]] += load;
+    }
+    for &at in order.iter().skip(1).rev() {
+        downstream[parent[at]] += downstream[at] + capacitance_ff_per_dbu * length(at);
+    }
+    let mut delay = vec![0.0; tree.points.len()];
+    for &at in order.iter().skip(1) {
+        let wire = capacitance_ff_per_dbu * length(at);
+        delay[at] =
+            delay[parent[at]] + resistance_ohm_per_dbu * length(at) * (wire / 2.0 + downstream[at]);
+    }
+    Ok(points.iter().map(|point| delay[index[point]]).collect())
+}
+
 /// The input and output of a macro with exactly two signal pins.
 pub(crate) fn buffer_pins(macro_: &Macro) -> Option<(&str, &str)> {
     let signal = |pin: &crate::lef::Pin| !matches!(pin.purpose, PinUse::Power | PinUse::Ground);

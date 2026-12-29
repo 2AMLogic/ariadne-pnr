@@ -174,6 +174,7 @@ pub fn options() -> RepairOptions {
         .collect(),
         max_wire_length_dbu: Some(MAX_WIRE),
         max_fanout: None,
+        slew: None,
     }
 }
 
