@@ -306,10 +306,7 @@ that step 4 selected**:
 
    ```bash
    # $BRANCH here is the name re-derived from $WT in step 4 — the actual local
-   # branch — so this pushes the right refspec on both worktree paths. Using
-   # the requested `tooling/update-…` name on the worktree.sh path would fail
-   # with `src refspec … does not match any`, since the branch there is
-   # `feature/tooling/update-…`.
+   # branch.
    git -C "$WT" push -u origin "$BRANCH"
    gh pr create --head "$BRANCH" --base "$DEFAULT" --title "$MSG" \
      --body "Automated tool bump via /repo:update-tools (Safety Rule 5 carve-out)."
@@ -372,8 +369,7 @@ that step 4 selected**:
    as it would reject this command doing so. In that case, and only that case,
    the update is applied there and step 5 commits on a
    `tooling/update-<tool>-<new>` branch instead
-   (`feature/tooling/update-<tool>-<new>` when `worktree.sh` created it — it
-   prefixes custom branch names) and may
+   and may
    push *that branch* (never `$DEFAULT`) to open a PR, still gated on explicit
    operator confirmation each time. Every other rule above, and this rule's
    prohibition on pushing `$DEFAULT` itself, are unchanged.

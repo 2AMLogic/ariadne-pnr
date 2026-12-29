@@ -7,7 +7,12 @@
 .claude/skills/repo/references/handoff-runtimes.md
 .agents/skills/repo-handoff/SKILL.md
 .agents/skills/repo/references/handoff-runtimes.md
-# Keep the tooling-branch check and the retry after a skipped preview until
-# upstream's landing-checkout selection does both.
+# Keep the separate tooling checkout (no issue-worktree helper), its branch and
+# clean-tree checks, the stop on a failed fetch and the retry after a skipped
+# preview until upstream's landing-checkout selection does all of these.
 .claude/skills/repo/references/update-tools-update.md
 .agents/skills/repo/references/update-tools-update.md
+.claude/skills/repo/references/update-tools-landing.md
+.agents/skills/repo/references/update-tools-landing.md
+.claude/commands/repo/update-tools.md
+.agents/skills/repo-update-tools/SKILL.md

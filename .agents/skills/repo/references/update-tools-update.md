@@ -162,63 +162,36 @@ else
 fi
 
 if [ "$LAND_SHAPE" = "tooling" ]; then
-  WANT_BRANCH="tooling/update-<tool>-<new>"   # requested name; may be rewritten below
-  git -C <this-repo> fetch origin "$DEFAULT" --quiet
-  if [ -x <this-repo>/.loom/scripts/worktree.sh ] && [ -n "${ISSUE_NUMBER:-}" ]; then
-    # A Loom-managed repo, and this run is already attached to a real issue
-    # number: use the repo's own worktree helper — never a bare
-    # `git worktree add` — it is what writes the `.loom-managed` sentinel
-    # that authorizes later cleanup. Do not invent an issue number to
-    # unlock this arm; the ordinary ad hoc invocation has none.
-    #
-    # Ask for JSON and take the path the helper REPORTS. Its directory is
-    # not always `.loom/worktrees/issue-$ISSUE_NUMBER`: under an external
-    # worktree root (`worktree.root`, LOOM_WORKTREE_ROOT) it is namespaced
-    # as `.loom/worktrees/<repo-basename>/issue-$ISSUE_NUMBER`, and a path
-    # reconstructed from the number does not exist (repo#1404).
-    #
-    # NOTE: worktree.sh ALWAYS rewrites a custom branch argument to
-    # `feature/<arg>` (BRANCH_NAME="feature/$CUSTOM_BRANCH", and it prints
-    # "Custom branch '…' resolved to '…' (feature/ prefix applied)"), so the
-    # branch this creates is `feature/tooling/update-<tool>-<new>`, NOT the
-    # name passed in — read the real one below, never $WANT_BRANCH.
-    if ! WT_JSON="$(<this-repo>/.loom/scripts/worktree.sh --json "$ISSUE_NUMBER" "$WANT_BRANCH")"; then
-      echo "ERROR: worktree.sh could not prepare the tooling worktree for issue $ISSUE_NUMBER — stopping before any update." >&2
-      exit 1
-    fi
-    WT="$(printf '%s\n' "$WT_JSON" | jq -r '.worktreePath // empty' 2>/dev/null)"
-    EXPECTED_BRANCH="feature/$WANT_BRANCH"
+  WANT_BRANCH="tooling/update-<tool>-<new>"
+  git -C <this-repo> fetch origin "$DEFAULT" --quiet \
+    || { echo "ERROR: could not fetch origin/$DEFAULT — stopping before any update." >&2; exit 1; }
+  # Always a separate tooling checkout: a plain worktree off origin/$DEFAULT,
+  # not off local $DEFAULT, under .loom/worktrees/ when this is a Loom-managed
+  # repo, otherwise a sibling scratch directory. Never call an issue-worktree
+  # helper here, even with an issue number in scope: it can move an existing
+  # issue branch before anything gets to check which branch that checkout is on.
+  WT_ROOT="<this-repo>/.loom/worktrees"; [ -d "<this-repo>/.loom" ] || WT_ROOT="/tmp"
+  WT="$WT_ROOT/tooling-update-<tool>-<new>"
+  # An earlier run that was skipped or aborted leaves the branch and worktree
+  # behind. Reuse them only when they hold no work: clean, and no commit that
+  # origin/$DEFAULT lacks. Anything else stops here, untouched.
+  if [ -e "$WT" ]; then
+    git -C <this-repo> worktree list --porcelain | grep -xF "worktree $(cd "$WT" && pwd -P)" >/dev/null \
+      && [ "$(git -C "$WT" symbolic-ref --short HEAD 2>/dev/null)" = "$WANT_BRANCH" ] \
+      && [ -z "$(git -C "$WT" status --porcelain)" ] \
+      && git -C "$WT" merge-base --is-ancestor HEAD "origin/$DEFAULT" \
+      && git -C "$WT" merge --ff-only --quiet "origin/$DEFAULT" \
+      || { echo "ERROR: $WT already exists and is not an unused tooling worktree — finish or remove it, then rerun. Stopping before any update." >&2; exit 1; }
+  elif git -C <this-repo> show-ref --verify --quiet "refs/heads/$WANT_BRANCH"; then
+    git -C <this-repo> merge-base --is-ancestor "$WANT_BRANCH" "origin/$DEFAULT" \
+      && git -C <this-repo> worktree add "$WT" "$WANT_BRANCH" \
+      && git -C "$WT" merge --ff-only --quiet "origin/$DEFAULT" \
+      || { echo "ERROR: branch $WANT_BRANCH already exists and could not be reused — stopping before any update." >&2; exit 1; }
   else
-    # No issue number in scope (the normal case for an ad hoc
-    # /repo:update-tools run): a plain worktree following the same
-    # conventions the helper would use — off origin/$DEFAULT, not off
-    # local $DEFAULT, under .loom/worktrees/ when this is a Loom-managed
-    # repo, otherwise a sibling scratch directory. `git worktree add -b`
-    # takes the name literally — no prefix is applied on this path.
-    WT_ROOT="<this-repo>/.loom/worktrees"; [ -d "<this-repo>/.loom" ] || WT_ROOT="/tmp"
-    WT="$WT_ROOT/tooling-update-<tool>-<new>"
-    EXPECTED_BRANCH="$WANT_BRANCH"
-    # An earlier run that was skipped or aborted leaves the branch and worktree
-    # behind. Reuse them only when they hold no work: clean, and no commit that
-    # origin/$DEFAULT lacks. Anything else stops here, untouched.
-    if [ -e "$WT" ]; then
-      git -C <this-repo> worktree list --porcelain | grep -xF "worktree $(cd "$WT" && pwd -P)" >/dev/null \
-        && [ "$(git -C "$WT" symbolic-ref --short HEAD 2>/dev/null)" = "$WANT_BRANCH" ] \
-        && [ -z "$(git -C "$WT" status --porcelain)" ] \
-        && git -C "$WT" merge-base --is-ancestor HEAD "origin/$DEFAULT" \
-        && git -C "$WT" merge --ff-only --quiet "origin/$DEFAULT" \
-        || { echo "ERROR: $WT already exists and is not an unused tooling worktree — finish or remove it, then rerun. Stopping before any update." >&2; exit 1; }
-    elif git -C <this-repo> show-ref --verify --quiet "refs/heads/$WANT_BRANCH"; then
-      git -C <this-repo> merge-base --is-ancestor "$WANT_BRANCH" "origin/$DEFAULT" \
-        && git -C <this-repo> worktree add "$WT" "$WANT_BRANCH" \
-        && git -C "$WT" merge --ff-only --quiet "origin/$DEFAULT" \
-        || { echo "ERROR: branch $WANT_BRANCH already exists and could not be reused — stopping before any update." >&2; exit 1; }
-    else
-      git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT" \
-        || { echo "ERROR: could not create the tooling worktree $WT — stopping before any update." >&2; exit 1; }
-    fi
+    git -C <this-repo> worktree add -b "$WANT_BRANCH" "$WT" "origin/$DEFAULT" \
+      || { echo "ERROR: could not create the tooling worktree $WT — stopping before any update." >&2; exit 1; }
   fi
-  # Either arm: $WT must be an existing checkout that is its own repo root.
+  # $WT must be an existing checkout that is its own repo root.
   # `git -C` on any other existing directory under <this-repo> walks UP into
   # <this-repo>, and the commit would land on whatever branch it is on — the
   # very thing the tooling shape exists to avoid.
@@ -226,16 +199,11 @@ if [ "$LAND_SHAPE" = "tooling" ]; then
     echo "ERROR: no usable tooling worktree at '$WT' — stopping before any update." >&2
     exit 1
   fi
-  # The two paths above end up with differently-shaped branch names
-  # (`feature/tooling/update-…` vs. `tooling/update-…`). Never reuse
-  # $WANT_BRANCH for the push or the PR — ask the worktree what it is
-  # actually on, which also covers worktree.sh's "directory already exists"
-  # fast path (it reuses that worktree's current branch, typically
-  # `feature/issue-$ISSUE_NUMBER`, and creates nothing new). Any branch but the
-  # tooling one holds other work, so never commit the update on it:
+  # Ask the worktree what it is on. Any branch but the tooling one holds other
+  # work, so never commit the update on it:
   BRANCH="$(git -C "$WT" symbolic-ref --short HEAD)"
-  if [ "$BRANCH" != "$EXPECTED_BRANCH" ]; then
-    echo "ERROR: '$WT' is on '$BRANCH', not '$EXPECTED_BRANCH' — stopping before any update. Unset ISSUE_NUMBER to use a separate tooling checkout." >&2
+  if [ "$BRANCH" != "$WANT_BRANCH" ]; then
+    echo "ERROR: '$WT' is on '$BRANCH', not '$WANT_BRANCH' — stopping before any update." >&2
     exit 1
   fi
   LAND="$WT"
@@ -252,9 +220,8 @@ The four shapes, and what each means for the rest of the run:
 - **`tooling`** — the default branch is protected, or `--branch` was passed from
   any checkout. The update is applied and committed on a `tooling/…` branch in
   a fresh worktree off `origin/$DEFAULT`; `$CUR` and local `$DEFAULT` are never
-  touched. On the managed arm `$WT` is whatever `worktreePath` the helper
-  **reports**, and a failed or unusable answer stops the run *before* any
-  update is applied.
+  touched. A failed fetch, or an existing tooling checkout or branch that holds
+  work, stops the run *before* any update is applied.
 - **`default`** — on the default branch, unprotected, and no `--branch`. The
   update is applied and committed in `<this-repo>` and landed on `$DEFAULT` by
   fast-forward.

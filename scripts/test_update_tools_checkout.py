@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -11,15 +12,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SURFACES = (".claude", ".agents")
 BRANCH = "tooling/update-repo-skills-0.31.2"
-# Stands in for .loom/scripts/worktree.sh: reuse the issue worktree if it
-# exists, otherwise create it on feature/<name>.
-HELPER = """#!/usr/bin/env bash
-wt="$(cd "$(dirname "$0")/../.." && pwd -P)/.loom/worktrees/issue-$2"
-[ -d "$wt" ] || git worktree add -q -b "feature/$3" "$wt" origin/main >&2
-printf '{"worktreePath":"%s"}\\n' "$wt"
-"""
-
-
+HELPER = ROOT / ".loom/scripts/worktree.sh"
 def selection_block(surface):
     text = (ROOT / surface / "skills/repo/references/update-tools-update.md").read_text()
     block = re.search(r"```bash\n(# The one checkout.*?)\n```", text, re.S)[1]
@@ -69,10 +62,8 @@ class CheckoutSelection(unittest.TestCase):
         return Path(result.stdout.splitlines()[-1])
 
     def helper(self):
-        script = self.repo / ".loom/scripts/worktree.sh"
-        script.parent.mkdir()
-        script.write_text(HELPER)
-        script.chmod(0o755)
+        """Install this repository's real issue-worktree helper in the clone."""
+        shutil.copytree(HELPER.parent, self.repo / ".loom/scripts", symlinks=True)
 
     def test_retry_after_skip(self):
         for surface in SURFACES:
@@ -103,28 +94,46 @@ class CheckoutSelection(unittest.TestCase):
                 self.assertEqual(self.select(surface).returncode, 1)
                 self.assertEqual(self.git(self.repo, "rev-parse", BRANCH), tip)
 
-    def test_existing_issue_worktree_is_refused(self):
+    def test_issue_branch_behind_base_is_not_moved(self):
         for surface in SURFACES:
             with self.subTest(surface):
                 self.clone()
                 self.helper()
                 issue = self.repo / ".loom/worktrees/issue-17"
                 self.git(self.repo, "worktree", "add", "-q", "-b", "feature/issue-17", issue)
-                self.git(issue, "commit", "-q", "--allow-empty", "-m", "feature work")
                 tip = self.git(issue, "rev-parse", "HEAD")
-                result = self.select(surface, issue="17")
-                self.assertEqual(result.returncode, 1, result.stdout)
-                self.assertIn("feature/issue-17", result.stderr)
+                self.git(self.origin, "commit", "-q", "--allow-empty", "-m", "newer")
+                land = self.selected(surface, issue="17")
+                self.assertNotEqual(land, issue)
+                self.assertEqual(self.git(land, "branch", "--show-current"), BRANCH)
+                self.assertEqual(self.git(issue, "branch", "--show-current"), "feature/issue-17")
                 self.assertEqual(self.git(issue, "rev-parse", "HEAD"), tip)
 
-    def test_new_issue_worktree_is_accepted_and_retryable(self):
+    def test_staged_file_is_refused_and_preserved(self):
         for surface in SURFACES:
             with self.subTest(surface):
                 self.clone()
                 self.helper()
                 land = self.selected(surface, issue="17")
-                self.assertEqual(self.git(land, "branch", "--show-current"), f"feature/{BRANCH}")
-                self.assertEqual(self.selected(surface, issue="17"), land)
+                (land / "draft.txt").write_text("unrelated\n")
+                self.git(land, "add", "draft.txt")
+                entry = self.git(land, "ls-files", "--stage", "draft.txt")
+                self.assertEqual(self.select(surface, issue="17").returncode, 1)
+                self.assertEqual(self.git(land, "ls-files", "--stage", "draft.txt"), entry)
+                self.assertEqual((land / "draft.txt").read_text(), "unrelated\n")
+
+    def test_failed_fetch_stops_selection(self):
+        for surface in SURFACES:
+            with self.subTest(surface):
+                self.clone()
+                for exists in (False, True):
+                    if exists:
+                        self.git(self.repo, "remote", "set-url", "origin", self.origin)
+                        self.selected(surface)
+                    self.git(self.repo, "remote", "set-url", "origin", self.origin / "offline")
+                    result = self.select(surface)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn("could not fetch", result.stderr)
 
 
 if __name__ == "__main__":

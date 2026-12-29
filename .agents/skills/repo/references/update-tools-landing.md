@@ -164,10 +164,7 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
 
    ```bash
    # $BRANCH here is the name re-derived from $WT in step 4 — the actual local
-   # branch — so this pushes the right refspec on both worktree paths. Using
-   # the requested `tooling/update-…` name on the worktree.sh path would fail
-   # with `src refspec … does not match any`, since the branch there is
-   # `feature/tooling/update-…`.
+   # branch.
    git -C "$WT" push -u origin "$BRANCH"
    gh pr create --head "$BRANCH" --base "$DEFAULT" --title "$MSG" \
      --body "Automated tool bump via /repo:update-tools (Safety Rule 5 carve-out)."
@@ -182,8 +179,7 @@ Companion to `commands/repo/update-tools.md` (steps 4–5). Read item 1 in step 
    flagged-set outcome from item 2, which `$LAND_SHAPE` was taken and why
    (`default` / `feature` / `tooling` — on `tooling`, quote
    `$PROTECTION_SOURCE` as the detector set it, e.g. "ruleset rule(s):
-   pull_request", and name `$BRANCH`, the branch actually landed on, which
-   the `worktree.sh` path `feature/`-prefixes), and — for the two shapes that
+   pull_request", and name `$BRANCH`, the branch actually landed on), and — for the two shapes that
    stop at a local commit (`default`, `feature`) — a reminder that it has
    **not** been pushed (run `git push` explicitly to share it). The `tooling`
    shape's PR, once opened, is already shared; report its URL instead of a
