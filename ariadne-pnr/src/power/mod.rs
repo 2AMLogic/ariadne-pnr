@@ -84,6 +84,15 @@
 //! An unplaced pin or port, a port drawn on well layers alone, or a pin
 //! without geometry puts the pin in the unverified count.
 //!
+//! # Supply ports
+//!
+//! A supply net with straps and no top-level pin in the input gets a `FIXED`,
+//! `SPECIAL`, `INOUT` pin with the net's name and `USE`. The net's record
+//! lists it as `( PIN name )`. Its shape spans the whole strap at the least
+//! coordinate on the uppermost layer. An existing pin on the supply suffices
+//! under any name, even if unplaced. If another net already has the pin name
+//! needed for generation, the stage returns [`PowerError::Conflict`].
+//!
 //! # Existing supply records
 //!
 //! - A `NETS` or `SPECIALNETS` record of a requested net that has connections

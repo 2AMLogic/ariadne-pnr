@@ -717,6 +717,10 @@ ARIADNE_LIBERTY_CELLS=$P/lib/sky130_fd_sc_hd__tt_025C_1v80.lib \
 signal routing: a rail along every row edge, straight straps across the die,
 and LEF vias where they cross, written as `SPECIALNETS` of one `POWER` and one
 `GROUND` net that bind every component supply pin and existing supply port.
+A supply net with straps and no top-level pin gets a pin named after the net
+that spans its strap on the uppermost layer at the least coordinate. An
+existing supply pin is kept under its original name. When the stage needs
+to create a pin, another net's pin with the same name causes an error.
 
 ```sh
 cargo run -p ariadne-pnr --bin ariadne-power -- \

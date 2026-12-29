@@ -6,7 +6,8 @@
 //! ```
 //!
 //! The first `--lef` is the technology LEF and every other one a cell LEF.
-//! `--def-out` takes the DEF with the supply `SPECIALNETS`, and the report,
+//! `--def-out` takes the DEF with the supply `SPECIALNETS` and a top-level
+//! pin for each supply with straps and no existing pin. The report,
 //! JSON of the schema `ariadne-pnr/power-report/1`, goes to standard output
 //! or to `--output`. A request or design the stage refuses yields its typed
 //! error on standard error, no file and exit 1. A usage error exits 2; an
@@ -34,6 +35,8 @@ Usage: ariadne-power --lef FILE [--lef FILE ...] --def FILE --request FILE
   --output FILE          write the report here instead of standard output
   --help                 print this text
 
+A supply net with straps and no top-level pin in the input gets a pin of its
+own name over one of its straps.
 The request and the rules are in the ariadne_pnr::power module documentation.
 Exit status: 0 wired, 1 the stage refused the design or an input does not read
 (nothing is written), 2 usage error, 3 an output was not written.
