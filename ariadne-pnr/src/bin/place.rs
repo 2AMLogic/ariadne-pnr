@@ -8,7 +8,9 @@
 //! `--def-out` takes the placed DEF and the report, JSON of the schema
 //! `ariadne-pnr/global-place/3`, goes to standard output or to `--output`.
 //! `--global-def-out` adds the pre-legalization positions for displacement
-//! measurement. [`legalize::verify`] checks the final placement before any
+//! measurement. `--detailed-placement` runs [`improve`] on the legalized
+//! design before it is checked and written, and adds its
+//! `detailed_placement` object to the report. [`legalize::verify`] checks the final placement before any
 //! outputs are published. The stage is [`place`], and the options are [`GlobalPlaceOptions`] under
 //! flags of their names. A stage that refuses the design goes to standard
 //! error as its
@@ -21,6 +23,7 @@
 mod cli;
 
 use ariadne_pnr::legalize;
+use ariadne_pnr::place::detail::{improve, DetailOptions};
 use ariadne_pnr::place::global::{place, GlobalPlaceOptions};
 use ariadne_pnr::place::guidance::Guidance;
 use std::path::PathBuf;
@@ -47,6 +50,10 @@ Usage: ariadne-place --lef FILE [--lef FILE ...] --def FILE --def-out FILE [opti
   --critical-net-weight F  weight of a net of criticality one (default 2)
   --guidance FILE        the net criticality of a timing analysis, an
                          ariadne-pnr/chronos-guidance/1 document
+  --detailed-placement   shorten the wires of the legal placement with swaps,
+                         shifts and window reordering (default off)
+  --detail-move-budget N try at most N such moves (default 2000000); needs
+                         --detailed-placement
   --help                 print this text
 
 The report is the ariadne-pnr/global-place/3 schema of the
@@ -61,6 +68,7 @@ struct Args {
     options: GlobalPlaceOptions,
     guidance: Option<PathBuf>,
     global_def_out: Option<PathBuf>,
+    detail: Option<DetailOptions>,
 }
 
 /// Reads the inputs, places and writes the DEF and the report.
@@ -75,24 +83,35 @@ fn run(args: &Args) -> Result<(), cli::Failure> {
         })?);
     }
     let placed = place(&design, &library, &options).map_err(cli::stage)?;
-    let verification = legalize::verify(&placed.legalized.design, &library).map_err(cli::stage)?;
+    let improved = match &args.detail {
+        Some(detail) => {
+            let mut detail = detail.clone();
+            detail.net_weights = placed.global.net_weights.clone();
+            Some(improve(&placed.legalized.design, &library, &detail).map_err(cli::stage)?)
+        }
+        None => None,
+    };
+    let design = improved
+        .as_ref()
+        .map_or(&placed.legalized.design, |improved| &improved.design);
+    let verification = legalize::verify(design, &library).map_err(cli::stage)?;
     if !verification.is_legal() {
         return Err(cli::Failure::Stage(format!(
             "placement verification failed (violation count: {})",
             verification.violation_count
         )));
     }
-    let mut designs = vec![(args.files.def_out.as_path(), &placed.legalized.design)];
+    let mut designs = vec![(args.files.def_out.as_path(), design)];
     let global;
     if let Some(path) = args.global_def_out.as_deref() {
         global = placed.global_design();
         designs.push((path, &global));
     }
-    cli::emit(
-        &designs,
-        args.files.output.as_deref(),
-        &placed.report_json(&verification),
-    )
+    let report = match &improved {
+        Some(improved) => placed.report_json_with_detail(&verification, improved),
+        None => placed.report_json(&verification),
+    };
+    cli::emit(&designs, args.files.output.as_deref(), &report)
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -100,6 +119,8 @@ fn parse_args() -> Result<Args, String> {
     let mut options = GlobalPlaceOptions::default();
     let mut guidance = None;
     let mut global_def_out = None;
+    let mut detailed = false;
+    let mut move_budget = None;
     let mut arguments = std::env::args_os().skip(1);
     while let Some(flag) = arguments.next() {
         let flag = flag.to_string_lossy().into_owned();
@@ -123,12 +144,25 @@ fn parse_args() -> Result<Args, String> {
             "--global-def-out" => {
                 global_def_out = Some(PathBuf::from(cli::value(&flag, &mut arguments)?))
             }
+            "--detailed-placement" => detailed = true,
+            "--detail-move-budget" => move_budget = Some(cli::number(&flag, &mut arguments)?),
             "--guidance" => guidance = Some(PathBuf::from(cli::value(&flag, &mut arguments)?)),
             "--help" | "-h" => return Err(String::new()),
             other => return Err(format!("unknown argument {other}")),
         }
     }
+    if move_budget.is_some() && !detailed {
+        return Err("--detail-move-budget needs --detailed-placement".to_owned());
+    }
+    let detail = detailed.then(|| {
+        let mut detail = DetailOptions::default();
+        if let Some(budget) = move_budget {
+            detail.move_budget = budget;
+        }
+        detail
+    });
     Ok(Args {
+        detail,
         files: common.finish(
             global_def_out
                 .as_deref()

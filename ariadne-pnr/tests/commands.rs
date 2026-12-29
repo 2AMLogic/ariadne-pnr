@@ -17,6 +17,7 @@ use ariadne_pnr::def::{self, RouteStatus};
 use ariadne_pnr::gds::{self, LayerMap};
 use ariadne_pnr::lef;
 use ariadne_pnr::legalize;
+use ariadne_pnr::place::detail::{improve, DetailOptions};
 use ariadne_pnr::place::global::{place, GlobalPlaceOptions};
 use ariadne_pnr::repair::request::{
     RequestError as RepairRequestError, REQUEST_SCHEMA as REPAIR_SCHEMA,
@@ -285,6 +286,122 @@ fn place_writes_what_the_library_writes_from_a_technology_and_a_cell_lef() {
     assert_eq!((run.status, run.stderr.as_str()), (0, ""));
     assert_eq!(run.stdout, report);
     assert_eq!(read(&again.join("stdout.def")), read(&def_out));
+}
+
+#[test]
+fn place_runs_detailed_placement_only_when_asked() {
+    let dir = scratch("place-detail");
+    let (def_out, output) = (dir.join("placed.def"), dir.join("place.json"));
+    let run = CommandLine::place()
+        .arg("--detailed-placement")
+        .outputs(&def_out, Some(&output))
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+
+    let library = cts_library();
+    let placed = place(
+        &read_design(CTS_DESIGN, &library),
+        &library,
+        &GlobalPlaceOptions::default(),
+    )
+    .expect("the fixture places");
+    let improved = improve(
+        &placed.legalized.design,
+        &library,
+        &DetailOptions::default(),
+    )
+    .expect("the placement improves");
+    assert_eq!(read(&def_out), written(&improved.design));
+    let checked = legalize::verify(&improved.design, &library).unwrap();
+    let report = read(&output);
+    assert_eq!(
+        report,
+        format!("{}\n", placed.report_json_with_detail(&checked, &improved))
+    );
+    assert!(report.contains(r#","detailed_placement":{"move_budget":2000000,"window":3,"#));
+
+    // Without the flag the report has no entry of the pass, and is otherwise
+    // the one the library writes.
+    let run = CommandLine::place()
+        .outputs(&dir.join("plain.def"), None)
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert!(!run.stdout.contains("detailed_placement"));
+
+    let run = CommandLine::place()
+        .flag("--detail-move-budget", "10")
+        .outputs(&dir.join("refused.def"), None)
+        .run();
+    assert_eq!(run.status, 2, "{}", run.stderr);
+    assert!(!dir.join("refused.def").exists());
+
+    let run = CommandLine::place()
+        .arg("--detailed-placement")
+        .flag("--detail-move-budget", "0")
+        .outputs(&dir.join("none.def"), None)
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert_eq!(
+        read(&dir.join("none.def")),
+        written(&placed.legalized.design)
+    );
+    assert!(run
+        .stdout
+        .contains(r#""stop":"move_budget","moves_tried":0,"#));
+}
+
+/// The pass may move a cell out of a `GUIDE` region; the report then counts
+/// it where the written DEF has it.
+#[test]
+fn place_reports_guide_compliance_of_the_detailed_placement() {
+    let dir = scratch("place-detail-guide");
+    let (tech, cells) = (dir.join("tech.lef"), dir.join("cells.lef"));
+    let input = dir.join("input.def");
+    std::fs::write(
+        &tech,
+        "VERSION 5.8 ; UNITS DATABASE MICRONS 1000 ; END UNITS\n\
+         LAYER m1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.2 ; WIDTH 0.1 ; END m1\n\
+         SITE unit SIZE 0.2 BY 2.0 ; CLASS CORE ; SYMMETRY Y ; END unit\n\
+         END LIBRARY\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &cells,
+        "VERSION 5.8 ;\n\
+         MACRO W1 CLASS CORE ; ORIGIN 0 0 ; SIZE 0.2 BY 2.0 ; SYMMETRY X Y ; SITE unit ;\n\
+         PIN A DIRECTION INPUT ; PORT LAYER m1 ; RECT 0.0 0.9 0.2 1.1 ; END END A END W1\n\
+         END LIBRARY\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &input,
+        "VERSION 5.8 ; DESIGN top ; UNITS DISTANCE MICRONS 1000 ;\n\
+         DIEAREA ( 0 0 ) ( 2200 2000 ) ;\n\
+         ROW r0 unit 0 0 N DO 11 BY 1 STEP 200 0 ;\n\
+         REGIONS 1 ; - g ( 0 0 ) ( 2000 2000 ) + TYPE GUIDE ; END REGIONS\n\
+         COMPONENTS 1 ; - c W1 + UNPLACED + REGION g ; END COMPONENTS\n\
+         PINS 1 ; - p + NET p + LAYER m1 ( 0 0 ) ( 2 2 ) + PLACED ( 2099 999 ) N ; END PINS\n\
+         NETS 1 ; - p ( PIN p ) ( c A ) ; END NETS\n\
+         END DESIGN\n",
+    )
+    .unwrap();
+    let def_out = dir.join("placed.def");
+    let (tech, cells) = (tech.to_str().unwrap(), cells.to_str().unwrap());
+    let command = CommandLine {
+        binary: env!("CARGO_BIN_EXE_ariadne-place"),
+        args: lef_def(&[tech, cells], &input),
+    };
+    let run = command
+        .arg("--detailed-placement")
+        .outputs(&def_out, None)
+        .run();
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    let library = library(tech, cells);
+    let emitted = legalize::region_compliance(&read_design(&def_out, &library), &library).unwrap();
+    assert_eq!((emitted.items[0].inside, emitted.items[0].outside), (0, 1));
+    assert!(run
+        .stdout
+        .contains(&format!(r#""regions":{}"#, emitted.to_json())));
 }
 
 #[test]

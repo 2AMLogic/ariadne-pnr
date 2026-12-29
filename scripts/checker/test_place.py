@@ -97,7 +97,9 @@ class PlaceCommand(unittest.TestCase):
             if name == "place_pins":
                 Path(extra_env["OPENROAD_CHECKER_OUT"]).write_text(FLOORPLAN)
                 return {}, ""
-            if name in ("place-engine", "place-engine-repeat"):
+            if name.startswith(("place-engine", "place-detailed")):
+                detailed = name.startswith("place-detailed")
+                self.assertEqual("--detailed-placement" in command, detailed)
                 self.assertEqual(
                     command[1:7], ["--lef", lefs[0], "--lef", lefs[1], "--def", str(floorplan)]
                 )
@@ -109,6 +111,8 @@ class PlaceCommand(unittest.TestCase):
                     "final_overflow": 0.1, "final_hpwl": 10, "legalization": {"cells": 591},
                     "verification": {"placed": 591, "violations": 0},
                 }
+                if detailed:
+                    report["detailed_placement"] = {"moves_kept": 1}
                 Path(command[command.index("--output") + 1]).write_text(json.dumps(report))
                 return {"seconds": 0.1}, ""
             if name == "place-openroad":
@@ -116,9 +120,9 @@ class PlaceCommand(unittest.TestCase):
                 self.assertEqual(extra_env["OPENROAD_CHECKER_DEF"], str(floorplan))
                 Path(extra_env["OPENROAD_CHECKER_OUT"]).write_text(reference_def)
                 return {}, PLACED
-            if name in ("check-engine", "check-openroad"):
+            if name in ("check-engine", "check-detailed", "check-openroad"):
                 return {}, PASSED
-            self.assertIn(name, ("metrics-engine", "metrics-openroad"))
+            self.assertIn(name, ("metrics-engine", "metrics-detailed", "metrics-openroad"))
             report = {"wirelength": {"total_hpwl": 10, "total_steiner": 11}, "displacement": {}}
             Path(command[command.index("--output") + 1]).write_text(json.dumps(report))
             return {}, ""
@@ -146,7 +150,9 @@ class PlaceCommand(unittest.TestCase):
         self.assertTrue(summary["engine"]["repeat_identical"])
         self.assertEqual(summary["engine"]["summary"]["verification"]["placed"], 591)
         self.assertEqual(summary["engine"]["repeat_elapsed_s"], 0.1)
-        for tool in ("engine", "openroad"):
+        self.assertTrue(summary["detailed"]["repeat_identical"])
+        self.assertEqual(summary["detailed"]["summary"]["detailed_placement"], {"moves_kept": 1})
+        for tool in ("engine", "detailed", "openroad"):
             self.assertEqual(summary[tool]["check_placement"]["verdict"], "passed")
 
         def snapshot():
