@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use ariadne_pnr::route::detailed::{
     route, Candidate, DetailedError, Direction, Finding, Graph, Layer, Move, Net, Node, Options,
     Rect, Routing, Via, MAX_CANDIDATES, MAX_COORDINATE, MAX_EXPANSIONS, MAX_FACTOR, MAX_FINDINGS,
-    MAX_GROWTH, MAX_ITERATIONS, MAX_LAYERS, MAX_NETS, MAX_TERMINALS, MAX_VIAS,
+    MAX_GROWTH, MAX_GUIDE_CHECKS, MAX_ITERATIONS, MAX_LAYERS, MAX_NETS, MAX_TERMINALS, MAX_VIAS,
 };
 
 fn node(layer: usize, x: i64, y: i64) -> Node {
@@ -1995,4 +1995,47 @@ fn a_sparse_wire_needs_continuous_guide_coverage_on_its_layer() {
     assert!(!run(signal.clone()).success);
     signal.layer_guide.push(span(800, 5600));
     assert_eq!(run(signal).routes[0], [wire(200, 500, 6200)]);
+}
+
+/// A net on one long track, under a guide of `copies` identical rectangles:
+/// every coverage check of a wire costs `copies` rectangle comparisons.
+fn under_repeated_guide(stops: i64, y: i64, copies: usize) -> (Layer, Net) {
+    let layer = horizontal(&[y], &(0..stops).collect::<Vec<_>>(), 1);
+    let mut signal = net(&[(0, y), (stops - 1, y)]);
+    let cover = Rect {
+        x0: -1,
+        y0: y - 1,
+        x1: stops,
+        y1: y + 1,
+    };
+    signal.layer_guide = vec![(0, cover); copies];
+    (layer, signal)
+}
+
+#[test]
+fn guide_comparisons_do_not_grow_with_negotiation_iterations() {
+    // Two nets that must both cross the same eight wires never stop
+    // negotiating. Each checks fewer than 20 moves against 2^16 rectangles,
+    // far below the limit once and far above it over 1,000 iterations.
+    let (layer, signal) = under_repeated_guide(9, 0, 1 << 16);
+    let graph = Graph::new(&[layer], &[], &[], &[]).unwrap();
+    let options = Options {
+        max_iterations: MAX_ITERATIONS,
+        ..Options::default()
+    };
+    let routing = route(&graph, &[signal.clone(), signal], &options).unwrap();
+    assert_eq!(routing.iterations, MAX_ITERATIONS);
+    assert!(!routing.success);
+}
+
+#[test]
+fn more_distinct_guide_comparisons_than_the_limit_are_a_typed_error() {
+    let copies = 1 << 16;
+    let moves = MAX_GUIDE_CHECKS / copies + 1;
+    let (layer, signal) = under_repeated_guide(moves as i64 + 1, 0, copies);
+    let graph = Graph::new(&[layer], &[], &[], &[]).unwrap();
+    assert_eq!(
+        route(&graph, &[signal], &Options::default()).unwrap_err(),
+        DetailedError::TooManyGuideChecks
+    );
 }

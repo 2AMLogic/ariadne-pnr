@@ -5,15 +5,16 @@ The first exercise of the placement and routing code on a real PDK
 `sky130_fd_sc_hd` by the checker's own steps, placed and routed by this
 engine, and judged by `ariadne-check` if it routes. **The engine places
 the block and stops at routing with a typed error**, recorded below with its
-cause as far as it is known. Five engine defects found on the way are fixed,
-each with a regression test; the stop that remains is filed as its own issue.
+cause as far as it is known. Six engine defects found on the way are fixed,
+each with a regression test; the stop that remains is that the detailed route
+does not converge.
 
 Recorded on 2026-12-28 with the experiment at `01551cf` (base `23e127d`), on an 8-vCPU AWS dispatch
 worker shared with other work, so the times below are not a performance
 claim about any tool. The router's stops were measured again for #255 (stops
 2 and 3 below) and for #267 (stops 3 to 5); the block was run again on
-2026-12-29 for #277 (the routing row and stops 4 and 5); the other rows are
-from the first run.
+2026-12-29 for #277 (stop 4) and for #287 (the routing row and stops 5 and
+6); the other rows are from the first run.
 
 ## Result
 
@@ -24,7 +25,7 @@ from the first run.
 | `place-pins.tcl` | 21 ports placed on `met3`, 142 slots, I/O HPWL 590.13 um |
 | `GCELLGRID` added by the script | `X 0 DO 23 STEP 1840`, `Y 0 DO 16 STEP 2720` |
 | this engine, `place::global::place` | `overflow_reached` after 293 iterations, final overflow 0.09892, HPWL 645 135 DBU, 50 movable cells, 66 fillers, 62 nets, 16 bins |
-| this engine, `route::flow::route` | **stopped**: `Detailed(TooManyGuideChecks)`, the detailed router's route guide comparison limit (#287) |
+| this engine, `route::flow::route` | **stopped**: `Unrouted` after 50 iterations, 3 terminals inaccessible and 17 conflicts left |
 | `ariadne-check`, OpenROAD read, GDS, SPEF | not reached: there is no routed DEF |
 
 The placement is written before routing starts (`placed.def`, 71 placed
@@ -254,14 +255,47 @@ Supply now takes a layer's capacity from the tracks across its direction and
 ignores the others (#277). Test: `tracks_on_the_other_axis_supply_nothing` in
 `tests/route_supply.rs`.
 
-### 5. The route guide comparison limit (remains)
+### 5. The route guide comparison limit (fixed)
 
-`Detailed(TooManyGuideChecks)`: the detailed router refuses the design. #287
-tracks it. It is the next stop of the flow on `floorplan.def`, unedited, in a
-run of the command under [Reproducing](#reproducing) on 2026-12-29 (release
-build, rustc 1.100.0, `klt 0.10.15.dev615+ga14b44f11295`, a shared 16-vCPU
-dispatch worker). Its placement stopped after the same 293 iterations, at the
-overflow and HPWL of the table above.
+`Detailed(TooManyGuideChecks)`: the detailed router refused the design. It
+allows 2²⁵ = 33 554 432 rectangle comparisons per run to check moves against
+the nets' guides, and compared each move again every time a search reached
+it, in every negotiation iteration. A net's guide does not change during a
+run, so the router now compares a move once per net and keeps the answer
+(#287). The limit and the unit it counts are unchanged, and it is still a
+typed error to exceed it.
+
+Measured on 2026-12-29 on the engine's `placed.def` with
+`examples/route_graph`, the limit lifted in a scratch build for "before":
+
+| Comparisons in one run of the guided search, 50 iterations | Before | After |
+|---|---|---|
+| graph limited to the guides (the flow's) | 302 078 075 | 1 673 122 |
+| whole-die graph, same guides | 302 472 693 | 1 678 058 |
+
+Before the change the first iteration took about 4.5 million and each later
+one about 4 to 7 million. On each graph the whole `Routing` value (moves,
+findings, per-iteration history and expansions) is the same before and after.
+Tests: `guide_comparisons_do_not_grow_with_negotiation_iterations` and
+`more_distinct_guide_comparisons_than_the_limit_are_a_typed_error` in
+`tests/detailed_route.rs`.
+
+To repeat the "before" count, set `MAX_GUIDE_CHECKS` to `usize::MAX` at
+`992bf52`, print `MAX_GUIDE_CHECKS - guide_budget` at the end of
+`route::detailed::route`, and run the `route_graph` command
+[below](#the-graph-limited-to-the-guides-271) on the counter. The whole-die
+row also needs `route_graph` to pass the inputs of `inputs::derive` to
+`route_guided` with the guided build's regions.
+
+### 6. The detailed route does not converge (remains)
+
+`Unrouted { iterations: 50, left_out: [], .. }`: no net is left out, and the
+findings are 3 `Inaccessible` terminals (terminal 1 of nets 29, 54 and 57),
+12 `SharedNode` and 5 `Conflict`. It is the stop of the flow on
+`floorplan.def`, unedited, in a run of the command under
+[Reproducing](#reproducing) on 2026-12-29 (release build, rustc 1.101.0,
+`klt 0.10.15.dev961+ged0128f4ade4`, a shared 16-vCPU dispatch worker); two
+runs gave the same error. The causes have not been investigated.
 
 ### Beyond it, measured before the supply fix
 
@@ -281,8 +315,8 @@ diagnostics, not results of the flow:
   between via pads on adjacent tracks, which the engine already lists as
   unverified same-net spacing. Since #285 such a gap fails the run.
 
-So routing the block still needs the guide-check limit (#287) and the
-convergence of the detailed route. Via rules and timing on a
+So routing the block still needs the convergence of the detailed route. Via
+rules and timing on a
 completely routed block are unknown.
 
 ## The graph limited to the guides (#271)
@@ -304,9 +338,9 @@ what is built. Measured on 2026-12-29 at `77d1c93` with rustc 1.100.0 on a
 | conflict pairs, total | 3,568,345 | 1,182,485 | 4,194,304 |
 
 All 62 nets have access at every terminal. The graph's size on the counter
-no longer stands between it and a routed DEF, but the guided detailed search
-over those nets stops at `TooManyGuideChecks`, on the whole-die graph and on
-the built one alike.
+no longer stands between it and a routed DEF. The guided detailed search
+over those nets then stopped at `TooManyGuideChecks`, on the whole-die graph
+and on the built one alike; that limit is [step 5](#5-the-route-guide-comparison-limit-fixed).
 
 **SERV does not fit yet.** On the placement of
 [SERV on SKY130](placement-serv-sky130.md) (591 cells, a 146.79 um die),
