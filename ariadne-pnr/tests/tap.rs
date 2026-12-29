@@ -115,7 +115,24 @@ fn uncovered_rows(
         (macro_.size.unwrap(), macro_.class)
     };
     let die = design.die_area.as_ref().unwrap().bounds().unwrap();
-    // Halos are not read here; the designs judged by this carry none.
+    let halos: Vec<_> = design
+        .components
+        .iter()
+        .filter_map(|component| {
+            let halo = component.options.halo.as_ref()?;
+            let Placement::Fixed(p) = component.placement else {
+                panic!("a halo here is on a fixed component");
+            };
+            // The margins are read as written, which is right for `N`.
+            assert_eq!(p.orientation, Orientation::N);
+            let ((w, h), _) = size(component);
+            let (x, y) = p.location;
+            Some([
+                (x - halo.left, y - halo.bottom),
+                (x + w + halo.right, y + h + halo.top),
+            ])
+        })
+        .collect();
     let keep_outs: Vec<_> = design
         .blockages
         .iter()
@@ -128,6 +145,7 @@ fn uncovered_rows(
             _ => None,
         })
         .flatten()
+        .chain(halos)
         .collect();
     let mut failed = Vec::new();
     for row in &design.rows {
@@ -302,6 +320,7 @@ END REGIONS
     );
     let result = tap(&input, &library, "Tap", 600).unwrap();
     added(&input, &result, &library);
+    assert!(uncovered_rows(&result.design, &library, "Tap", 600).is_empty());
     for component in &result.design.components[1..] {
         let Placement::Fixed(position) = component.placement else {
             unreachable!()
