@@ -145,8 +145,13 @@ fn on_path(tool: &str, flag: &str) -> bool {
     true
 }
 
-/// Runs `klt drc` with the deck on `layout`, a GDS file of `dir`.
-fn klt_drc(dir: &Path, layout: &str, control: Option<&str>) -> Json {
+/// The exit codes of `klt drc` for a clean layout and for one with violations.
+const CLEAN: i32 = 0;
+const VIOLATIONS: i32 = 3;
+
+/// Runs `klt drc` with the deck on `layout`, a GDS file of `dir`, and requires
+/// the exit code `exit`: a report printed by a run that failed is no verdict.
+fn klt_drc(dir: &Path, layout: &str, control: Option<&str>, exit: i32) -> Json {
     std::fs::write(dir.join("route.drc"), DECK).unwrap();
     std::fs::write(dir.join("route.rules"), RULES).unwrap();
     let mut command = Command::new("klt");
@@ -167,12 +172,14 @@ fn klt_drc(dir: &Path, layout: &str, control: Option<&str>) -> Json {
     }
     let output = command.current_dir(dir).output().expect("klt drc runs");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Json::parse(&stdout).unwrap_or_else(|why| {
-        panic!(
-            "no report ({why}): {stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-    })
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "klt drc {layout} exited with {}: {stdout}{stderr}",
+        output.status
+    );
+    Json::parse(&stdout).unwrap_or_else(|why| panic!("no report ({why}): {stdout}{stderr}"))
 }
 
 /// Hand-drawn rectangles, each group far from every other.
@@ -249,7 +256,7 @@ fn grown(size: i64, x: i64, y: i64) -> [i64; 4] {
 }
 
 #[test]
-fn the_deck_holds_every_spacing_tier_cut_width_and_enclosure() {
+fn the_deck_holds_the_grid_every_spacing_tier_cut_width_and_enclosure() {
     if !(on_path("klt", "--version") && on_path("klayout", "-v")) {
         return;
     }
@@ -307,10 +314,22 @@ fn the_deck_holds_every_spacing_tier_cut_width_and_enclosure() {
         }
     }
 
+    // One vertex pair 1 nm off the 5 nm grid on each layer, on shapes that
+    // are otherwise legal.
+    for layer in ROUTING {
+        faults.group(&[(layer, [1, 0, 4001, 3000])]);
+        expected.insert(format!("{}.grid.1", layer.to_lowercase()));
+    }
+    for (cut, size, metals) in CUTS {
+        let pads = metals.map(|(metal, ..)| (metal, grown(size, 1000, 1000)));
+        faults.group(&[(cut, [1, 0, size + 1, size]), pads[0], pads[1]]);
+        expected.insert(format!("{}.grid.1", cut.to_lowercase()));
+    }
+
     let dir = temp("deck");
     legal.write(dir.join("legal.gds"));
     faults.write(dir.join("faults.gds"));
-    let report = klt_drc(&dir, "legal.gds", Some("faults.gds"));
+    let report = klt_drc(&dir, "legal.gds", Some("faults.gds"), CLEAN);
     assert_eq!(
         report.at("status").str(),
         "clean",
@@ -318,7 +337,7 @@ fn the_deck_holds_every_spacing_tier_cut_width_and_enclosure() {
         report.at("rule_counts").show(),
         dir.display()
     );
-    let report = klt_drc(&dir, "faults.gds", None);
+    let report = klt_drc(&dir, "faults.gds", None, VIOLATIONS);
     let found = report.at("rule_counts").show();
     let found: BTreeSet<String> = found
         .trim_matches(['{', '}'])
@@ -459,7 +478,7 @@ fn klt_drc_passes_the_stream_and_flags_a_seeded_fault() {
     let dir = temp("drc");
     std::fs::write(dir.join("clean.gds"), clean.gdsii().unwrap()).unwrap();
     std::fs::write(dir.join("fault.gds"), fault.gdsii().unwrap()).unwrap();
-    let report = klt_drc(&dir, "clean.gds", Some("fault.gds"));
+    let report = klt_drc(&dir, "clean.gds", Some("fault.gds"), CLEAN);
     assert_eq!(
         report.at("status").str(),
         "clean",
@@ -479,7 +498,7 @@ fn klt_drc_passes_the_stream_and_flags_a_seeded_fault() {
     assert!(coverage.at("skipped").items().next().is_none());
     assert!(coverage.at("rules_skipped").items().next().is_none());
     assert!(coverage.at("known").boolean());
-    let faulted = klt_drc(&dir, "fault.gds", None);
+    let faulted = klt_drc(&dir, "fault.gds", None, VIOLATIONS);
     assert_eq!(
         faulted.at("status").str(),
         "violations",
