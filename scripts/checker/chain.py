@@ -99,7 +99,7 @@ def stages(run, work, binaries, floorplan, settings, steps):
         "layer-rc", ["openroad", "-no_init", "-exit", "cts-rc.tcl"], run, work,
         extra_env={"OPENROAD_CHECKER_RC": driver.TOOLS[tree["layer_rc"]]},
     )  # fmt: skip
-    request = cts.cts_request(text, net, setup, buffers, pins, tree["wire_layer"])
+    request = cts.cts_request(text, net, setup, liberty, buffers, pins, tree["wire_layer"])
     (run / "cts-request.json").write_text(json.dumps(request, indent=2) + "\n")
     made.append("cts-request.json")
     stage("cts", "ariadne-cts", "--request", "cts-request.json", source="place")
@@ -183,7 +183,7 @@ def equivalence(run, work, top):
 
 def run(design, work, binaries, *, build=None, settings_name="chain.json"):
     """One attempt in a fresh directory. Publishes `<work>/<design>/chain.json`
-    once every stage reads in OpenROAD, `check_placement` passes the last DEF,
+    once every stage reads in OpenROAD, `check_placement` passes every placed DEF,
     `check_power_grid` passes both supplies, the netlists are equivalent and
     the two runs agree. `build` runs the chain once, `chain` by default, with
     the settings of `settings_name`."""
@@ -246,8 +246,11 @@ def run(design, work, binaries, *, build=None, settings_name="chain.json"):
         for stage, found in summary["stages"].items()
         if found["openroad_read"] == "failed" or found["openroad_errors"]
     ]
-    if summary["stages"]["power"]["check_placement"]["verdict"] != "passed":
-        failed.append("check_placement found violations in the final DEF")
+    failed += [
+        f"check_placement did not pass the {stage} DEF"
+        for stage, found in summary["stages"].items()
+        if stage in PLACED and found["check_placement"]["verdict"] != "passed"
+    ]
     grids = summary["check_power_grid"].get("supplies", {})
     failed += [f"check_power_grid {net}: {verdict}" for net, verdict in grids.items() if verdict != "passed"]
     if summary["equivalence"]["status"] != "equivalent":

@@ -1272,3 +1272,68 @@ fn a_via_rule_with_a_width_range_is_refused() {
         .to_string();
     assert!(error.contains("WIDTH range"), "{error}");
 }
+
+#[test]
+fn an_array_the_cut_layer_governs_takes_the_array_spacing() {
+    let spaced = |cuts: u32| {
+        let rule =
+            format!("LAYER Cut2\n  TYPE CUT ;\n  ARRAYSPACING CUTSPACING 0.08 ARRAYCUTS {cuts} SPACING 0.08 ;");
+        replaced(
+            &generating(""),
+            "LAYER Cut2\n  TYPE CUT ;\n",
+            &format!("{rule}\n"),
+        )
+    };
+    let written = |technology: &str| {
+        let outcome = run_generating(technology).expect("the grid builds");
+        def::write(&outcome.design).expect("the DEF writes")
+    };
+    // 4x4 at the rule's spacing is governed; at 0.08 um three fit each way.
+    let text = written(&spaced(4));
+    for part in ["- Gen23_3x3", "+ CUTSPACING 80 80", "+ ROWCOL 3 3"] {
+        assert!(text.contains(part), "{part} in\n{text}");
+    }
+    assert!(written(&spaced(5)).contains("- Gen23_4x4"));
+}
+
+/// The generating request with a second `VPWR` strap `shift` right of the
+/// first and `width` wide, on a new layer above it.
+fn two_straps(width: i64, shift: i64) -> Result<String, PowerError> {
+    let technology = replaced(
+        &generating(""),
+        "END LIBRARY",
+        "LAYER Cut3 TYPE CUT ; SPACING 0.04 ; END Cut3\n\
+         LAYER S4 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.4 ; WIDTH 0.14 ; END S4\n\
+         VIARULE Gen34 GENERATE\n LAYER S3 ; ENCLOSURE 0.02 0.004 ;\n\
+         LAYER S4 ; ENCLOSURE 0.01 0.005 ;\n\
+         LAYER Cut3 ; RECT ( -0.013 -0.013 ) ( 0.013 0.013 ) ; SPACING 0.07 BY 0.08 ;\n\
+         END Gen34\nEND LIBRARY",
+    );
+    let mut tech = lef::parse(&technology).expect("the technology reads");
+    lef::load_cells(CELLS, &mut tech).expect("the cells read");
+    let mut request = Request::parse_json(&replaced(REQUEST, "S2_Cut2_S3", "Gen23"))?;
+    request.vias.push("Gen34".into());
+    let mut strap = request.straps[0].clone();
+    strap.layer = "S4".into();
+    strap.width = width;
+    strap.offset += shift;
+    request.straps.push(strap);
+    let input = def::validate(DESIGN, &tech).expect("the design reads");
+    let outcome = generate(&input, &tech, &request)?;
+    Ok(def::write(&outcome.design).expect("the DEF writes"))
+}
+
+#[test]
+fn straps_of_different_widths_share_one_array_at_a_point() {
+    let text = two_straps(380, 0).expect("the grid builds");
+    assert!(text.contains("( 2100 2800 ) Gen23_4x5"), "{text}");
+    assert!(!text.contains("( 2100 2800 ) Gen23_4x4"), "{text}");
+}
+
+#[test]
+fn arrays_at_points_too_close_for_their_cuts_are_refused() {
+    let error = two_straps(300, 10)
+        .expect_err("the stage refuses")
+        .to_string();
+    assert!(error.contains("too close"), "{error}");
+}

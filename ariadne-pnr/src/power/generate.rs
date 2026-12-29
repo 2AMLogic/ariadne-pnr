@@ -448,6 +448,23 @@ fn via_sources<'a>(
     Ok(sources)
 }
 
+/// The cut spacing the `ARRAYSPACING` of a cut layer asks of an array whose
+/// shorter side has `cuts` cuts: zero when it governs no such array.
+/// `LONGARRAY` and `WIDTH` only narrow where a statement applies, so ignoring
+/// them errs towards the wider spacing, as does taking the largest
+/// `arraySpacing` for every cut, which also keeps sub-arrays that far apart.
+fn array_spacing(layer: &LayerKind, cuts: i64) -> i64 {
+    let LayerKind::Cut(layer) = layer else {
+        return 0;
+    };
+    let needed = layer.array_spacing.iter().filter_map(|rule| {
+        let governing = rule.arrays.iter().filter(|&&(from, _)| cuts >= from);
+        let widest = governing.map(|&(_, spacing)| spacing).max()?;
+        Some(widest.max(rule.cut_spacing))
+    });
+    needed.max().unwrap_or(0)
+}
+
 /// The array a rule gives a crossing of `width` by `height`: as many cuts
 /// each way as fit with the rule's enclosures on both conductors, and at
 /// least one.
@@ -474,33 +491,49 @@ fn generated_via(
         y1.checked_sub(y0).ok_or_else(invalid)?.saturating_abs(),
     );
     let enclosure = [bottom.enclosure, top.enclosure];
-    // The count along one side and the edge-to-edge spacing of its cuts.
-    let side = |length: i64, cut: i64, pitch: i64, enclosure: i64| {
+    // The count along one side and the edge-to-edge spacing of its cuts,
+    // which is at least `least`.
+    let side = |length: i64, cut: i64, pitch: i64, enclosure: i64, least: i64| {
         let sizes = 1..=MAX_LENGTH;
         if !sizes.contains(&cut)
             || !sizes.contains(&pitch)
             || pitch < cut
             || cut % 2 != 0
             || !(0..=MAX_LENGTH).contains(&enclosure)
+            || !(0..=MAX_LENGTH).contains(&least)
         {
             return Err(invalid());
         }
         let spare = length - 2 * enclosure - cut;
-        let count = (spare.max(0) / pitch + 1).min(MAX_ARRAY_SIDE);
-        Ok((count, pitch - cut))
+        let space = (pitch - cut).max(least);
+        let count = (spare.max(0) / (cut + space) + 1).min(MAX_ARRAY_SIDE);
+        Ok((count, space))
     };
-    let (columns, space_x) = side(
-        width,
-        cut.0,
-        rule.cut.spacing.0,
-        enclosure[0].0.max(enclosure[1].0),
-    )?;
-    let (rows, space_y) = side(
-        height,
-        cut.1,
-        rule.cut.spacing.1,
-        enclosure[0].1.max(enclosure[1].1),
-    )?;
+    let sides = |least| -> Result<_> {
+        let across = side(
+            width,
+            cut.0,
+            rule.cut.spacing.0,
+            enclosure[0].0.max(enclosure[1].0),
+            least,
+        )?;
+        let along = side(
+            height,
+            cut.1,
+            rule.cut.spacing.1,
+            enclosure[0].1.max(enclosure[1].1),
+            least,
+        )?;
+        Ok((across, along))
+    };
+    let cut_layer = layer_index(technology, &rule.cut.name)?;
+    let ((mut columns, mut space_x), (mut rows, mut space_y)) = sides(0)?;
+    // An array the layer's ARRAYSPACING governs takes its wider spacing,
+    // which may leave room for fewer cuts.
+    let least = array_spacing(&technology.layers[cut_layer].kind, columns.min(rows));
+    if least > 0 {
+        ((columns, space_x), (rows, space_y)) = sides(least)?;
+    }
     let layers = [&bottom.name, &rule.cut.name, &top.name];
     let definition = def::Via {
         name: format!("{}_{rows}x{columns}", rule.name),
@@ -521,11 +554,10 @@ fn generated_via(
         i128::from(columns) * i128::from(cut.0) + i128::from(columns - 1) * i128::from(space_x);
     let half_y = i128::from(rows) * i128::from(cut.1) + i128::from(rows - 1) * i128::from(space_y);
     let mut shapes = Vec::new();
-    let cut_layer = layer_index(technology, &rule.cut.name)?;
     for row in 0..i128::from(rows) {
         for column in 0..i128::from(columns) {
-            let x = -half_x + 2 * column * i128::from(rule.cut.spacing.0);
-            let y = -half_y + 2 * row * i128::from(rule.cut.spacing.1);
+            let x = -half_x + 2 * column * i128::from(cut.0 + space_x);
+            let y = -half_y + 2 * row * i128::from(cut.1 + space_y);
             shapes.push((
                 cut_layer,
                 [x, y, x + 2 * i128::from(cut.0), y + 2 * i128::from(cut.1)],
@@ -893,7 +925,8 @@ fn strap_wires(
 /// the two particular wires at this crossing.
 fn connect(wires: &[Wire], vias: &Vias, request: &Request) -> Result<Vec<Placed>> {
     let mut placed = Vec::new();
-    let mut seen = HashSet::new();
+    // The via of each supply, layer pair and location, by its place in `placed`.
+    let mut seen = HashMap::new();
     let (horizontal, vertical): (Vec<_>, Vec<_>) = wires.iter().partition(|wire| wire.horizontal);
     if horizontal.len().saturating_mul(vertical.len()) > 100 * MAX_WIRES {
         return Err(PowerError::InvalidDimension(
@@ -931,17 +964,90 @@ fn connect(wires: &[Wire], vias: &Vias, request: &Request) -> Result<Vec<Placed>
                 });
             }
             for &kind in &stack.kinds {
-                if seen.insert((a.supply, kind, b.at, a.at)) {
+                let key = (a.supply, vias.kinds[kind].conductors, b.at, a.at);
+                let Some(&index) = seen.get(&key) else {
+                    seen.insert(key, placed.len());
                     placed.push(Placed {
                         supply: a.supply,
                         kind,
                         at: (b.at, a.at),
                     });
+                    continue;
+                };
+                // Wires of different widths ask for different arrays here.
+                // One array serves both when its metal holds the other's.
+                let old: &mut Placed = &mut placed[index];
+                if covers(&vias.kinds[kind], &vias.kinds[old.kind]) {
+                    old.kind = kind;
+                } else if !covers(&vias.kinds[old.kind], &vias.kinds[kind]) {
+                    return Err(PowerError::IncompatibleVia(format!(
+                        "{} and {} are both needed at {} {}, and neither holds the other",
+                        vias.kinds[old.kind].name, vias.kinds[kind].name, b.at, a.at
+                    )));
                 }
             }
         }
     }
+    check_arrays(&placed, &vias.kinds)?;
     Ok(placed)
+}
+
+/// Whether every pad of `inner` lies within a pad of `outer` on its layer.
+fn covers(outer: &ViaKind, inner: &ViaKind) -> bool {
+    let conductor = |layer: usize| layer == inner.conductors.0 || layer == inner.conductors.1;
+    inner
+        .shapes
+        .iter()
+        .filter(|&&(layer, _)| conductor(layer))
+        .all(|&(layer, b)| {
+            outer.shapes.iter().any(|&(other, a)| {
+                other == layer && a[0] <= b[0] && a[1] <= b[1] && a[2] >= b[2] && a[3] >= b[3]
+            })
+        })
+}
+
+/// Refuses generated arrays of one layer pair, at different crossings, whose
+/// cuts come closer than the spacing within either.
+fn check_arrays(placed: &[Placed], kinds: &[ViaKind]) -> Result<()> {
+    // Each array's cut extent, grown by its spacing on the high sides.
+    let mut arrays: Vec<_> = placed
+        .iter()
+        .filter_map(|via| {
+            let kind = &kinds[via.kind];
+            let ViaDefinition::Generated(made) = &kind.definition.as_ref()?.definition else {
+                return None;
+            };
+            let cuts = pads(via, kinds)
+                .filter(|&(layer, _)| layer != kind.conductors.0 && layer != kind.conductors.1);
+            let extent = bounding(cuts.flat_map(|(_, r)| [(r[0], r[1]), (r[2], r[3])]))?;
+            let space = made.cut_spacing;
+            let reach = (2 * i128::from(space.0), 2 * i128::from(space.1));
+            Some((kind.conductors, extent, reach, via))
+        })
+        .collect();
+    arrays.sort_unstable_by_key(|&(conductors, extent, ..)| (conductors, extent));
+    for (index, &(conductors, a, reach, first)) in arrays.iter().enumerate() {
+        for &(other, b, other_reach, second) in &arrays[index + 1..] {
+            let x = reach.0.max(other_reach.0);
+            let y = reach.1.max(other_reach.1);
+            // Sorted by their left edges: none further on is nearer.
+            if other != conductors || b[0] >= a[2] + x {
+                break;
+            }
+            if b[1] < a[3] + y && a[1] < b[3] + y {
+                return Err(PowerError::IncompatibleVia(format!(
+                    "the cuts of {} at {} {} and {} at {} {} are too close",
+                    kinds[first.kind].name,
+                    first.at.0,
+                    first.at.1,
+                    kinds[second.kind].name,
+                    second.at.0,
+                    second.at.1
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Metal the grid must keep off, and which supply may touch it.

@@ -70,6 +70,11 @@ The first three paths are relative to
 - **Buffers.** At 15 µm the widest run between taps is 49 sites and
   `clkbuf_16` is 50 sites wide, so it has no legal position and is not offered.
   `ariadne-cts` does not drop an unplaceable cell from its choice by itself.
+- **Vias.** The technology LEF holds 56 fixed `VIA`s and 16
+  `VIARULE ... GENERATE` rules. A request naming `Via1_HH` to `Via4_HH` wires
+  the grid with one cut at each crossing, and `check_power_grid` passes both
+  supplies. The request names rules instead so that each crossing gets as many
+  cuts as its two wires hold.
 - **Endcaps** are not inserted: no pre-route command does that.
 
 ## Results
@@ -138,7 +143,7 @@ or tap-distance rule:
 
 | Stage | Defect | Disposition |
 |---|---|---|
-| `ariadne-power` | The PDK has no fixed `VIA`, only `VIARULE ... GENERATE`, so every requested via was `UnknownVia` | fixed: a request may name a generate rule (`a_via_rule_gives_each_crossing_the_cut_array_that_fits_it` in `tests/power.rs`) |
+| `ariadne-power` | `vias` took only fixed `VIA` names, so a cut array could not be sized to its crossing | added: a request may name a generate rule (`a_via_rule_gives_each_crossing_the_cut_array_that_fits_it` in `tests/power.rs`) |
 | `ariadne-place` | With taps 15 µm apart the greedy legalizer filled the only runs wide enough for a flip-flop (29 sites) with narrow cells and failed | fixed: a further attempt takes the widest cells first (`a_wide_cell_that_comes_late_still_gets_the_only_run_that_holds_it` in `tests/legalize.rs`) |
 | CTS request script | The Liberty and RC readers assumed SKY130 spellings | fixed in `cts.py` (`OtherLibraryStyle` in `test_cts.py`) |
 | `ariadne-cts` | A listed buffer wider than every free run fails the stage instead of being left out | open; avoided by the buffer list |
@@ -157,6 +162,6 @@ Each count below applies to **each** keyword in its row.
 | Technology | Units | `CAPACITANCE`, `CURRENT`, `RESISTANCE` | 1 |
 | Technology | Masterslice layer | `PROPERTY` | 2 |
 | Technology | Routing layer | `MINWIDTH`, `SPACING` (the `RANGE` form), `DCCURRENTDENSITY`, `ACCURRENTDENSITY`, `CAPACITANCE`, `RESISTANCE`, `MINIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP` | 5 |
-| Technology | Cut layer | `PROPERTY`, `ARRAYSPACING`, `RESISTANCE`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY` | 4 |
+| Technology | Cut layer | `PROPERTY`, `RESISTANCE`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY` | 4 |
 | Cells | Library | `NOWIREEXTENSIONATPIN`, `DIVIDERCHAR`, `BUSBITCHARS` | 1 |
 | Cells | Macro pin | `SHAPE` | 458 |

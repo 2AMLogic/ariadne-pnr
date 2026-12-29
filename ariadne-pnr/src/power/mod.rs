@@ -55,7 +55,12 @@
 //!   two `ENCLOSURE` values of a layer are read as x then y, so of a rule's
 //!   orientations the request picks one by name. The via is written to the
 //!   DEF `VIAS` section as `<rule>_<rows>x<columns>` with `+ VIARULE`. A rule
-//!   with a `WIDTH` range is an error. `ARRAYSPACING` is not applied.
+//!   with a `WIDTH` range is an error. An array as many cuts each way as the
+//!   cut layer's `ARRAYSPACING` governs takes its wider spacing.
+//! - **Shared crossings.** Where wires of different widths ask for different
+//!   arrays of one layer pair at one point, the array whose pads hold the
+//!   other's is placed alone. Arrays where neither does, and arrays at nearby
+//!   points whose cuts are closer than their spacing, are errors.
 //!
 //! # Obstructions
 //!

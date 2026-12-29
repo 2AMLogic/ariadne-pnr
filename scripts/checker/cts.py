@@ -65,7 +65,7 @@ def attribute(body, name):
 def input_capacitance(pin):
     """The rising-edge capacitance of an input pin, in the library's unit. A
     library that states no edge-specific value states `capacitance`."""
-    named = "rise_capacitance" if re.search(r"^\s*rise_capacitance :", pin, re.M) else "capacitance"
+    named = "rise_capacitance" if re.search(r"^\s*rise_capacitance\s*:", pin, re.M) else "capacitance"
     return float(attribute(pin, named))
 
 
@@ -190,14 +190,25 @@ def slew_model(liberty, cell, slew=SLEW_NS):
     return pair, {"cell": cell, "points": len(points), "largest_residual_ps": residual * scale * 1000}
 
 
-def layer_rc(setup, layer):
+def resistance_unit(liberty):
+    """The library's `pulling_resistance_unit` in ohm. OpenROAD reads RC
+    values in the units of the Liberty it loaded."""
+    stated = attribute(liberty, "pulling_resistance_unit")
+    match = re.fullmatch(r"(\d+(?:\.\d*)?)\s*(k?)ohm", stated)
+    if not match:
+        sys.exit(f"cannot read the Liberty resistance unit {stated}")
+    return float(match[1]) * (1000 if match[2] else 1)
+
+
+def layer_rc(setup, layer, liberty):
     """The resistance (ohm/um) and capacitance (fF/um) that an OpenROAD RC
-    script sets for a layer, its values in kohm/um and pF/um."""
+    script sets for a layer, its resistance per um in the Liberty's unit and
+    its capacitance in pF/um."""
     match = re.search(rf"^set_layer_rc -layer {layer} (.+?)\s*$", setup, re.M)
     values = dict(re.findall(r"-(resistance|capacitance) (\S+)", match[1])) if match else {}
     if len(values) != 2:
         sys.exit(f"the RC script sets no layer {layer}")
-    return float(values["resistance"]) * 1000, float(values["capacitance"]) * 1000
+    return float(values["resistance"]) * resistance_unit(liberty), float(values["capacitance"]) * 1000
 
 
 # --- DEF connectivity --------------------------------------------------------
@@ -340,10 +351,10 @@ def clock_loads(components, nets, net, port, liberty):
     return pins, sorted(sinks), clocked
 
 
-def cts_request(text, net, setup, buffers, pins, wire_layer=WIRE_LAYER):
+def cts_request(text, net, setup, liberty, buffers, pins, wire_layer=WIRE_LAYER):
     """The `ariadne-pnr/cts-request/1` document for `net` of the DEF `text`,
     with the wire parasitics that the RC script `setup` states."""
-    resistance, capacitance = layer_rc(setup, wire_layer)
+    resistance, capacitance = layer_rc(setup, wire_layer, liberty)
     dbu = int(re.search(r"^UNITS DISTANCE MICRONS (\d+) ;$", text, re.M)[1])
     return {
         "schema": "ariadne-pnr/cts-request/1",
@@ -502,7 +513,7 @@ def run(design, work, cts):
     }
     setup = openroad("layer-rc", "cts-rc.tcl", out, work, env)
     models = [buffer_model(liberty, cell) for cell in BUFFERS]
-    request = cts_request(text, net, setup, [entry for entry, _ in models], pins)
+    request = cts_request(text, net, setup, liberty, [entry for entry, _ in models], pins)
     (out / "request.json").write_text(json.dumps(request, indent=2) + "\n")
 
     summary = {

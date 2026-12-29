@@ -32,7 +32,7 @@
 //! | library | `BUSBITCHARS`, `DIVIDERCHAR`, `CLEARANCEMEASURE`, `NOWIREEXTENSIONATPIN`, `USEMINSPACING`, `PROPERTYDEFINITIONS`, `SPACING` |
 //! | `UNITS` | `TIME`, `CAPACITANCE`, `RESISTANCE`, `POWER`, `CURRENT`, `VOLTAGE`, `FREQUENCY` |
 //! | routing layer | `SPACING` with a qualifier, the `SPACINGTABLE` forms `INFLUENCE`, `TWOWIDTHS` and `ORTHOGONAL`, `MINWIDTH`, `MAXWIDTH`, `MINENCLOSEDAREA`, `MINIMUMCUT`, `HEIGHT`, `RESISTANCE`, `CAPACITANCE`, `EDGECAPACITANCE`, `MINIMUMDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP`, `FILLACTIVESPACING`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` |
-//! | cut layer | `SPACING` with a qualifier other than `CENTERTOCENTER` and `SAMENET`, `SPACINGTABLE`, `ARRAYSPACING`, `PREFERENCLOSURE`, `RESISTANCE`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` |
+//! | cut layer | `SPACING` with a qualifier other than `CENTERTOCENTER` and `SAMENET`, `SPACINGTABLE`, `PREFERENCLOSURE`, `RESISTANCE`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` |
 //! | masterslice layer, overlap layer, fixed via | `PROPERTY` |
 //! | macro `PIN` | `SHAPE {ABUTMENT | RING | FEEDTHRU}`; `NETEXPR "netExprPropName defaultNetName"` |
 //!
@@ -338,11 +338,26 @@ pub struct SpacingRow {
     pub spacings: Vec<Dbu>,
 }
 
+/// `ARRAYSPACING [LONGARRAY] [WIDTH viaWidth] CUTSPACING cutSpacing
+/// {ARRAYCUTS arrayCuts SPACING arraySpacing} ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArraySpacing {
+    pub long_array: bool,
+    pub via_width: Option<Dbu>,
+    pub cut_spacing: Dbu,
+    /// Each `arrayCuts` with its `arraySpacing`.
+    pub arrays: Vec<(i64, Dbu)>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CutLayer {
     pub width: Option<Dbu>,
     pub spacing: Vec<CutSpacing>,
     pub enclosures: Vec<Enclosure>,
+    /// The `ARRAYSPACING` statements. The power stage applies their spacings
+    /// to the vias it generates; routing and the checks do not, and report
+    /// them as unmodelled.
+    pub array_spacing: Vec<ArraySpacing>,
     /// The `ANTENNA` statements, in declaration order. A cut layer holds no
     /// side-area rule: the reference gives those to routing layers alone.
     pub antenna: Vec<AntennaRule>,

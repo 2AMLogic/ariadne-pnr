@@ -476,17 +476,6 @@ static STATEMENTS: &[Statement] = &[
     ),
     statement(
         IN_CUT,
-        "ARRAYSPACING",
-        &[
-            Maybe(&[Word("LONGARRAY")]),
-            Maybe(&[Word("WIDTH"), Number]),
-            Word("CUTSPACING"),
-            Number,
-            Repeat(&[Word("ARRAYCUTS"), Number, Word("SPACING"), Number]),
-        ],
-    ),
-    statement(
-        IN_CUT,
         "PREFERENCLOSURE",
         &[
             Maybe(&[OneOf(&["ABOVE", "BELOW"])]),
@@ -803,7 +792,7 @@ mod tests {
     #[test]
     fn each_statement_has_one_row_per_block() {
         let kinds: usize = STATEMENTS.iter().map(|row| row.contexts.len()).sum();
-        assert_eq!(kinds, 45);
+        assert_eq!(kinds, 44);
         for (index, row) in STATEMENTS.iter().enumerate() {
             assert_eq!(row.keyword, row.keyword.to_ascii_uppercase());
             for &context in row.contexts {

@@ -208,8 +208,6 @@ const CUT_STATEMENTS: &[&str] = &[
     "SPACING 0.3 PARALLELOVERLAP ;",
     "SPACING 0.3 CENTERTOCENTER SAMENET AREA 0.09 ;",
     "SPACINGTABLE ORTHOGONAL WITHIN 0.3 SPACING 0.3 WITHIN 0.6 SPACING 0.4 ;",
-    "ARRAYSPACING CUTSPACING 0.3 ARRAYCUTS 4 SPACING 0.4 ;",
-    "ARRAYSPACING LONGARRAY WIDTH 2 CUTSPACING 0.3 ARRAYCUTS 3 SPACING 0.4 ARRAYCUTS 5 SPACING 0.6 ;",
     "PREFERENCLOSURE 0.1 0.1 ;",
     "PREFERENCLOSURE ABOVE 0.1 0.15 ;",
     "PREFERENCLOSURE BELOW 0.1 0.15 WIDTH 1 ;",
@@ -376,7 +374,6 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
         ),
         (CutLayer, "SPACING", 4, "SPACING 0.0701 ADJACENTCUTS"),
         (CutLayer, "SPACINGTABLE", 1, "SPACINGTABLE ORTHOGONAL"),
-        (CutLayer, "ARRAYSPACING", 1, "ARRAYSPACING LONGARRAY"),
         (CutLayer, "PROPERTY", 1, "PROPERTY LEF58_EOLENCLOSURE"),
         (
             CutLayer,
@@ -396,7 +393,7 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
     let expected: Vec<Omission> = expected.iter().map(|&kind| omission(RULES, kind)).collect();
     let tech = lef::parse(RULES).unwrap();
     assert_eq!(tech.omitted.kinds(), expected);
-    assert_eq!(tech.omitted.statements(), 63);
+    assert_eq!(tech.omitted.statements(), 62);
     assert_eq!(
         tech.omitted.statements(),
         expected.iter().map(|kind| kind.count).sum::<usize>()
