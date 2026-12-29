@@ -98,6 +98,14 @@
 //! participates in the same cost and history updates.
 //! A zero-cost pad still incurs a unit base penalty for contention.
 //!
+//! The LEF/DEF inputs router also checks each net's selected metal, with any
+//! fixed metal of the net, for gaps narrower than the layer spacing that the
+//! net does not fill. Such a gap depends on the whole tree and not on a pair of
+//! moves alone, so it is found after each iteration. It counts as a same-net
+//! violation of the moves that bound it, and a run that ends with one fails.
+//! No present-use factor prices a gap, so the history of the move grows by
+//! [`Options::history_increment`] times its own cost.
+//!
 //! # Schedule
 //!
 //! Every iteration rips up every net and reroutes them in input order, each
@@ -1250,8 +1258,9 @@ pub enum Finding {
         /// The moves, in graph order.
         moves: [Move; 2],
     },
-    /// Selected metal leaves a potential plain spacing gap in its own net.
-    /// Emitted by the LEF/DEF inputs router after the search.
+    /// Selected metal leaves a potential plain spacing gap in its own net
+    /// that the negotiation could not remove, so the run failed. Emitted by
+    /// the LEF/DEF inputs router, once per net and layer.
     SameNetSpacingUnverified {
         /// Index of the net.
         net: usize,
@@ -1492,11 +1501,33 @@ struct Violation {
     node: Option<usize>,
     /// The nets, ascending.
     nets: [usize; 2],
+    /// The routing layer of a same-net spacing gap, `None` for a conflict.
+    gap: Option<usize>,
 }
 
 /// Route every net. A bad graph, net or option is an error; a net that
 /// cannot be joined is a [`Finding`] in the result.
 pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, DetailedError> {
+    route_checked(graph, nets, options, &mut |_, _| Ok(Vec::new()))
+}
+
+/// A spacing gap one net's metal leaves against itself: the routing layer and
+/// the two moves whose shapes bound it, in graph order. Where only one side is
+/// a move of the route, the other being fixed metal, the two are equal.
+pub(super) type Gap = (usize, usize, usize);
+
+/// The same-net gaps of one net's moves. It is called for every routed net in
+/// input order at the end of each iteration.
+pub(super) type GapCheck<'a> = dyn FnMut(usize, &[usize]) -> Result<Vec<Gap>, DetailedError> + 'a;
+
+/// [`route`], with the gaps `gaps` finds counted as violations: they are
+/// negotiated away like conflicts, and a run that ends with one fails.
+pub(super) fn route_checked(
+    graph: &Graph,
+    nets: &[Net],
+    options: &Options,
+    gaps: &mut GapCheck<'_>,
+) -> Result<Routing, DetailedError> {
     options.validate()?;
     let mut guide_budget = MAX_GUIDE_CHECKS;
     let nets = prepare(graph, nets, options.expansion, &mut guide_budget)?;
@@ -1552,7 +1583,19 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
                 users[m].push(net);
             }
         }
-        let violations = find_violations(graph, &users);
+        let mut violations = find_violations(graph, &users);
+        for (net, route) in routes.iter().enumerate().filter(|(_, r)| !r.is_empty()) {
+            violations.extend(
+                gaps(net, route)?
+                    .into_iter()
+                    .map(|(layer, a, b)| Violation {
+                        moves: [a, b],
+                        node: None,
+                        nets: [net, net],
+                        gap: Some(layer),
+                    }),
+            );
+        }
         if trace.len() == MAX_FINDINGS {
             history_dropped += 1;
         } else {
@@ -1569,7 +1612,13 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
         for violation in &violations {
             if violation.nets[0] == violation.nets[1] {
                 let side = (iterations % 2) as usize;
-                history[violation.moves[side]] += increment;
+                let m = violation.moves[side];
+                // No present-use factor prices a gap, so its history counts
+                // in the cost of the move itself.
+                let scale = violation
+                    .gap
+                    .map_or(1, |_| u128::from(graph.cost(m)).max(1));
+                history[m] += increment * scale;
             } else {
                 history[violation.moves[0]] += increment;
                 history[violation.moves[1]] += increment;
@@ -1579,11 +1628,14 @@ pub fn route(graph: &Graph, nets: &[Net], options: &Options) -> Result<Routing, 
             .saturating_mul(u128::from(options.present_growth))
             .min(u128::from(options.present_max));
     };
+    // Many pairs of moves can bound gaps of one net on one layer.
+    let mut gapped = HashSet::new();
     let findings: Vec<Finding> = failures
         .into_iter()
         .chain(
             violations
                 .iter()
+                .filter(|v| v.gap.is_none_or(|layer| gapped.insert((v.nets[0], layer))))
                 .map(|violation| finding_of(graph, violation)),
         )
         .collect();
@@ -1721,6 +1773,7 @@ fn find_violations(graph: &Graph, users: &[Vec<usize>]) -> Vec<Violation> {
                 moves: [m, m],
                 node: Some(graph.nodes_of(m)[0]),
                 nets: [*low, *next],
+                gap: None,
             });
         }
         let mut pairs: Vec<(usize, u8, usize)> = Vec::new();
@@ -1743,6 +1796,7 @@ fn find_violations(graph: &Graph, users: &[Vec<usize>]) -> Vec<Violation> {
                 moves: [m, other],
                 node: (kind == 0).then_some(node),
                 nets: nets_of(a, &users[other]),
+                gap: None,
             });
         }
         for &other in graph.same_net_conflicts_of(m) {
@@ -1753,6 +1807,7 @@ fn find_violations(graph: &Graph, users: &[Vec<usize>]) -> Vec<Violation> {
                         moves: [m, other],
                         node: None,
                         nets: [net, net],
+                        gap: None,
                     });
                 }
             }
@@ -1810,6 +1865,10 @@ fn report(
 
 /// The finding for a violation.
 fn finding_of(graph: &Graph, violation: &Violation) -> Finding {
+    if let Some(layer) = violation.gap {
+        let net = violation.nets[0];
+        return Finding::SameNetSpacingUnverified { net, layer };
+    }
     let [a, b] = violation
         .moves
         .map(|m| graph.get(m).expect("a move of the graph"));
