@@ -636,6 +636,7 @@ fn without_penalties_the_contested_move_is_never_left() {
     let options = Options {
         present_factor: 0,
         history_increment: 0,
+        node_history_increment: 0,
         max_iterations: 7,
         ..Options::default()
     };
@@ -686,20 +687,21 @@ fn a_spacing_conflict_is_avoided() {
     let routing = spec.run(&nets, &Options::default());
     check(&spec, &nets, &routing.routes).unwrap();
     assert!(routing.success && routing.findings.is_empty());
-    assert_eq!(routing.iterations, 3);
-    // The straight path costs A 3, then 8 with B's wire in conflict, then
-    // 17; every way around costs 9, and among equal costs the search
-    // settles the lowest node index first.
+    assert_eq!(routing.iterations, 2);
+    // The straight path costs A 3 at first. With B's wire in conflict and
+    // history on the nodes of both wires it then costs far more than the 9
+    // of every way around, and among equal costs the search settles the
+    // lowest node index first.
     assert_eq!(
         routing.routes[0],
         [
+            wire(0, -1, 1),
             wire(1, -1, 2),
             wire(2, -1, 3),
-            wire(0, 0, 1),
-            vwire(1, -1, 0),
+            vwire(0, -1, 0),
             vwire(3, -1, 0),
-            via(1, -1),
-            via(1, 0),
+            via(0, -1),
+            via(0, 0),
             via(3, -1),
             via(3, 0),
         ]
@@ -1965,6 +1967,13 @@ fn bad_nets_and_options_are_typed_errors() {
             },
             "history_increment",
         ),
+        (
+            Options {
+                node_history_increment: MAX_FACTOR + 1,
+                ..options
+            },
+            "node_history_increment",
+        ),
     ];
     for (bad, name) in out_of_range {
         assert_eq!(
@@ -2038,4 +2047,59 @@ fn more_distinct_guide_comparisons_than_the_limit_are_a_typed_error() {
         route(&graph, &[signal], &Options::default()).unwrap_err(),
         DetailedError::TooManyGuideChecks
     );
+}
+
+/// The middle net has a cheap wire in conflict with a net that cannot move,
+/// and a dear one in conflict with a net that can. Only history moves it off
+/// the cheap one, and one unit per move and iteration does not make up the
+/// difference in wire cost within the iteration limit.
+#[test]
+fn node_history_moves_a_net_off_a_resource_another_cannot_leave() {
+    let horizontal = |wire_cost| Layer {
+        direction: Direction::Horizontal,
+        tracks: vec![0, 1, 2],
+        stops: vec![0, 1],
+        wire_cost,
+    };
+    let layers = [horizontal(100), horizontal(200)];
+    let on = |layer, y| Move::Wire {
+        from: node(layer, 0, y),
+        to: node(layer, 1, y),
+    };
+    let graph = Graph::new(
+        &layers,
+        &[],
+        &[],
+        &[[on(0, 0), on(0, 1)], [on(1, 0), on(1, 1)]],
+    )
+    .unwrap();
+    let net = |tracks: &[(usize, i64)]| {
+        let tip = |x| {
+            tracks
+                .iter()
+                .map(|&(layer, y)| Candidate {
+                    node: node(layer, x, y),
+                    cost: 0,
+                })
+                .collect::<Vec<_>>()
+        };
+        Net::new(vec![tip(0), tip(1)])
+    };
+    // The first net has one wire. The second has the wire beside it, or one
+    // on the dear layer beside the third net's first choice.
+    let nets = [
+        net(&[(0, 0)]),
+        net(&[(0, 1), (1, 0)]),
+        net(&[(1, 1), (1, 2)]),
+    ];
+    let with = route(&graph, &nets, &Options::default()).unwrap();
+    assert!(with.success, "{:?}", with.findings);
+    assert_eq!(with.routes[1], [on(1, 0)]);
+    assert_eq!(with.routes[2], [on(1, 2)]);
+    assert_eq!(with, route(&graph, &nets, &Options::default()).unwrap());
+    let without = Options {
+        node_history_increment: 0,
+        ..Options::default()
+    };
+    assert!(!route(&graph, &nets, &without).unwrap().success);
 }
