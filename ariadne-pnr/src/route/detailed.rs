@@ -88,10 +88,11 @@
 //! The cost of a move for a net is
 //!
 //! ```text
-//! (b + h) * (1 + p * over)
+//! (b + h + n) * (1 + p * over)
 //! ```
 //!
-//! where `b` is its wire or via cost, `h` its history and `over` a count of
+//! where `b` is its wire or via cost, `h` its history, `n` the history of the
+//! nodes it occupies and `over` a count of
 //! the moves of other nets in its way: one for each node of this move that
 //! a move of another net occupies, and one for each move of another net in
 //! conflict with it. So a move that another net holds can be taken at a
@@ -111,8 +112,8 @@
 //! net does not fill. Such a gap depends on the whole tree and not on a pair of
 //! moves alone, so it is found after each iteration. It counts as a same-net
 //! violation of the moves that bound it, and a run that ends with one fails.
-//! No present-use factor prices a gap, so the history of the move grows by
-//! [`Options::history_increment`] times its own cost.
+//! No present-use factor prices a gap, so its history is scaled by cost as
+//! for any same-net violation.
 //!
 //! # Schedule
 //!
@@ -121,10 +122,16 @@
 //! [`Options::present_factor`] and is multiplied by
 //! [`Options::present_growth`] after each iteration, up to
 //! [`Options::present_max`]. After each iteration with a violation, `h` of
-//! each move in a different-net violation grows by [`Options::history_increment`].
-//! For a same-net violation, alternate which of the two moves receives the
-//! increment. This lets one via change without also changing its equal-cost
-//! neighbor. Zero turns the history term off. Routing stops after the first iteration
+//! each move in a different-net violation grows by [`Options::history_increment`],
+//! and `n` of each node of those moves (or the shared node) grows by
+//! [`Options::node_history_increment`]. Many moves draw nearly the same metal
+//! at one node, such as the variants of a via, so history on one move alone
+//! lets a net step to a sibling move that conflicts in the same way.
+//! For a same-net violation, alternate which of the two moves receives an
+//! increment of [`Options::history_increment`] times that move's cost: no
+//! present-use factor prices it, so its history must count on the scale of
+//! costs. This lets one via change without also changing its equal-cost
+//! neighbor. Zero turns a history term off. Routing stops after the first iteration
 //! without a violation, or after [`Options::max_iterations`]. In the second
 //! case the last routes are returned with [`Routing::success`] false. The
 //! negotiation is a heuristic: a failed run does not prove that no legal
@@ -1336,6 +1343,10 @@ pub struct Options {
     pub present_max: u32,
     /// History added per violation and iteration, at most [`MAX_FACTOR`].
     pub history_increment: u32,
+    /// History added to each node of a different-net violation per iteration,
+    /// in cost units (database units for the LEF/DEF inputs router), at most
+    /// [`MAX_FACTOR`].
+    pub node_history_increment: u32,
 }
 
 impl Default for Options {
@@ -1348,6 +1359,7 @@ impl Default for Options {
             present_growth: 2,
             present_max: 1_000,
             history_increment: 1,
+            node_history_increment: 30,
         }
     }
 }
@@ -1371,6 +1383,10 @@ impl Options {
             ),
             ("present_max", self.present_max <= MAX_FACTOR),
             ("history_increment", self.history_increment <= MAX_FACTOR),
+            (
+                "node_history_increment",
+                self.node_history_increment <= MAX_FACTOR,
+            ),
         ];
         match checks.iter().find(|(_, valid)| !valid) {
             Some((name, _)) => Err(DetailedError::ParameterOutOfRange(name)),
@@ -1731,6 +1747,7 @@ fn route_within(
     let mut pressure = vec![0u32; moves];
     let mut held = Held::new(graph, limits.0, limits.1);
     let mut history = vec![0u128; moves];
+    let mut node_history = vec![0u128; graph.node_count()];
     let mut routes: Vec<Vec<usize>> = vec![Vec::new(); nets.len()];
     let mut failures: Vec<Finding> = Vec::new();
     let mut search = Search::new(graph.contacts.len());
@@ -1765,6 +1782,7 @@ fn route_within(
                 users: &users,
                 pressure: &pressure,
                 history: &history,
+                node_history: &node_history,
                 present,
                 guide: &nets[net].guide,
                 guide_budget: &mut guide_budget,
@@ -1815,19 +1833,30 @@ fn route_within(
             break (violations, spacing.fills);
         }
         let increment = u128::from(options.history_increment);
+        let node_increment = u128::from(options.node_history_increment);
         for violation in &violations {
             if violation.nets[0] == violation.nets[1] {
                 let side = (iterations % 2) as usize;
                 let m = violation.moves[side];
-                // No present-use factor prices a gap, so its history counts
-                // in the cost of the move itself.
-                let scale = violation
-                    .gap
-                    .map_or(1, |_| u128::from(graph.cost(m)).max(1));
-                history[m] += increment * scale;
+                // No present-use factor prices a same-net violation, so its
+                // history counts in the cost of the move itself.
+                history[m] += increment * u128::from(graph.cost(m)).max(1);
             } else {
                 history[violation.moves[0]] += increment;
                 history[violation.moves[1]] += increment;
+                let mut touched: Vec<usize> = match violation.node {
+                    Some(node) => vec![node],
+                    None => violation
+                        .moves
+                        .iter()
+                        .flat_map(|&m| graph.nodes_of(m).iter().copied())
+                        .collect(),
+                };
+                touched.sort_unstable();
+                touched.dedup();
+                for node in touched {
+                    node_history[node] += node_increment;
+                }
             }
         }
         present = present
@@ -2102,6 +2131,7 @@ struct Ctx<'a> {
     users: &'a [Vec<usize>],
     pressure: &'a [u32],
     history: &'a [u128],
+    node_history: &'a [u128],
     present: u128,
     guide: &'a Region,
     guide_budget: &'a mut usize,
@@ -2141,7 +2171,9 @@ impl Ctx<'_> {
     }
 
     fn move_cost(&self, graph: &Graph, m: usize, cost: u128) -> u128 {
-        let base = cost + self.history[m];
+        let nodes = graph.nodes_of(m);
+        let base =
+            cost + self.history[m] + nodes.iter().map(|&n| self.node_history[n]).sum::<u128>();
         base + base.max(1) * self.present * self.contention(graph, m)
     }
 
@@ -2555,6 +2587,38 @@ mod tests {
             .any(|m| matches!(m, Move::Wire { from, .. } if from.y == 2)));
         assert_eq!(routing, route(&listed, &nets, &options).unwrap());
         assert_eq!(routing, route(&derived, &nets, &options).unwrap());
+    }
+
+    /// One net whose cheap track holds two wires too close for its own cuts,
+    /// and a second track that costs far more to reach than one unit of
+    /// history per iteration makes up.
+    #[test]
+    fn a_same_net_conflict_is_priced_on_the_scale_of_move_costs() {
+        let layers = [Layer {
+            direction: Direction::Horizontal,
+            tracks: vec![0, 1],
+            stops: vec![0, 1, 2],
+            wire_cost: 100,
+        }];
+        let at = |x, y| Node { layer: 0, x, y };
+        let pair = [[0, 1], [1, 2]].map(|[a, b]| Move::Wire {
+            from: at(a, 0),
+            to: at(b, 0),
+        });
+        let mut graph = Graph::new(&layers, &[], &[], &[]).unwrap();
+        graph.set_same_net_conflicts(&[pair]).unwrap();
+        let tip = |x| {
+            [(0, 0), (1, 1_000)]
+                .map(|(y, cost)| Candidate {
+                    node: at(x, y),
+                    cost,
+                })
+                .to_vec()
+        };
+        let nets = [Net::new(vec![tip(0), tip(2)])];
+        let routing = route(&graph, &nets, &Options::default()).unwrap();
+        assert!(routing.success, "{:?}", routing.findings);
+        assert!(routing.history[0].violations > 0);
     }
 
     #[test]
