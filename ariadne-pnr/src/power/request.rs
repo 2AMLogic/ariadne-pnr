@@ -51,7 +51,7 @@ fn read(value: &Value) -> Parsed<Request> {
             })
         })
         .collect::<Parsed<Vec<_>>>()?;
-    let rails = required(value, "the request", "rails")?;
+    let rails = value.required("rails", "the request")?;
     object(rails, "rails", &["layer", "width"])?;
     let straps = list(value, "the request", "straps")?
         .iter()
@@ -87,40 +87,24 @@ fn read(value: &Value) -> Parsed<Request> {
 
 /// The object `value`, whose keys are all in `allowed` and appear once.
 fn object(value: &Value, role: &str, allowed: &[&str]) -> Parsed<()> {
-    let entries = value
-        .as_object()
-        .ok_or_else(|| format!("{role} must be an object"))?;
-    for (index, (name, _)) in entries.iter().enumerate() {
-        if !allowed.contains(&name.as_str()) {
-            return Err(format!("{role}: unknown key {name}"));
-        }
-        if entries[..index].iter().any(|(earlier, _)| earlier == name) {
-            return Err(format!("{role}: key {name} is repeated"));
-        }
-    }
-    Ok(())
-}
-
-fn required<'a>(value: &'a Value, role: &str, key: &str) -> Parsed<&'a Value> {
-    value
-        .get(key)
-        .ok_or_else(|| format!("{role}: {key} is required"))
+    value.keys(role, allowed, Some("is repeated"))
 }
 
 fn text<'a>(value: &'a Value, role: &str, key: &str) -> Parsed<&'a str> {
-    required(value, role, key)?
-        .as_str()
-        .ok_or_else(|| format!("{role}: {key} must be a string"))
+    value.required(key, role)?;
+    value.string(key, role)
 }
 
 fn integer(value: &Value, role: &str, key: &str) -> Parsed<i64> {
-    required(value, role, key)?
+    value
+        .required(key, role)?
         .as_int()
         .ok_or_else(|| format!("{role}: {key} must be an integer"))
 }
 
 fn list<'a>(value: &'a Value, role: &str, key: &str) -> Parsed<&'a [Value]> {
-    required(value, role, key)?
+    value
+        .required(key, role)?
         .as_array()
         .ok_or_else(|| format!("{role}: {key} must be an array"))
 }

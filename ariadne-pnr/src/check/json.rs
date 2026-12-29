@@ -90,6 +90,53 @@ impl Value {
         matches!(self, Self::Null)
     }
 
+    /// Checks that this is an object whose keys are all in `allowed`. With
+    /// `repeated`, each key must also appear once, and `repeated` ends the
+    /// message for one that does not. The first offending key in document
+    /// order is the one reported.
+    pub(crate) fn keys(
+        &self,
+        role: &str,
+        allowed: &[&str],
+        repeated: Option<&str>,
+    ) -> Result<(), String> {
+        let entries = self
+            .as_object()
+            .ok_or_else(|| format!("{role} must be an object"))?;
+        for (index, (name, _)) in entries.iter().enumerate() {
+            if !allowed.contains(&name.as_str()) {
+                return Err(format!("{role}: unknown key {name}"));
+            }
+            if let Some(repeated) = repeated {
+                if entries[..index].iter().any(|(earlier, _)| earlier == name) {
+                    return Err(format!("{role}: key {name} {repeated}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The value of `key`, `null` included, or an error naming `role`.
+    pub(crate) fn required(&self, key: &str, role: &str) -> Result<&Self, String> {
+        self.get(key)
+            .ok_or_else(|| format!("{role}: {key} is required"))
+    }
+
+    /// The value of `key`; `None` when absent or `null`.
+    pub(crate) fn non_null(&self, key: &str) -> Option<&Self> {
+        self.get(key).filter(|found| !found.is_null())
+    }
+
+    /// The array `key`, empty when absent or `null`.
+    pub(crate) fn optional_array(&self, key: &str, role: &str) -> Result<&[Self], String> {
+        match self.non_null(key) {
+            Some(found) => found
+                .as_array()
+                .ok_or_else(|| format!("{role}: {key} must be an array")),
+            None => Ok(&[]),
+        }
+    }
+
     /// The value of a string `key`, or an error naming the document `role`.
     pub(crate) fn string(&self, key: &str, role: &str) -> Result<&str, String> {
         self.get(key)
