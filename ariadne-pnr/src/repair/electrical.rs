@@ -11,7 +11,7 @@ use crate::lef::{LayerKind, Macro, PinDirection, PinUse, Shape, Technology};
 use crate::legalize::{LegalizeError, Legalized};
 use crate::metrics::geometry::Library;
 use crate::metrics::steiner::{self, SteinerError};
-use crate::metrics::{macro_library, pin_bounds};
+use crate::metrics::{geometry::Scale, macro_library, pin_bounds};
 use crate::route::inputs::end_reach;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -751,6 +751,26 @@ impl<'a> Geometry<'a> {
                 }
             }
         })
+    }
+
+    /// The point of `pin` of `instance` were it a `cell`, as
+    /// [`Geometry::endpoint`] gives it.
+    pub(super) fn pin_position(
+        &self,
+        instance: &str,
+        cell: &str,
+        pin: &str,
+    ) -> Option<(i128, i128)> {
+        let index = *self.components.get(instance)?;
+        let at = match self.design.components[index].placement {
+            Placement::Placed(at) | Placement::Fixed(at) | Placement::Cover(at) => at,
+            Placement::Unplaced => return None,
+        };
+        // `self.library` holds the macros the design instantiates, which a
+        // stronger cell need not be among.
+        let macro_ = self.macros.get(cell).copied().flatten()?;
+        let scale = Scale::new(self.def_scale, self.lef_scale);
+        scale.macro_geometry(macro_).ok()?.pin_center(pin, at).ok()
     }
 
     /// The placed endpoint of a connection, or `None` when it names no pin

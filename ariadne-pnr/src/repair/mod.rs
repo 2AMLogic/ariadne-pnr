@@ -73,7 +73,11 @@
 //! cell's [`SlewOptions::cell_max_transition_ps`], else
 //! [`SlewOptions::max_transition_ps`], which alone applies to a top-level
 //! port — and the `limit` of a `max_transition` violation of the guidance
-//! that names the pin. A driving pin is checked like any other, its
+//! that names the pin. A violation is bound to the one pin of the design its
+//! spelling resolves to before any edit: a spelling that names none, or both
+//! a port and an instance pin, limits nothing and stays `unverified`. Of
+//! several violations on a pin, the tightest drives the edits and each one's
+//! outcome is judged against its own limit. A driving pin is checked like any other, its
 //! transition `S`, so a violation on a driver pin or a limit on a driver's
 //! cell is judged. A net is `fail` when a pin is above its limit, `pass`
 //! when a limit applies to a pin and every one that does holds, and
@@ -84,9 +88,12 @@
 //! overloaded one, with or without a violation in the guidance. A net the
 //! guidance alone complains of, whose estimate passes, is listed and not
 //! edited. Upsizing takes the weakest stronger compatible cell that holds the
-//! capacitance limit and, where the net can be evaluated, every transition
-//! limit; the guidance's `drive_ps_per_ff` still says which cells are
-//! stronger. When none does, the net is split, and each segment also ends
+//! capacitance limit and every transition limit, each candidate judged with
+//! its own parameters and pin geometry whether or not the driver it replaces
+//! has parameters; only when neither the net nor any stronger candidate can
+//! be evaluated do the capacitance limits alone decide. The guidance's
+//! `drive_ps_per_ff` still says which cells are stronger. When none does, the
+//! net is split, and each segment also ends
 //! before a pin of it would break its limit. The repeater is the buffer cell
 //! of least drive, those with slew parameters preferred. At most one repeater
 //! per load and one ahead of the first load are inserted, so a gap too long

@@ -8,7 +8,7 @@ mod common;
 #[path = "repair/slew.rs"]
 mod fixtures;
 
-use ariadne_pnr::def::Design;
+use ariadne_pnr::def::{Design, Placement};
 use ariadne_pnr::legalize;
 use ariadne_pnr::repair::{
     self, Code, Edit, Guidance, NetReport, Outcome, RepairError, RepairOptions, Repaired,
@@ -297,4 +297,131 @@ fn bounds_the_nets_of_a_report() {
     assert_eq!(repaired.report.nets.kept[0].name, "i0");
     assert_eq!(repaired.report.diagnostics.total(), count);
     assert_eq!(repaired.report.diagnostics.omitted, 44);
+}
+
+#[test]
+fn without_the_model_an_earlier_swap_does_not_change_a_later_split() {
+    let mut design = upsizing_design();
+    // `n1` is edited first, so `u1` is already replaced when `in` is split.
+    let at = design.nets.iter().position(|net| net.name == "n1").unwrap();
+    let n1 = design.nets.remove(at);
+    design.nets.insert(0, n1);
+    let mut options = options();
+    options
+        .pin_capacitance_ff
+        .insert(("RBUF_2".into(), "A".into()), 8.0);
+    let guidance = UPSIZING
+        .replacen(r#""total_load_ff": 2.0"#, r#""total_load_ff": 8.0"#, 1)
+        .replacen(
+            r#""max_cap_limit_ff": null"#,
+            r#""max_cap_limit_ff": 5.0"#,
+            1,
+        )
+        .replacen(r#""cap_slack_ff": null"#, r#""cap_slack_ff": -3.0"#, 1);
+    let repaired = run(&design, &guidance, &options);
+    let upsizing = Edit::Upsizing {
+        component: "u1".into(),
+        from_cell: "RBUF_1".into(),
+        to_cell: "RBUF_2".into(),
+        net: "n1".into(),
+    };
+    assert_eq!(repaired.report.edits.kept, std::slice::from_ref(&upsizing));
+    let mut expected = design.clone();
+    expected
+        .components
+        .iter_mut()
+        .find(|component| component.name == "u1")
+        .unwrap()
+        .model = "RBUF_2".into();
+    assert_eq!(repaired.design, expected);
+}
+
+#[test]
+fn a_port_spelled_like_an_instance_pin_takes_no_limit_of_either() {
+    let mut design = upsizing_design();
+    let mut port = output("u1/Z", (3825, 2975));
+    port.net = "n2".into();
+    design.pins.push(port);
+    let n2 = design.nets.iter_mut().find(|net| net.name == "n2").unwrap();
+    n2.connections.push(pin("u1/Z"));
+    let guidance = chain_guidance(&[("u1/Z", 100.0)], false);
+    let repaired = run(&design, &guidance, &upsizing_options(500.0));
+    assert!(repaired.report.edits.kept.is_empty());
+    assert_eq!(outcomes(&repaired), [("u1/Z", Outcome::Unverified)]);
+    assert!(codes(&repaired).contains(&Code::AmbiguousPin));
+}
+
+#[test]
+fn a_pin_a_repeater_later_takes_the_name_of_stays_unverified() {
+    let guidance = chain_guidance(&[("long_rep1/Z", 1000.0)], true);
+    let repaired = run(&chain_design(), &guidance, &chain_options(LIMIT));
+    assert!(repaired
+        .design
+        .components
+        .iter()
+        .any(|component| component.name == "long_rep1"));
+    assert_eq!(outcomes(&repaired), [("long_rep1/Z", Outcome::Unverified)]);
+    assert_eq!(repaired.report.violations.kept[0].net, None);
+    assert!(codes(&repaired).contains(&Code::UnknownPin));
+}
+
+#[test]
+fn a_swap_is_judged_with_the_pin_geometry_of_the_new_cell() {
+    // `RBUF_2` draws its output at the other end of the cell, farther from
+    // the loads: what holds with `RBUF_1`'s point does not with its own.
+    let text = lef_text();
+    let start = text.find("MACRO RBUF_2 ").unwrap();
+    let (head, tail) = text.split_at(start);
+    let tail = tail.replacen("RECT 0.750 0.900 0.900", "RECT 0.050 0.900 0.200", 1);
+    let library = ariadne_pnr::lef::parse(&format!("{head}{tail}")).unwrap();
+    let guidance = Guidance::parse(&quiet_guidance()).unwrap();
+    let repaired = repair::repair(
+        &upsizing_design(),
+        &library,
+        &guidance,
+        &upsizing_options(87.6),
+    )
+    .unwrap();
+    assert!(matches!(
+        &repaired.report.edits.kept[..],
+        [Edit::Upsizing { to_cell, .. }] if to_cell == "RBUF_4"
+    ));
+    assert_eq!(net(&repaired, "n1").slew, Standing::Pass);
+}
+
+#[test]
+fn a_candidate_is_judged_without_the_parameters_of_the_driver_it_replaces() {
+    let mut options = upsizing_options(60.0);
+    options.slew.as_mut().unwrap().cell_drivers.remove("RBUF_1");
+    let guidance = chain_guidance(&[("u4/D", 60.0)], false);
+    let repaired = run(&upsizing_design(), &guidance, &options);
+    assert!(matches!(
+        &repaired.report.edits.kept[..],
+        [Edit::Upsizing { to_cell, .. }] if to_cell == "RBUF_4"
+    ));
+    assert_eq!(outcomes(&repaired), [("u4/D", Outcome::Repaired)]);
+}
+
+#[test]
+fn a_net_with_an_unplaced_load_is_reported_unverified() {
+    let mut design = far_design(false);
+    let port = design.pins.iter_mut().find(|pin| pin.name == "o").unwrap();
+    port.ports[0].placement = Placement::Unplaced;
+    let repaired = run(&design, &quiet_guidance(), &chain_options(1500.0));
+    assert!(codes(&repaired).contains(&Code::UnknownPin));
+    assert_eq!(net(&repaired, "o").slew, Standing::Unverified);
+}
+
+#[test]
+fn each_violation_of_one_pin_is_judged_against_its_own_limit() {
+    let mut design = upsizing_design();
+    design.components[0].model = "RBUF_2".into();
+    let mut options = upsizing_options(150.0);
+    options.slew.as_mut().unwrap().cell_drivers.remove("RBUF_4");
+    let guidance = chain_guidance(&[("u4/D", 80.0), ("u4/D", 100.0)], false);
+    let repaired = run(&design, &guidance, &options);
+    assert_eq!(
+        outcomes(&repaired),
+        [("u4/D", Outcome::Remaining), ("u4/D", Outcome::Repaired)]
+    );
 }

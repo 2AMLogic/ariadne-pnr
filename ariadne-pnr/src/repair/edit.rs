@@ -89,6 +89,17 @@ struct Buffer {
     output_transition: Option<f64>,
 }
 
+/// The identity of a pin, which its spelling is not: a port may be spelled
+/// like an instance's pin. The instance, `None` for a port, and the name.
+type PinId = (Option<String>, String);
+
+fn pin_id(pin: &Pin) -> PinId {
+    match pin {
+        Pin::Component { instance, pin, .. } => (Some(instance.clone()), pin.clone()),
+        Pin::Port(name) => (None, name.clone()),
+    }
+}
+
 /// What one net of `NETS` is to the pass.
 struct NetState<'a> {
     /// The resolved endpoints.
@@ -167,8 +178,20 @@ pub(super) struct Plan<'a> {
     resized: HashMap<usize, String>,
     /// [`Plan::resized`] by instance name.
     resized_names: HashMap<&'a str, String>,
-    /// The least `max_transition` limit the guidance states on each pin.
-    pin_limits: HashMap<&'a str, f64>,
+    /// The pin of the design each violation of the guidance names, where
+    /// its spelling resolves to exactly one.
+    bound: Vec<Option<PinId>>,
+    /// The least `max_transition` limit the guidance states on each bound
+    /// pin.
+    pin_limits: HashMap<PinId, f64>,
+}
+
+/// The configured transition limit of a pin.
+fn configured_limit(slew: &SlewOptions, pin: &Pin) -> Option<f64> {
+    match pin {
+        Pin::Component { cell, .. } => slew.configured_limit(Some(cell)),
+        Pin::Port(_) => slew.configured_limit(None),
+    }
 }
 
 /// Where a component sits, when it is placed.
@@ -407,15 +430,6 @@ impl<'a> Plan<'a> {
             .chain(&design.special_nets)
             .map(|net| net.name.as_str())
             .collect();
-        let mut pin_limits: HashMap<&str, f64> = HashMap::new();
-        for violation in guidance.violations() {
-            if violation.kind == ViolationKind::MaxTransition {
-                let limit = pin_limits
-                    .entry(violation.pin.as_str())
-                    .or_insert(violation.limit);
-                *limit = limit.min(violation.limit);
-            }
-        }
         Self {
             design,
             guidance,
@@ -439,7 +453,8 @@ impl<'a> Plan<'a> {
             origins: vec![None; design.nets.len()],
             resized: HashMap::new(),
             resized_names: HashMap::new(),
-            pin_limits,
+            bound: vec![None; guidance.violations().len()],
+            pin_limits: HashMap::new(),
         }
     }
 
@@ -561,22 +576,45 @@ impl<'a> Plan<'a> {
                 ),
             );
         }
-        let pins: Vec<String> = self
-            .guidance
-            .violations()
-            .iter()
-            .map(|violation| violation.pin.clone())
-            .collect();
-        for (at, pin) in pins.into_iter().enumerate() {
+        let guidance = self.guidance;
+        for (at, violation) in guidance.violations().iter().enumerate() {
+            let pin = violation.pin.clone();
             let nets: HashSet<usize> = self
                 .pin_nets
                 .get(&pin)
                 .map(|nets| nets.iter().copied().collect())
                 .unwrap_or_default();
             match nets.len() {
-                1 => self.nets[*nets.iter().next().expect("one net")]
-                    .violations
-                    .push(at),
+                1 => {
+                    let index = *nets.iter().next().expect("one net");
+                    let mut pins = self.nets[index]
+                        .endpoints
+                        .iter()
+                        .filter(|endpoint| endpoint.spelling == pin)
+                        .map(|endpoint| pin_id(&endpoint.pin));
+                    let first = pins.next();
+                    let bound = first.filter(|first| pins.all(|other| other == *first));
+                    let transition = violation.kind == ViolationKind::MaxTransition;
+                    if transition && self.options.slew.is_some() && bound.is_none() {
+                        self.note(
+                            Code::AmbiguousPin,
+                            pin,
+                            "a port and an instance pin of the net share this spelling",
+                        );
+                        continue;
+                    }
+                    if let Some(bound) = bound {
+                        if transition {
+                            let limit = self
+                                .pin_limits
+                                .entry(bound.clone())
+                                .or_insert(violation.limit);
+                            *limit = limit.min(violation.limit);
+                        }
+                        self.bound[at] = Some(bound);
+                    }
+                    self.nets[index].violations.push(at);
+                }
                 0 if self.special_pins.contains(&pin) => self.note(
                     Code::SpecialNet,
                     pin,
@@ -680,12 +718,8 @@ impl<'a> Plan<'a> {
     /// The transition limit on a pin: the smaller of the configured one and
     /// the guidance's.
     fn transition_limit(&self, slew: &SlewOptions, endpoint: &Endpoint) -> Option<f64> {
-        let cell = match &endpoint.pin {
-            Pin::Component { cell, .. } => Some(cell.as_str()),
-            Pin::Port(_) => None,
-        };
-        let configured = slew.configured_limit(cell);
-        let stated = self.pin_limits.get(endpoint.spelling.as_str()).copied();
+        let configured = configured_limit(slew, &endpoint.pin);
+        let stated = self.pin_limits.get(&pin_id(&endpoint.pin)).copied();
         match (configured, stated) {
             (Some(configured), Some(stated)) => Some(configured.min(stated)),
             (configured, stated) => configured.or(stated),
@@ -721,30 +755,42 @@ impl<'a> Plan<'a> {
     }
 
     /// The endpoints of net `index` with the cells the pass has replaced.
-    fn current(&self, index: usize) -> Vec<Endpoint> {
+    fn current(&self, index: usize, geometry: &Geometry<'_>) -> Vec<Endpoint> {
         let mut endpoints = self.nets[index].endpoints.clone();
         for endpoint in &mut endpoints {
-            let Pin::Component {
-                instance,
-                cell,
-                pin,
-            } = &mut endpoint.pin
-            else {
+            let Pin::Component { instance, .. } = &endpoint.pin else {
                 continue;
             };
-            let Some(to_cell) = self.resized_names.get(instance.as_str()) else {
-                continue;
-            };
-            cell.clone_from(to_cell);
-            if !endpoint.kind.is_driver() {
-                endpoint.capacitance = self
-                    .options
-                    .pin_capacitance_ff
-                    .get(&(to_cell.clone(), pin.clone()))
-                    .copied();
+            if let Some(to_cell) = self.resized_names.get(instance.as_str()) {
+                self.replace_cell(endpoint, to_cell, geometry);
             }
         }
         endpoints
+    }
+
+    /// Makes `endpoint`, an instance's pin, the pin of `to_cell` where the
+    /// instance now sits: its cell, its point and, for a load, what it
+    /// loads.
+    fn replace_cell(&self, endpoint: &mut Endpoint, to_cell: &str, geometry: &Geometry<'_>) {
+        let Pin::Component {
+            instance,
+            cell,
+            pin,
+        } = &mut endpoint.pin
+        else {
+            return;
+        };
+        to_cell.clone_into(cell);
+        if let Some(position) = geometry.pin_position(instance, to_cell, pin) {
+            endpoint.position = position;
+        }
+        if !endpoint.kind.is_driver() {
+            endpoint.capacitance = self
+                .options
+                .pin_capacitance_ff
+                .get(&(to_cell.to_owned(), pin.clone()))
+                .copied();
+        }
     }
 
     /// Judges net `index`: whether its load, a violation or the slew model
@@ -757,7 +803,7 @@ impl<'a> Plan<'a> {
                 .iter()
                 .any(|&at| self.guidance.violations()[at].kind == ViolationKind::MaxCapacitance);
         let estimate = self.options.slew.as_ref().map(|slew| {
-            let endpoints = self.current(index);
+            let endpoints = self.current(index, geometry);
             self.estimate(slew, &endpoints, state.driver, self.complete(index))
         });
         let mut listed = false;
@@ -784,11 +830,8 @@ impl<'a> Plan<'a> {
             if let (Some(judged), Some(slew)) = (&estimate, &self.options.slew) {
                 listed = judged.values.is_none()
                     && self.non_digital(index, geometry).is_none()
-                    && state.endpoints.len() > 1
-                    && state
-                        .endpoints
-                        .iter()
-                        .any(|endpoint| self.transition_limit(slew, endpoint).is_some());
+                    && (state.wildcard || self.design.nets[index].connections.len() > 1)
+                    && self.limited(index, slew);
             }
             None
         };
@@ -814,6 +857,28 @@ impl<'a> Plan<'a> {
         } else {
             Verdict::Skip
         }
+    }
+
+    /// Whether a transition limit applies to a pin of net `index`, placed
+    /// or not.
+    fn limited(&self, index: usize, slew: &SlewOptions) -> bool {
+        let placed = self.nets[index]
+            .endpoints
+            .iter()
+            .any(|endpoint| self.transition_limit(slew, endpoint).is_some());
+        placed
+            || self.design.nets[index]
+                .connections
+                .iter()
+                .any(|connection| match connection {
+                    Connection::Component { component, .. } => {
+                        self.design.components.iter().any(|entry| {
+                            entry.name == *component
+                                && slew.configured_limit(Some(&entry.model)).is_some()
+                        })
+                    }
+                    Connection::Pin(_) => slew.configured_limit(None).is_some(),
+                })
     }
 
     /// Chooses the edit of each judged net, in `NETS` order.
@@ -899,18 +964,20 @@ impl<'a> Plan<'a> {
             let standing = self.options.slew.as_ref().map(|slew| {
                 self.estimate(
                     slew,
-                    &self.current(index),
+                    &self.current(index, geometry),
                     Some(driver),
                     self.complete(index),
                 )
                 .standing
             });
-            let by_slew = standing.is_some_and(|standing| standing != Standing::Unverified);
+            // With the model, a candidate is judged by its own data, whether
+            // or not the driver it replaces has any.
+            let by_slew = standing.is_some();
             let overloaded = state.cause == Some(Cause::Load);
             let (upsize, why) = if long {
                 (None, None)
             } else {
-                self.try_upsize(index, driver, geometry, by_slew)
+                self.try_upsize(index, driver, geometry, standing)
             };
             let action = match upsize {
                 Some(action) => Some(action),
@@ -922,7 +989,8 @@ impl<'a> Plan<'a> {
                             None
                         }
                         (None, Ok(buffer)) => {
-                            self.split(index, driver, buffer, standing == Some(Standing::Fail))
+                            let slow = standing == Some(Standing::Fail);
+                            self.split(index, driver, buffer, geometry, slow)
                         }
                         (None, Err(defect)) => {
                             self.note(
@@ -937,7 +1005,7 @@ impl<'a> Plan<'a> {
                     // slew as well.
                     let action = action.or_else(|| {
                         (by_slew && overloaded && !long)
-                            .then(|| self.try_upsize(index, driver, geometry, false).0)
+                            .then(|| self.try_upsize(index, driver, geometry, None).0)
                             .flatten()
                     });
                     if action.is_none() {
@@ -979,7 +1047,7 @@ impl<'a> Plan<'a> {
         index: usize,
         driver: usize,
         geometry: &Geometry<'_>,
-        by_slew: bool,
+        standing: Option<Standing>,
     ) -> (Option<Action>, Option<String>) {
         let state = &self.nets[index];
         let Pin::Component { instance, cell, .. } = &state.endpoints[driver].pin else {
@@ -1095,15 +1163,29 @@ impl<'a> Plan<'a> {
         }
         // The weakest stronger compatible cell whose declared limit holds
         // the load; without any declared limit among them, the weakest.
+        // `standing` is the slew model's of the net as it is, or `None`
+        // when the choice does not ask the model.
+        let slew = standing.and(self.options.slew.as_ref());
+        let judge = |candidate: &CellDrive| {
+            slew.map(|slew| {
+                let mut endpoints = self.current(index, geometry);
+                for endpoint in &mut endpoints {
+                    if matches!(&endpoint.pin, Pin::Component { instance: owner, .. } if owner == instance)
+                    {
+                        self.replace_cell(endpoint, &candidate.name, geometry);
+                    }
+                }
+                self.estimate(slew, &endpoints, Some(driver), true).standing
+            })
+        };
+        // Only a net the model can say nothing of, before or after any
+        // swap, is left to the capacitance limits alone.
+        let blind = standing == Some(Standing::Unverified)
+            && stronger
+                .iter()
+                .all(|candidate| judge(candidate) == Some(Standing::Unverified));
         let holds_slew = |candidate: &CellDrive| {
-            let Some(slew) = self.options.slew.as_ref().filter(|_| by_slew) else {
-                return true;
-            };
-            let mut endpoints = self.current(index);
-            if let Pin::Component { cell, .. } = &mut endpoints[driver].pin {
-                cell.clone_from(&candidate.name);
-            }
-            self.estimate(slew, &endpoints, Some(driver), true).standing == Standing::Pass
+            blind || judge(candidate).is_none_or(|found| found == Standing::Pass)
         };
         let fits = stronger.iter().find(|candidate| {
             self.options
@@ -1131,7 +1213,7 @@ impl<'a> Plan<'a> {
                         reasons.join(", ")
                     )
                 }
-            } else if by_slew {
+            } else if slew.is_some() {
                 "no stronger compatible cell holds the capacitance and transition limits".to_owned()
             } else {
                 "no stronger compatible cell has a declared limit that holds the recomputed load"
@@ -1207,9 +1289,15 @@ impl<'a> Plan<'a> {
         index: usize,
         driver: usize,
         buffer: &Buffer,
+        geometry: &Geometry<'_>,
         slow: bool,
     ) -> Option<Action> {
-        let endpoints = &self.current(index);
+        // Without the model, a split is planned on the net as the design
+        // states it, whatever the pass has replaced before it.
+        let endpoints = &match self.options.slew {
+            Some(_) => self.current(index, geometry),
+            None => self.nets[index].endpoints.clone(),
+        };
         let driver_limit = self.limit_after(Some(index), &endpoints[driver], None);
         let threshold = self.options.max_wire_length_dbu;
         let name = format!("net {}", self.design.nets[index].name);
@@ -1695,14 +1783,13 @@ impl<'a> Plan<'a> {
         endpoints: &[Endpoint],
         complete: bool,
         name: &str,
-        checks: &mut HashMap<String, (f64, f64)>,
+        checks: &mut HashMap<PinId, (f64, Option<f64>)>,
     ) -> Option<Judged> {
         let slew = self.options.slew.as_ref()?;
         let judged = self.estimate(slew, endpoints, driver_of(endpoints), complete);
         for (endpoint, &value) in endpoints.iter().zip(judged.values.iter().flatten()) {
-            if let Some(limit) = self.transition_limit(slew, endpoint) {
-                checks.insert(endpoint.spelling.clone(), (value, limit));
-            }
+            let configured = configured_limit(slew, &endpoint.pin);
+            checks.insert(pin_id(&endpoint.pin), (value, configured));
         }
         if let Some(critical) = &judged.estimate.critical {
             if judged.standing == Standing::Fail {
@@ -1764,8 +1851,9 @@ impl<'a> Plan<'a> {
             .enumerate()
             .filter_map(|(index, origin)| origin.map(|origin| (index, origin)))
             .collect();
-        // The transition and limit of each pin the slew model evaluates.
-        let mut checks: HashMap<String, (f64, f64)> = HashMap::new();
+        // The transition and configured limit of each pin the slew model
+        // evaluates.
+        let mut checks: HashMap<PinId, (f64, Option<f64>)> = HashMap::new();
         for (index, origin) in judged {
             let net = &design.nets[index];
             let endpoints: Vec<Endpoint> = net
@@ -1899,9 +1987,14 @@ impl<'a> Plan<'a> {
             });
         }
         if self.options.slew.is_some() {
-            for (violation, outcome) in self.guidance.violations().iter().zip(&mut outcomes) {
+            // Each entry is judged against its own limit and the configured
+            // one, not the tightest the guidance states on the pin.
+            let entries = self.guidance.violations().iter().zip(&self.bound);
+            for ((violation, bound), outcome) in entries.zip(&mut outcomes) {
                 if violation.kind == ViolationKind::MaxTransition {
-                    *outcome = checks.get(&violation.pin).map(|&(value, limit)| {
+                    let check = bound.as_ref().and_then(|bound| checks.get(bound));
+                    *outcome = check.map(|&(value, configured)| {
+                        let limit = configured.unwrap_or(violation.limit).min(violation.limit);
                         if value <= limit {
                             Outcome::Repaired
                         } else {
