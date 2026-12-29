@@ -1,5 +1,6 @@
 use super::*;
 use crate::diagnostic::{Diagnostic, Span};
+use crate::geometry::CoordinateError;
 use crate::tokens::{Token, Tokens};
 use std::collections::HashSet;
 
@@ -305,6 +306,24 @@ impl<'a> Parser<'a> {
         self.scale
             .parse_microns(token.text)
             .map_err(|e| token.span.error(e))
+    }
+
+    /// An area in square microns, exactly in square database units.
+    fn area(&mut self) -> Result<i64> {
+        let token = self.tokens.next();
+        let dbu = self.scale.dbu_per_micron();
+        let square = dbu
+            .checked_mul(dbu)
+            .ok_or(CoordinateError::Overflow)
+            .and_then(DbuScale::new)
+            .map_err(|e| token.span.error(e))?;
+        let area = square
+            .parse_microns(token.text)
+            .map_err(|e| token.span.error(e))?;
+        if area < 0 {
+            return Err(token.span.error("AREA must be nonnegative"));
+        }
+        Ok(area)
     }
 
     fn macro_dimension(&mut self, dimension: &'static str) -> Result<Dbu> {
@@ -704,6 +723,7 @@ impl<'a> Parser<'a> {
     fn routing(&mut self) -> Result<RoutingLayer> {
         let (mut direction, mut pitch, mut width, mut offset) = (None, None, None, None);
         let (mut spacing, mut spacing_table) = (Vec::new(), None);
+        let mut min_area = None;
         loop {
             let key = self.tokens.peek();
             if key.is_keyword("END") {
@@ -714,6 +734,7 @@ impl<'a> Parser<'a> {
                     offset,
                     spacing,
                     spacing_table,
+                    min_area,
                 });
             }
             self.tokens.next();
@@ -732,6 +753,7 @@ impl<'a> Parser<'a> {
                 "PITCH" => set_once(&mut pitch, key, self.axes()?)?,
                 "WIDTH" => set_once(&mut width, key, self.distance()?)?,
                 "OFFSET" => set_once(&mut offset, key, self.axes()?)?,
+                "AREA" => set_once(&mut min_area, key, self.area()?)?,
                 "SPACING" if self.modelled_spacing(&[]) => spacing.push(self.distance()?),
                 "SPACINGTABLE" if self.tokens.peek().is_keyword("PARALLELRUNLENGTH") => {
                     let table = self.spacing_table()?;

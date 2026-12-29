@@ -56,10 +56,12 @@ Limits of this result:
 
 - No `TRACKS` statement names `Metal1`, so signals are planned from `Metal2`
   up. With `Metal1` in the coarse grid the flow does not route the set (#286).
-- Minimum area is in neither the fixture LEF nor the deck: the crate does not
-  read `AREA`, and the landing pads of a via stack are smaller than the
-  published minimum. `MAXWIDTH`, `MINIMUMCUT`, density, antenna and
-  adjacent-cut rules are left out too.
+- The fixture declares the published minimum `AREA` of `Metal1` to `Metal5`,
+  `route.drc` checks it, and OpenROAD's `drt::check_drc`
+  (`tests/routed-min-area.tcl`, same version) reports no `Min Area` violation
+  on the routed DEF. Its supply via stacks reach the area with bars written
+  by hand: `ariadne-power` does not model `AREA`. `MAXWIDTH`, `MINIMUMCUT`,
+  density, antenna and adjacent-cut rules are left out.
 
 ## Installed PDK pair check
 
@@ -109,6 +111,21 @@ converge, a required terminal stays unjoined, or retained wiring instantiates
 a known-illegal via. The via error names the net, via, DEF coordinates and failed check.
 The report counts unused illegal definitions under `totals.unused_illegal_vias`
 and unsupported or unverified checks under `totals.unverified`.
+
+**Minimum area.** A piece of routed metal below its layer's `AREA`, as a via
+stack's middle layer or a short stub leaves, gets a `RECT` patch in a wire of
+its own, clear of other nets and obstacles and inside the net's guides. The
+limits:
+
+- Patches are placed after the detailed route, which does not know `AREA`.
+  No net is rerouted: where no patch is legal the flow returns
+  `Error::MinimumArea`, naming the net and layer, and writes nothing.
+- A patch is one rectangle, and is sized without the pin metal the piece
+  touches, so the piece also passes in a stream of the route alone. Where no
+  such patch is legal and the pins make up the area, the piece stays as it is.
+- Retained wiring and `SPECIALNETS`, including a grid `ariadne-power` wrote,
+  are not patched. `ariadne-check` reports them.
+- `MINENCLOSEDAREA`, `MINSIZE` and `MINWIDTH` are not modelled.
 
 The fixture under `tests/fixtures/routed` is a purpose-built derivative of
 the SKY130-like set: a cell whose two signal pins sit on S1 tracks, a fixed
@@ -701,6 +718,10 @@ is not checked (DRC spacing, voltage drop, electromigration, well ties, feeding
 a macro whose pins no rail abuts), are in the `ariadne_pnr::power` module
 documentation.
 
+The grid does not model a layer's minimum `AREA`: a layer a via stack only
+passes through can carry metal below it, which `ariadne-check` reports as
+`min_area`.
+
 ## Pin placement
 
 `place::pins::place_pins`, and the `ariadne-place-pins` command over it,
@@ -721,8 +742,9 @@ the layer's `WIDTH` across its track and `--depth` into the die (the width
 unless given), clears by `SPACING` or `SPACINGTABLE` the other pins, placed
 macro metal, blockages and existing wiring, and stays out of hard placement
 blockages. That is a clearance check, not a routability check: metal near
-the edge can leave a legal pin the router cannot reach. `MINWIDTH` and minimum `AREA` are not modelled, so a square pin
-can be below a process's minimum area; give `--depth` where that matters.
+the edge can leave a legal pin the router cannot reach. Pin placement models neither `MINWIDTH` nor minimum `AREA`, so a
+square pin can be below a process's minimum area; give `--depth` where that
+matters.
 The die must be a rectangle, the LEF and DEF must state the same database
 units, and each named layer needs `TRACKS` in the DEF.
 

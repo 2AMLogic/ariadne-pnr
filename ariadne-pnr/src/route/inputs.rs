@@ -223,7 +223,7 @@
 //! without a width; placed pin or obstruction geometry on an undeclared
 //! layer; a via that is unknown, has a `PATTERN` or an array
 //! beyond the bound. Omitted routing restrictions such as `MINIMUMCUT`,
-//! minimum area, and qualified spacing are reported at the granularity kept
+//! cut-to-cut rules, and qualified spacing are reported at the granularity kept
 //! by the reader. Manufacturing-grid alignment and cut `WIDTH` are also
 //! reported when present. A nonpositive existing-wire width is an error.
 //! Mask assignments on LEF via shapes and DEF routing blockages are

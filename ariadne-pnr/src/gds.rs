@@ -52,6 +52,7 @@
 //! layer map, so the same design, library and map give the same bytes.
 
 use crate::def::{Design, Net, RoutePoint, RouteSegment, Taper, ViaDefinition, ViaGeometry};
+use crate::geometry::stroke_metal;
 use crate::geometry::DbuScale;
 use crate::lef::{LayerKind, Technology, ViaShape};
 use crate::metrics::json::Writer;
@@ -469,58 +470,23 @@ fn wire_rectangles(
     let doubled = |(x, y)| (2 * i128::from(x), 2 * i128::from(y));
     let (x0, y0) = doubled(from.location);
     let (x1, y1) = doubled(to.location);
-    let delta = (x1 - x0, y1 - y0);
     let half = i128::from(width);
     let reach = |extension| match extension {
         Some(extension) => 2 * i128::from(extension),
         None if special => 0,
         None => half,
     };
-    let (mut before, after) = (reach(from.outgoing_extension()), reach(to.extension));
-    let square = [x0 - half, y0 - half, x0 + half, y0 + half];
-    let unsupported = |reason| StreamError::Unsupported(reason, format!("net {net}"));
-    if delta == (0, 0) {
-        return if before == 0 && after == 0 {
-            Ok([None, None])
-        } else if before == half && after == half {
-            Ok([None, Some(square)])
-        } else {
-            Err(unsupported("a coincident wire with directional extensions"))
-        };
+    let metal = stroke_metal(
+        [(x0, y0), (x1, y1)],
+        half,
+        [reach(from.outgoing_extension()), reach(to.extension)],
+        special && from.extension.is_none(),
+        incoming,
+    );
+    match metal.unsupported {
+        Some(reason) => Err(StreamError::Unsupported(reason, format!("net {net}"))),
+        None => Ok(metal.rects),
     }
-    if delta.0 != 0 && delta.1 != 0 {
-        return Err(unsupported("a wire that is not horizontal or vertical"));
-    }
-    let mut join = None;
-    if let Some(last) = incoming.filter(|_| special && from.extension.is_none()) {
-        if (last.0 == 0) != (delta.0 == 0) {
-            let length = |(x, y): (i128, i128)| x.abs() + y.abs();
-            if length(last) < half || length(delta) < half {
-                return Err(unsupported(
-                    "a bend with an arm shorter than half the width",
-                ));
-            }
-            join = Some(square);
-        } else if last.0.signum() != delta.0.signum() || last.1.signum() != delta.1.signum() {
-            before = half;
-        }
-    }
-    *incoming = Some(delta);
-    let extent = |start: i128, end: i128| {
-        if start < end {
-            (start - before, end + after)
-        } else {
-            (end - after, start + before)
-        }
-    };
-    let wire = if y0 == y1 {
-        let (low, high) = extent(x0, x1);
-        [low, y0 - half, high, y0 + half]
-    } else {
-        let (low, high) = extent(y0, y1);
-        [x0 - half, low, x0 + half, high]
-    };
-    Ok([join, Some(wire)])
 }
 
 /// The positive width in DEF database units of a wire of `segment` on `layer`.

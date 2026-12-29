@@ -31,7 +31,7 @@
 //! |---|---|
 //! | library | `BUSBITCHARS`, `DIVIDERCHAR`, `CLEARANCEMEASURE`, `NOWIREEXTENSIONATPIN`, `USEMINSPACING`, `PROPERTYDEFINITIONS`, `SPACING` |
 //! | `UNITS` | `TIME`, `CAPACITANCE`, `RESISTANCE`, `POWER`, `CURRENT`, `VOLTAGE`, `FREQUENCY` |
-//! | routing layer | `SPACING` with a qualifier, the `SPACINGTABLE` forms `INFLUENCE`, `TWOWIDTHS` and `ORTHOGONAL`, `MINWIDTH`, `MAXWIDTH`, `AREA`, `MINENCLOSEDAREA`, `MINIMUMCUT`, `THICKNESS`, `HEIGHT`, `RESISTANCE`, `CAPACITANCE`, `EDGECAPACITANCE`, `MINIMUMDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP`, `FILLACTIVESPACING`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
+//! | routing layer | `SPACING` with a qualifier, the `SPACINGTABLE` forms `INFLUENCE`, `TWOWIDTHS` and `ORTHOGONAL`, `MINWIDTH`, `MAXWIDTH`, `MINENCLOSEDAREA`, `MINIMUMCUT`, `THICKNESS`, `HEIGHT`, `RESISTANCE`, `CAPACITANCE`, `EDGECAPACITANCE`, `MINIMUMDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP`, `FILLACTIVESPACING`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
 //! | cut layer | `SPACING` with a qualifier other than `CENTERTOCENTER` and `SAMENET`, `SPACINGTABLE`, `ARRAYSPACING`, `PREFERENCLOSURE`, `RESISTANCE`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` and the `ANTENNA` statements below |
 //! | masterslice layer, overlap layer, fixed via | `PROPERTY` |
 //! | macro `PIN` | `ANTENNAPARTIALMETALAREA`, `ANTENNAPARTIALMETALSIDEAREA`, `ANTENNAGATEAREA`, `ANTENNADIFFAREA`, each `value [LAYER layerName]`; `ANTENNAMODEL {OXIDE1 | OXIDE2 | OXIDE3 | OXIDE4}`; `SHAPE {ABUTMENT | RING | FEEDTHRU}`; `NETEXPR "netExprPropName defaultNetName"` |
@@ -234,6 +234,12 @@ pub struct RoutingLayer {
     /// one; the `INFLUENCE`, `TWOWIDTHS` and `ORTHOGONAL` tables are counted
     /// as omitted.
     pub spacing_table: Option<SpacingTable>,
+    /// The `AREA` statement, the least area of a piece of metal on the
+    /// layer, in *square* database units. The value is exact: a decimal with
+    /// no exact square-unit value is refused with a span diagnostic, never
+    /// rounded, as are a negative value and one beyond the signed 64-bit
+    /// range.
+    pub min_area: Option<i64>,
 }
 
 /// A routing layer's `SPACINGTABLE` of parallel run lengths (*LEF/DEF 5.8

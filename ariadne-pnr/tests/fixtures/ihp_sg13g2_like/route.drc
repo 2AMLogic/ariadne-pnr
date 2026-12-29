@@ -8,9 +8,8 @@
 # routing and cut layer, the WIDTH and narrow-wire spacing
 # of the seven routing layers, the wide tiers of their SPACINGTABLEs, the WIDTH
 # and SPACING of the six cut layers and, per metal side of a cut, the two
-# overhangs of its ENCLOSURE. Minimum area is not
-# declared by the fixture LEF and not checked. Nothing comes from another
-# tool's deck.
+# overhangs of its ENCLOSURE, and the minimum AREA of Metal1 to Metal5.
+# Nothing comes from another tool's deck.
 source($input)
 report("ariadne sg13g2-like route deck", $report)
 m1 = input(1, 0)
@@ -39,6 +38,12 @@ end
  [tm2, "topmetal2", 2.0, 2.0]].each do |layer, name, width, space|
   layer.width(width.um).output("#{name}.width.1", "#{name} width < #{width}")
   layer.space(space.um).output("#{name}.space.1", "#{name} spacing < #{space}")
+end
+
+# A piece of metal below the AREA of its layer; one exactly at it passes.
+[[m1, "metal1", 0.09], [m2, "metal2", 0.144], [m3, "metal3", 0.144],
+ [m4, "metal4", 0.144], [m5, "metal5", 0.144]].each do |layer, name, area|
+  layer.with_area(0, area.um2).output("#{name}.area.1", "#{name} area < #{area}")
 end
 
 # The wide tiers of the spacing tables: a shape at least `wide` across that

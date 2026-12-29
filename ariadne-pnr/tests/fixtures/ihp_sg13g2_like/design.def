@@ -9,7 +9,8 @@ DIEAREA ( 0 0 ) ( 33600 33600 ) ;
 # clock driver, on five rows of forty sites. The supply is outside the core:
 # Metal1 rails on the row boundaries, a TopMetal1 stripe in each side margin
 # with a via stack to each of its rails, and a TopMetal2 strap for each net
-# above and below the core.
+# above and below the core. Each Metal2 to Metal4 landing of a stack also
+# has a 0.72 long bar, 0.144 um2, to reach the layer's minimum area.
 #
 # No TRACKS statement names Metal1, the layer of every cell pin, so the
 # coarse grid gives it no capacity and signals are planned from Metal2 up.
@@ -81,18 +82,27 @@ SPECIALNETS 2 ;
       NEW TopMetal2 2000 ( 3360 30240 ) SgTopVia2
       NEW Metal1 440 ( 3360 11340 ) SgVia1
       NEW Metal2 200 ( 3360 11340 ) SgVia2
+      NEW Metal2 200 ( 3360 10980 ) ( 3360 11700 )
       NEW Metal3 200 ( 3360 11340 ) SgVia3
+      NEW Metal3 200 ( 3000 11340 ) ( 3720 11340 )
       NEW Metal4 200 ( 3360 11340 ) SgVia4
+      NEW Metal4 200 ( 3360 10980 ) ( 3360 11700 )
       NEW Metal5 620 ( 3360 11340 ) SgTopVia1
       NEW Metal1 440 ( 3360 18900 ) SgVia1
       NEW Metal2 200 ( 3360 18900 ) SgVia2
+      NEW Metal2 200 ( 3360 18540 ) ( 3360 19260 )
       NEW Metal3 200 ( 3360 18900 ) SgVia3
+      NEW Metal3 200 ( 3000 18900 ) ( 3720 18900 )
       NEW Metal4 200 ( 3360 18900 ) SgVia4
+      NEW Metal4 200 ( 3360 18540 ) ( 3360 19260 )
       NEW Metal5 620 ( 3360 18900 ) SgTopVia1
       NEW Metal1 440 ( 3360 26460 ) SgVia1
       NEW Metal2 200 ( 3360 26460 ) SgVia2
+      NEW Metal2 200 ( 3360 26100 ) ( 3360 26820 )
       NEW Metal3 200 ( 3360 26460 ) SgVia3
+      NEW Metal3 200 ( 3000 26460 ) ( 3720 26460 )
       NEW Metal4 200 ( 3360 26460 ) SgVia4
+      NEW Metal4 200 ( 3360 26100 ) ( 3360 26820 )
       NEW Metal5 620 ( 3360 26460 ) SgTopVia1 ;
     - VSS ( * VSS )
       + USE GROUND
@@ -104,18 +114,27 @@ SPECIALNETS 2 ;
       NEW TopMetal2 2000 ( 30240 3360 ) SgTopVia2
       NEW Metal1 440 ( 30240 7560 ) SgVia1
       NEW Metal2 200 ( 30240 7560 ) SgVia2
+      NEW Metal2 200 ( 30240 7200 ) ( 30240 7920 )
       NEW Metal3 200 ( 30240 7560 ) SgVia3
+      NEW Metal3 200 ( 29880 7560 ) ( 30600 7560 )
       NEW Metal4 200 ( 30240 7560 ) SgVia4
+      NEW Metal4 200 ( 30240 7200 ) ( 30240 7920 )
       NEW Metal5 620 ( 30240 7560 ) SgTopVia1
       NEW Metal1 440 ( 30240 15120 ) SgVia1
       NEW Metal2 200 ( 30240 15120 ) SgVia2
+      NEW Metal2 200 ( 30240 14760 ) ( 30240 15480 )
       NEW Metal3 200 ( 30240 15120 ) SgVia3
+      NEW Metal3 200 ( 29880 15120 ) ( 30600 15120 )
       NEW Metal4 200 ( 30240 15120 ) SgVia4
+      NEW Metal4 200 ( 30240 14760 ) ( 30240 15480 )
       NEW Metal5 620 ( 30240 15120 ) SgTopVia1
       NEW Metal1 440 ( 30240 22680 ) SgVia1
       NEW Metal2 200 ( 30240 22680 ) SgVia2
+      NEW Metal2 200 ( 30240 22320 ) ( 30240 23040 )
       NEW Metal3 200 ( 30240 22680 ) SgVia3
+      NEW Metal3 200 ( 29880 22680 ) ( 30600 22680 )
       NEW Metal4 200 ( 30240 22680 ) SgVia4
+      NEW Metal4 200 ( 30240 22320 ) ( 30240 23040 )
       NEW Metal5 620 ( 30240 22680 ) SgTopVia1 ;
 END SPECIALNETS
 END DESIGN

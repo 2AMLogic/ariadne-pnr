@@ -2097,7 +2097,7 @@ fn omitted_minimum_cut_and_other_geometric_restrictions_are_reported() {
     let inputs = derive_from(&format!("{HEADER}{TRACKS}END DESIGN"), &tech).unwrap();
     assert_eq!(
         findings(&inputs, Status::Unverified, "routing_rule_unmodelled"),
-        ["MINIMUMCUT on routing layers", "AREA on routing layers"]
+        ["MINIMUMCUT on routing layers"]
     );
 }
 

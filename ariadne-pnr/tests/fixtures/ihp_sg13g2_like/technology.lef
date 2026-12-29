@@ -5,13 +5,13 @@ END UNITS
 MANUFACTURINGGRID 0.005 ;
 
 # An original technology for an SG13G2-like seven-metal stack. Database unit,
-# layer directions, pitches, offsets, widths, spacings, cut sizes, cut
-# spacings and enclosures are those of IHP-Open-PDK, revision
+# layer directions, pitches, offsets, widths, spacings, minimum areas, cut
+# sizes, cut spacings and enclosures are those of IHP-Open-PDK, revision
 # e73adb4045731ddec21634146d536380057f6a26, file
 # ihp-sg13g2/libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef (Apache-2.0); the
 # site is the CoreSite of sg13g2_stdcell.lef beside it. Only those values are
 # used: no statement or via of the published files is copied. Left out:
-# AREA, MAXWIDTH, MINIMUMCUT, density, antenna, parasitic and ADJACENTCUTS
+# MAXWIDTH, MINIMUMCUT, density, antenna, parasitic and ADJACENTCUTS
 # rules. Each via below is one cut with pads derived from the enclosures and
 # layer widths.
 
@@ -21,6 +21,7 @@ LAYER Metal1
   PITCH 0.48 0.42 ;
   OFFSET 0 0 ;
   WIDTH 0.16 ;
+  AREA 0.09 ;
   SPACINGTABLE PARALLELRUNLENGTH 0 1 10
     WIDTH 0 0.18 0.18 0.18
     WIDTH 0.3 0.18 0.22 0.22
@@ -41,6 +42,7 @@ LAYER Metal2
   PITCH 0.48 0.42 ;
   OFFSET 0 0 ;
   WIDTH 0.2 ;
+  AREA 0.144 ;
   SPACINGTABLE PARALLELRUNLENGTH 0 1 10
     WIDTH 0 0.21 0.21 0.21
     WIDTH 0.39 0.21 0.24 0.24
@@ -60,6 +62,7 @@ LAYER Metal3
   PITCH 0.48 0.42 ;
   OFFSET 0 0 ;
   WIDTH 0.2 ;
+  AREA 0.144 ;
   SPACINGTABLE PARALLELRUNLENGTH 0 1 10
     WIDTH 0 0.21 0.21 0.21
     WIDTH 0.39 0.21 0.24 0.24
@@ -79,6 +82,7 @@ LAYER Metal4
   PITCH 0.48 0.42 ;
   OFFSET 0 0 ;
   WIDTH 0.2 ;
+  AREA 0.144 ;
   SPACINGTABLE PARALLELRUNLENGTH 0 1 10
     WIDTH 0 0.21 0.21 0.21
     WIDTH 0.39 0.21 0.24 0.24
@@ -98,6 +102,7 @@ LAYER Metal5
   PITCH 0.48 0.42 ;
   OFFSET 0 0 ;
   WIDTH 0.2 ;
+  AREA 0.144 ;
   SPACINGTABLE PARALLELRUNLENGTH 0 1 10
     WIDTH 0 0.21 0.21 0.21
     WIDTH 0.39 0.21 0.24 0.24

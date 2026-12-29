@@ -6,7 +6,7 @@
 #
 # The report is named in the two-argument form, report(description, file).
 # Every rule is a plain value of the fixture's technology.lef: the WIDTH and
-# SPACING of its four routing layers, the SPACING of its two cut layers, and
+# SPACING and minimum AREA of its four routing layers, the SPACING of its two cut layers, and
 # the smaller overhang of Cut1's ENCLOSURE 0.005 0.008 on each of the two
 # metals around it. Kontakt and Cut2 declare no ENCLOSURE, so no rule here
 # covers their enclosure. Nothing comes from another tool's deck.
@@ -21,6 +21,11 @@ cut2 = input(6, 0)
 s3 = input(7, 0)
 lok.width(0.17.um).output("lok.width.1", "Lok width < 0.17")
 lok.space(0.06.um).output("lok.space.1", "Lok spacing < 0.06")
+# A piece of metal below the AREA of its layer; one exactly at it passes.
+lok.with_area(0, 0.0561.um2).output("lok.area.1", "Lok area < 0.0561")
+s1.with_area(0, 0.06.um2).output("s1.area.1", "S1 area < 0.06")
+s2.with_area(0, 0.06.um2).output("s2.area.1", "S2 area < 0.06")
+s3.with_area(0, 0.12.um2).output("s3.area.1", "S3 area < 0.12")
 kontakt.space(0.028.um).output("kontakt.space.1", "Kontakt spacing < 0.028")
 s1.width(0.14.um).output("s1.width.1", "S1 width < 0.14")
 s1.space(0.07.um).output("s1.space.1", "S1 spacing < 0.07")

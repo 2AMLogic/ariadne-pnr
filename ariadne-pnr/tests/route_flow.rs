@@ -2146,3 +2146,199 @@ fn the_guided_graph_routes_as_the_whole_die_graph_does() {
     let graph = prepared.inputs.graph().expect("a graph");
     assert_eq!(graph.move_count(), prepared.inputs.counts.moves);
 }
+
+/// The `Min Area` violations OpenROAD's detailed-route DRC finds in `text`.
+fn openroad_min_area(name: &str, text: &str) -> usize {
+    let dir = temp(name);
+    for (file, data) in [
+        ("technology.lef", TECH),
+        ("macros.lef", CELLS),
+        ("routed.def", text),
+        ("routed-min-area.tcl", include_str!("routed-min-area.tcl")),
+    ] {
+        std::fs::write(dir.join(file), data).expect("the file writes");
+    }
+    let output = Command::new("openroad")
+        .current_dir(&dir)
+        .args(["-no_init", "-exit", "routed-min-area.tcl"])
+        .output()
+        .expect("openroad runs");
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success() && log.contains("ARIADNE DRC DONE"),
+        "{log}"
+    );
+    let report = std::fs::read_to_string(dir.join("drc.rpt")).expect("the report reads");
+    std::fs::remove_dir_all(&dir).expect("the directory goes");
+    report.matches("violation type: Min Area").count()
+}
+
+#[test]
+fn openroad_finds_no_min_area_violation_in_the_routed_def() {
+    if !with_openroad() {
+        return;
+    }
+    let text = routed_text();
+    assert_eq!(openroad_min_area("min-area", &text), 0);
+    // The control: a lone under-area pad is reported.
+    let seeded = text.replace(
+        "- n5 ( u0 A ) ;",
+        "- n5 ( u0 A ) + ROUTED S2 ( 3000 1000 0 ) RECT ( -85 -85 85 85 ) ;",
+    );
+    assert_ne!(seeded, text);
+    assert_eq!(openroad_min_area("min-area-control", &seeded), 1);
+}
+
+/// Two pins one above the other, on `Lok` and on `S2`: the route stacks two
+/// vias, which leave `S1` with their pads alone.
+const STACK: &str = "VERSION 5.8 ; DESIGN Stack ; UNITS DISTANCE MICRONS 1000 ;
+    DIEAREA ( 0 0 ) ( 4200 2800 ) ;
+    TRACKS Y 140 DO 10 STEP 280 LAYER Lok S2 ; TRACKS X 210 DO 10 STEP 420 LAYER S1 ;
+    PINS 2 ;
+    - a + NET n + LAYER Lok ( -85 -85 ) ( 85 85 ) + PLACED ( 1050 1260 ) N ;
+    - b + NET n + LAYER S2 ( -70 -70 ) ( 70 70 ) + PLACED ( 1050 1260 ) N ;
+    END PINS
+    NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS
+    END DESIGN";
+
+/// The fixture technology without its minimum areas.
+fn tech_without_area() -> String {
+    let stripped: Vec<&str> = TECH
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("AREA "))
+        .collect();
+    assert_eq!(TECH.lines().count() - stripped.len(), 4);
+    stripped.join("\n")
+}
+
+fn under_area(dir: &Path, text: &str) -> Vec<String> {
+    let gate = nets_routed(dir, text);
+    gate.checks
+        .iter()
+        .flat_map(|check| &check.findings)
+        .filter(|finding| finding.code == "min_area")
+        .map(|finding| finding.message.clone())
+        .collect()
+}
+
+#[test]
+fn a_stacked_via_and_a_short_stub_are_patched_up_to_the_minimum_area() {
+    let plain = library_with_tech(&tech_without_area());
+    let dir = temp("area");
+    for (name, text) in [("stack", STACK), ("fixture", DEF)] {
+        let parsed = design(text);
+        let bare = flow::route(&parsed, &plain, &Options::default()).expect("routes");
+        let patched = flow::route(&parsed, &library(), &Options::default()).expect("routes");
+        let again = flow::route(&parsed, &library(), &Options::default()).expect("routes");
+        assert_eq!(written(&patched.design), written(&again.design), "{name}");
+        // The layers' areas add patches, and change nothing else.
+        let mut added = 0;
+        for (before, after) in bare.design.nets.iter().zip(&patched.design.nets) {
+            assert_eq!(before.routes[..], after.routes[..before.routes.len()]);
+            for route in &after.routes[before.routes.len()..] {
+                let [segment] = &route.segments[..] else {
+                    panic!("{route:?}");
+                };
+                assert_eq!(segment.points.len(), 1);
+                assert_eq!(segment.points[0].patches.len(), 1);
+                assert!(segment.points[0].vias.is_empty());
+                added += 1;
+            }
+        }
+        assert!(added > 0, "{name}");
+        assert!(
+            !under_area(&dir, &written(&bare.design)).is_empty(),
+            "{name}: the unpatched route is below the minimum"
+        );
+        let gate = nets_routed(&dir, &written(&patched.design));
+        assert_eq!(gate.status(), Status::Pass, "{name}: {:?}", gate.checks);
+        if name == "stack" {
+            let found = under_area(&dir, &written(&bare.design));
+            assert!(found.iter().any(|m| m.contains("on S1")), "{found:?}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).expect("the directory goes");
+}
+
+#[test]
+fn a_piece_no_patch_can_bring_up_to_the_minimum_is_an_error_naming_it() {
+    // No patch of 100 um2 fits the die.
+    let huge = library_with_tech(&TECH.replace("AREA 0.06 ;", "AREA 100 ;"));
+    let parsed = design(STACK);
+    let error = flow::route(&parsed, &huge, &Options::default()).expect_err("no room");
+    let Error::MinimumArea { net, layer, .. } = &error else {
+        panic!("{error}");
+    };
+    assert_eq!((net.as_str(), layer.as_str()), ("n", "S1"));
+    assert!(error.to_string().contains("net n on S1"), "{error}");
+    assert_eq!(
+        flow::route(&parsed, &huge, &Options::default()).expect_err("again"),
+        error
+    );
+}
+
+#[test]
+fn a_patch_keeps_the_spacing_of_a_via_pad_drawn_as_two_rectangles() {
+    let spaced = TECH.replace("AREA 0.06 ;", "AREA 0.065 ;").replace(
+        "SPACING 0.07 ;\nEND S1",
+        "SPACINGTABLE PARALLELRUNLENGTH 0.0 WIDTH 0.0 0.07 WIDTH 0.16 0.17 ;\nEND S1",
+    );
+    let halves = spaced.replace(
+        "LAYER S1 ;\n    RECT ( -0.085 -0.085 ) ( 0.085 0.085 ) ;",
+        "LAYER S1 ;\n    RECT ( -0.085 -0.085 ) ( 0 0.085 ) ;\n    \
+         RECT ( 0 -0.085 ) ( 0.085 0.085 ) ;",
+    );
+    assert!(spaced.contains("WIDTH 0.16 0.17") && halves != spaced);
+    let two = STACK
+        .replace("PINS 2 ;", "PINS 4 ;")
+        .replace(
+            "END PINS",
+            "- c + NET m + LAYER Lok ( -85 -85 ) ( 85 85 ) + PLACED ( 1050 700 ) N ;
+             - d + NET m + LAYER S2 ( -70 -70 ) ( 70 70 ) + PLACED ( 1050 700 ) N ;
+             END PINS",
+        )
+        .replace("NETS 1 ;", "NETS 2 ; - m ( PIN c ) ( PIN d ) ;");
+    // Both pads are 170 wide, so 170 apart: n's from y 1175 up, m's up to 785.
+    for tech in [&spaced, &halves] {
+        let library = library_with_tech(tech);
+        let routed = flow::route(&design(&two), &library, &Options::default()).expect("routes");
+        let mut patched = 0;
+        for net in &routed.design.nets {
+            for segment in net.routes.iter().flat_map(|route| &route.segments) {
+                for point in segment.points.iter().filter(|_| segment.layer == "S1") {
+                    for [_, y0, _, y1] in &point.patches {
+                        let (low, high) = (point.location.1 + y0, point.location.1 + y1);
+                        if net.name == "n" {
+                            assert!(low - 785 >= 170, "n's patch starts at {low}");
+                        } else {
+                            assert!(1175 - high >= 170, "m's patch ends at {high}");
+                        }
+                        patched += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(patched, 2);
+    }
+}
+
+#[test]
+fn a_patch_grows_in_both_dimensions_where_a_thin_one_does_not_fit() {
+    let library = library_with_tech(&TECH.replacen(
+        "AREA 0.06 ;\n  SPACING 0.07 ;\nEND S1",
+        "AREA 0.6 ;\n  SPACING 0.07 ;\nEND S1",
+        1,
+    ));
+    let routed = flow::route(&design(STACK), &library, &Options::default()).expect("routes");
+    assert!(routed.design.nets[0]
+        .routes
+        .iter()
+        .flat_map(|route| &route.segments)
+        .flat_map(|segment| &segment.points)
+        .flat_map(|point| &point.patches)
+        .any(|[x0, y0, x1, y1]| (x1 - x0).min(y1 - y0) > 300));
+}

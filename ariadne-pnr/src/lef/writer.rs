@@ -21,6 +21,8 @@ pub enum WriteError {
     EmptyLayerGeometry(String),
     NegativeMacroDimension(&'static str),
     ZeroAreaShape(&'static str),
+    /// A routing layer with a negative minimum area.
+    NegativeArea(String),
     DegeneratePolygon,
     InvalidPolygonEdge,
     OrientationWithoutOrigin,
@@ -65,6 +67,7 @@ impl fmt::Display for WriteError {
                 write!(f, "MACRO SIZE {dimension} must be nonnegative")
             }
             Self::ZeroAreaShape(keyword) => write!(f, "{keyword} must enclose a nonzero area"),
+            Self::NegativeArea(layer) => write!(f, "layer {layer} has a negative AREA"),
             Self::DegeneratePolygon => write!(f, "a LEF POLYGON needs at least three points"),
             Self::InvalidPolygonEdge => write!(
                 f,
@@ -248,6 +251,17 @@ fn routing(
     lines.push(format!("  WIDTH {} ;", scale.format_microns(wire.width)?));
     if let Some(offset) = wire.offset {
         lines.push(format!("  OFFSET {} ;", axes(offset)?));
+    }
+    if let Some(area) = wire.min_area {
+        if area < 0 {
+            return Err(WriteError::NegativeArea(name.to_owned()));
+        }
+        let dbu = scale.dbu_per_micron();
+        let square = dbu
+            .checked_mul(dbu)
+            .ok_or(CoordinateError::Overflow)
+            .and_then(DbuScale::new)?;
+        lines.push(format!("  AREA {} ;", square.format_microns(area)?));
     }
     for &spacing in &wire.spacing {
         lines.push(format!("  SPACING {} ;", scale.format_microns(spacing)?));

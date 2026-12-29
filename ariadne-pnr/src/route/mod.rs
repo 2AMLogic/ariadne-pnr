@@ -5,6 +5,7 @@
 //! obstructions of placed components and the wiring of special nets. The [`inputs`]
 //! builder derives the detailed kernel's graph, access candidates and conflicts.
 
+mod area;
 mod coverage;
 pub mod detailed;
 pub mod flow;

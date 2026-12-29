@@ -307,3 +307,82 @@ pub(crate) fn polygon_meets_span(
             .iter()
             .any(|&[low, high]| overlaps(low, high))
 }
+
+/// `[x0, y0, x1, y1]` in twice the database units.
+type Doubled = [i128; 4];
+
+/// The metal one DEF stroke draws.
+pub(crate) struct StrokeMetal {
+    /// The square joining a special wire's bend, then the body.
+    pub rects: [Option<Doubled>; 2],
+    /// Why `rects` is not all the metal, or not certainly the metal.
+    pub unsupported: Option<&'static str>,
+}
+
+/// The metal between two path points, in doubled database units, as the GDS
+/// stream and the DEF geometry check draw it. `width` is the wire's width in
+/// database units, which is half of it doubled; `before` and `after` are the
+/// reaches beyond the points. `join` says the wire is special and states no
+/// extension at `from`, so it is joined to the `incoming` stroke of its run.
+/// A pair of coincident points on a run has no axis and preserves it.
+pub(crate) fn stroke_metal(
+    [(x0, y0), (x1, y1)]: [(i128, i128); 2],
+    width: i128,
+    [mut before, after]: [i128; 2],
+    join: bool,
+    incoming: &mut Option<(i128, i128)>,
+) -> StrokeMetal {
+    let (delta, half) = ((x1 - x0, y1 - y0), width);
+    let square = [x0 - half, y0 - half, x0 + half, y0 + half];
+    let none = |unsupported| StrokeMetal {
+        rects: [None, None],
+        unsupported,
+    };
+    if delta == (0, 0) {
+        return if before == 0 && after == 0 {
+            none(None)
+        } else if before == half && after == half {
+            StrokeMetal {
+                rects: [None, Some(square)],
+                unsupported: None,
+            }
+        } else {
+            none(Some("a coincident wire with directional extensions"))
+        };
+    }
+    if delta.0 != 0 && delta.1 != 0 {
+        return none(Some("a wire that is not horizontal or vertical"));
+    }
+    let (mut bend, mut unsupported) = (None, None);
+    if let Some(last) = incoming.filter(|_| join) {
+        if (last.0 == 0) != (delta.0 == 0) {
+            let length = |(x, y): (i128, i128)| x.abs() + y.abs();
+            if length(last) < half || length(delta) < half {
+                unsupported = Some("a bend with an arm shorter than half the width");
+            } else {
+                bend = Some(square);
+            }
+        } else if last.0.signum() != delta.0.signum() || last.1.signum() != delta.1.signum() {
+            before = half;
+        }
+    }
+    *incoming = Some(delta);
+    let extent = |start: i128, end: i128| {
+        if start < end {
+            (start - before, end + after)
+        } else {
+            (end - after, start + before)
+        }
+    };
+    let body = if y0 == y1 {
+        let (low, high) = extent(x0, x1);
+        [low, y0 - half, high, y0 + half]
+    } else {
+        let (low, high) = extent(y0, y1);
+        [x0 - half, low, x0 + half, high]
+    };
+    StrokeMetal {
+        rects: [bend, Some(body)],
+        unsupported,
+    }
+}

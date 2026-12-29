@@ -100,6 +100,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) mod area;
 mod gates;
 pub(crate) mod json;
 mod layout;
@@ -111,7 +112,9 @@ mod tools;
 mod unused_ports;
 pub(crate) mod wiring;
 
-pub(crate) use wiring::{placement_metal, slabs, verify_placement_connectivity, PlacementError};
+pub(crate) use wiring::{
+    drawn_metal, placement_metal, slabs, verify_placement_connectivity, PlacementError,
+};
 
 use gates::Sides;
 use json::Value;
