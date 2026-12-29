@@ -20,10 +20,9 @@ import run as driver
 
 HERE = Path(__file__).resolve().parent
 LEF = place.LEF
-# The stages in the order they run. Supply wiring is last: `ariadne-cts`
-# refuses a design whose supplies are already connected, since its buffers'
-# supply pins would be left out, and `ariadne-power` binds the pins of every
-# instance it finds, the buffers and fillers among them.
+# The stages in the order they run. Supply wiring is last: `ariadne-power`
+# binds the pins of every instance it finds, the buffers and fillers among
+# them.
 STAGES = ("floorplan", "pins", "tap", "place", "cts", "fill", "power")
 # The stages whose DEF has every instance placed.
 PLACED = ("place", "cts", "fill", "power")

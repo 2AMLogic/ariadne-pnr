@@ -449,6 +449,10 @@ Instances on routed signal wiring stay where they are, as in
 metal for shorts. Every buffer of a returned design holds its limit
 after placement: an excess is planned around by reserving it under the
 limits, and if it remains the result is an error naming the stage.
+Supplies may be wired first: a new buffer's power and ground pins are named
+on the design's supply nets, such as those of `ariadne-power`, overriding a
+`( * pin )` connection of the other kind, and where no one net is determined
+the result is an error.
 It takes the wire's resistance and capacitance per DBU, the capacitance of
 every sink pin by `(cell, pin)`, and the buffer cells that may be inserted,
 each with its pins, input capacitance, drive resistance, intrinsic delay and

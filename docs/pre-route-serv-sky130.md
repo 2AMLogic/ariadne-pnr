@@ -68,10 +68,11 @@ from the platform `setRC.tcl` in the OpenROAD image. That timing comparison is
 not repeated here, so the latency and skew above are the engine's own model
 and not an external measurement.
 
-**Why supplies are wired last.** `ariadne-cts` refuses a design whose supplies
-are already connected, because its new buffers' supply pins would be left
-unconnected (#334). `ariadne-power` connects the pins of every instance it
-finds, so it runs after the buffers and fillers exist.
+**Why supplies are wired last.** `ariadne-power` connects the pins of every
+instance it finds, so one run after the buffers and fillers exist covers them
+all. When this chain was written, `ariadne-cts` also refused a design whose
+supplies were already connected (#334). It now connects its buffers to them,
+but the chain keeps this order and the other order was not run here.
 
 ## Checks
 
@@ -98,7 +99,7 @@ does not check voltage drop.
 |---|---|---|
 | synthesis → floorplan | `ariadne-init-floorplan` refused the `assign` statements that flattening leaves to tie net names | fixed: nets tied by `assign` become one net (`tests/init_floorplan.rs`) |
 | tap, placement → CTS | `ariadne-cts` failed with `NetOpen` naming an instance: two unconnected supply pins of one cell, joined only through abutting neighbours and a tap, were held to be one net | fixed (`two_unconnected_supply_pins_of_one_cell_may_part` in `tests/cts_buffer.rs`) |
-| power → CTS | `ariadne-cts` refuses a wired design | filed, #334 |
+| power → CTS | `ariadne-cts` refused a wired design | fixed separately, #334 |
 | power → OpenROAD | no top-level supply pin | filed, #331 |
 
 Neither regression test needs a PDK file.
