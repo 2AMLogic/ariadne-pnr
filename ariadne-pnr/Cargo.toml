@@ -50,6 +50,10 @@ path = "src/bin/power.rs"
 name = "ariadne-route"
 path = "src/bin/route.rs"
 
+[[bin]]
+name = "ariadne-gds"
+path = "src/bin/gds.rs"
+
 [dependencies]
 dashu-base = "0.6.2"
 dashu-ratio = { version = "0.6.2", default-features = false, features = ["std"] }

@@ -106,7 +106,7 @@ mod layout;
 mod liberty;
 mod metrics;
 mod netlist;
-mod sha256;
+pub(crate) mod sha256;
 mod tools;
 mod unused_ports;
 pub(crate) mod wiring;

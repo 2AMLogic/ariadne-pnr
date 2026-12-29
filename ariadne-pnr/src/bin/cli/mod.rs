@@ -1,5 +1,5 @@
 //! What the stage commands (`ariadne-place-pins`, `ariadne-place`,
-//! `ariadne-repair`, `ariadne-cts`, `ariadne-route` and `ariadne-fill`) share: the arguments every
+//! `ariadne-repair`, `ariadne-cts`, `ariadne-route`, `ariadne-fill` and `ariadne-gds`) share: the arguments every
 //! design takes, the reading of its LEF files and its DEF, and the writing of
 //! its outputs as one set.
 //! Each command includes it with `#[path = "cli/mod.rs"] mod cli;`, as the
@@ -107,28 +107,60 @@ impl Common {
 
     /// Checks required inputs and distinct destinations, including the optional
     /// stage-specific output, once every flag has been read.
-    pub fn finish(self, extra: Option<(&str, &Path)>) -> Result<Files, String> {
-        let missing = |flag: &str| format!("{flag} is required");
+    pub fn finish(mut self, extra: Option<(&str, &Path)>) -> Result<Files, String> {
+        let def_out = self.def_out.take();
+        let Inputs { lefs, def, output } = self.inputs()?;
+        let files = Files {
+            lefs,
+            def,
+            def_out: def_out.ok_or_else(|| missing("--def-out"))?,
+            output,
+        };
+        distinct(
+            std::iter::once(("--def-out", files.def_out.as_path()))
+                .chain(files.output.as_deref().map(|p| ("--output", p)))
+                .chain(extra),
+        )?;
+        Ok(files)
+    }
+
+    /// The inputs and the report destination alone, for a command whose
+    /// artifact is not a DEF. It checks no destination: see [`distinct`].
+    pub fn inputs(self) -> Result<Inputs, String> {
         if self.lefs.is_empty() {
             return Err(missing("--lef"));
         }
-        let files = Files {
+        Ok(Inputs {
             lefs: self.lefs,
             def: self.def.ok_or_else(|| missing("--def"))?,
-            def_out: self.def_out.ok_or_else(|| missing("--def-out"))?,
             output: self.output,
-        };
-        let mut names = std::collections::HashMap::new();
-        for (flag, path) in std::iter::once(("--def-out", files.def_out.as_path()))
-            .chain(files.output.as_deref().map(|p| ("--output", p)))
-            .chain(extra)
-        {
-            if let Some(first) = names.insert(destination(path), flag) {
-                return Err(format!("{first} and {flag} must name different files"));
-            }
-        }
-        Ok(files)
+        })
     }
+}
+
+/// What [`Common::inputs`] gives.
+pub struct Inputs {
+    pub lefs: Vec<PathBuf>,
+    pub def: PathBuf,
+    pub output: Option<PathBuf>,
+}
+
+/// The usage error of a required flag that is absent.
+pub fn missing(flag: &str) -> String {
+    format!("{flag} is required")
+}
+
+/// Refuses two `(flag, path)` destinations that name one file.
+pub fn distinct<'a>(
+    destinations: impl IntoIterator<Item = (&'a str, &'a Path)>,
+) -> Result<(), String> {
+    let mut names = std::collections::HashMap::new();
+    for (flag, path) in destinations {
+        if let Some(first) = names.insert(destination(path), flag) {
+            return Err(format!("{first} and {flag} must name different files"));
+        }
+    }
+    Ok(())
 }
 
 /// The files a stage command reads and writes.
@@ -153,9 +185,14 @@ impl Files {
 
     /// The design of `--def`, read with [`def::validate`] against `library`.
     pub fn design(&self, library: &Technology) -> Result<Design, InputError> {
-        def::validate(&read(&self.def)?, library)
-            .map_err(|diagnostic| unreadable(&self.def, &diagnostic.to_string()))
+        design(&self.def, library)
     }
+}
+
+/// Reads a DEF with [`def::validate`] against `library`.
+pub fn design(path: &Path, library: &Technology) -> Result<Design, InputError> {
+    def::validate(&read(path)?, library)
+        .map_err(|diagnostic| unreadable(path, &diagnostic.to_string()))
 }
 
 /// Reads one technology LEF and appends the macros from each subsequent LEF.
@@ -255,10 +292,19 @@ pub fn emit(
     for (path, design) in designs {
         let def = def::write(design)
             .map_err(|error| Failure::Output(format!("cannot write the DEF: {error}")))?;
-        outputs.push((path.to_path_buf(), format!("{def}\n")));
+        outputs.push((path.to_path_buf(), format!("{def}\n").into_bytes()));
     }
+    emit_files(outputs, output, report)
+}
+
+/// [`emit`] for artifacts that are already bytes.
+pub fn emit_files(
+    mut outputs: Vec<(PathBuf, Vec<u8>)>,
+    output: Option<&Path>,
+    report: &str,
+) -> Result<(), Failure> {
     if let Some(path) = output {
-        outputs.push((path.to_path_buf(), format!("{report}\n")));
+        outputs.push((path.to_path_buf(), format!("{report}\n").into_bytes()));
     }
     let published = publish(&outputs, |from, to| std::fs::rename(from, to))?;
     if output.is_none() {
@@ -334,18 +380,18 @@ impl Published {
     }
 }
 
-/// Writes every `(path, text)` as one set that the caller then commits or
+/// Writes every `(path, contents)` as one set that the caller then commits or
 /// rolls back. Every path must be absent or a regular file, and is locked for
 /// as long as the set lives; a path another run holds stops this one before
-/// anything changes. Each text goes first to a new temporary file beside its
+/// anything changes. Each output goes first to a new temporary file beside its
 /// path, so a directory that cannot be written stops the run before any
 /// output changes, and a file that replaces another takes its permissions.
 /// Then, path by path, an existing file is moved aside and the temporary file
 /// takes its name through `rename` (which a test replaces to make this step
 /// fail). A failure rolls the whole set back and names the path. A run that
 /// is killed during these steps is not rolled back.
-pub fn publish(
-    outputs: &[(PathBuf, String)],
+pub fn publish<T: AsRef<[u8]>>(
+    outputs: &[(PathBuf, T)],
     mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<Published, Failure> {
     for (path, _) in outputs {
@@ -383,8 +429,8 @@ pub fn publish(
             }
         }
     }
-    for (path, text) in outputs {
-        if let Err(error) = stage_output(&mut set, path, text) {
+    for (path, contents) in outputs {
+        if let Err(error) = stage_output(&mut set, path, contents.as_ref()) {
             return Err(set.roll_back(cannot_write(path, &error)));
         }
     }
@@ -405,10 +451,10 @@ pub fn publish(
     Ok(set)
 }
 
-/// Writes `text` to a new temporary file beside `path` and adds it to `set`.
+/// Writes `contents` to a new temporary file beside `path` and adds it to `set`.
 /// When `path` holds a file, the temporary one is private while it is written
 /// and then takes that file's permissions.
-fn stage_output(set: &mut Published, path: &Path, text: &str) -> std::io::Result<()> {
+fn stage_output(set: &mut Published, path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let earlier = metadata(path)?;
     let (staged, mut file) = create_beside(path, earlier.is_some())?;
     set.entries.push(Entry {
@@ -417,7 +463,7 @@ fn stage_output(set: &mut Published, path: &Path, text: &str) -> std::io::Result
         backup: None,
         published: false,
     });
-    file.write_all(text.as_bytes())?;
+    file.write_all(contents)?;
     match earlier {
         Some(earlier) => keep_access(&file, &earlier),
         None => Ok(()),

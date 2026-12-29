@@ -40,6 +40,11 @@
 //! are zero, so the same shapes give the same bytes. Coordinates are the
 //! DEF's database units as GDSII integers.
 //!
+//! # Report
+//!
+//! [`Report`] describes a written stream as the `ariadne-pnr/gds/1` JSON
+//! document of `ariadne-gds`.
+//!
 //! # Determinism
 //!
 //! Shapes follow the DEF's record order and the stream's layers follow the
@@ -48,6 +53,7 @@
 use crate::def::{Design, Net, RoutePoint, RouteSegment, Taper, ViaDefinition, ViaGeometry};
 use crate::geometry::DbuScale;
 use crate::lef::{LayerKind, Technology, ViaShape};
+use crate::metrics::json::Writer;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -136,8 +142,9 @@ pub enum StreamError {
     /// A construct the stream does not draw, and what it names.
     Unsupported(&'static str, String),
     /// A shape has an edge on half a database unit, a coordinate beyond
-    /// GDSII's 32 bits, or a LEF value with no exact DEF value.
-    Inexact(&'static str),
+    /// GDSII's 32 bits, or a LEF value with no exact DEF value: what it is,
+    /// and the net, layer or via it comes from.
+    Inexact(&'static str, String),
     /// The design states no database units.
     Units,
 }
@@ -156,7 +163,9 @@ impl fmt::Display for StreamError {
             Self::Unsupported(what, subject) => {
                 write!(f, "{subject}: {what} is not drawn")
             }
-            Self::Inexact(what) => write!(f, "{what} has no exact database unit here"),
+            Self::Inexact(what, subject) => {
+                write!(f, "{subject}: {what} has no exact database unit here")
+            }
             Self::Units => write!(f, "the design states no database units"),
         }
     }
@@ -223,14 +232,15 @@ impl Stream {
             layer,
             datatype,
             rect: [x0, y0, x1, y1],
-            ..
+            net,
         } in &self.shapes
         {
+            let inexact = |_| StreamError::Inexact("a coordinate", format!("net {net}"));
             let points = [(*x0, *y0), (*x1, *y0), (*x1, *y1), (*x0, *y1), (*x0, *y0)];
             let mut xy = Vec::with_capacity(5 * 8);
             for (x, y) in points {
-                let x = i32::try_from(x).map_err(|_| StreamError::Inexact("a coordinate"))?;
-                let y = i32::try_from(y).map_err(|_| StreamError::Inexact("a coordinate"))?;
+                let x = i32::try_from(x).map_err(inexact)?;
+                let y = i32::try_from(y).map_err(inexact)?;
                 xy.extend_from_slice(&x.to_be_bytes());
                 xy.extend_from_slice(&y.to_be_bytes());
             }
@@ -243,6 +253,93 @@ impl Stream {
         record(&mut out, 0x07, 0x00, &[]);
         record(&mut out, 0x04, 0x00, &[]);
         Ok(out)
+    }
+}
+
+/// The schema of [`Report`].
+pub const REPORT_SCHEMA: &str = "ariadne-pnr/gds/1";
+
+/// The most layer and datatype rows a [`Report`] lists.
+pub const REPORT_LAYER_LIMIT: usize = 256;
+
+/// What one written GDSII stream holds, the `ariadne-pnr/gds/1` report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// The length of the GDSII bytes.
+    pub bytes: usize,
+    /// The lowercase hexadecimal SHA-256 of the GDSII bytes.
+    pub sha256: String,
+    /// The rectangles of the whole stream.
+    pub rectangles: usize,
+    /// The via placements on the route points of regular and special nets,
+    /// each counted once however many rectangles draw it.
+    pub vias: usize,
+    /// The first [`REPORT_LAYER_LIMIT`] rows of [`Stream::layers`].
+    pub layers: Vec<((i16, i16), usize)>,
+    /// Whether [`Stream::layers`] has more rows than [`Self::layers`].
+    pub layers_truncated: bool,
+}
+
+impl Report {
+    /// The report of `gdsii`, the bytes of `stream`, which was drawn from
+    /// `design`.
+    pub fn new(design: &Design, stream: &Stream, gdsii: &[u8]) -> Self {
+        let vias = design
+            .nets
+            .iter()
+            .chain(&design.special_nets)
+            .flat_map(|net| &net.routes)
+            .flat_map(|route| &route.segments)
+            .flat_map(|segment| &segment.points)
+            .map(|point| point.vias.len())
+            .sum();
+        let mut layers = stream.layers();
+        let layers_truncated = layers.len() > REPORT_LAYER_LIMIT;
+        layers.truncate(REPORT_LAYER_LIMIT);
+        Self {
+            bytes: gdsii.len(),
+            sha256: crate::check::sha256::hex(gdsii),
+            rectangles: stream.shapes.len(),
+            vias,
+            layers,
+            layers_truncated,
+        }
+    }
+
+    /// The report as one line of JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        let mut w = Writer::new(&mut out);
+        w.begin_object();
+        w.key("schema");
+        w.string(REPORT_SCHEMA);
+        w.key("gdsii_bytes");
+        w.usize(self.bytes);
+        w.key("gdsii_sha256");
+        w.string(&self.sha256);
+        w.key("rectangles");
+        w.usize(self.rectangles);
+        w.key("vias");
+        w.usize(self.vias);
+        w.key("layer_limit");
+        w.usize(REPORT_LAYER_LIMIT);
+        w.key("layers_truncated");
+        w.boolean(self.layers_truncated);
+        w.key("layers");
+        w.begin_array();
+        for &((layer, datatype), rectangles) in &self.layers {
+            w.begin_object();
+            w.key("layer");
+            w.usize(layer.unsigned_abs().into());
+            w.key("datatype");
+            w.usize(datatype.unsigned_abs().into());
+            w.key("rectangles");
+            w.usize(rectangles);
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
+        out
     }
 }
 
@@ -301,7 +398,7 @@ pub fn route_geometry(
                             &mut stream,
                             map,
                             &technology.layers,
-                            &record.name,
+                            (&record.name, None),
                             layer,
                             rect,
                         )?;
@@ -327,7 +424,7 @@ pub fn route_geometry(
                             &mut stream,
                             map,
                             &technology.layers,
-                            &record.name,
+                            (&record.name, Some(&via.name)),
                             at,
                             placed,
                         )?;
@@ -347,7 +444,7 @@ pub fn route_geometry(
                         &mut stream,
                         map,
                         &technology.layers,
-                        &record.name,
+                        (&record.name, None),
                         layer,
                         patch,
                     )?;
@@ -455,7 +552,12 @@ fn wire_width(
             .scale
             .convert_to(scale, i128::from(routing.width))
             .and_then(|width| i64::try_from(width).ok())
-            .ok_or(StreamError::Inexact("the wire width")),
+            .ok_or_else(|| {
+                StreamError::Inexact(
+                    "the wire width",
+                    format!("{subject}, layer {}", technology.layers[layer].name),
+                )
+            }),
         _ => Err(StreamError::Unsupported(
             "a wire on a layer that is not routing",
             subject,
@@ -545,7 +647,7 @@ where
             technology
                 .scale
                 .convert_to(scale, i128::from(value))
-                .ok_or(StreamError::Inexact("a LEF via coordinate"))
+                .ok_or_else(|| StreamError::Inexact("a LEF via coordinate", format!("via {name}")))
         };
         for entry in &via.layers {
             let at = layer_of(&entry.name)?;
@@ -612,25 +714,31 @@ fn rect(a: (i64, i64), b: (i64, i64)) -> Rect {
     ]
 }
 
-/// Puts a doubled rectangle on the stream, in database units.
+/// Puts a doubled rectangle on the stream, in database units. `from` is the
+/// net that draws it and, for a via's rectangle, the via.
 fn draw(
     stream: &mut Stream,
     map: &LayerMap,
     layers: &[crate::lef::Layer],
-    net: &str,
+    (net, via): (&str, Option<&str>),
     layer: usize,
     rect: Rect,
 ) -> Result<(), StreamError> {
     if rect[0] >= rect[2] || rect[1] >= rect[3] {
         return Ok(());
     }
-    let (gds_layer, datatype) = map.of(&layers[layer].name)?;
+    let name = &layers[layer].name;
+    let (gds_layer, datatype) = map.of(name)?;
+    let inexact = |what| {
+        let via = via.map_or_else(String::new, |via| format!(", via {via}"));
+        StreamError::Inexact(what, format!("net {net}{via}, layer {name}"))
+    };
     let mut corners = [0i64; 4];
     for (corner, edge) in corners.iter_mut().zip(rect) {
         if edge % 2 != 0 {
-            return Err(StreamError::Inexact("a rectangle edge"));
+            return Err(inexact("a rectangle edge"));
         }
-        *corner = i64::try_from(edge / 2).map_err(|_| StreamError::Inexact("a coordinate"))?;
+        *corner = i64::try_from(edge / 2).map_err(|_| inexact("a coordinate"))?;
     }
     stream.shapes.push(Shape {
         layer: gds_layer,
@@ -693,4 +801,37 @@ fn real(value: f64) -> [u8; 8] {
     out[0] = sign | (exponent as u8 & 0x7F);
     out[1..].copy_from_slice(&bits.to_be_bytes()[1..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_report_lists_a_bounded_number_of_layers_and_totals_them_all() {
+        let design = crate::def::parse("VERSION 5.8 ;\nDESIGN t ;\nEND DESIGN\n").unwrap();
+        for (pairs, truncated) in [(REPORT_LAYER_LIMIT, false), (REPORT_LAYER_LIMIT + 1, true)] {
+            let stream = Stream {
+                top: "t".to_owned(),
+                dbu_per_micron: 1000,
+                shapes: (0..pairs)
+                    .rev()
+                    .map(|layer| Shape {
+                        layer: layer as i16,
+                        datatype: 0,
+                        rect: [0, 0, 1, 1],
+                        net: "n".to_owned(),
+                    })
+                    .collect(),
+            };
+            let report = Report::new(&design, &stream, b"abc");
+            assert_eq!(report.rectangles, pairs);
+            assert_eq!(report.layers.len(), REPORT_LAYER_LIMIT);
+            assert_eq!(report.layers[0], ((0, 0), 1));
+            assert_eq!(report.layers_truncated, truncated);
+            assert!(report
+                .to_json()
+                .contains(&format!(r#""layers_truncated":{truncated},"#)));
+        }
+    }
 }
