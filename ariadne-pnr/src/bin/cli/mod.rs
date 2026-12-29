@@ -1,5 +1,4 @@
 //! What the stage commands (`ariadne-place-pins`, `ariadne-place`,
-//! What the stage commands (`ariadne-place-pins`, `ariadne-place`,
 //! `ariadne-repair`, `ariadne-cts`, `ariadne-route`, `ariadne-fill`,
 //! `ariadne-tap` and `ariadne-gds`) share: the arguments every design takes,
 //! the reading of its LEF files and its DEF, and the writing of its outputs as
