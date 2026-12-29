@@ -17,6 +17,7 @@ use ariadne_pnr::lef::{self, LayerKind, Technology};
 use ariadne_pnr::legalize;
 use ariadne_pnr::metrics::{self, MetricsOptions};
 use ariadne_pnr::place::global::{self, GlobalPlaceOptions};
+use ariadne_pnr::power;
 use ariadne_pnr::route::flow;
 use json::Json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -686,4 +687,79 @@ fn openroad_finds_no_min_area_violation_in_the_routed_def() {
     seeded.net_order.clear();
     let seeded = def::write(&seeded).unwrap();
     assert_eq!(openroad_min_area("min-area-control", &seeded), 1);
+}
+
+#[test]
+fn the_generated_supply_stacks_meet_the_minimum_area() {
+    // The committed supply stripes are in the side margins, where
+    // `ariadne-power` places no strap, so the grid is generated anew here with
+    // a `TopMetal1` strap of each net over the rows.
+    let mut input = committed();
+    for net in &mut input.special_nets {
+        net.routes.clear();
+    }
+    let request = power::Request::parse_json(
+        r#"{ "schema": "ariadne-pnr/power-request/1",
+          "supplies": [ { "net": "VDD", "use": "POWER" }, { "net": "VSS", "use": "GROUND" } ],
+          "rails": { "layer": "Metal1", "width": 440 },
+          "straps": [
+            { "net": "VDD", "layer": "TopMetal1", "width": 1640, "pitch": 30000, "offset": 3000 },
+            { "net": "VSS", "layer": "TopMetal1", "width": 1640, "pitch": 30000, "offset": 12000 }
+          ],
+          "vias": ["SgVia1", "SgVia2", "SgVia3", "SgVia4", "SgTopVia1"] }"#,
+    )
+    .expect("the power request reads");
+    let outcome = power::generate(&input, &library(), &request).expect("the grid builds");
+    let text = def::write(&outcome.design).expect("the DEF writes");
+    // The first crossing of `VDD` has the bars the committed stacks have.
+    for bar in [
+        "Metal2 200 + SHAPE STRIPE ( 10200 10980 ) ( 10200 11700 )",
+        "Metal3 200 + SHAPE STRIPE ( 9840 11340 ) ( 10560 11340 )",
+        "Metal4 200 + SHAPE STRIPE ( 10200 10980 ) ( 10200 11700 )",
+    ] {
+        assert!(text.contains(bar), "{bar} in\n{text}");
+    }
+
+    let geometry = |name: &str, text: &str| {
+        let dir = temp(name);
+        std::fs::write(dir.join("technology.lef"), TECH).unwrap();
+        std::fs::write(dir.join("macros.lef"), CELLS).unwrap();
+        std::fs::write(dir.join("power.def"), text).unwrap();
+        let request = r#"{ "schema":"ariadne-pnr/check-request/1", "top":"AriadneSg13g2",
+            "inputs":{"netlist":"none.v","def":"power.def",
+                      "lef":["technology.lef","macros.lef"], "liberty":["none.lib"]},
+            "submission":{"def":"power.def","netlist":"none.v"},
+            "tools":{"yosys":{"binary":"ariadne-no-yosys"}, "klt":{"binary":"ariadne-no-klt"},
+                     "openroad":{"binary":"ariadne-no-openroad"}} }"#;
+        let report = check::run(&check::parse_request(request, &dir).expect("the request reads"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        report
+            .gates
+            .iter()
+            .find(|gate| gate.name == "power_connected")
+            .and_then(|gate| gate.checks.iter().find(|part| part.name == "def_geometry"))
+            .expect("the check")
+            .findings
+            .iter()
+            .map(|finding| finding.code)
+            .collect::<BTreeSet<_>>()
+    };
+    // The cells are unplaced, which leaves their pins unverified and nothing
+    // else to report.
+    assert_eq!(geometry("power", &text), BTreeSet::from(["pin_unplaced"]));
+    // The control: without the bars the stacks are under the minimum.
+    let mut bare = outcome.design.clone();
+    for net in &mut bare.special_nets {
+        for route in &mut net.routes {
+            route.segments.retain(|segment| {
+                !matches!(segment.layer.as_str(), "Metal2" | "Metal3" | "Metal4")
+                    || segment.points.len() == 1
+            });
+        }
+    }
+    let bare = def::write(&bare).expect("the DEF writes");
+    assert_eq!(
+        geometry("power-bare", &bare),
+        BTreeSet::from(["min_area", "pin_unplaced"])
+    );
 }
