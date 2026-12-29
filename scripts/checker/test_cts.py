@@ -4,6 +4,7 @@ without invoking external tools."""
 import contextlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -72,14 +73,15 @@ GOOD = [("clk", "( PIN clk ) ( b A )"), ("n", "( b X ) ( f1 CLK ) ( f2 CLK )")]
 
 
 class CtsCommand(unittest.TestCase):
-    def test_failed_matched_serv_run_keeps_last_passing_summary(self):
-        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        serv = work / "serv"
-        previous = serv / "placement-run"
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.serv = self.work / "serv"
+        previous = self.serv / "placement-run"
         placed = previous / "placement" / "engine" / "placed.def"
         placed.parent.mkdir(parents=True)
         placed.write_text("UNITS DISTANCE MICRONS 1000 ;\n" + BEFORE)
-        (serv / "placement.json").write_text(json.dumps({
+        self.placement_manifest = self.serv / "placement.json"
+        self.placement_manifest.write_text(json.dumps({
             "run_directory": previous.name,
             "engine": {"sha256": cts.driver.sha256(placed)},
         }))
@@ -94,10 +96,12 @@ cell ("ff") {
 }
 '''
         files = {}
+        self.inputs = [placed]
         for name, content in (("tech.lef", ""), ("cells.lef", ""), ("cells.lib", liberty)):
             path = submission / name
             path.write_text(content)
-            files[name] = {"sha256": cts.driver.sha256(path)}
+            files[name] = {"path": name, "sha256": cts.driver.sha256(path)}
+            self.inputs.append(path)
 
         buffered_def = after(GOOD)
         report = {
@@ -112,14 +116,25 @@ cell ("ff") {
             },
             "buffers": {"items": [{"cell": "buf"}]},
         }
-        fail_matched = False
+        self.fail_matched = False
+        self.transition = {
+            "limit_ps": cts.SLEW_TARGET_PS,
+            "worst_ps": {"designed": 98.0, "legalized": 160.0, "rebalanced": cts.SLEW_TARGET_PS},
+            "root_stage": "modeled",
+            "unmodeled_pins": 0,
+        }
 
         def engine(command, **_):
-            matched = Path(command[command.index("--request") + 1]).name == "request-matched.json"
-            if fail_matched and matched:
+            if command[:3] == ["docker", "image", "inspect"]:
+                return subprocess.CompletedProcess(command, 0)
+            request = Path(command[command.index("--request") + 1]).name
+            if self.fail_matched and request == "request-matched.json":
                 return subprocess.CompletedProcess(command, 101, stderr="matched engine failure\n")
+            result = report
+            if request == "request-slew.json" and self.transition is not None:
+                result = report | {"summary": report["summary"] | {"transition": self.transition}}
             Path(command[command.index("--def-out") + 1]).write_text(buffered_def)
-            Path(command[command.index("--output") + 1]).write_text(json.dumps(report))
+            Path(command[command.index("--output") + 1]).write_text(json.dumps(result))
             return subprocess.CompletedProcess(command, 0, stderr="")
 
         def openroad(name, script, out, work, env):
@@ -131,38 +146,104 @@ cell ("ff") {
             if name.startswith("check-"):
                 return "ARIADNE CHECK_PLACEMENT passed\n"
             self.assertTrue(name.startswith("time-"), name)
-            return "ARIADNE ARRIVAL f1/CLK 0.5 0.5 0.1\nARIADNE ARRIVAL f2/CLK 0.5 0.5 0.1\n"
+            slew = 0.15 if name == "time-engine-slew" else 0.1
+            return f"ARIADNE ARRIVAL f1/CLK 0.5 0.5 {slew}\nARIADNE ARRIVAL f2/CLK 0.5 0.5 {slew}\n"
 
-        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.stdout = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         pdk = cts.driver.MANIFEST["pdk"] | {"files": files}
         self.enterContext(patch.dict(cts.driver.MANIFEST, pdk=pdk))
-        self.enterContext(patch.object(cts.driver, "openroad_shim"))
+        self.pdk_root = self.work / "pdk"
+        self.enterContext(
+            patch.dict(os.environ, PDK_ROOT=str(self.pdk_root), XDG_CACHE_HOME=str(self.work / "cache"))
+        )
         self.enterContext(patch.object(cts.place, "version", return_value="test"))
         self.enterContext(patch.object(cts, "BUFFERS", ["buf"]))
         self.enterContext(patch.object(cts, "openroad", side_effect=openroad))
+        self.enterContext(patch.object(cts.shutil, "which", return_value="docker"))
         self.enterContext(patch.object(cts.subprocess, "run", side_effect=engine))
 
-        cts.run("serv", work, "ariadne-cts")
-        published = serv / "cts.json"
+    def run_cli(self):
+        argv = ["run.py", "cts", "serv", "--work", str(self.work), "--cts", "ariadne-cts"]
+        with patch.object(cts.sys, "argv", argv):
+            cts.driver.main()
+
+    def test_failed_matched_serv_run_keeps_last_passing_summary(self):
+        self.run_cli()
+        published = self.serv / "cts.json"
         passing = published.read_bytes()
         summary = json.loads(passing)
         self.assertEqual(summary["engine-matched"]["connectivity"]["verdict"], "passed")
         self.assertEqual(summary["transition_matched_limits"]["exit"], 0)
         self.assertEqual(summary["slew_bounded"]["exit"], 0)
         self.assertEqual(summary["engine-slew"]["connectivity"]["verdict"], "passed")
-        self.assertAlmostEqual(summary["engine-slew"]["timing"]["largest_clock_slew_10_90_ps"], 400 / 3)
+        self.assertEqual(summary["engine-slew"]["report"]["transition"], self.transition)
+        self.assertAlmostEqual(summary["engine-slew"]["timing"]["largest_clock_slew_10_90_ps"], 200.0)
+        self.assertFalse(self.pdk_root.exists())
+        self.assertNotIn(str(self.pdk_root), (self.work / "bin" / "openroad").read_text())
 
-        fail_matched = True
+        self.fail_matched = True
         with self.assertRaisesRegex(SystemExit, "exit 101.*matched engine failure"):
-            cts.run("serv", work, "ariadne-cts")
+            self.run_cli()
         self.assertEqual(published.read_bytes(), passing)
-        failed, = (attempt for attempt in (serv / "cts-runs").iterdir()
-                   if attempt != serv / summary["run_directory"])
+        failed, = (attempt for attempt in (self.serv / "cts-runs").iterdir()
+                   if attempt != self.serv / summary["run_directory"])
         attempt_summary = json.loads((failed / "cts" / "cts.json").read_text())
         matched = attempt_summary["transition_matched_limits"]
         self.assertEqual(matched["exit"], 101)
         self.assertEqual(matched["diagnostic"], "matched engine failure")
         self.assertEqual((failed / "cts" / "engine-matched.err").read_text(), "matched engine failure\n")
+
+    def test_absent_saved_placement_inputs_skip_even_with_the_pdk_installed(self):
+        installed = self.pdk_root / cts.driver.MANIFEST["pdk"]["name"]
+        installed.mkdir(parents=True)
+        for entry in cts.driver.MANIFEST["pdk"]["files"].values():
+            (installed / entry["path"]).touch()
+        for path in (self.placement_manifest, *self.inputs):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.unlink()
+                self.stdout.seek(0)
+                self.stdout.truncate()
+                try:
+                    self.run_cli()
+                finally:
+                    path.write_bytes(original)
+                self.assertIn("SKIPPED:", self.stdout.getvalue())
+                self.assertIn(str(path), self.stdout.getvalue())
+                self.assertFalse((self.serv / "cts-runs").exists())
+
+    def test_changed_saved_placement_input_fails_digest_check(self):
+        for path in self.inputs:
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.write_text("changed")
+                try:
+                    with self.assertRaisesRegex(SystemExit, r"SHA-256 .* the manifest pins"):
+                        self.run_cli()
+                finally:
+                    path.write_bytes(original)
+                self.assertFalse((self.serv / "cts.json").exists())
+
+    def test_invalid_modeled_transition_keeps_last_passing_summary(self):
+        self.run_cli()
+        published = self.serv / "cts.json"
+        passing = published.read_bytes()
+        valid = self.transition
+        cases = [
+            (None, "missing summary.transition"),
+            (valid | {"limit_ps": 100.0}, "requested .* limit"),
+            (valid | {"root_stage": "unmodeled", "unmodeled_pins": 1}, "model every receiving pin"),
+        ]
+        cases.extend(
+            (valid | {"worst_ps": {"rebalanced": value}}, "rebalanced worst transition")
+            for value in (None, True, "100", -1.0, float("nan"), float("inf"), 150.01)
+        )
+        for transition, message in cases:
+            with self.subTest(transition=transition):
+                self.transition = transition
+                with self.assertRaisesRegex(SystemExit, message):
+                    self.run_cli()
+                self.assertEqual(published.read_bytes(), passing)
 
 
 class Model(unittest.TestCase):

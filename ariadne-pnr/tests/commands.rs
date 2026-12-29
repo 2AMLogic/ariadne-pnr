@@ -354,6 +354,46 @@ fn cts_writes_what_the_library_writes_from_a_request_file() {
 }
 
 #[test]
+fn cts_keeps_the_tree_when_its_source_meets_the_transition_limit() {
+    let dir = scratch("cts-source-slew");
+    let request = dir.join("request.json");
+    let def_out = dir.join("buffered.def");
+    let output = dir.join("cts.json");
+    let run = |intrinsic| {
+        std::fs::write(
+            &request,
+            format!(
+                r#"{{
+                    "schema": "{REQUEST_SCHEMA}",
+                    "net": "clk",
+                    "wire": {{ "resistance_ohm_per_dbu": 0.0001, "capacitance_ff_per_dbu": 0.0001 }},
+                    "buffers": [{{
+                        "cell": "CtsBuf", "input": "A", "output": "Z",
+                        "input_capacitance_ff": 1.0, "drive_resistance_ohm": 1.0,
+                        "intrinsic_delay_fs": 10.0, "max_load_ff": 1000.0,
+                        "intrinsic_slew_ps": {intrinsic}, "slew_ps_per_ff": 3.0
+                    }}],
+                    {PINS},
+                    "max_transition_ps": 5.0,
+                    "source_driver": {{ "intrinsic_slew_ps": 1.0, "slew_ps_per_ff": 0.0 }}
+                }}"#,
+            ),
+        )
+        .unwrap();
+        let result = CommandLine::cts(Path::new(CTS_DESIGN))
+            .flag("--request", &request)
+            .outputs(&def_out, Some(&output))
+            .run();
+        assert_eq!(result.status, 0, "{intrinsic} ps: {}", result.stderr);
+        (read(&def_out), read(&output))
+    };
+
+    let reference = run(6.0);
+    assert!(reference.1.contains("\"buffers\":0"));
+    assert_eq!(run(0.0), reference);
+}
+
+#[test]
 fn cts_transition_keys_are_opt_in_and_refusals_write_nothing() {
     let dir = scratch("cts-slew");
     let run = |name: &str, request: &str| {

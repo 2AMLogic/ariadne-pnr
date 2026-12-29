@@ -114,8 +114,8 @@ signal timing and wirelength is not measured here.
 
 ### Transition limit
 
-On 2026-12-29, `ariadne-cts` with the transition limit of
-[#328](https://github.com/2AMLogic/ariadne-pnr/issues/328) ran the same placed
+On 2026-12-29, `ariadne-cts` at commit `04b0b6c`, with the transition limit of
+[#328](https://github.com/2AMLogic/ariadne-pnr/issues/328), ran the same placed
 DEF twice: with the Liberty-limit request above (cap-only), and with that
 request plus `max_transition_ps` 150 and the transition models described under
 [Method](#the-slew-bounded-request) (slew-bounded). OpenSTA timed both as
@@ -292,11 +292,14 @@ tree adds `engine-matched.def`, its report and `arrivals-engine-matched.json`.
 If the transition-matched request fails, the command exits with the
 diagnostic in the attempt's `cts.json` and `engine-matched.err`. The
 slew-bounded tree adds `request-slew.json`, `engine-slew.def`, its report and
-`arrivals-engine-slew.json`; a refusal is in `engine-slew.err`. Without Docker,
-the pinned OpenROAD image or the pinned PDK files, `run.py cts` prints
-`SKIPPED` with the reason and compares nothing.
-`<work>/serv/cts.json` is replaced only when a run passes. The engine report
-lists all 163 sinks, none omitted. No PDK file is committed.
+`arrivals-engine-slew.json`. A CTS refusal is recorded in `engine-slew.err`.
+`run.py cts` needs Docker, the pinned OpenROAD image and the saved placed DEF,
+LEFs and Liberty from the selected `placement.json`. It prints `SKIPPED` if
+any of these are missing and fails if a saved input's digest has changed.
+`<work>/serv/cts.json` is replaced only after the checks pass, including a
+rebalanced transition within the configured limit for the modeled tree. The
+OpenSTA measurements are reported separately. The engine report lists all
+163 sinks, none omitted. No PDK file is committed.
 
 ## Limitations
 

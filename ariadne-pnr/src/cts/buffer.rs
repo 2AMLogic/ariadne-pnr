@@ -196,12 +196,12 @@
 //! - **Planning.** A merge takes a buffer when its load is over the smallest
 //!   limit, or when the cell of the smallest limit that can meet the
 //!   transition limit at all would not keep the merge's slowest pin within
-//!   it. The chosen cell holds both the load and the transition. A source
-//!   model adds the same judgement of the source's wire: a buffer at the
-//!   root, or another level. Load wire is bounded by the transition as by
-//!   the load. No repeaters are made, so a wire too long for the limit is
-//!   [`BufferError::TransitionUnreachable`], as is any stage no eligible
-//!   cell can drive within it.
+//!   it. The chosen cell holds both the load and the transition. With a
+//!   source model, the planners check the unbuffered tree first and judge
+//!   the root stage using the source's own wire and coefficients. Load wire
+//!   is bounded by both limits. A wire that needs repeaters, or a stage no
+//!   eligible cell can drive within the limit, returns
+//!   [`BufferError::TransitionUnreachable`].
 //! - **Limits after placement.** A rebalanced tree over the transition limit
 //!   is planned again with a margin under the limit, within the same eight
 //!   attempts as an overload; what remains is
@@ -1545,7 +1545,18 @@ fn assign(
                 (ea, eb),
                 wire,
             )?;
-            let needed = cells.needs_buffer(load, slowest, headroom, bound);
+            let mut needed = cells.needs_buffer(load, slowest, headroom, bound);
+            if needed
+                && merge + 1 == merges.len()
+                && load + headroom <= cells.threshold()
+                && bound.is_some_and(|bound| bound.source.is_some())
+            {
+                let region = clusters[a].region.merge(ea, clusters[b].region, eb)?;
+                let top = merged(clusters[a], clusters[b], (ea, eb), region, wire, None)?;
+                // The source can still try a lighter buffered stage if
+                // evaluating this load overflows.
+                needed = !source_holds(top, slowest, origin, wire, bound).unwrap_or(false);
+            }
             match cells.holding(load, slowest, headroom, bound) {
                 Some(cell) if needed => {
                     assignment[count + merge] = Some(cell);
@@ -1644,6 +1655,36 @@ struct Plan {
     levels: Vec<Vec<usize>>,
 }
 
+/// Tries the unbuffered tree before the greedy pass splits any subtrees for
+/// slew. The source drives the entire tree when it meets the transition limit
+/// and the tree below the source wire fits the usual capacitance threshold.
+fn source_plan(
+    sinks: &[Sink],
+    merges: &[(usize, usize)],
+    wire: Wire,
+    cells: &Cells<'_>,
+    headroom: f64,
+    bound: &Bound,
+) -> Option<(Plan, Tree)> {
+    let model = bound.source?;
+    let plan = Plan {
+        merges: merges.to_vec(),
+        assignment: vec![None; sinks.len() + merges.len()],
+        levels: Vec::new(),
+    };
+    // The ordinary planners can still try buffered trees if the direct
+    // embedding cannot be built.
+    let tree = embed(sinks, &plan, bound.source_position, wire, cells, None).ok()?;
+    // The root cluster's capacitance excludes the wire from the source.
+    if tree.seen[1] + headroom <= cells.threshold()
+        && bound.holds(model, tree.load[0], tree.latency)
+    {
+        Some((plan, tree))
+    } else {
+        None
+    }
+}
+
 /// A buffered cluster before its buffer: the delay from the merging point to
 /// every sink below it, and the load there.
 #[derive(Debug, Clone, Copy)]
@@ -1689,44 +1730,32 @@ fn pad_to(
     finite(pad)
 }
 
-/// The longest load wire up to `longest` DBU, which may be infinite, that
-/// keeps the stage of `cell` within the transition bound. The transition only
-/// rises with the wire, and the stage holds without any, so bisection finds
-/// it.
-fn bounded_pad(
-    stage: Unpadded,
-    cell: &Cell<'_>,
-    wire: Wire,
-    bound: &Bound,
-    longest: f64,
-) -> Result<f64, BufferError> {
-    let Some(model) = cell.slew else {
-        return Ok(longest);
-    };
-    let holds = |pad: f64| -> Result<bool, BufferError> {
-        let reach = stage.reach + wire_delay(wire, pad, stage.load)?;
-        Ok(bound.holds(model, stage.load + wire.capacitance * pad, reach))
-    };
-    let mut high = longest;
-    if high.is_infinite() {
-        high = 1.0;
-        while high < 1e18 && holds(high)? {
-            high *= 2.0;
-        }
-    }
-    if holds(high)? {
-        return Ok(high);
-    }
-    let mut low = 0.0;
-    for _ in 0..200 {
-        let middle = low + (high - low) / 2.0;
-        if holds(middle)? {
+/// The longest representable load wire up to `longest` DBU that keeps an
+/// already compliant stage within the transition bound.
+fn bounded_pad(stage: Unpadded, cell: &Cell<'_>, wire: Wire, bound: &Bound, longest: f64) -> f64 {
+    let model = cell.slew.expect("the bounded cell has a slew model");
+    // The bits of nonnegative floats increase in numerical order. Bisect
+    // those bits to narrow the exponent as well as the significand, even
+    // when the capacitance limit gives a very loose upper bound.
+    let mut low = 0;
+    let mut high = longest.min(f64::MAX).to_bits();
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        let pad = f64::from_bits(middle);
+        // An overflowing trial is too long. A shorter pad can still hold.
+        if wire_delay(wire, pad, stage.load).is_ok_and(|delay| {
+            bound.holds(
+                model,
+                stage.load + wire.capacitance * pad,
+                stage.reach + delay,
+            )
+        }) {
             low = middle;
         } else {
-            high = middle;
+            high = middle - 1;
         }
     }
-    Ok(low)
+    f64::from_bits(low)
 }
 
 /// The merges at `depth` below the root of a tree over `count` leaves, or
@@ -1810,7 +1839,7 @@ fn delay_range(
         let extra_load = (cell.limit - headroom - stage.load).max(0.0);
         let mut pad = extra_load / wire.capacitance;
         if let Some(bound) = bound {
-            pad = bounded_pad(stage, cell, wire, bound, pad)?;
+            pad = bounded_pad(stage, cell, wire, bound, pad);
         }
         // An overflowing upper bound does not rule out a finite target.
         // The concrete pad and its delay are checked when selected.
@@ -1820,7 +1849,7 @@ fn delay_range(
         // but for the transition.
         match bound {
             Some(bound) => {
-                let pad = bounded_pad(stage, cell, wire, bound, f64::INFINITY)?;
+                let pad = bounded_pad(stage, cell, wire, bound, f64::INFINITY);
                 driven_delay(stage, cell, wire, pad).unwrap_or(f64::INFINITY)
             }
             None => f64::INFINITY,
@@ -1974,9 +2003,13 @@ fn assign_levels(
         let start = merges.len();
         let whole = build_groups(count, &nodes, &local, &top, &mut merges, wire)?;
         let (_, rest, reach) = whole[0];
-        if !cells.needs_buffer(rest.capacitance, reach, headroom, bound)
-            && source_holds(rest, reach, origin, wire, bound)?
-        {
+        let root_holds = if bound.is_some_and(|bound| bound.source.is_some()) {
+            rest.capacitance + headroom <= cells.threshold()
+                && source_holds(rest, reach, origin, wire, bound).unwrap_or(false)
+        } else {
+            !cells.needs_buffer(rest.capacitance, reach, headroom, bound)
+        };
+        if root_holds {
             break;
         }
         let mut depth = 0;
@@ -2779,45 +2812,51 @@ pub fn insert(
             source_position: net.driver.position,
         });
         let bound = bound.as_ref();
-        let assigned = assign(
-            &sinks,
-            &spellings,
-            &merges,
-            request.wire,
-            &cells,
-            headroom,
-            bound,
-        );
-        let plan = match assigned {
-            Ok(assignment) => Plan {
-                merges: merges.clone(),
-                assignment,
-                levels: Vec::new(),
-            },
-            Err(error) => {
-                let levelled = match error {
-                    BufferError::LoadExceeded { .. }
-                    | BufferError::TransitionUnreachable { .. } => {
-                        assign_levels(&sinks, request.wire, &cells, headroom, bound)?
+        let direct = bound
+            .and_then(|bound| source_plan(&sinks, &merges, request.wire, &cells, headroom, bound));
+        let (plan, designed) = if let Some(direct) = direct {
+            direct
+        } else {
+            let plan = match assign(
+                &sinks,
+                &spellings,
+                &merges,
+                request.wire,
+                &cells,
+                headroom,
+                bound,
+            ) {
+                Ok(assignment) => Plan {
+                    merges: merges.clone(),
+                    assignment,
+                    levels: Vec::new(),
+                },
+                Err(error) => {
+                    let levelled = match error {
+                        BufferError::LoadExceeded { .. }
+                        | BufferError::TransitionUnreachable { .. } => {
+                            assign_levels(&sinks, request.wire, &cells, headroom, bound)?
+                        }
+                        _ => None,
+                    };
+                    // No tree keeps that headroom: the overload that asked
+                    // for it stands.
+                    match levelled {
+                        Some(plan) => plan,
+                        None => return Err(overload.unwrap_or(error)),
                     }
-                    _ => None,
-                };
-                // No tree keeps that headroom: the overload that asked for it
-                // stands.
-                match levelled {
-                    Some(plan) => plan,
-                    None => return Err(overload.unwrap_or(error)),
                 }
-            }
+            };
+            let designed = embed(
+                &sinks,
+                &plan,
+                net.driver.position,
+                request.wire,
+                &cells,
+                None,
+            )?;
+            (plan, designed)
         };
-        let designed = embed(
-            &sinks,
-            &plan,
-            net.driver.position,
-            request.wire,
-            &cells,
-            None,
-        )?;
         let (edited, mut inserted) = edit(design, &net, &designed, &cells, &net_names);
         let targets: HashMap<String, (f64, f64)> = inserted
             .iter()

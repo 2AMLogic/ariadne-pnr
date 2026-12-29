@@ -60,7 +60,10 @@ def openroad_shim(work):
     """An `openroad` that runs the pinned image and, when OPENROAD_CHECKER_PEAK
     names a file, appends the container's cgroup peak memory to it. Timing a
     wrapper from outside would measure only the Docker client."""
-    mounts = [Path("/tmp"), pdk_root().resolve()]
+    mounts = [Path("/tmp")]
+    pdk = pdk_root().resolve()
+    if pdk.is_dir():
+        mounts.append(pdk)
     if not work.is_relative_to("/tmp"):
         mounts.append(work)
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "klt"
@@ -383,10 +386,6 @@ def main():
             parser.error("cts needs --cts")
         import cts
 
-        missing = cts.missing_prerequisite()
-        if missing:
-            print(f"SKIPPED: {missing}; no clock tree was compared")
-            return None
         return cts.run(args.design, work, args.cts.resolve())
     if not args.checker:
         parser.error(f"{args.command} needs --checker")

@@ -277,7 +277,7 @@ fn the_sources_wire_to_a_child_buffer_is_judged() {
 fn a_tighter_limit_adds_levels() {
     let (design, request) = scattered(100.0);
     let shallow = build(&design, &request);
-    let (design, request) = scattered(40.0);
+    let (design, mut request) = scattered(40.0);
     let deep = build(&design, &request);
     assert!(buffers(&deep.trees[2]) > buffers(&shallow.trees[2]));
     // A level-by-level plan: every sink behind the same number of buffers,
@@ -293,6 +293,13 @@ fn a_tighter_limit_adds_levels() {
         }
     }
     assert!(depths(&deep.trees[2])[0] > depths(&shallow.trees[2])[0]);
+
+    for loose_limit in [1e65, 1e200] {
+        request.buffers[0].max_load_ff = loose_limit;
+        let relaxed = build(&design, &request);
+        assert_eq!(relaxed.design, deep.design, "{loose_limit} fF");
+        assert_eq!(relaxed.trees, deep.trees, "{loose_limit} fF");
+    }
 }
 
 #[test]

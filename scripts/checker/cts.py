@@ -386,30 +386,33 @@ def time_tree(name, placed, sinks, out, work, env):
     return result, found
 
 
-def missing_prerequisite():
-    """Why the external comparison cannot run here: no Docker image of the
-    pinned OpenROAD, or no PDK file. `None` when both are present."""
+def missing_prerequisite(inputs):
+    """The first missing saved input or OpenROAD prerequisite, if any."""
+    for path in inputs:
+        if not path.is_file():
+            return f"the saved placement input {path} is not present"
     image = driver.TOOLS["openroad_image"]
     if not shutil.which("docker"):
         return "docker is not on PATH"
     if subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode:
         return f"the image {image} is not present"
-    for entry in driver.MANIFEST["pdk"]["files"].values():
-        path = driver.pdk_root() / driver.MANIFEST["pdk"]["name"] / entry["path"]
-        if not path.is_file():
-            return f"the PDK file {path} is not present"
     return None
 
 
 def run(design, work, cts):
     """One attempt in a fresh directory. Publishes `<work>/<design>/cts.json`
-    after checking the trees. SERV requires the transition-matched tree."""
+    after checking the trees. SERV requires both extra CTS configurations."""
     published = work / design / "placement.json"
-    if not published.exists():
-        sys.exit(f"no {published}: run `run.py place {design}` into this work directory first")
+    if not published.is_file():
+        print(f"SKIPPED: no {published}; run `run.py place {design}` into this work directory first")
+        return
     placement = json.loads(published.read_text())
     previous = work / design / placement["run_directory"]
     placed = previous / "placement" / "engine" / "placed.def"
+    inputs = [previous / "submission" / name for name in ("tech.lef", "cells.lef", "cells.lib")]
+    if missing := missing_prerequisite((placed, *inputs)):
+        print(f"SKIPPED: {missing}; no clock tree was compared")
+        return
     driver.pinned(placed, placement["engine"]["sha256"])
 
     runs = work / design / "cts-runs"
@@ -419,8 +422,9 @@ def run(design, work, cts):
     out.mkdir()
     driver.openroad_shim(work)
     lef = []
-    for name in ("tech.lef", "cells.lef", "cells.lib"):
-        shutil.copyfile(previous / "submission" / name, out / name)
+    for path in inputs:
+        name = path.name
+        shutil.copyfile(path, out / name)
         driver.pinned(out / name, driver.MANIFEST["pdk"]["files"][name]["sha256"])
         if name.endswith(".lef"):
             lef.append(out / name)
@@ -553,6 +557,20 @@ def run(design, work, cts):
     slew_built = slew_status.returncode == 0
     if design == "serv" and not slew_built:
         stop(f"ariadne-cts refused the slew-bounded design (exit {slew_status.returncode}): {diagnostic}")
+    if slew_built:
+        slew_report = json.loads((out / "engine-slew-report.json").read_text())["summary"]
+        transition = slew_report.get("transition")
+        limit = bounded["max_transition_ps"]
+        if not isinstance(transition, dict):
+            stop("slew-bounded report is missing summary.transition")
+        if transition.get("limit_ps") != limit:
+            stop(f"slew-bounded report must have the requested {limit} ps limit")
+        if transition.get("root_stage") != "modeled" or transition.get("unmodeled_pins") != 0:
+            stop("slew-bounded report must model every receiving pin")
+        worst_by_phase = transition.get("worst_ps")
+        worst = worst_by_phase.get("rebalanced") if isinstance(worst_by_phase, dict) else None
+        if type(worst) not in (int, float) or not 0 <= worst <= limit:
+            stop(f"slew-bounded report must have a rebalanced worst transition within {limit} ps, got {worst!r}")
 
     # The engine, twice: equal inputs must give equal bytes.
     for suffix in ("", "-repeat"):
@@ -612,9 +630,8 @@ def run(design, work, cts):
             "buffers_by_cell": dict(sorted(Counter(b["cell"] for b in figures["buffers"]["items"]).items())),
         }
     if slew_built:
-        figures = json.loads((out / "engine-slew-report.json").read_text())
         summary["engine-slew"]["report"] = {
-            key: figures["summary"].get(key)
+            key: slew_report.get(key)
             for key in ("buffers", "sinks", "latency_fs", "skew_fs", "wirelength_dbu", "detour_dbu", "transition")
         }
     # The timer measures between the library's thresholds; the limit is 10-90 %.
