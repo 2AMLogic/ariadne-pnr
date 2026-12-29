@@ -1,0 +1,591 @@
+"""Buffers the clock net of the engine's SERV placement with `ariadne-cts`
+and with OpenROAD's clock tree synthesis, both from the same placed DEF, and
+times both trees with OpenSTA over estimated wire parasitics.
+`docs/cts-serv-sky130.md` records the results and the method. Run by
+`run.py cts`, after `run.py place` in the same work directory."""
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+import place
+import run as driver
+
+HERE = Path(__file__).resolve().parent
+# The cells both clock tree builders may insert, and the one OpenROAD puts at
+# the root.
+BUFFERS = [f"sky130_fd_sc_hd__clkbuf_{size}" for size in (4, 8, 16)]
+ROOT_BUFFER = BUFFERS[-1]
+# The input transition the linear buffer models are taken at, in ns: a point
+# of the Liberty delay tables' input axis.
+SLEW_NS = 0.122474
+WIRE_LAYER = "met3"
+
+
+# --- Liberty, only as far as the request needs it ---------------------------
+
+
+def group(text, header):
+    """The body of the first Liberty group whose opening matches `header`."""
+    match = re.search(header + r"\s*\{", text)
+    if not match:
+        sys.exit(f"the Liberty library has no group {header}")
+    depth = 1
+    for brace in re.finditer(r"[{}]", text[match.end() :]):
+        depth += 1 if brace[0] == "{" else -1
+        if depth == 0:
+            return text[match.end() : match.end() + brace.start()]
+    sys.exit(f"the Liberty group {header} does not close")
+
+
+def cell_group(liberty, cell):
+    return group(liberty, rf'\bcell \("{re.escape(cell)}"\)')
+
+
+def pin_group(cell, pin):
+    return group(cell, rf'\bpin \("{re.escape(pin)}"\)')
+
+
+def attribute(body, name):
+    match = re.search(rf'^\s*{name} : "?([^";]+)"?;', body, re.M)
+    if not match:
+        sys.exit(f"the Liberty group has no attribute {name}")
+    return match[1]
+
+
+def table(timing, name):
+    """A two-axis table: the input transitions, the loads and the rows."""
+    body = group(timing, rf'\b{name} \("[^"]*"\)')
+
+    def numbers(text):
+        return [float(value) for value in text.split(",")]
+
+    first = numbers(re.search(r'index_1\("([^"]+)"\)', body)[1])
+    second = numbers(re.search(r'index_2\("([^"]+)"\)', body)[1])
+    values = body[body.index("values(") :]
+    return first, second, [numbers(row) for row in re.findall(r'"([^"]+)"', values)]
+
+
+def interpolate(axis, values, at):
+    """Linear interpolation inside the axis; nothing is extrapolated."""
+    for i in range(len(axis) - 1):
+        if axis[i] <= at <= axis[i + 1]:
+            part = (at - axis[i]) / (axis[i + 1] - axis[i])
+            return values[i] + part * (values[i + 1] - values[i])
+    sys.exit(f"{at} is outside the table axis {axis[0]} to {axis[-1]}")
+
+
+def at_slew(data, slew):
+    """The loads of a table and its row at the input transition `slew`."""
+    slews, loads, rows = data
+    return loads, [interpolate(slews, [row[j] for row in rows], slew) for j in range(len(loads))]
+
+
+def fit(points):
+    """The least-squares line through `(x, y)` points: intercept and slope."""
+    n = len(points)
+    mean_x = sum(x for x, _ in points) / n
+    mean_y = sum(y for _, y in points) / n
+    slope = sum((x - mean_x) * (y - mean_y) for x, y in points) / sum(
+        (x - mean_x) ** 2 for x, _ in points
+    )
+    return mean_y - slope * mean_x, slope
+
+
+def load_at_transition(loads, transitions, slew):
+    """The load at which the output transition equals `slew`."""
+    for i in range(len(loads) - 1):
+        if transitions[i] <= slew <= transitions[i + 1]:
+            part = (slew - transitions[i]) / (transitions[i + 1] - transitions[i])
+            return loads[i] + part * (loads[i + 1] - loads[i])
+    sys.exit(f"no load of the table gives an output transition of {slew} ns")
+
+
+def buffer_model(liberty, cell, matched=False, slew=SLEW_NS):
+    """The engine's linear model of a buffer's rising edge. The load limit is
+    the Liberty `max_capacitance`; with `matched` it is the load whose output
+    transition equals the input transition the model is taken at, so a buffer
+    at its limit hands the next one the transition assumed for it. Delay is a
+    least-squares line through `cell_rise` at the table's loads below the limit
+    and at the limit. Returns the request entry and the figures behind it."""
+    body = cell_group(liberty, cell)
+    directions = {
+        name: attribute(pin_group(body, name), "direction")
+        for name in re.findall(r'^\s*pin \("([^"]+)"\)', body, re.M)
+    }
+    inputs = [name for name, direction in directions.items() if direction == "input"]
+    outputs = [name for name, direction in directions.items() if direction == "output"]
+    if len(inputs) != 1 or len(outputs) != 1:
+        sys.exit(f"{cell} is not a buffer")
+    (input_pin,), (output_pin,) = inputs, outputs
+    output = pin_group(body, output_pin)
+    if attribute(output, "function") != f"({input_pin})":
+        sys.exit(f"{cell} does not have a non-inverting function")
+    timing = group(output, r"\btiming \(\)")
+    limit = float(attribute(output, "max_capacitance"))
+    if matched:
+        loads, transitions = at_slew(table(timing, "rise_transition"), slew)
+        limit = min(limit, load_at_transition(loads, transitions, slew))
+    delay_loads, delays = at_slew(table(timing, "cell_rise"), slew)
+    points = [(x, y) for x, y in zip(delay_loads, delays) if x < limit]
+    points.append((limit, interpolate(delay_loads, delays, limit)))
+    intercept, slope = fit(points)
+    # Liberty units are ns and pF, so a slope in ns/pF is in kohm.
+    entry = {
+        "cell": cell,
+        "input": input_pin,
+        "output": output_pin,
+        "input_capacitance_ff": float(attribute(pin_group(body, input_pin), "rise_capacitance")) * 1000,
+        "drive_resistance_ohm": slope * 1000,
+        "intrinsic_delay_fs": intercept * 1e6,
+        "max_load_ff": limit * 1000,
+    }
+    residual = max(abs(intercept + slope * x - y) for x, y in points)
+    return entry, {"cell": cell, "points": len(points), "largest_residual_ps": residual * 1000}
+
+
+def layer_rc(setup, layer):
+    """The resistance (ohm/um) and capacitance (fF/um) that an OpenROAD RC
+    script sets for a layer, its values in kohm/um and pF/um."""
+    match = re.search(
+        rf"^set_layer_rc -layer {layer} -capacitance (\S+) -resistance (\S+)\s*$", setup, re.M
+    )
+    if not match:
+        sys.exit(f"the RC script sets no layer {layer}")
+    return float(match[2]) * 1000, float(match[1]) * 1000
+
+
+# --- DEF connectivity --------------------------------------------------------
+
+
+def section(text, name):
+    """The records of a DEF section, each as its token list."""
+    match = re.search(rf"^{name} (\d+) ;\n(.*?)^END {name}$", text, re.M | re.S)
+    if not match:
+        sys.exit(f"the DEF has no {name} section")
+    records = [record.split() for record in re.split(r"\s;(?=\s|$)", match[2]) if record.strip()]
+    if len(records) != int(match[1]):
+        sys.exit(f"{name} declares {match[1]} records and holds {len(records)}")
+    return records
+
+
+def netlist(text):
+    """Components by master, ports by net and net endpoints of a DEF."""
+    components = {record[1]: record[2] for record in section(text, "COMPONENTS")}
+    ports = {record[1]: record[record.index("NET") + 1] for record in section(text, "PINS")}
+    nets = {}
+    for record in section(text, "NETS"):
+        end = record.index("+") if "+" in record else len(record)
+        terms = record[2:end]
+        if len(terms) % 4 or terms[::4] != ["("] * (len(terms) // 4):
+            sys.exit(f"net {record[1]} does not read")
+        ends = [(terms[i + 1], terms[i + 2]) for i in range(0, len(terms), 4)]
+        if record[1] in nets or len(set(ends)) != len(ends):
+            sys.exit(f"net {record[1]} repeats a net or a connection")
+        nets[record[1]] = set(ends)
+    return components, ports, nets
+
+
+def spelling(end):
+    return end[1] if end[0] == "PIN" else f"{end[0]}/{end[1]}"
+
+
+def compare(before, after, port, buffers):
+    """Whether `after` is `before` with only non-inverting buffers inserted on
+    the clock net of the input port `port`. `buffers` maps each such cell to
+    its `(input, output)` pins. Returns every departure found, in order, and
+    the figures of the walk from the source."""
+    components, ports, nets = netlist(before)
+    new_components, new_ports, new_nets = netlist(after)
+    source = ("PIN", port)
+    clock = ports[port]
+    original_sinks = nets[clock] - {source}
+    found = []
+    for name, master in components.items():
+        if new_components.get(name) != master:
+            found.append(f"original instance {name} is missing or changed its master")
+    added = {name: master for name, master in new_components.items() if name not in components}
+    for name, master in sorted(added.items()):
+        if master not in buffers:
+            found.append(f"added instance {name} of {master} is not a listed buffer")
+    for name, net in ports.items():
+        if name not in new_ports or (net != clock and new_ports[name] != net):
+            found.append(f"port {name} is missing or changed its net")
+    for name in sorted(set(new_ports) - set(ports)):
+        found.append(f"port {name} was added")
+    for name, ends in nets.items():
+        if name != clock and new_nets.get(name) != ends:
+            found.append(f"signal net {name} changed its endpoints")
+    split = {name: ends for name, ends in new_nets.items() if name == clock or name not in nets}
+    holders = Counter(end for ends in new_nets.values() for end in ends)
+    for end, count in sorted(holders.items()):
+        if count > 1:
+            found.append(f"terminal {spelling(end)} is on {count} nets")
+
+    # The walk: from the source's net, through each buffer to the net its
+    # output drives.
+    home = {end: name for name, ends in split.items() for end in ends}
+    reached = Counter()
+    visited_nets, visited_buffers = set(), set()
+    depths = {}
+    pending = [(home.get(source), source, 0)]
+    while pending:
+        net, driving, depth = pending.pop()
+        if net is None:
+            found.append(f"driver {spelling(driving)} is on no clock net")
+            continue
+        if net in visited_nets:
+            found.append(f"clock net {net} is reached twice: a cycle or a driver conflict")
+            continue
+        visited_nets.add(net)
+        for end in sorted(split[net] - {driving}):
+            name, pin = end
+            master = added.get(name)
+            if master in buffers:
+                into, out = buffers[master]
+                if pin != into:
+                    found.append(f"driver conflict on {net}: {spelling(end)}")
+                elif name in visited_buffers:
+                    found.append(f"buffer {name} is reached twice")
+                else:
+                    visited_buffers.add(name)
+                    output = (name, out)
+                    pending.append((home.get(output), output, depth + 1))
+            elif end in original_sinks:
+                reached[end] += 1
+                depths[spelling(end)] = depth
+            else:
+                found.append(f"clock net {net} has an additional load {spelling(end)}")
+    for end in sorted(original_sinks):
+        if reached[end] != 1:
+            found.append(f"clock sink {spelling(end)} is reached {reached[end]} times")
+    for name in sorted(set(split) - visited_nets):
+        found.append(f"net {name} is disconnected from the clock source")
+    for name in sorted(set(added) - visited_buffers):
+        found.append(f"added instance {name} is not on the clock tree")
+    return {
+        "verdict": "passed" if not found else "failed",
+        "departures": len(found),
+        "first_departures": found[:20],
+        "original_sinks": len(original_sinks),
+        "sinks_reached": len(reached),
+        "added_instances": dict(sorted(Counter(added.values()).items())),
+        "clock_nets": len(split),
+        "buffers_per_path": sorted(set(depths.values())),
+    }
+
+
+# --- Timing ------------------------------------------------------------------
+
+
+def arrivals(log, sinks):
+    """The rising-edge arrival at each of `sinks` from `time-clock.tcl`, in
+    ns, and every sink without one. The smallest and largest analysis
+    arrivals must agree: a tree has one path to a pin."""
+    rows = {}
+    for pin, low, high in re.findall(r"^ARIADNE ARRIVAL (\S+) (\S+) (\S+) \S+$", log, re.M):
+        rows[pin] = (low, high)
+    found, missing = {}, []
+    for pin in sinks:
+        try:
+            low, high = (float(value) for value in rows[pin])
+        except (KeyError, ValueError):
+            missing.append(pin)
+            continue
+        if not (abs(low) < 1e6 and abs(high) < 1e6 and abs(high - low) < 1e-6):
+            missing.append(pin)
+            continue
+        found[pin] = high
+    return found, missing, sorted(set(rows) - set(sinks))
+
+
+def largest_slew(log):
+    """The largest rise transition `time-clock.tcl` printed for a clock pin,
+    in ns."""
+    return max(float(value) for value in re.findall(r"^ARIADNE ARRIVAL \S+ \S+ \S+ (\S+)$", log, re.M))
+
+
+def added_loads(before, after):
+    """The added instances that are on a net only as its load: every one of
+    their other pins is unconnected, so they drive nothing."""
+    components, _, _ = netlist(before)
+    new_components, _, nets = netlist(after)
+    pins = Counter(name for ends in nets.values() for name, _ in ends)
+    return dict(
+        sorted(
+            Counter(
+                master for name, master in new_components.items() if name not in components and pins[name] == 1
+            ).items()
+        )
+    )
+
+
+def spread(values, unit):
+    low, high = min(values), max(values)
+    return {f"min_{unit}": low, f"max_{unit}": high, f"skew_{unit}": high - low}
+
+
+# --- The experiment ----------------------------------------------------------
+
+
+def openroad(name, script, out, work, env):
+    _, log = driver.measured(name, ["openroad", "-no_init", "-exit", script], out, work, extra_env=env)
+    return log
+
+
+def time_tree(name, placed, sinks, out, work, env):
+    log = openroad(f"time-{name}", "time-clock.tcl", out, work, env | {"OPENROAD_CHECKER_DEF": str(placed)})
+    found, missing, extra = arrivals(log, sinks)
+    (out / f"arrivals-{name}.json").write_text(json.dumps(found, indent=2) + "\n")
+    result = {
+        "sinks_expected": len(sinks),
+        "sinks_timed": len(found),
+        "missing_or_unclocked": missing,
+        "unexpected_register_clock_pins": extra,
+        "parasitic_warnings": sorted(set(re.findall(r"^\[(?:WARNING|ERROR) [A-Z]+-\d+\].*$", log, re.M)))[:20],
+    }
+    if found:
+        result |= spread(found.values(), "ns") | {"largest_clock_slew_ns": largest_slew(log)}
+    return result, found
+
+
+def run(design, work, cts):
+    """One attempt in a fresh directory. Publishes `<work>/<design>/cts.json`
+    once both trees are legal, connected and timed at every sink."""
+    published = work / design / "placement.json"
+    if not published.exists():
+        sys.exit(f"no {published}: run `run.py place {design}` into this work directory first")
+    placement = json.loads(published.read_text())
+    previous = work / design / placement["run_directory"]
+    placed = previous / "placement" / "engine" / "placed.def"
+    driver.pinned(placed, placement["engine"]["sha256"])
+
+    runs = work / design / "cts-runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=runs))
+    out = attempt / "cts"
+    out.mkdir()
+    driver.openroad_shim(work)
+    lef = []
+    for name in ("tech.lef", "cells.lef", "cells.lib"):
+        shutil.copyfile(previous / "submission" / name, out / name)
+        driver.pinned(out / name, driver.MANIFEST["pdk"]["files"][name]["sha256"])
+        if name.endswith(".lef"):
+            lef.append(out / name)
+    for name in ("cts-openroad.tcl", "cts-rc.tcl", "time-clock.tcl", "check-placement.tcl"):
+        shutil.copyfile(HERE / name, out / name)
+    shutil.copyfile(placed, out / "placed.def")
+    placed = out / "placed.def"
+
+    text = placed.read_text()
+    constraints = json.loads((HERE / "designs" / design / "floorplan.json").read_text())["constraints"]
+    port = constraints["clock_port"]
+    components, ports, nets = netlist(text)
+    net = ports[port]
+    ends = nets[net] - {("PIN", port)}
+    liberty = (out / "cells.lib").read_text()
+    pins, flops = {}, set()
+    for name, master in components.items():
+        if re.search(r"^\s*ff \(", cell_group(liberty, master), re.M):
+            flops.add(name)
+    for name, pin in ends:
+        if name == "PIN":
+            sys.exit(f"clock net {net} drives the port {pin}; no capacitance is chosen for a port")
+        master = components[name]
+        body = pin_group(cell_group(liberty, master), pin)
+        pins[master, pin] = float(attribute(body, "rise_capacitance")) * 1000
+    sinks = sorted(spelling(end) for end in ends)
+    clocked = {name for name, _ in ends}
+
+    env = {
+        "OPENROAD_CHECKER_LEF": " ".join(str(path) for path in lef),
+        "OPENROAD_CHECKER_LIB": str(out / "cells.lib"),
+        "OPENROAD_CHECKER_RC": driver.TOOLS["layer_rc"],
+        "OPENROAD_CHECKER_CLOCK_PORT": port,
+        "OPENROAD_CHECKER_PERIOD": str(constraints["clock_period_ns"]),
+    }
+    setup = openroad("layer-rc", "cts-rc.tcl", out, work, env)
+    resistance, capacitance = layer_rc(setup, WIRE_LAYER)
+    dbu = int(re.search(r"^UNITS DISTANCE MICRONS (\d+) ;$", text, re.M)[1])
+    models = [buffer_model(liberty, cell) for cell in BUFFERS]
+    request = {
+        "schema": "ariadne-pnr/cts-request/1",
+        "net": net,
+        "wire": {
+            "resistance_ohm_per_dbu": resistance / dbu,
+            "capacitance_ff_per_dbu": capacitance / dbu,
+        },
+        "buffers": [entry for entry, _ in models],
+        "pin_capacitance_ff": [
+            {"cell": cell, "pin": pin, "capacitance_ff": value} for (cell, pin), value in sorted(pins.items())
+        ],
+    }
+    (out / "request.json").write_text(json.dumps(request, indent=2) + "\n")
+
+    summary = {
+        "design": design,
+        "versions": {
+            "openroad": place.version(work, "openroad", "-version"),
+            "rustc": place.version(work, "rustc", "--version"),
+        },
+        "input": {
+            "sha256": driver.sha256(placed),
+            "components": len(components),
+            "clock_net": net,
+            "clock_sinks": len(sinks),
+            "flip_flops": len(flops),
+            "flip_flops_off_the_clock_net": sorted(flops - clocked),
+            "clock_loads_that_are_not_flip_flops": sorted(clocked - flops),
+        },
+        "model": {
+            "slew_ns": SLEW_NS,
+            "wire_layer": WIRE_LAYER,
+            "wire": request["wire"],
+            "buffers": request["buffers"],
+            "fit": [figures for _, figures in models],
+            "sink_capacitance_ff": {f"{cell}/{pin}": value for (cell, pin), value in sorted(pins.items())},
+        },
+    }
+
+    def stop(reason):
+        summary["failure"] = reason
+        (out / "cts.json").write_text(json.dumps(summary, indent=2) + "\n")
+        sys.exit(f"{reason}; see {out}")
+
+    # The same request with the tighter load limits, recorded whatever the
+    # engine makes of it.
+    matched = request | {"buffers": [buffer_model(liberty, cell, matched=True)[0] for cell in BUFFERS]}
+    (out / "request-matched.json").write_text(json.dumps(matched, indent=2) + "\n")
+    command = [
+        str(cts), *place.lef_arguments(lef), "--def", str(placed),
+        "--request", str(out / "request-matched.json"),
+        "--def-out", str(out / "engine-matched.def"),
+        "--output", str(out / "engine-matched-report.json"),
+    ]  # fmt: skip
+    status = subprocess.run(command, capture_output=True, text=True, env=driver.environment(work))
+    (out / "engine-matched.err").write_text(status.stderr)
+    summary["transition_matched_limits"] = {
+        "max_load_ff": {entry["cell"]: entry["max_load_ff"] for entry in matched["buffers"]},
+        "exit": status.returncode,
+        "diagnostic": status.stderr.strip(),
+    }
+
+    # The engine, twice: equal inputs must give equal bytes.
+    for suffix in ("", "-repeat"):
+        command = [
+            str(cts), *place.lef_arguments(lef), "--def", str(placed),
+            "--request", str(out / "request.json"),
+            "--def-out", str(out / f"engine{suffix}.def"),
+            "--output", str(out / f"engine-report{suffix}.json"),
+        ]  # fmt: skip
+        status = subprocess.run(command, capture_output=True, text=True, env=driver.environment(work))
+        (out / f"engine{suffix}.err").write_text(status.stderr)
+        if status.returncode:
+            stop(f"ariadne-cts refused the design (exit {status.returncode}): {status.stderr.strip()}")
+    for name in ("engine{}.def", "engine-report{}.json"):
+        if (out / name.format("")).read_bytes() != (out / name.format("-repeat")).read_bytes():
+            stop("two runs of ariadne-cts wrote different outputs")
+
+    openroad(
+        "cts-openroad", "cts-openroad.tcl", out, work,
+        env | {
+            "OPENROAD_CHECKER_DEF": str(placed),
+            "OPENROAD_CHECKER_OUT": str(out / "openroad.def"),
+            "OPENROAD_CHECKER_BUFFERS": " ".join(BUFFERS),
+            "OPENROAD_CHECKER_ROOT": ROOT_BUFFER,
+        },
+    )  # fmt: skip
+
+    buffer_pins = {entry["cell"]: (entry["input"], entry["output"]) for entry in request["buffers"]}
+    report = json.loads((out / "engine-report.json").read_text())
+    timed = {}
+    for name in ("engine", "openroad"):
+        tree = out / f"{name}.def"
+        log = openroad(
+            f"check-{name}", "check-placement.tcl", out, work, env | {"OPENROAD_CHECKER_DEF": str(tree)}
+        )
+        figures, timed[name] = time_tree(name, tree, sinks, out, work, env)
+        summary[name] = {
+            "sha256": driver.sha256(tree),
+            "check_placement": place.check_verdict(log),
+            "connectivity": compare(text, tree.read_text(), port, buffer_pins),
+            "added_loads_driving_nothing": added_loads(text, tree.read_text()),
+            "moved_original_instances": moved(text, tree.read_text()),
+            "timing": figures,
+        }
+    listed = report["sinks"]
+    summary["engine"] |= {
+        "report": {
+            "buffers": report["summary"]["buffers"],
+            "sinks": report["summary"]["sinks"],
+            "sinks_omitted": listed["omitted"],
+            "latency_fs": report["summary"]["latency_fs"],
+            "skew_fs": report["summary"]["skew_fs"],
+            "wirelength_dbu": report["summary"]["wirelength_dbu"],
+            "detour_dbu": report["summary"]["detour_dbu"],
+            "buffers_by_cell": dict(sorted(Counter(b["cell"] for b in report["buffers"]["items"]).items())),
+        }
+    }
+    # Each listed sink of the engine report beside both external arrivals.
+    per_pin = [
+        {
+            "pin": sink["pin"],
+            **{f"elmore_{phase}_ns": value / 1e6 for phase, value in sink["arrival_fs"].items()},
+            "external_engine_ns": timed["engine"].get(sink["pin"]),
+            "external_openroad_ns": timed["openroad"].get(sink["pin"]),
+        }
+        for sink in listed["items"]
+    ]
+    (out / "per-pin.json").write_text(json.dumps(per_pin, indent=2) + "\n")
+    summary["elmore_spread"] = {
+        phase: spread([row[f"elmore_{phase}_ns"] for row in per_pin], "ns")
+        for phase in ("designed", "legalized", "rebalanced")
+    }
+    errors = [
+        row["external_engine_ns"] - row["elmore_rebalanced_ns"]
+        for row in per_pin
+        if row["external_engine_ns"] is not None
+    ]
+    if errors:
+        summary["external_minus_rebalanced_ns"] = {"min": min(errors), "max": max(errors)}
+
+    summary["run_directory"] = str(attempt.relative_to(work / design))
+    failed = [
+        f"{name}: {what}"
+        for name in ("engine", "openroad")
+        for what, bad in (
+            ("check_placement", summary[name]["check_placement"]["verdict"] != "passed"),
+            # The reference may add cells of its own; only its sinks must hold.
+            ("connectivity", name == "engine" and summary[name]["connectivity"]["verdict"] != "passed"),
+            ("untimed sinks", bool(summary[name]["timing"]["missing_or_unclocked"])),
+        )
+        if bad
+    ]
+    if not summary["engine"]["report"]["buffers"]:
+        failed.append("engine: no buffer inserted")
+    if failed:
+        stop(", ".join(failed))
+    result = json.dumps(summary, indent=2) + "\n"
+    (out / "cts.json").write_text(result)
+    print(result, end="")
+    pending = attempt / "cts.json.tmp"
+    pending.write_text(result)
+    pending.replace(work / design / "cts.json")
+
+
+def moved(before, after):
+    """How many original instances changed location or orientation."""
+
+    def places(text):
+        return {
+            record[1]: record[record.index("(") : record.index("(") + 5]
+            for record in section(text, "COMPONENTS")
+        }
+
+    new = places(after)
+    return sum(new.get(name) != at for name, at in places(before).items())

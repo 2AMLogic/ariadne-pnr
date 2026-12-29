@@ -459,10 +459,8 @@ pub struct Access {
     /// Draw every rectangle on the node's layer, in twice the DEF database
     /// units. Strokes come first, followed by any corner or landing fill.
     /// A via landing can require several connected pad rectangles. An
-    /// [`AccessKind::Offset`] holds its via's pads on the node's layer and
-    /// then its wire, last so that a reader keeping one `RECT` of a point
-    /// keeps the one the via does not draw; the via's other shapes are those
-    /// of its definition.
+    /// [`AccessKind::Offset`] holds its wire and then its via's pads on the
+    /// node's layer; the via's other shapes are those of its definition.
     pub shapes: Vec<[i128; 4]>,
 }
 
@@ -4280,11 +4278,8 @@ impl<'a> Derive<'a> {
                     else {
                         continue;
                     };
-                    let shapes: Vec<Rect> = placed
-                        .iter()
-                        .filter(|s| s.layer == layer)
-                        .map(|s| s.rect)
-                        .chain([wire])
+                    let shapes: Vec<Rect> = std::iter::once(wire)
+                        .chain(placed.iter().filter(|s| s.layer == layer).map(|s| s.rect))
                         .collect();
                     self.reserve_stub_vias(ctx, net, node, &shapes, opened);
                     charge_access(remaining, placed.len() + 1)?;

@@ -4322,8 +4322,8 @@ fn a_pin_narrower_than_its_track_wire_is_reached_by_a_via_off_the_track() {
                 x: 700,
                 y: 565
             },
-            // The `M1` pad of the via, then the wire back to the node.
-            shapes: vec![r(615, 480, 785, 650), r(630, 440, 770, 635)],
+            // The wire back to the node, then the `M1` pad of the via.
+            shapes: vec![r(630, 440, 770, 635), r(615, 480, 785, 650)],
         }
     );
     for access in &pin.access {

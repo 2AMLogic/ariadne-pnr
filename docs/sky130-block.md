@@ -258,19 +258,16 @@ copy of the DEF by hand. These are diagnostics, not results of the flow:
 
 - `route::flow::route` stops at `Detailed(TooManyGuideChecks)`.
 - `route::inputs::Inputs::route`, unguided, on all 62 signal nets does not
-  converge: 44 findings (conflicts and shared nodes) after 50 iterations, 36
-  after 500.
+  converge: 18 conflicts and shared nodes after 50 iterations, 11 after 500
+  (unverified-rule notices not counted).
 - On the 14 nets of the 15 pins alone (32 nets derived, since other pins
-  assigned to nets remain), 500 iterations leave one conflicting pair, between
-  attachments of neighbouring `_58_` pins, which have one `met1` track to
-  share. Leaving out either `_19_` or `_10_`, the rest routes in 2 or 3
-  iterations. OpenROAD `drt::check_drc` on those two DEFs reports no short and
-  no finding that names two nets or lies on `li1` or `mcon`; it reports
-  same-net `Metal Spacing` notches on `met1` and `met2` between via pads on
-  adjacent tracks, which the engine already lists as unverified same-net
-  spacing. It
-  reads only the last `RECT` of a one-point wire (#278), so an off-track
-  attachment writes its stub last.
+  assigned to nets remain), 500 iterations leave two conflicts, both between
+  `_10_` and `_19_` at attachments of neighbouring `_58_` pins, which have one
+  `met1` track to share. Leaving out either net, the rest routes in 2 or 3
+  iterations. OpenROAD `drt::check_drc` on those two DEFs reports only
+  `Metal Spacing` on `met1` and `met2`, each naming a single net: notches
+  between via pads on adjacent tracks, which the engine already lists as
+  unverified same-net spacing.
 
 So routing the block still needs more than #277: the guide-check limit and
 the convergence of the detailed route are open. Via rules and timing on a
