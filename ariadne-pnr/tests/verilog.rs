@@ -229,6 +229,32 @@ fn inout_and_shorted_input_ports_are_reported() {
 }
 
 #[test]
+fn inputs_shorted_on_a_net_that_no_input_names_are_reported() {
+    // A wire, and an output port, name the net of two input ports.
+    let written = write(&design(
+        "",
+        &[],
+        &[
+            &pin("a", "n", "INPUT"),
+            &pin("b", "n", "INPUT"),
+            &pin("m", "m", "OUTPUT"),
+            &pin("c", "m", "INPUT"),
+            &pin("d", "m", "INPUT"),
+        ],
+        &[],
+    ));
+    for line in [
+        "  assign n = a;",
+        "  assign n = b;",
+        "  assign m = c;",
+        "  assign m = d;",
+    ] {
+        has(&written, line);
+    }
+    assert_eq!(codes(&written), ["inputs_shorted"; 2]);
+}
+
+#[test]
 fn a_wire_whose_name_is_taken_is_renamed_and_reported() {
     // A top-level pin moved off the net of its name, as repair does, and an
     // instance with the name of a net.

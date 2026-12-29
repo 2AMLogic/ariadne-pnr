@@ -481,7 +481,8 @@ pub fn netlist(
                 wire
             }
         };
-        let base_input = base.is_some_and(|base| ports[base].2 == "input");
+        // Whether an input port already drives the net.
+        let mut driven = base.is_some_and(|base| ports[base].2 == "input");
         for (i, (pin, expression, keyword)) in ports.iter().enumerate() {
             if base == Some(i) {
                 continue;
@@ -498,12 +499,15 @@ pub fn netlist(
                     &pin.name,
                     "an inout port is joined by a directional assign",
                 );
-            } else if *keyword == "input" && base_input {
-                report.diagnose(
-                    "inputs_shorted",
-                    &pin.name,
-                    "two input ports are on one net",
-                );
+            } else if *keyword == "input" {
+                if driven {
+                    report.diagnose(
+                        "inputs_shorted",
+                        &pin.name,
+                        "two input ports are on one net",
+                    );
+                }
+                driven = true;
             }
         }
     }
