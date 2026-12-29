@@ -35,6 +35,10 @@ design from coarse GCell routes through their guides to `+ ROUTED` wiring
 in the DEF, with a bounded JSON report
 ([`ariadne-pnr/README.md`](ariadne-pnr/README.md)).
 
+The `ariadne-init-floorplan` command makes the floorplan DEF a flow starts
+from, out of a mapped flat Verilog netlist and LEF
+([`ariadne-pnr/README.md`](ariadne-pnr/README.md#floorplan-from-a-netlist)).
+
 The `ariadne-power` command writes supply rails, straps and vias into the DEF
 as `SPECIALNETS`, ahead of signal routing
 ([`ariadne-pnr/README.md`](ariadne-pnr/README.md#power-grid)).

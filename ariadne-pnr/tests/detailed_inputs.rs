@@ -9,7 +9,7 @@ use ariadne_pnr::check;
 use ariadne_pnr::def;
 use ariadne_pnr::gds::{self, LayerMap};
 use ariadne_pnr::lef;
-use ariadne_pnr::route::detailed::{AccessId, Direction, Move, Node, Options, Rect};
+use ariadne_pnr::route::detailed::{AccessId, DetailedError, Direction, Move, Node, Options, Rect};
 use ariadne_pnr::route::flow;
 use ariadne_pnr::route::inputs::{
     derive, Access, AccessKind, Error, Inputs, Source, Status, MAX_FINDINGS,
@@ -3590,21 +3590,85 @@ fn a_dead_end_via_leaves_the_adjacent_track_jog_available() {
 #[test]
 fn remote_dense_tracks_do_not_shorten_a_local_access_jog() {
     let tracks = ONE_CROSSING.replace("Y 100 DO 1", "Y 100 DO 2");
-    let pins = HV_PINS
-        .replace("+ LAYER V", "+ LAYER H")
-        .replace("( 50 100 )", "( 100 150 )")
-        .replace("( 100 50 )", "( 180 100 )");
     let library = lef::parse(SPARSE).unwrap();
-    for remote in ["", "TRACKS Y 3000 DO 2 STEP 30 LAYER H ;"] {
-        let design = format!("{HEADER}{tracks}{remote} {pins}");
-        let inputs = derive(&def::validate(&design, &library).unwrap(), &library).unwrap();
-        assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
-        let routed = inputs.route(&Options::default()).unwrap();
-        assert!(routed.success);
-        assert_eq!((routed.vias, routed.wirelength), (0, 120));
-        let drawn = physical_connectivity(SPARSE, &design, &["H", "V"], &inputs, &routed.routes);
-        assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+    // At y = 600 each jog is longer than the access reach of the guided flow
+    // beside the remote tracks, 16 steps of 30. One GCell lets it lie in the
+    // net's guide, which holds the cells of its candidates' nodes alone.
+    let one_cell = "GCELLGRID X 0 DO 2 STEP 3080 ; GCELLGRID Y 0 DO 2 STEP 3400 ; ";
+    for (y, grid, length) in [(150, "", 120), (600, one_cell, 570)] {
+        let pins = HV_PINS
+            .replace("+ LAYER V", "+ LAYER H")
+            .replace("( 50 100 )", &format!("( 100 {y} )"))
+            .replace("( 100 50 )", "( 180 100 )");
+        for remote in ["", "TRACKS Y 3000 DO 2 STEP 30 LAYER H ;"] {
+            let text = format!("{HEADER}{grid}{tracks}{remote} {pins}");
+            let design = def::validate(&text, &library).unwrap();
+            let inputs = derive(&design, &library).unwrap();
+            assert!(inputs.findings.is_empty(), "{:?}", inputs.findings);
+            let routed = inputs.route(&Options::default()).unwrap();
+            assert!(routed.success);
+            assert_eq!((routed.vias, routed.wirelength), (0, length));
+            let drawn = physical_connectivity(SPARSE, &text, &["H", "V"], &inputs, &routed.routes);
+            assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
+
+            let guided = flow::route(&design, &library, &flow::Options::default()).unwrap();
+            let net = &guided.report.nets[0];
+            assert_eq!((net.vias, net.wirelength), (0, length));
+        }
     }
+}
+
+/// A net left out by the first build of the guided flow, for want of a track
+/// cut from its grid, would be one net more than it has guides in the second.
+#[test]
+fn the_guided_flow_guides_every_net_it_routes() {
+    let tech = &SPARSE[..SPARSE.find("VIA HV").unwrap()];
+    let library = lef::parse(&format!("{tech}END LIBRARY")).unwrap();
+    let design = format!(
+        "{HEADER}GCELLGRID X 0 DO 5 STEP 770 ; GCELLGRID Y 0 DO 6 STEP 680 ;
+         TRACKS Y 100 DO 1 STEP 10 LAYER H ; TRACKS Y 150 DO 1 STEP 10 LAYER H ;
+         TRACKS X 100 DO 1 STEP 10 LAYER V ; TRACKS X 1100 DO 1 STEP 10 LAYER V ;
+         PINS 3 ;
+         - a + NET n + LAYER H ( -5 -5 ) ( 5 5 ) + FIXED ( 70 150 ) N ;
+         - b + NET n + LAYER H ( -5 -5 ) ( 5 5 ) + FIXED ( 130 150 ) N ;
+         - c + NET m + LAYER H ( -5 -5 ) ( 5 5 ) + FIXED ( 100 75 ) N ; END PINS
+         NETS 2 ; - n ( PIN a ) ( PIN b ) ; - m ( PIN c ) ; END NETS END DESIGN"
+    );
+    let design = def::validate(&design, &library).unwrap();
+    let options = flow::Options::default();
+    let prepared = flow::guided_inputs(&design, &library, &options).unwrap();
+    assert_eq!(prepared.guides.nets.len(), prepared.inputs.nets.len());
+    flow::route(&design, &library, &options).unwrap();
+}
+
+#[test]
+fn guided_inputs_whose_layers_or_vias_changed_are_refused() {
+    let library = lef::parse(SPARSE).unwrap();
+    let design = format!("{HEADER}{ONE_CROSSING}{HV_PINS}");
+    let design = def::validate(&design, &library).unwrap();
+    let prepared = flow::guided_inputs(&design, &library, &flow::Options::default()).unwrap();
+    let inputs = prepared.inputs;
+    inputs.graph().unwrap();
+
+    let mut track = inputs.clone();
+    track.layers[0].tracks.push(3200);
+    let mut stop = inputs.clone();
+    stop.layers[0].stops.push(3200);
+    let mut direction = inputs.clone();
+    direction.layers[0].direction = Direction::Vertical;
+    let mut via = inputs.clone();
+    let mut copy = via.vias[0].clone();
+    copy.name.push('2');
+    via.vias.push(copy);
+    for changed in [track, stop, direction, via] {
+        assert_eq!(changed.graph().unwrap_err(), DetailedError::StaleGraph);
+    }
+
+    // A cost changes no move.
+    let mut cost = inputs;
+    cost.layers[0].wire_cost += 1;
+    cost.vias[0].cost += 1;
+    cost.graph().unwrap();
 }
 
 #[test]
@@ -4368,6 +4432,27 @@ fn a_pin_narrower_than_its_track_wire_is_reached_by_a_via_off_the_track() {
     let report = gds::Report::new(&read_back, &stream, &stream.gdsii().unwrap());
     assert_eq!(report.vias as u64, net.vias);
     assert!(report.layers.contains(&((2, 0), 2)), "one V1 cut per pin");
+}
+
+#[test]
+fn the_sparse_guided_flow_keeps_off_track_via_access() {
+    // The same pins on a larger grid leave room to prune moves far from them.
+    let header = HEADER.replace("( 3080 3400 )", "( 12000 13600 )");
+    let tracks = TRACKS
+        .replace("DO 10 STEP", "DO 40 STEP")
+        .replace("DO 11 STEP", "DO 43 STEP")
+        .replace("DO 5 STEP", "DO 20 STEP");
+    let design = def::parse(&format!("{header}{tracks}{NARROW}END DESIGN")).unwrap();
+    let library = library(TECH);
+    let options = flow::Options::default();
+    let whole = derive(&design, &library).unwrap();
+    let guided = flow::guided_inputs(&design, &library, &options).unwrap();
+    assert!(guided.inputs.counts.moves < whole.counts.moves);
+
+    let routed = flow::route(&design, &library, &options).expect("both pin-layer pads are guided");
+    assert_eq!(routed.report.nets[0].vias, 2, "one via in each pin");
+    let drawn = def_geometry(TECH, Some(&narrow_cells()), &routed.design);
+    assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
 }
 
 #[test]

@@ -1,7 +1,10 @@
 //! What the stage commands (`ariadne-place-pins`, `ariadne-place`,
+//! What the stage commands (`ariadne-place-pins`, `ariadne-place`,
 //! `ariadne-repair`, `ariadne-cts`, `ariadne-route`, `ariadne-fill`,
-//! `ariadne-tap` and `ariadne-gds`) share arguments, LEF and DEF loading,
-//! and publication of their outputs as one set.
+//! `ariadne-tap` and `ariadne-gds`) share: the arguments every design takes,
+//! the reading of its LEF files and its DEF, and the writing of its outputs as
+//! one set. `ariadne-init-floorplan` reads no DEF and uses the library, output
+//! and usage parts.
 //! Each command includes it with `#[path = "cli/mod.rs"] mod cli;`, as the
 //! tests include their `common.rs`.
 #![allow(dead_code)]

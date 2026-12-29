@@ -1,0 +1,203 @@
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+MANUFACTURINGGRID 0.005 ;
+
+# An original technology for an SG13G2-like seven-metal stack. Database unit,
+# layer directions, pitches, offsets, widths, spacings, cut sizes, cut
+# spacings and enclosures are those of IHP-Open-PDK, revision
+# e73adb4045731ddec21634146d536380057f6a26, file
+# ihp-sg13g2/libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef (Apache-2.0); the
+# site is the CoreSite of sg13g2_stdcell.lef beside it. Only those values are
+# used: no statement or via of the published files is copied. Left out:
+# AREA, MAXWIDTH, MINIMUMCUT, density, antenna, parasitic and ADJACENTCUTS
+# rules. Each via below is one cut with pads derived from the enclosures and
+# layer widths.
+
+LAYER Metal1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.48 0.42 ;
+  OFFSET 0 0 ;
+  WIDTH 0.16 ;
+  SPACINGTABLE PARALLELRUNLENGTH 0 1 10
+    WIDTH 0 0.18 0.18 0.18
+    WIDTH 0.3 0.18 0.22 0.22
+    WIDTH 10 0.18 0.22 0.6 ;
+END Metal1
+
+LAYER Via1
+  TYPE CUT ;
+  WIDTH 0.19 ;
+  SPACING 0.22 ;
+  ENCLOSURE BELOW 0.01 0.05 ;
+  ENCLOSURE ABOVE 0.005 0.05 ;
+END Via1
+
+LAYER Metal2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.48 0.42 ;
+  OFFSET 0 0 ;
+  WIDTH 0.2 ;
+  SPACINGTABLE PARALLELRUNLENGTH 0 1 10
+    WIDTH 0 0.21 0.21 0.21
+    WIDTH 0.39 0.21 0.24 0.24
+    WIDTH 10 0.21 0.24 0.6 ;
+END Metal2
+
+LAYER Via2
+  TYPE CUT ;
+  WIDTH 0.19 ;
+  SPACING 0.22 ;
+  ENCLOSURE 0.005 0.05 ;
+END Via2
+
+LAYER Metal3
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.48 0.42 ;
+  OFFSET 0 0 ;
+  WIDTH 0.2 ;
+  SPACINGTABLE PARALLELRUNLENGTH 0 1 10
+    WIDTH 0 0.21 0.21 0.21
+    WIDTH 0.39 0.21 0.24 0.24
+    WIDTH 10 0.21 0.24 0.6 ;
+END Metal3
+
+LAYER Via3
+  TYPE CUT ;
+  WIDTH 0.19 ;
+  SPACING 0.22 ;
+  ENCLOSURE 0.005 0.05 ;
+END Via3
+
+LAYER Metal4
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 0.48 0.42 ;
+  OFFSET 0 0 ;
+  WIDTH 0.2 ;
+  SPACINGTABLE PARALLELRUNLENGTH 0 1 10
+    WIDTH 0 0.21 0.21 0.21
+    WIDTH 0.39 0.21 0.24 0.24
+    WIDTH 10 0.21 0.24 0.6 ;
+END Metal4
+
+LAYER Via4
+  TYPE CUT ;
+  WIDTH 0.19 ;
+  SPACING 0.22 ;
+  ENCLOSURE 0.005 0.05 ;
+END Via4
+
+LAYER Metal5
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 0.48 0.42 ;
+  OFFSET 0 0 ;
+  WIDTH 0.2 ;
+  SPACINGTABLE PARALLELRUNLENGTH 0 1 10
+    WIDTH 0 0.21 0.21 0.21
+    WIDTH 0.39 0.21 0.24 0.24
+    WIDTH 10 0.21 0.24 0.6 ;
+END Metal5
+
+LAYER TopVia1
+  TYPE CUT ;
+  WIDTH 0.42 ;
+  SPACING 0.42 ;
+  ENCLOSURE BELOW 0.1 0.1 ;
+  ENCLOSURE ABOVE 0.42 0.42 ;
+END TopVia1
+
+LAYER TopMetal1
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  PITCH 3.28 3.28 ;
+  OFFSET 1.64 1.64 ;
+  WIDTH 1.64 ;
+  SPACING 1.64 ;
+END TopMetal1
+
+LAYER TopVia2
+  TYPE CUT ;
+  WIDTH 0.9 ;
+  SPACING 1.06 ;
+  ENCLOSURE BELOW 0.5 0.5 ;
+  ENCLOSURE ABOVE 0.5 0.5 ;
+END TopVia2
+
+LAYER TopMetal2
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  PITCH 4 4 ;
+  OFFSET 2 2 ;
+  WIDTH 2 ;
+  SPACINGTABLE PARALLELRUNLENGTH 0 50
+    WIDTH 0 2 2
+    WIDTH 5 2 5 ;
+END TopMetal2
+
+VIA SgVia1 DEFAULT
+  LAYER Metal1 ;
+    RECT -0.145 -0.105 0.145 0.105 ;
+  LAYER Via1 ;
+    RECT -0.095 -0.095 0.095 0.095 ;
+  LAYER Metal2 ;
+    RECT -0.1 -0.145 0.1 0.145 ;
+END SgVia1
+
+VIA SgVia2 DEFAULT
+  LAYER Metal2 ;
+    RECT -0.1 -0.145 0.1 0.145 ;
+  LAYER Via2 ;
+    RECT -0.095 -0.095 0.095 0.095 ;
+  LAYER Metal3 ;
+    RECT -0.145 -0.1 0.145 0.1 ;
+END SgVia2
+
+VIA SgVia3 DEFAULT
+  LAYER Metal3 ;
+    RECT -0.145 -0.1 0.145 0.1 ;
+  LAYER Via3 ;
+    RECT -0.095 -0.095 0.095 0.095 ;
+  LAYER Metal4 ;
+    RECT -0.1 -0.145 0.1 0.145 ;
+END SgVia3
+
+VIA SgVia4 DEFAULT
+  LAYER Metal4 ;
+    RECT -0.1 -0.145 0.1 0.145 ;
+  LAYER Via4 ;
+    RECT -0.095 -0.095 0.095 0.095 ;
+  LAYER Metal5 ;
+    RECT -0.145 -0.1 0.145 0.1 ;
+END SgVia4
+
+VIA SgTopVia1 DEFAULT
+  LAYER Metal5 ;
+    RECT -0.31 -0.31 0.31 0.31 ;
+  LAYER TopVia1 ;
+    RECT -0.21 -0.21 0.21 0.21 ;
+  LAYER TopMetal1 ;
+    RECT -0.82 -0.82 0.82 0.82 ;
+END SgTopVia1
+
+VIA SgTopVia2 DEFAULT
+  LAYER TopMetal1 ;
+    RECT -0.95 -0.95 0.95 0.95 ;
+  LAYER TopVia2 ;
+    RECT -0.45 -0.45 0.45 0.45 ;
+  LAYER TopMetal2 ;
+    RECT -1 -1 1 1 ;
+END SgTopVia2
+
+SITE CoreSite
+  CLASS CORE ;
+  SYMMETRY Y ;
+  SIZE 0.48 BY 3.78 ;
+END CoreSite
+
+END LIBRARY
