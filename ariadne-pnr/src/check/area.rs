@@ -1,0 +1,216 @@
+//! The minimum `AREA` rule of a routing layer (*LEF/DEF 5.8 Language
+//! Reference*, “Layer (Routing)”): a connected piece of metal must cover at
+//! least that area. `def_geometry` reports the pieces below it and the
+//! router patches the ones it draws, so both measure with this module.
+//!
+//! A piece is the rectangles of one net on one layer that overlap or share an
+//! edge of positive length, and its area is that of their union: overlaps
+//! count once and a bounding box counts nothing. Rectangles are
+//! `[x0, y0, x1, y1]` in twice the database units, so an area is in quarters
+//! of a square database unit.
+
+use crate::geometry::DbuScale;
+
+type Rect = [i128; 4];
+
+/// The least area of a piece, in quarters of a square DEF database unit, for
+/// an `area` in square LEF database units. An area with no exact value in the
+/// DEF's units is rounded up, the strict side.
+pub(crate) fn required(area: i64, lef: DbuScale, def: DbuScale) -> i128 {
+    let (lef, def) = (
+        i128::from(lef.dbu_per_micron()),
+        i128::from(def.dbu_per_micron()),
+    );
+    let square = lef.saturating_mul(lef);
+    let scaled = (4 * i128::from(area))
+        .saturating_mul(def)
+        .saturating_mul(def);
+    scaled / square + i128::from(scaled % square != 0)
+}
+
+fn size([x0, y0, x1, y1]: Rect) -> i128 {
+    (x1 - x0).max(0).saturating_mul((y1 - y0).max(0))
+}
+
+/// The area of the union of `rects`, or `None` when it is at least `enough`.
+pub(crate) fn union_below(rects: &[Rect], enough: i128) -> Option<i128> {
+    if enough <= 0 || rects.iter().any(|&r| size(r) >= enough) {
+        return None;
+    }
+    let mut xs: Vec<i128> = rects.iter().flat_map(|r| [r[0], r[2]]).collect();
+    xs.sort_unstable();
+    xs.dedup();
+    let mut by_y: Vec<&Rect> = rects.iter().collect();
+    by_y.sort_unstable_by_key(|r| (r[1], r[3]));
+    let mut total: i128 = 0;
+    for slab in xs.windows(2) {
+        let (mut height, mut top) = (0i128, i128::MIN);
+        for r in by_y.iter().filter(|r| r[0] <= slab[0] && r[2] >= slab[1]) {
+            if r[3] > top {
+                height += r[3] - r[1].max(top);
+                top = r[3];
+            }
+        }
+        total = total.saturating_add((slab[1] - slab[0]).saturating_mul(height));
+        if total >= enough {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+/// The area of the union of `rects`.
+pub(crate) fn union_area(rects: &[Rect]) -> i128 {
+    union_below(rects, i128::MAX).unwrap_or(i128::MAX)
+}
+
+/// One rectangle of a net's metal on one layer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Metal {
+    pub net: usize,
+    pub layer: usize,
+    pub rect: Rect,
+    /// Whether DEF wiring draws it, and not a pin alone.
+    pub wired: bool,
+}
+
+/// A piece of metal below its layer's minimum area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Island {
+    pub net: usize,
+    pub layer: usize,
+    pub bbox: Rect,
+    pub area: i128,
+    pub required: i128,
+    /// Indices into the metal, in increasing order.
+    pub members: Vec<usize>,
+}
+
+/// The pieces of `metal` that hold wiring and are below the area `minimum`
+/// gives their layer, sorted by net, layer, then bounding box. `contacts`
+/// pairs are found by a sweep in `x`.
+///
+/// A piece of pin metal alone is not judged: no wiring draws it, so its area
+/// is a property of the cell or floorplan that declares the pin.
+pub(crate) fn small_islands(
+    metal: &[Metal],
+    minimum: impl Fn(usize) -> Option<i128>,
+) -> Vec<Island> {
+    let mut order: Vec<usize> = (0..metal.len())
+        .filter(|&i| minimum(metal[i].layer).is_some())
+        .collect();
+    order.sort_unstable_by_key(|&i| (metal[i].net, metal[i].layer, metal[i].rect, i));
+    let mut found = Vec::new();
+    for group in
+        order.chunk_by(|&a, &b| (metal[a].net, metal[a].layer) == (metal[b].net, metal[b].layer))
+    {
+        let (net, layer) = (metal[group[0]].net, metal[group[0]].layer);
+        let Some(required) = minimum(layer) else {
+            continue;
+        };
+        let mut roots: Vec<usize> = (0..group.len()).collect();
+        fn root(roots: &mut [usize], mut at: usize) -> usize {
+            while roots[at] != at {
+                roots[at] = roots[roots[at]];
+                at = roots[at];
+            }
+            at
+        }
+        for a in 0..group.len() {
+            let first = &metal[group[a]].rect;
+            for b in a + 1..group.len() {
+                let second = &metal[group[b]].rect;
+                // Sorted by left edge: nothing later reaches back.
+                if second[0] > first[2] {
+                    break;
+                }
+                if super::wiring::metal_contact(first, second) {
+                    let (x, y) = (root(&mut roots, a), root(&mut roots, b));
+                    roots[x.max(y)] = x.min(y);
+                }
+            }
+        }
+        let mut pieces = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+        for (at, &index) in group.iter().enumerate() {
+            pieces.entry(root(&mut roots, at)).or_default().push(index);
+        }
+        let first_of_group = found.len();
+        for mut members in pieces.into_values() {
+            if !members.iter().any(|&i| metal[i].wired) {
+                continue;
+            }
+            let rects: Vec<Rect> = members.iter().map(|&i| metal[i].rect).collect();
+            let Some(area) = union_below(&rects, required) else {
+                continue;
+            };
+            let mut bbox = rects[0];
+            for r in &rects {
+                bbox = [
+                    bbox[0].min(r[0]),
+                    bbox[1].min(r[1]),
+                    bbox[2].max(r[2]),
+                    bbox[3].max(r[3]),
+                ];
+            }
+            members.sort_unstable();
+            found.push(Island {
+                net,
+                layer,
+                bbox,
+                area,
+                required,
+                members,
+            });
+        }
+        found[first_of_group..].sort_by_key(|island| island.bbox);
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wired(rect: Rect) -> Metal {
+        Metal {
+            net: 0,
+            layer: 0,
+            rect,
+            wired: true,
+        }
+    }
+
+    #[test]
+    fn the_union_counts_an_overlap_once() {
+        assert_eq!(union_area(&[[0, 0, 4, 4], [2, 0, 6, 4]]), 24);
+        assert_eq!(union_area(&[[0, 0, 4, 4], [1, 1, 2, 2]]), 16);
+        assert_eq!(union_area(&[[0, 0, 4, 4], [8, 8, 9, 9]]), 17);
+    }
+
+    #[test]
+    fn a_piece_exactly_at_the_minimum_passes_and_corners_do_not_join() {
+        let metal = [wired([0, 0, 2, 2]), wired([2, 0, 4, 2])];
+        assert!(small_islands(&metal, |_| Some(8)).is_empty());
+        assert_eq!(small_islands(&metal, |_| Some(9))[0].area, 8);
+        let corner = [wired([0, 0, 2, 2]), wired([2, 2, 4, 4])];
+        assert_eq!(small_islands(&corner, |_| Some(8)).len(), 2);
+    }
+
+    #[test]
+    fn pin_metal_alone_and_layers_without_a_minimum_are_not_judged() {
+        let pin = [Metal {
+            wired: false,
+            ..wired([0, 0, 1, 1])
+        }];
+        assert!(small_islands(&pin, |_| Some(100)).is_empty());
+        assert!(small_islands(&[wired([0, 0, 1, 1])], |_| None).is_empty());
+    }
+
+    #[test]
+    fn the_minimum_scales_to_the_def_units_and_rounds_up() {
+        let scale = |n| DbuScale::new(n).expect("positive");
+        assert_eq!(required(144_000, scale(1000), scale(1000)), 576_000);
+        assert_eq!(required(144_000, scale(1000), scale(2000)), 2_304_000);
+        assert_eq!(required(1, scale(2000), scale(1000)), 1);
+    }
+}

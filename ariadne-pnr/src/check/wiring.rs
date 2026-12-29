@@ -1,5 +1,7 @@
 //! `def_geometry`: whether the wiring of the submitted DEF, drawn as metal,
-//! joins the pins of each net and touches no other net. It reads the DEF and
+//! joins the pins of each net and touches no other net, and whether each
+//! piece of that metal covers its layer's minimum `AREA`
+//! ([`crate::check::area`]). It reads the DEF and
 //! the LEF alone, so it is the crate's own readers judging the submission,
 //! apart from the `klt_components` check of a layout.
 //!
@@ -23,14 +25,14 @@
 //! drawn metal.
 
 use super::layout::{joined, microns, set_aside, Stack};
-use super::{Finding, Part, Status};
+use super::{area, Finding, Part, Status};
 use crate::def::{
     Design, Net, NetKind, PhysicalNet, Pin as DefPin, PinName, PinShape, Placement, RouteSegment,
     Taper, ViaDefinition, ViaGeometry, ViaReference,
 };
 use crate::geometry::{on_component, DbuScale};
 use crate::lef::{LayerKind, Macro, PinUse, Shape, Technology};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The most cuts one generated via is drawn with.
 const MAX_CUTS: i64 = 4096;
@@ -147,7 +149,7 @@ struct Judged<'a> {
     /// Set for a component pin that no net connects, drawn for a placement
     /// guard as a net of its own: the pin, with `name` the component.
     unused: Option<&'a str>,
-    /// The nodes of the net's routed metal, kept for a placement guard.
+    /// The nodes of the net's routed metal.
     routed: Vec<usize>,
 }
 
@@ -1154,6 +1156,34 @@ struct Drawing<'a> {
     sets: Sets,
     shorts: Vec<BTreeMap<usize, Contact>>,
     shapes: usize,
+    /// Every shape drawn, for the minimum area rule.
+    metal: Vec<area::Metal>,
+}
+
+/// The shapes as [`area::Metal`], told apart by whether wiring draws them.
+fn as_metal(shapes: &[Drawn], nets: &[Judged<'_>]) -> Vec<area::Metal> {
+    let routed: HashSet<usize> = nets.iter().flat_map(|net| &net.routed).copied().collect();
+    shapes
+        .iter()
+        .map(|shape| area::Metal {
+            net: shape.net,
+            layer: shape.layer,
+            rect: shape.rect,
+            wired: routed.contains(&shape.node),
+        })
+        .collect()
+}
+
+/// The metal of the nets of `design` as `def_geometry` draws it: wiring, via
+/// pads and patches, and the pins each net connects. The nets are indices into
+/// [`Design::physical_nets`], the layers into [`Technology::layers`].
+pub(crate) fn drawn_metal(
+    design: &Design,
+    technology: &Technology,
+) -> Result<Vec<area::Metal>, (String, String)> {
+    let drawn = draw_metal(design, technology, None, 1, false, false)
+        .map_err(|(net, (_, reason))| (net.to_owned(), reason))?;
+    Ok(as_metal(&drawn.builder.shapes, &drawn.nets))
 }
 
 /// The most common root and its population, favouring the first drawn on ties.
@@ -1248,9 +1278,9 @@ fn draw_metal<'a>(
         builder.connections(at, &mut net, &physical, |_, _| false);
         let unrouted = builder.log.len();
         builder.wiring(at, &mut net, &physical);
+        // A wire that lies exactly on a pin's shape is routed metal too.
+        net.routed = builder.log[unrouted..].to_vec();
         if for_placement {
-            // A wire that lies exactly on a pin's shape is routed metal too.
-            net.routed = builder.log[unrouted..].to_vec();
             // A design need not state `USE` on the net of its supply pins.
             net.supply |= net.terminals.iter().any(|t| builder.is_supply_pin(t.pin));
             if let Some(finding) = net.unbuilt.pop() {
@@ -1352,11 +1382,13 @@ fn draw<'a>(
             }
         }
     });
+    let metal = as_metal(&shapes, &nets);
     Ok(Drawing {
         nets,
         sets,
         shorts,
         shapes: shapes.len(),
+        metal,
     })
 }
 
@@ -1627,6 +1659,15 @@ pub(crate) fn def_geometry(
         .any(|omission| omission.keyword == "NOWIREEXTENSIONATPIN")
         .then(|| draw(design, technology, stack, limit, true))
         .and_then(Result::ok);
+    let minimum = |layer: usize| match &technology.layers[layer].kind {
+        LayerKind::Routing(routing) => routing
+            .min_area
+            .map(|least| area::required(least, technology.scale, scale)),
+        _ => None,
+    };
+    let mut small = area::small_islands(&drawing.metal, minimum)
+        .into_iter()
+        .peekable();
     for at in 0..drawing.nets.len() {
         let (apart, rest, wells) = drawing.apart(at);
         let doubtful = bare.as_mut().is_some_and(|bare| {
@@ -1644,6 +1685,29 @@ pub(crate) fn def_geometry(
             part.add(finding.clone());
         }
         part.omit(Status::Unverified, net.unbuilt_beyond);
+        while let Some(island) = small.next_if(|island| island.net == at) {
+            let [x0, y0, x1, y1] = island.bbox.map(|edge| microns(edge, denominator));
+            let square = denominator * denominator;
+            // Metal that was not built could make up the area.
+            let status = if net.unbuilt.is_empty() {
+                Status::Fail
+            } else {
+                Status::Unverified
+            };
+            part.count("under_area", 1);
+            part.add(Finding::new(
+                status,
+                "min_area",
+                net.name,
+                format!(
+                    "metal on {} in ( {x0} {y0} ) ( {x1} {y1} ) covers {} um2, below the \
+                     minimum of {} um2",
+                    technology.layers[island.layer].name,
+                    microns(island.area, square),
+                    microns(island.required, square)
+                ),
+            ));
+        }
         if doubtful {
             part.add(Finding::new(
                 Status::Unverified,

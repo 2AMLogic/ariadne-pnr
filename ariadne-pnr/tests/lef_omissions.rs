@@ -187,7 +187,6 @@ const ROUTING_STATEMENTS: &[&str] = &[
     "SPACING 0.3 ENDOFNOTCHWIDTH 0.3 NOTCHSPACING 0.35 NOTCHLENGTH 0.5 ;",
     "MINWIDTH 0.18 ;",
     "MAXWIDTH 12 ;",
-    "AREA 0.0721 ;",
     "MINENCLOSEDAREA 0.2 ;",
     "MINENCLOSEDAREA 0.3 WIDTH 0.6 ;",
     "MINIMUMCUT 2 WIDTH 0.9 ;",
@@ -407,7 +406,6 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
         (RoutingLayer, "MAXWIDTH", 1, "MAXWIDTH 4.2001"),
         (RoutingLayer, "SPACINGTABLE", 2, "SPACINGTABLE INFLUENCE"),
         (RoutingLayer, "SPACING", 9, "SPACING 0.09 ENDOFLINE"),
-        (RoutingLayer, "AREA", 1, "AREA 0.01234"),
         (RoutingLayer, "MINENCLOSEDAREA", 2, "MINENCLOSEDAREA 0.031"),
         (RoutingLayer, "MINIMUMCUT", 2, "MINIMUMCUT 2 WIDTH 0.6"),
         (RoutingLayer, "THICKNESS", 1, "THICKNESS 0.123456"),
@@ -1911,7 +1909,6 @@ fn omitted_values_are_read_as_numbers_and_not_scaled_to_database_units() {
         "SPACING 0.0001 SAMENET ;",
         "MINWIDTH 0.0001 ;",
         "THICKNESS 1e-4 ;",
-        "AREA +.0001 ;",
     ] {
         let tech = lef::parse(&layer(statement)).unwrap();
         assert_eq!(tech.omitted.statements(), 1, "{statement}");

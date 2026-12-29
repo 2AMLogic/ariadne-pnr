@@ -85,6 +85,22 @@
 //! sharing a via write and count it once. Its guides also take the cell of the
 //! via's origin on the pin's layer.
 //!
+//! # Minimum area
+//!
+//! The detailed router knows nothing of a routing layer's `AREA`, so a
+//! layer of a via stack or a short stub can fall below it. After the wiring
+//! is written each net's metal is measured piece by connected piece: the
+//! union of its wires, patches and via pads. A piece the route drew that is
+//! too small gets one `RECT` patch, in a wire of its own, inside the die and the net's guides,
+//! clear of obstacles and of other nets' metal and patches by the layer's
+//! spacing and leaving no gap below it beside metal of its own net. Pin
+//! metal is not counted, so the piece also passes in a stream of the route
+//! alone. When no candidate is legal, a piece the pins it touches bring up
+//! to the minimum stays as routed, as `ariadne-check` counts them, and
+//! otherwise the result is [`Error::MinimumArea`] and nothing is
+//! written; no net is rerouted to make room. A design whose layers declare
+//! no `AREA` is wired as before. Retained wiring is not patched.
+//!
 //! # Report
 //!
 //! [`Report::to_json`] is the schema `ariadne-pnr/route/1`: the grid, the
@@ -101,6 +117,7 @@
 //! the same design, library and options give the same `+ ROUTED` records and
 //! the same JSON byte for byte.
 
+use super::area;
 use super::detailed::{self, Finding, Move, Options as DetailedOptions, Rect, Routing as Detailed};
 use super::global::{self, Edge, Node as Cell, RouteError, Routing as Coarse, Schedule};
 use super::inputs::{self, AccessKind, Inputs};
@@ -212,6 +229,23 @@ pub enum Error {
         /// Omitted net names and findings beyond the reporting bounds.
         dropped_findings: usize,
     },
+    /// No legal `RECT` patch brings a piece of a net's routed metal up to
+    /// the minimum `AREA` of its layer.
+    MinimumArea {
+        /// The net.
+        net: String,
+        /// The LEF layer.
+        layer: String,
+        /// The piece's bounding box in DBU.
+        bbox: [i64; 4],
+    },
+    /// The routed metal of a net cannot be drawn to measure its area.
+    Undrawable {
+        /// The net.
+        net: String,
+        /// Why.
+        reason: String,
+    },
     /// A terminal attachment has an edge on half a database unit.
     HalfDbu {
         /// The net.
@@ -287,6 +321,18 @@ impl fmt::Display for Error {
                     write!(f, "; {finding}")?;
                 }
                 write!(f, "; {dropped_findings} more findings omitted")
+            }
+            Self::MinimumArea {
+                net,
+                layer,
+                bbox: [x0, y0, x1, y1],
+            } => write!(
+                f,
+                "no legal patch brings the metal of net {net} on {layer} in ( {x0} {y0} ) \
+                 ( {x1} {y1} ) up to the layer's minimum AREA"
+            ),
+            Self::Undrawable { net, reason } => {
+                write!(f, "the metal of net {net} cannot be measured: {reason}")
             }
             Self::HalfDbu { net } => write!(
                 f,
@@ -642,7 +688,9 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
     if !routing.success {
         return Err(unrouted(&routing));
     }
-    let wiring = wiring(&inputs, &routing.routes)?;
+    let mut wiring = wiring(&inputs, &routing.routes)?;
+    // The metal before routing, which no patch is owed to.
+    let unrouted_design = design.clone();
     for (net, routes) in inputs.nets.iter().zip(&wiring) {
         if !design.nets.iter().any(|known| known.name == net.name) {
             add_regular(&mut design, &net.name);
@@ -650,6 +698,26 @@ pub fn route(design: &Design, technology: &Technology, options: &Options) -> Res
         if let Some(record) = design.nets.iter_mut().find(|known| known.name == net.name) {
             record.routes.extend(routes.iter().cloned());
         }
+    }
+    let patches = area::patches(&unrouted_design, &design, technology, &inputs, &regions).map_err(
+        |failure| match failure {
+            area::Failure::Undrawable { net, reason } => Error::Undrawable { net, reason },
+            area::Failure::NoPatch { net, layer, bbox } => Error::MinimumArea { net, layer, bbox },
+        },
+    )?;
+    for patch in patches {
+        let wire = Route {
+            status: RouteStatus::Routed,
+            segments: vec![segment(
+                &patch.layer,
+                vec![point(patch.at.0, patch.at.1, &[patch.rect])],
+            )],
+        };
+        let name = &inputs.nets[patch.net].name;
+        if let Some(record) = design.nets.iter_mut().find(|known| known.name == *name) {
+            record.routes.push(wire.clone());
+        }
+        wiring[patch.net].push(wire);
     }
     let mut report = Report::new(
         &design, &supply, &coarse, &guides, &inputs, &routing, &wiring,

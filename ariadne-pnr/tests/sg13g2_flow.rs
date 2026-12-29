@@ -250,13 +250,23 @@ const CUTS: [Cut; 6] = [
     ),
 ];
 
+/// Each layer with a minimum area, that area in square nanometres and a
+/// width that divides it.
+const AREAS: [(&str, i64, i64); 5] = [
+    ("Metal1", 90_000, 200),
+    ("Metal2", 144_000, 240),
+    ("Metal3", 144_000, 240),
+    ("Metal4", 144_000, 240),
+    ("Metal5", 144_000, 240),
+];
+
 /// A square of side `size` at the origin, grown by `x` and `y` on each side.
 fn grown(size: i64, x: i64, y: i64) -> [i64; 4] {
     [-x, -y, size + x, size + y]
 }
 
 #[test]
-fn the_deck_holds_the_grid_every_spacing_tier_cut_width_and_enclosure() {
+fn the_deck_holds_the_grid_area_every_spacing_tier_cut_width_and_enclosure() {
     if !(on_path("klt", "--version") && on_path("klayout", "-v")) {
         return;
     }
@@ -282,6 +292,15 @@ fn the_deck_holds_the_grid_every_spacing_tier_cut_width_and_enclosure() {
         expected.insert(format!("{}.widespace.{tier}", layer.to_lowercase()));
     }
 
+    // Exactly the minimum area is legal; 5 nm less in length is not.
+    for (layer, area, width) in AREAS {
+        let length = area / width;
+        assert_eq!(length * width, area);
+        legal.group(&[(layer, [0, 0, width, length])]);
+        faults.group(&[(layer, [0, 0, width, length - 5])]);
+        expected.insert(format!("{}.area.1", layer.to_lowercase()));
+    }
+
     for (cut, size, metals) in CUTS {
         let lower = cut.to_lowercase();
         // Legal in both orientations.
@@ -292,7 +311,15 @@ fn the_deck_holds_the_grid_every_spacing_tier_cut_width_and_enclosure() {
                 let [x0, y0, x1, y1] = grown(size, x, y);
                 // A TopMetal pad meets its 2 um width on the far sides only.
                 let width = if metal.starts_with("Top") { 2000 } else { 0 };
-                rects.push((metal, [x0, y0, x1.max(x0 + width), y1.max(y0 + width)]));
+                // A thinner pad grows in `x` to its layer's minimum area.
+                let reach = AREAS
+                    .iter()
+                    .find(|(layer, ..)| *layer == metal)
+                    .map_or(0, |(_, area, _)| (area / (y1 - y0) / 5 + 1) * 5);
+                rects.push((
+                    metal,
+                    [x0, y0, x1.max(x0 + width.max(reach)), y1.max(y0 + width)],
+                ));
             }
             legal.group(&rects);
         }
@@ -591,4 +618,70 @@ fn openroad_imports_the_committed_set_and_the_routed_def() {
             "{log}"
         );
     }
+}
+
+/// The `Min Area` violations OpenROAD's detailed-route DRC finds in `text`.
+fn openroad_min_area(name: &str, text: &str) -> usize {
+    let dir = temp(name);
+    for (file, data) in [
+        ("technology.lef", TECH),
+        ("macros.lef", CELLS),
+        ("routed.def", text),
+        ("routed-min-area.tcl", include_str!("routed-min-area.tcl")),
+    ] {
+        std::fs::write(dir.join(file), data).unwrap();
+    }
+    let output = Command::new("openroad")
+        .current_dir(&dir)
+        .args(["-no_init", "-exit", "routed-min-area.tcl"])
+        .output()
+        .expect("openroad runs");
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success() && log.contains("ARIADNE DRC DONE"),
+        "{log}"
+    );
+    let report = std::fs::read_to_string(dir.join("drc.rpt")).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    report.matches("violation type: Min Area").count()
+}
+
+#[test]
+fn openroad_finds_no_min_area_violation_in_the_routed_def() {
+    if !on_path("openroad", "-version") {
+        return;
+    }
+    // OpenROAD's detailed router takes one GCELLGRID pattern per axis, and
+    // the derived grid ends each axis with a second one. The grid only
+    // divides its work, so it is dropped here.
+    let mut text = routed_text();
+    for last in [
+        "GCELLGRID X 31680 DO 2 STEP 1920 ;\n",
+        "GCELLGRID Y 31500 DO 2 STEP 2100 ;\n",
+    ] {
+        assert!(text.contains(last), "{text}");
+        text = text.replace(last, "");
+    }
+    assert_eq!(openroad_min_area("min-area", &text), 0);
+    // The control: a lone under-area pad in the left margin is reported.
+    let mut seeded = def::parse(&text).unwrap();
+    let mut probe = seeded.nets[0].clone();
+    probe.name = "probe".to_owned();
+    probe.connections.clear();
+    probe.routes.truncate(1);
+    probe.routes[0].segments.truncate(1);
+    let segment = &mut probe.routes[0].segments[0];
+    segment.layer = "Metal3".to_owned();
+    segment.points.truncate(1);
+    segment.points[0].location = (6000, 5040);
+    segment.points[0].vias.clear();
+    segment.points[0].patches = vec![[-100, -100, 100, 100]];
+    seeded.nets.push(probe);
+    seeded.net_order.clear();
+    let seeded = def::write(&seeded).unwrap();
+    assert_eq!(openroad_min_area("min-area-control", &seeded), 1);
 }

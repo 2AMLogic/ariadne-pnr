@@ -944,3 +944,54 @@ fn truncated_fixture_spans_always_slice_the_input() {
         }
     }
 }
+
+/// A library of one routing layer with `statement` in it.
+fn with_area(units: &str, statement: &str) -> String {
+    format!(
+        "{units}LAYER M1 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 1 ; WIDTH 1 ; {statement} END M1
+         END LIBRARY"
+    )
+}
+
+fn min_area(technology: &ariadne_pnr::lef::Technology) -> Option<i64> {
+    match &technology.layers[0].kind {
+        ariadne_pnr::lef::LayerKind::Routing(routing) => routing.min_area,
+        other => panic!("not a routing layer: {other:?}"),
+    }
+}
+
+#[test]
+fn a_routing_area_is_held_exactly_in_square_database_units_and_written_back() {
+    let units = "UNITS DATABASE MICRONS 1000 ; END UNITS\n";
+    for (value, square) in [
+        ("0.144", 144_000),
+        ("4", 4_000_000),
+        ("0.000001", 1),
+        ("0", 0),
+    ] {
+        let read = ariadne_pnr::lef::parse(&with_area(units, &format!("AREA {value} ;"))).unwrap();
+        assert_eq!(min_area(&read), Some(square), "{value}");
+        assert!(read.omitted.is_empty());
+        let text = ariadne_pnr::lef::write(&read).unwrap();
+        assert!(text.contains(&format!("\n  AREA {value} ;\n")), "{text}");
+        assert_eq!(ariadne_pnr::lef::parse(&text).unwrap(), read);
+    }
+    let without = ariadne_pnr::lef::parse(&with_area(units, "")).unwrap();
+    assert_eq!(min_area(&without), None);
+}
+
+#[test]
+fn a_routing_area_that_is_not_an_exact_count_of_square_units_is_refused_at_its_value() {
+    let units = "UNITS DATABASE MICRONS 1000 ; END UNITS\n";
+    // Negative, not a number, finer than a square unit, and past `i64`.
+    for value in ["-0.1", "wide", "0.0000001", "1e14"] {
+        let source = with_area(units, &format!("AREA {value} ;"));
+        let error = ariadne_pnr::lef::parse(&source).unwrap_err();
+        assert_eq!(&source[error.span.start..error.span.end], value, "{error}");
+    }
+    let twice = with_area(units, "AREA 1 ; AREA 2 ;");
+    assert!(ariadne_pnr::lef::parse(&twice)
+        .unwrap_err()
+        .message
+        .contains("duplicate"));
+}

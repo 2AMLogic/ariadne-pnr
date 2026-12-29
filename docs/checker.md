@@ -188,10 +188,10 @@ unverified, else `pass`. It is never `pass` while a gate is not `pass`.
 | `placement_legal` | `check_placement` | OpenROAD's `check_placement` on the submitted DEF and LEF files finds nothing: no cell unplaced (`unplaced`), off a site (`off_site`), outside the rows (`outside_rows`), overlapping another (`overlap`, naming both cells) or violating its padding (`padding`). A legal placement counts `instances`. Without OpenROAD, or with a version that differs from its pin, `unverified` |
 | `nets_routed` | `wired` | Every signal net with two or more distinct connections across `NETS`, `SPECIALNETS` and top-level `PINS + NET` assignments carries wiring (`+ ROUTED`, `+ FIXED` or `+ COVER`); one without fails as `net_unrouted`. Nets of one connection are counted `single_pin` (a lone `( * pinName )` is not one: unwired, it is `unverified` as `wildcard_unrouted`), a regular net of `USE POWER` or `GROUND` is left to the power gate and counted `supply`, and a routed net counts `routed` |
 | | `klt_components` | Only when the request names a `stack`. `klt components` on `submission.gds` is asked which component one point of each shape of every pin's geometry lies on, on the conductor the stack maps the shape's layer to. The pins of every signal net must lie on one component, and no other net's pin on it. A net whose pins lie apart, or lie on no conductor at all, fails as `net_open`, naming up to three pins and the component each lies on beside the one the rest share; a net that shares a component with another fails as `net_short`. A pin that cannot be asked about, because its component is unplaced, its layer is not in the stack or its cell is not described, is `unverified`, as are a missing layout or `klt`, a `klt` of another version than its pin, and a run that fails |
-| | `def_geometry` | The DEF's wiring of every signal net, drawn as metal ([below](#the-def-geometry-check)), joins the net's pins and touches no other net. A net whose pins fall into more than one group fails as `net_open`, naming up to three pins outside the largest group; one that meets another net fails as `net_short`, naming up to three nets and where they first meet. A net with a part that cannot be drawn is `unverified` and never `net_open`, though what was drawn can still be shorted |
+| | `def_geometry` | The DEF's wiring of every signal net, drawn as metal ([below](#the-def-geometry-check)), joins the net's pins and touches no other net. A net whose pins fall into more than one group fails as `net_open`, naming up to three pins outside the largest group; one that meets another net fails as `net_short`, naming up to three nets and where they first meet. A net with a part that cannot be drawn is `unverified` and never `net_open`, though what was drawn can still be shorted. Metal below a routing layer's `AREA` fails as `min_area` ([below](#the-def-geometry-check)) |
 | `power_connected` | `pins` | Every pin the LEF declares `USE POWER` or `USE GROUND` is named by a net of that use, in `NETS` or `SPECIALNETS`, either outright or as `( * pinName )`, and so is every such top-level pin. An outright connection takes precedence over a wildcard one. A pin no net names fails as `power_pin_disconnected`; one on a net of another use, or of no declared use, as `power_pin_wrong_use`. Each pin counts `pins` and each matched one `connected` |
 | | `klt_components` | The same run: every pin of each supply net must lie on the component the net's other pins lie on. One apart fails as `power_pin_unreached`, naming the pin, and a supply net that shares a component with another net as `power_net_short`. What is `unverified` is as for `nets_routed` |
-| | `def_geometry` | The same for the nets of `USE POWER` or `GROUND`, whose shorts fail as `power_net_short` |
+| | `def_geometry` | The same for the nets of `USE POWER` or `GROUND`, whose shorts fail as `power_net_short`; their metal is held to `AREA` too |
 | `drc_clean` | `klt_drc` | `klt drc` on `submission.gds` with the request's deck. `status: clean` passes and records the deck's name, content hash, release state, the `klt` and KLayout versions, the rules checked and skipped and the layers in the stream no rule covers; `violations` fails, one `drc_violation` per finding up to `max_findings`, subject the rule, with `violations` counting the deck's own total. `clean_partial` is `coverage_partial`, `coverage_unknown` and `not_checked` are `coverage_unknown`, and a deck that does not run is `tool_failed`: all `unverified`. No deck named is `deck_missing`, no layout `layout_missing`, a layout that cannot be read `input_unreadable`, no `klt` `tool_missing` |
 
 A bus bit is compared by the index its declaration gives it, so a bus that
@@ -356,6 +356,18 @@ deck given by file:
   `klayout_version_mismatch`, `klt`'s own flag that the two differ. They
   differed on that host, `0.30.12` against a `klt` tested on `0.30.14`.
 
+**Minimum area.** On a routing layer that states `AREA`, each connected
+piece of a net's metal must cover it. A piece is the net's wires, `RECT`
+patches, via pads and the pins it connects, on one layer, that overlap or share
+an edge; its area is that of their union, so an overlap counts once. One below
+the minimum fails as `min_area`, naming the net, the layer, the piece's
+bounding box in microns, the area it covers and the area required. A piece
+exactly at the minimum passes. A piece no wiring draws, pin metal alone, is not
+judged: its area belongs to the cell or floorplan that declares the pin. The
+findings share the check's `max_findings` bound and are ordered by net, layer
+and bounding box; `under_area` counts them all. A net with a part that cannot
+be drawn reports them as `unverified`.
+
 ## Metrics
 
 Each metric is `measured`, with a value and the basis it holds under, or
@@ -475,8 +487,8 @@ others it found, mean on two real designs.
   its supply is not judged, by this check or by any other here but what
   `klt drc`'s deck happens to check.
 - **Spacing and width in the DEF.** `def_geometry` judges what the DEF's
-  metal joins and touches, not spacing, width, enclosure or any other design
-  rule, and not resistance. Cell obstructions and unconnected component pins are
+  metal joins and touches, and its minimum area, not spacing, width,
+  enclosure or any other design rule, and not resistance. Cell obstructions and unconnected component pins are
   not drawn, so a wire over either is not reported.
 - **The DEF against the layout.** Nothing compares the wires of
   `submission.gds` with those of the DEF. OpenROAD's `check_power_grid -net`

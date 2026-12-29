@@ -365,3 +365,98 @@ fn findings_are_bounded_and_repeat_byte_for_byte() {
     assert_eq!(part.omitted, 8);
     assert_eq!(report.to_json(), run().to_json());
 }
+
+/// `MID` and `TOP` above `M1`, `MID` alone with a minimum area, of 40 000
+/// square units, and vias that stack through it.
+const AREA_LAYERS: &str = "
+LAYER MID TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.5 ; WIDTH 0.1 ; AREA 0.04 ; END MID
+LAYER V2 TYPE CUT ; END V2
+LAYER TOP TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.5 ; WIDTH 0.1 ; END TOP
+VIA LOW DEFAULT
+  LAYER M1 ; RECT ( -0.05 -0.05 ) ( 0.05 0.05 ) ;
+  LAYER V1 ; RECT ( -0.03 -0.03 ) ( 0.03 0.03 ) ;
+  LAYER MID ; RECT ( -0.05 -0.05 ) ( 0.05 0.05 ) ;
+END LOW
+VIA HIGH DEFAULT
+  LAYER MID ; RECT ( -0.05 -0.05 ) ( 0.05 0.05 ) ;
+  LAYER V2 ; RECT ( -0.03 -0.03 ) ( 0.03 0.03 ) ;
+  LAYER TOP ; RECT ( -0.05 -0.05 ) ( 0.05 0.05 ) ;
+END HIGH
+";
+
+/// The `min_area` findings of net `n` with this wiring from its pin on `M1`.
+fn small(name: &str, wiring: &str) -> Vec<String> {
+    let body = pins(&[("a", "M1", 0, 0)]) + &nets(&[&format!("- n ( PIN a ) {wiring} ;")]);
+    let report = run_with(name, AREA_LAYERS, &body, "");
+    let part = part(&report, "nets_routed");
+    part.findings
+        .iter()
+        .filter(|finding| finding.code == "min_area")
+        .map(|finding| {
+            assert_eq!(
+                (finding.status, finding.subject.as_str()),
+                (Status::Fail, "n")
+            );
+            finding.message.clone()
+        })
+        .collect()
+}
+
+#[test]
+fn a_stacked_via_landing_below_the_minimum_area_is_named() {
+    assert_eq!(
+        small("stack", "+ ROUTED M1 ( 0 0 ) LOW NEW MID ( 0 0 ) HIGH"),
+        [
+            "metal on MID in ( -0.05 -0.05 ) ( 0.05 0.05 ) covers 0.01 um2, below the \
+          minimum of 0.04 um2"
+        ]
+    );
+}
+
+#[test]
+fn a_piece_is_measured_as_the_union_of_its_shapes() {
+    // Two patches of 24 000 that share 18 000: 30 000 together.
+    let found = small(
+        "union",
+        "+ ROUTED M1 ( 0 0 ) LOW
+         NEW MID ( 0 0 0 ) RECT ( -50 -50 150 70 ) NEW MID ( 0 0 0 ) RECT ( 0 -50 200 70 )",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("covers 0.03 um2"), "{found:?}");
+    // Exactly the minimum passes, one unit of length less does not.
+    let exact = "+ ROUTED M1 ( 0 0 ) LOW NEW MID ( 0 0 0 ) RECT ( -50 -50 150 150 )";
+    assert!(small("exact", exact).is_empty());
+    let short = exact.replace("150 150", "150 149");
+    assert_eq!(small("unit-short", &short).len(), 1);
+}
+
+#[test]
+fn a_layer_without_an_area_and_a_pin_alone_are_not_judged() {
+    assert!(small("no-area", "+ ROUTED M1 ( 0 0 0 ) RECT ( -20 -20 20 20 )").is_empty());
+    let body = pins(&[("a", "MID", 0, 0)]) + &nets(&["- n ( PIN a ) ;"]);
+    let report = run_with("pin-alone", AREA_LAYERS, &body, "");
+    passes(&report);
+    // Wiring on the pin makes the two one piece, pin included.
+    let body = pins(&[("a", "MID", 0, 0)])
+        + &nets(&["- n ( PIN a ) + ROUTED MID ( 0 0 0 ) RECT ( -10 -10 190 190 ) ;"]);
+    passes(&run_with("pin-touched", AREA_LAYERS, &body, ""));
+}
+
+#[test]
+fn the_under_area_findings_are_bounded_and_counted() {
+    let stubs: String = (0..5)
+        .map(|k| format!(" NEW MID ( {} 0 0 ) RECT ( -10 -10 10 10 )", k * 1000))
+        .collect();
+    let wiring = format!("+ ROUTED MID ( 9000 0 0 ) RECT ( -10 -10 10 10 ){stubs}");
+    let body = pins(&[("a", "M1", 0, 0)]) + &nets(&[&format!("- n ( PIN a ) {wiring} ;")]);
+    let report = run_with("bounded-area", AREA_LAYERS, &body, r#", "max_findings": 2"#);
+    let part = part(&report, "nets_routed");
+    assert_eq!((part.findings.len(), part.omitted), (2, 4));
+    assert_eq!(
+        part.counts.iter().find(|count| count.0 == "under_area"),
+        Some(&("under_area", 6))
+    );
+    // Left to right, whatever order the DEF draws them in.
+    assert!(part.findings[0].message.contains("( -0.01 -0.01 )"));
+    assert!(part.findings[1].message.contains("( 0.99 -0.01 )"));
+}
