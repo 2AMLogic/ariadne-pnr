@@ -36,7 +36,7 @@ Usage: ariadne-route --lef FILE [--lef FILE ...] --def FILE --def-out FILE [opti
                          each axis, the height at most the row pitch). A DEF
                          with a GCELLGRID keeps it
   --max-iterations N     iteration limit of the coarse and the detailed route
-                         (default 50)
+                         (defaults to 50 coarse, 100 per detailed attempt)
   --output FILE          write the report here instead of standard output
   --help                 print this text
 

@@ -94,7 +94,8 @@
 //! destination layer. This draws the rectangle the detailed router checked.
 //! Paths and vias precede the one-point terminal patches so OpenRCX can
 //! start ordering a net on its connected wiring.
-//! The drawn rectangles of the terminal attachments at a node are one
+//! Track stubs and perpendicular jogs are flush-ended paths from their node
+//! to the pin edge. The remaining landing and corner rectangles at a node are one
 //! `+ ROUTED` record on the node's layer. Each rectangle is the one `RECT`
 //! patch of its own one-point wire, and each wire after the first starts with
 //! `NEW` at the same point. OpenROAD's detailed-route DRC checks only the last
@@ -102,9 +103,9 @@
 //! `SPECIALNETS` or `PINS` gets a `NETS` record for its wiring.
 //! An off-track via attachment also adds a one-point wire naming the via at
 //! its origin, off the tracks, on the node's layer.
-//! Only its wire is a `RECT`: the via reference draws the pads. Attachments
-//! sharing a via write and count it once. Its guides also take the cell of the
-//! via's origin on the pin's layer.
+//! A square-ended path joins the node to the off-track via, whose reference
+//! draws its pads. Attachments sharing a via write and count it once. Its
+//! guides also take the cell of the via's origin on the pin's layer.
 //!
 //! A notch between two new shapes of one net, closer than the layer's spacing
 //! and facing each other over at least a wire width, is filled by one more
@@ -1046,20 +1047,23 @@ fn segment(layer: &str, points: Vec<RoutePoint>) -> RouteSegment {
     }
 }
 
+/// DEF path coordinates, end extensions and patch edges use whole DBU.
+fn whole_dbu(doubled: i128, net: &str) -> Result<i64, Error> {
+    i64::try_from(doubled / 2)
+        .ok()
+        .filter(|_| doubled % 2 == 0)
+        .ok_or_else(|| Error::HalfDbu {
+            net: net.to_owned(),
+        })
+}
+
 /// Draw the moves and the exact notch fills accepted by the detailed
 /// search. This also applies to the joined portions of a partial route.
 pub fn routed_wiring(inputs: &Inputs, routing: &Detailed) -> Result<Vec<Vec<Route>>, Error> {
     let mut wires = wiring(inputs, &routing.routes)?;
     for fill in &routing.notch_fills {
         let [x0, y0, x1, y1] = fill.rect;
-        let dbu = |edge: i128| {
-            i64::try_from(edge / 2)
-                .ok()
-                .filter(|_| edge % 2 == 0)
-                .ok_or_else(|| Error::HalfDbu {
-                    net: inputs.nets[fill.net].name.clone(),
-                })
-        };
+        let dbu = |edge| whole_dbu(edge, &inputs.nets[fill.net].name);
         let patch = [0, 0, dbu(x1 - x0)?, dbu(y1 - y0)?];
         wires[fill.net].push(Route {
             status: RouteStatus::Routed,
@@ -1072,16 +1076,66 @@ pub fn routed_wiring(inputs: &Inputs, routing: &Detailed) -> Result<Vec<Vec<Rout
     Ok(wires)
 }
 
+/// Write the centerline of a terminal stub and keep the rectangles needed
+/// for its landing. An extractor follows path points to find terminals.
+fn access_wiring(
+    inputs: &Inputs,
+    id: detailed::AccessId,
+    stubs: &mut Vec<Route>,
+    patches: &mut BTreeMap<Key, Vec<[i64; 4]>>,
+) -> Result<(), Error> {
+    let access = inputs.access(id).expect("a move of the graph");
+    let (layer, x, y) = key(access.node);
+    let dbu = |edge| whole_dbu(edge, &inputs.nets[id.net].name);
+    let mut fills = access.shapes.as_slice();
+    let mut end = [x, y];
+    let mut extension = 0;
+    if let Some(axis) = access.stub_axis(inputs.layers[layer].direction) {
+        let (stroke, landing) = fills.split_first().expect("a stub has a stroke");
+        let near = 2 * i128::from(end[axis]);
+        end[axis] = dbu(if near == stroke[axis] {
+            stroke[axis + 2]
+        } else {
+            stroke[axis]
+        })?;
+        fills = landing;
+    } else if let AccessKind::Offset { x: vx, y: vy, .. } = access.kind {
+        end = [vx, vy];
+        // The stroke has a square cap at both ends. At a coincident via
+        // keep that square as a patch. The via reference draws its own pads.
+        let stroke = &fills[0];
+        fills = if end == [x, y] { &fills[..1] } else { &[] };
+        extension = dbu(2 * i128::from(x.min(vx)) - stroke[0])?;
+    }
+    if end != [x, y] {
+        let points = [(x, y), (end[0], end[1])].map(|(x, y)| {
+            let mut p = point(x, y, &[]);
+            p.extension = Some(extension);
+            p
+        });
+        stubs.push(Route {
+            status: RouteStatus::Routed,
+            segments: vec![segment(inputs.layer_name(layer), Vec::from(points))],
+        });
+    }
+    if !fills.is_empty() || access.shapes.is_empty() {
+        let at = patches.entry(key(access.node)).or_default();
+        for &[x0, y0, x1, y1] in fills {
+            at.push([dbu(x0)? - x, dbu(y0)? - y, dbu(x1)? - x, dbu(y1)? - y]);
+        }
+    }
+    Ok(())
+}
+
 /// The `+ ROUTED` wiring of the moves of each net, in the order of
 /// [`Inputs::nets`]. To draw a search result including its accepted notch
 /// fills, use [`routed_wiring`].
 pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, Error> {
     let mut out = Vec::with_capacity(routes.len());
-    for (net, route) in routes.iter().enumerate() {
-        let name = &inputs.nets[net].name;
-        let half = || Error::HalfDbu { net: name.clone() };
+    for route in routes {
         let mut links: BTreeMap<(Key, Key), Link> = BTreeMap::new();
-        let mut access: BTreeMap<Key, Vec<[i64; 4]>> = BTreeMap::new();
+        let mut stubs = Vec::new();
+        let mut patches_at = BTreeMap::new();
         for &m in route {
             match m {
                 Move::Wire { from, to } => {
@@ -1101,36 +1155,7 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
                     });
                     links.insert((bottom, top), Link::Via(via));
                 }
-                Move::Access(id) => {
-                    let attachment = inputs.access(id).expect("a move of the graph");
-                    // The via of an off-track attachment draws its own pads,
-                    // which need not be on whole database units.
-                    let drawn = match attachment.kind {
-                        AccessKind::Offset { .. } => 1,
-                        _ => attachment.shapes.len(),
-                    };
-                    let patches = attachment
-                        .shapes
-                        .iter()
-                        .take(drawn)
-                        .map(|shape| {
-                            let mut patch = [0i64; 4];
-                            for (edge, value) in patch.iter_mut().zip(shape) {
-                                if value % 2 != 0 {
-                                    return Err(half());
-                                }
-                                *edge = i64::try_from(value / 2).map_err(|_| half())?;
-                            }
-                            Ok(patch)
-                        })
-                        .collect::<Result<Vec<_>, Error>>()?;
-                    let (x, y) = (attachment.node.x, attachment.node.y);
-                    let relative = |[x0, y0, x1, y1]: [i64; 4]| [x0 - x, y0 - y, x1 - x, y1 - y];
-                    access
-                        .entry(key(attachment.node))
-                        .or_default()
-                        .extend(patches.into_iter().map(relative));
-                }
+                Move::Access(id) => access_wiring(inputs, id, &mut stubs, &mut patches_at)?,
             }
         }
         let mut at: BTreeMap<Key, Vec<(Key, Key)>> = BTreeMap::new();
@@ -1195,9 +1220,10 @@ pub fn wiring(inputs: &Inputs, routes: &[Vec<Move>]) -> Result<Vec<Vec<Route>>, 
                 segments,
             });
         }
+        wires.extend(stubs);
         // OpenRCX orders a net starting from its first path. Write its
         // connected wires and vias before the one-point terminal patches.
-        for (node, patches) in &access {
+        for (node, patches) in &patches_at {
             // One segment per patch: see the module's `# Wiring`. A node with
             // no patch keeps its bare point.
             let layer = inputs.layer_name(node.0);

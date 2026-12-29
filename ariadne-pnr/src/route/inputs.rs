@@ -529,6 +529,19 @@ pub struct Access {
 }
 
 impl Access {
+    /// Coordinate that changes along a track stub or a perpendicular jog.
+    pub(super) fn stub_axis(&self, direction: Direction) -> Option<usize> {
+        match (self.kind, direction) {
+            (AccessKind::Track, Direction::Horizontal) | (AccessKind::Jog, Direction::Vertical) => {
+                Some(0)
+            }
+            (AccessKind::Track, Direction::Vertical) | (AccessKind::Jog, Direction::Horizontal) => {
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+
     fn layer_rects(&self, layer: usize, wire_width: i64) -> impl Iterator<Item = LayerRect> + '_ {
         let wire = 2 * i128::from(wire_width);
         // A split pad keeps the width of the whole pad.
@@ -1251,20 +1264,15 @@ fn landings(
                     terminal,
                     candidate,
                 };
-                let axis = match (access.kind, layer.direction) {
-                    (AccessKind::Track, Direction::Horizontal)
-                    | (AccessKind::Jog, Direction::Vertical) => 0,
-                    _ => 1,
-                };
-                let length = if matches!(access.kind, AccessKind::Via | AccessKind::Pin) {
-                    0
-                } else if matches!(access.kind, AccessKind::Offset { .. }) {
-                    access.cost
-                } else {
+                let length = if let Some(axis) = access.stub_axis(layer.direction) {
                     let [wire, ..] = access.shapes.as_slice() else {
                         return Err(DetailedError::NoSuchMove(Move::Access(id)));
                     };
                     access_length(wire[axis + 2].abs_diff(wire[axis]), access.node.layer)?
+                } else if matches!(access.kind, AccessKind::Offset { .. }) {
+                    access.cost
+                } else {
+                    0
                 };
                 let below = match access.kind {
                     AccessKind::Offset { via, x, y } => {

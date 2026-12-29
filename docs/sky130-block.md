@@ -20,7 +20,7 @@ design with the default placement and routing options.
 | Engine-derived `GCELLGRID` | 41 × 41 cells, 1,020 DBU in each direction with a final 1,135 DBU cell |
 | this engine, `place::global::place` | `overflow_reached` after 293 iterations, final overflow 0.09892, HPWL 645 135 DBU, 50 movable cells, 66 fillers, 62 nets, 16 bins |
 | this engine, `route::flow::route` | 62 nets routed, 0 unjoined terminals, 0 violations, 926.375 µm of wire and 570 vias |
-| External readback and checks | OpenROAD imported the DEF and wrote a SPEF. All signal-routing checks passed. See the [check results](#completed-counter-run-321) for DRC and supply findings. |
+| External readback and checks | OpenROAD imported the DEF and read back the extracted SPEF with all 207 signal terminals. All signal-routing checks passed. See the [check results](#completed-counter-run-321) for DRC and supply findings. |
 
 The published [routed DEF](sky130-counter/routed.def) and [route report](sky130-counter/route.json)
 are the engine outputs from the run below.
@@ -56,8 +56,9 @@ DEF with OpenROAD and runs the supplied checker twice on the submission.
 
 ## Completed counter run (#321)
 
-Measured on 2026-12-29 at `e025fd1` against base `89dd24d`, including
-#322 and #340.
+Measured on 2026-12-29. The routing comparison uses `e025fd1` against
+base `89dd24d`, including #322 and #340. The published artifacts include
+the terminal-access correction described below.
 The starting run on a fresh floorplan reproduced the 50-iteration stop on
 the second attempt. All terminals were joined. The 15 findings comprised
 eight inter-net conflicts, two same-net cut conflicts and five same-net
@@ -85,10 +86,16 @@ The report retains 22 unsupported or unverified input-rule diagnostics.
 The PDK-free tests exercise a filled pad beside a continuing wire and a
 three-net detour whose extra cost must be paid by congestion history.
 
-OpenRCX also needs a starting wire path when ordering the net. Leading
-one-point terminal rectangles caused `ODB-0395` during extraction on a
-connected trial DEF. Putting the wire and via paths ahead of those
-rectangles let the same geometry extract successfully.
+OpenRCX follows DEF path points to identify terminals. At `d0d144f`,
+ordering wires ahead of the one-point rectangles let extraction finish,
+but the SPEF omitted 42 terminals. Both `d[5]` and `zero` had empty
+connection lists, and `read_spef` stopped at line 1412 with `STA-1670`.
+
+The DEF writer now emits a path from the track node to the pin edge or
+off-track via. For example, the `met3` jog on `d[5]` runs from
+(690, 13260) to (690, 12730) DBU at the port edge. Corner and landing
+fills follow the paths. KLayout's polygon XOR against the previous DEF
+was empty on all nine routing and cut layers used by the counter.
 
 | Check on the emitted counter | Observation |
 |---|---|
@@ -97,7 +104,8 @@ rectangles let the same geometry extract successfully.
 | Request's `klt drc`, deck `sky130` | 0 signal-spacing violations. Both reported markers are `nwell.width.1` on `nwell.drawing` |
 | OpenROAD readback | Exit 0, `regular_nets=62 special_nets=0 connections=207`. The single `ODB-0220` warning occurs while reading the cell LEF |
 | OpenROAD `drt::check_drc` | 0 markers. A separate control with two `met3` wires 0.100 µm apart produced a `Metal Spacing` marker naming both nets |
-| SPEF | 58,465 bytes. OpenRCX reports 60 extracted nets and 62 nets finished. It warns about the deprecated rules-file option and 11 nets whose path starts away from a terminal |
+| SPEF readback | OpenROAD read the 60,037-byte SPEF. All 62 net names and all 207 terminal names matched the DEF on their respective nets (21 ports and 186 instance pins). OpenSTA reported zero unannotated or partially annotated drivers |
+| Timing with extracted parasitics | The checker measured setup WNS of 18.7081 ns and hold WNS of 0.07131 ns. Setup and hold TNS were both zero |
 | Overall checker verdict | `fail` on `power_connected` (disconnected supply pins) and `drc_clean` (the two nwell widths). Inputs, netlist agreement, equivalence, placement, signal routing and antenna pass |
 
 The release build used rustc 1.99.0 (`b940084d7`) on a shared 16-vCPU
@@ -110,7 +118,7 @@ pinned OpenROAD image and called a local copy of GNU time. The synthesis,
 floorplan, engine arguments, checker request and decks were the runner's.
 On the same input, GNU time measured 12.86 s and 123,848 KiB peak RSS for
 the base engine through its typed stop, and 34.52 s and 124,004 KiB for
-placement and successful routing with this change (one run each).
+placement and successful routing at `e025fd1` (one run each).
 
 To inspect a completed run, set `work` to the absolute directory passed
 to `--work` and run the following from the repository root. The checker
@@ -122,6 +130,22 @@ attempt="$work/counter/$(jq -r .run_directory "$work/counter/engine.json")"
 jq '.totals | {nets, unrouted, violations, unverified}' "$attempt/build/route.json"
 target/release/ariadne-check "$attempt/submission/request.json" --output "$work/check.json"
 klt drc "$attempt/submission/output.gds" --deck sky130 --top counter --format json > "$work/drc.json"
+```
+
+To read back the submitted SPEF in a fresh OpenROAD process and count its
+net, port and instance-pin records, run the following from the submission.
+
+```sh
+cd "$attempt/submission"
+"$work/bin/openroad" -no_init -exit /dev/stdin <<'TCL'
+read_lef tech.lef
+read_lef cells.lef
+read_liberty cells.lib
+read_def routed.def
+read_spef output.spef
+report_parasitic_annotation -report_unannotated
+TCL
+awk '/^\*D_NET /{n++} /^\*P /{p++} /^\*I /{i++} END{print n, p, i}' output.spef
 ```
 
 OpenROAD's detailed-route DRC requires one GCell pattern per axis. The
@@ -155,8 +179,8 @@ compare `build/routed.def` and `build/route.json` with `cmp`.
 
 | Output | SHA-256 |
 |---|---|
-| `build/routed.def` | `994fe2b9ddebfef8967a7efe1add9bf0b0028143d40e2403d2d2c24c8fdd1fbc` |
-| `build/route.json` | `fa98419ed230261943150674d4f69807f10fe2b5850eb7f3f54d313920fa60bc` |
+| `build/routed.def` | `4d02b7e36138f8075f2c823cdfde1f31eda41e1aece28169140198a10f27692d` |
+| `build/route.json` | `aa59917931e4078e802a66235c920852c86bc3f46bfa9af50c905e3b22c9beb0` |
 
 ## The design
 

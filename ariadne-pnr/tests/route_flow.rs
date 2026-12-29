@@ -850,19 +850,20 @@ fn the_checker_passes_nets_routed_and_finds_a_dropped_via_and_a_short() {
     std::fs::remove_dir_all(&dir).expect("the directory goes");
 }
 
-#[test]
-fn openroad_imports_the_routed_def() {
-    if !with_openroad() {
-        return;
+fn openroad_fixture(name: &str, script: &str) -> String {
+    let dir = temp(name);
+    for (file, contents) in [
+        ("technology.lef", TECH),
+        ("macros.lef", CELLS),
+        ("cells.lib", include_str!("fixtures/routed/cells.lib")),
+        ("routed.def", &routed_text()),
+        ("check.tcl", script),
+    ] {
+        std::fs::write(dir.join(file), contents).expect("the fixture writes");
     }
-    let dir = temp("openroad");
-    std::fs::write(dir.join("technology.lef"), TECH).expect("the LEF writes");
-    std::fs::write(dir.join("macros.lef"), CELLS).expect("the LEF writes");
-    std::fs::write(dir.join("routed.def"), routed_text()).expect("the DEF writes");
-    std::fs::write(dir.join("routed-import.tcl"), IMPORT).expect("the script writes");
     let output = Command::new("openroad")
         .current_dir(&dir)
-        .args(["-no_init", "-exit", "routed-import.tcl"])
+        .args(["-no_init", "-exit", "check.tcl"])
         .output()
         .expect("openroad runs");
     std::fs::remove_dir_all(&dir).expect("the directory goes");
@@ -872,6 +873,22 @@ fn openroad_imports_the_routed_def() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.status.success(), "{text}");
+    text
+}
+
+#[test]
+fn openroad_reads_the_extracted_spef_with_every_routed_endpoint() {
+    if with_openroad() {
+        openroad_fixture("spef", include_str!("routed-spef.tcl"));
+    }
+}
+
+#[test]
+fn openroad_imports_the_routed_def() {
+    if !with_openroad() {
+        return;
+    }
+    let text = openroad_fixture("openroad", IMPORT);
     assert!(
         text.contains("ARIADNE IMPORT OK regular_nets=5 special_nets=2 connections=28"),
         "{text}"
@@ -890,9 +907,11 @@ fn openroad_imports_the_routed_def() {
 #[test]
 fn each_patch_of_a_node_is_written_as_its_own_wire() {
     let text = routed_text();
+    // The jog and the along-track stub end on the sides of the two pins.
+    assert!(text.contains("+ ROUTED S1 ( 630 1260 0 ) ( 980 1260 0 )"));
+    assert!(text.contains("+ ROUTED S1 ( 1050 1530 0 ) ( 1050 1400 0 )"));
     let expected = [
         "+ ROUTED S1 ( 630 1260 0 ) RECT ( -70 -70 70 140 )",
-        "NEW S1 ( 630 1260 0 ) RECT ( 0 -70 350 70 )",
         "NEW S1 ( 630 1260 0 ) RECT ( -70 -70 70 70 )",
         "NEW S1 ( 630 1260 0 ) RECT ( 350 -70 490 140 )",
     ]
@@ -1576,7 +1595,7 @@ fn coincident_wire_points_stream_only_when_the_geometry_is_determined() {
 }
 
 #[test]
-fn sparse_stops_cannot_bridge_a_gap_in_the_layer_guide_with_an_access_patch() {
+fn sparse_stops_cannot_bridge_a_gap_in_the_layer_guide_with_an_access_stub() {
     let text = "VERSION 5.8 ; DESIGN gap ; UNITS DISTANCE MICRONS 1000 ;
         DIEAREA ( 0 0 ) ( 6400 1000 ) ;
         GCELLGRID X 0 DO 17 STEP 400 ;
@@ -1600,7 +1619,7 @@ fn sparse_stops_cannot_bridge_a_gap_in_the_layer_guide_with_an_access_patch() {
         Err(other) => panic!("{other}"),
     }
     // Four 1600-DBU columns make the two expanded S2 guides meet at
-    // X=3200. Neither guide alone covers the long patch.
+    // X=3200. Neither guide alone covers the long stub.
     let wide = text.replace("17 STEP 400", "5 STEP 1600");
     let routed = flow::route(
         &def::validate(&wide, &lib).unwrap(),
@@ -1608,21 +1627,12 @@ fn sparse_stops_cannot_bridge_a_gap_in_the_layer_guide_with_an_access_patch() {
         &Options::default(),
     )
     .unwrap();
-    let wiring = &routed.design.nets[0].routes;
+    let shapes = stream(&written(&routed.design));
     assert!(
-        wiring
-            .iter()
-            .flat_map(|r| &r.segments)
-            .filter(|s| s.layer == "S2")
-            .flat_map(|s| &s.points)
-            .flat_map(|p| p.patches.iter().map(move |r| [
-                p.location.0 + r[0],
-                p.location.1 + r[1],
-                p.location.0 + r[2],
-                p.location.1 + r[3]
-            ]))
-            .any(|r| r == [200, 430, 6115, 570]),
-        "{wiring:?}"
+        shapes
+            .of_net("n")
+            .any(|s| s.layer == 5 && s.rect == [200, 430, 6115, 570]),
+        "the long S2 stub crosses the union of the guides"
     );
 }
 

@@ -4402,14 +4402,27 @@ fn a_pin_narrower_than_its_track_wire_is_reached_by_a_via_off_the_track() {
     let mut design = def::parse(&text).unwrap();
     let mut wiring = flow::wiring(&inputs, &routing.routes).unwrap();
     design.nets[0].routes = wiring.remove(0);
-    let off_track = design.nets[0]
+    let segments: Vec<_> = design.nets[0]
         .routes
         .iter()
-        .flat_map(|route| &route.segments)
-        .flat_map(|segment| &segment.points)
-        .filter(|point| !point.vias.is_empty() && (565..=615).contains(&(point.location.1 % 1360)))
-        .count();
-    assert_eq!(off_track, 2, "one via in each pin");
+        .flat_map(|r| &r.segments)
+        .collect();
+    let off_track: Vec<_> = segments
+        .iter()
+        .flat_map(|s| &s.points)
+        .filter(|p| !p.vias.is_empty() && (565..=615).contains(&(p.location.1 % 1360)))
+        .collect();
+    assert_eq!(off_track.len(), 2, "one via in each pin");
+    for via in off_track {
+        assert!(
+            segments.iter().any(|s| s.layer == "M1"
+                && s.points.len() == 2
+                && s.points[1].location == via.location
+                && s.points[0].location != via.location),
+            "the access path must reach the via at {:?}",
+            via.location
+        );
+    }
     let drawn = def_geometry(TECH, Some(&narrow_cells()), &design);
     assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);
 
