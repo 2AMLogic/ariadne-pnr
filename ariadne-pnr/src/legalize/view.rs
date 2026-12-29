@@ -6,6 +6,7 @@ use super::{LegalizeError, Model, Rect};
 use crate::def::{Design, Orientation, Placement, RegionMembership};
 use crate::geometry::Dbu;
 use crate::lef::Technology;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A row and the site it is made of.
 pub(crate) struct ViewRow {
@@ -35,15 +36,18 @@ pub(crate) struct ViewCell {
 /// Half-open x ranges per row, sorted.
 pub(crate) type RowRuns = Vec<Vec<(Dbu, Dbu)>>;
 
+/// Per class of cell, and per row with any, sorted half-open x ranges.
+pub(crate) type ClassRuns = BTreeMap<Option<usize>, BTreeMap<usize, Vec<(Dbu, Dbu)>>>;
+
 pub(crate) struct View {
     pub rows: Vec<ViewRow>,
     /// The movable components, in `COMPONENTS` order.
     pub cells: Vec<ViewCell>,
     /// Per row, the maximal runs of sites that any cell may take.
     pub segments: RowRuns,
-    /// The runs a cell may take, for the unconfined cells first and then per
-    /// region.
-    pub runs: Vec<RowRuns>,
+    /// The runs a cell may take, by the class of the cell and then by row.
+    /// Only the classes of movable cells, and rows that have a run, are held.
+    pub runs: ClassRuns,
     /// Each `PARTIAL` rectangle and its capacity.
     pub caps: Vec<(Rect, i128)>,
 }
@@ -75,12 +79,14 @@ pub(crate) fn view(
         .collect();
 
     let per_row = |intervals: &mut dyn Iterator<Item = super::SiteInterval>| {
-        let mut runs: RowRuns = vec![Vec::new(); rows.len()];
+        let mut runs: BTreeMap<usize, Vec<(Dbu, Dbu)>> = BTreeMap::new();
         for interval in intervals {
             let end = interval.x + interval.sites * interval.site_width;
-            runs[interval.row].push((interval.x, end));
+            runs.entry(interval.row)
+                .or_default()
+                .push((interval.x, end));
         }
-        for row in &mut runs {
+        for row in runs.values_mut() {
             row.sort_unstable();
             row.dedup_by(|next, last| {
                 let joins = next.0 <= last.1;
@@ -92,11 +98,10 @@ pub(crate) fn view(
         }
         runs
     };
-    let segments = per_row(&mut owned.iter().map(|piece| piece.interval));
-    let runs = std::iter::once(None)
-        .chain((0..design.regions.len()).map(Some))
-        .map(|class| per_row(&mut confinement.runs(&owned, class).into_iter()))
-        .collect();
+    let mut segments: RowRuns = vec![Vec::new(); rows.len()];
+    for (row, runs) in per_row(&mut owned.iter().map(|piece| piece.interval)) {
+        segments[row] = runs;
+    }
 
     let mut order: Vec<usize> = (0..rows.len()).collect();
     order.sort_unstable_by_key(|&row| (rows[row].y, rows[row].x));
@@ -122,6 +127,14 @@ pub(crate) fn view(
             orientation: position.orientation,
         });
     }
+    let classes: BTreeSet<Option<usize>> = cells.iter().map(|cell| cell.class).collect();
+    let runs = classes
+        .into_iter()
+        .map(|class| {
+            let runs = per_row(&mut confinement.runs(&owned, class).into_iter());
+            (class, runs)
+        })
+        .collect();
     let caps = model
         .partials
         .iter()

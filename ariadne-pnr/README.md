@@ -313,7 +313,7 @@ published sources and the constraints kept. It is off by default in
 `--detail-move-budget` sets the most moves tried, and the report gains a
 `detailed_placement` object with the moves tried and kept and the HPWL before
 and after. With `--guidance` a move must also not raise the weighted HPWL.
-On the SERV floorplan it lowers HPWL from 16,950,280 to 16,658,070 DBU
+On the SERV floorplan it lowers HPWL from 16,950,280 to 16,669,417.5 DBU
 ([the record and reproducing command](../docs/placement-serv-sky130.md#detailed-placement)).
 
 ### Timing guidance

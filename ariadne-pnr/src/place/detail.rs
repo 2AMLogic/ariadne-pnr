@@ -5,9 +5,10 @@
 //! two kinds of move, pass after pass, keeping a move only when it lowers the
 //! total half-perimeter wirelength (HPWL):
 //!
-//! - **Global swap and shift.** For each movable cell, the median of the
-//!   bounding boxes of its nets without it gives the region where its
-//!   wirelength is least. Near that point, in the three nearest rows, the
+//! - **Global swap and shift.** For each movable cell, the bounding boxes of
+//!   its nets without it, less the offsets of its pins on them, give by their
+//!   median where its wirelength is least. Near that point, on the sites to
+//!   either side of it in the three nearest rows, the
 //!   cell is tried in the free gaps (which includes sliding it within the gap
 //!   it is in) and exchanged with cells of its own width. The best of those
 //!   candidates is kept.
@@ -53,8 +54,8 @@
 use crate::def::{Connection, Design, Orientation, Placement, Position};
 use crate::geometry::Dbu;
 use crate::lef::Technology;
-use crate::legalize::{self, LegalizeError, View, ViewCell, ViewRow};
-use crate::metrics::geometry::{Library, Scale};
+use crate::legalize::{self, ClassRuns, LegalizeError, View, ViewCell, ViewRow};
+use crate::metrics::geometry::{by_name, Library, Scale};
 use crate::metrics::{pin_bounds, Code, Collector, HalfDbu, MetricsError};
 use std::collections::HashMap;
 use std::fmt;
@@ -277,6 +278,25 @@ struct Net {
     hpwl: i128,
 }
 
+/// The box of the other endpoints of a net, and the box of the pin offsets of
+/// one cell on it in one orientation, both in twice the DBU.
+type Span = (Bounds, usize);
+
+/// The middle of the medians of the positions at which a box of pins reaches
+/// the low and the high side of the box of the other endpoints: the sum of the
+/// two medians, so four times a DBU coordinate. The HPWL of one cell is least
+/// there, along one axis.
+fn median_sum(mut reach: Vec<i128>) -> i128 {
+    reach.sort_unstable();
+    reach[(reach.len() - 1) / 2] + reach[reach.len() / 2]
+}
+
+/// The DBU coordinates at or next to `sum / 4`, below and above.
+fn around(sum: i128) -> (Dbu, Dbu) {
+    let clamp = |v: i128| v.clamp(Dbu::MIN.into(), Dbu::MAX.into()) as Dbu;
+    (clamp(sum.div_euclid(4)), clamp(-(-sum).div_euclid(4)))
+}
+
 /// Where a cell goes.
 #[derive(Debug, Clone, Copy)]
 struct Place {
@@ -297,7 +317,7 @@ struct State {
     rows: Vec<ViewRow>,
     cells: Vec<ViewCell>,
     segments: Vec<Vec<(Dbu, Dbu)>>,
-    runs: Vec<Vec<Vec<(Dbu, Dbu)>>>,
+    runs: ClassRuns,
     /// Per row and segment of it, its cells by increasing x.
     lists: Vec<Vec<Vec<usize>>>,
     /// Per site, the rows of it by increasing y.
@@ -422,6 +442,14 @@ impl State {
         }
     }
 
+    /// The runs of `row` that `cell` may take.
+    fn runs_of(&self, cell: usize, row: usize) -> &[(Dbu, Dbu)] {
+        self.runs
+            .get(&self.cells[cell].class)
+            .and_then(|rows| rows.get(&row))
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// The segment of `row` that holds `x`.
     fn segment(&self, row: usize, x: Dbu) -> Option<usize> {
         let segments = &self.segments[row];
@@ -481,7 +509,7 @@ impl State {
                 return false;
             }
             let end = place.x + cell.width;
-            let runs = &self.runs[cell.class.map_or(0, |region| region + 1)][place.row];
+            let runs = self.runs_of(place.cell, place.row);
             let after = runs.partition_point(|&(from, _)| from <= place.x);
             if !after.checked_sub(1).is_some_and(|run| end <= runs[run].1) {
                 return false;
@@ -602,10 +630,9 @@ impl State {
         (MAX_PASSES, DetailStop::PassLimit)
     }
 
-    /// The lower left corner that puts `cell` in the middle of the region
-    /// where its nets are shortest.
-    fn optimal(&self, cell: usize) -> Option<(Dbu, Dbu)> {
-        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+    /// The box of the other endpoints of each net of `cell` that has any.
+    fn spans(&self, cell: usize) -> Vec<Span> {
+        let mut spans = Vec::new();
         for &net in &self.cell_nets[cell] {
             let mut bounds = self.nets[net].fixed;
             for &(other, pin) in &self.nets[net].moving {
@@ -620,32 +647,39 @@ impl State {
                 }
             }
             if bounds[0] <= bounds[2] {
-                xs.extend([bounds[0], bounds[2]]);
-                ys.extend([bounds[1], bounds[3]]);
+                spans.push((bounds, net));
             }
         }
-        if xs.is_empty() {
-            return None;
+        spans
+    }
+
+    /// Where the lower left corner of `cell`, in `orientation`, has its nets
+    /// shortest: `x` and `y`, each as [`median_sum`] gives it.
+    fn optimal(&self, cell: usize, spans: &[Span], orientation: Orientation) -> (i128, i128) {
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        for &(others, net) in spans {
+            let mut pins = EMPTY;
+            for &(moving, pin) in &self.nets[net].moving {
+                if moving == cell {
+                    let (dx, dy) = self.offsets[cell][pin][orientation_index(orientation)];
+                    include(&mut pins, dx, dy);
+                }
+            }
+            xs.extend([others[0] - pins[0], others[2] - pins[2]]);
+            ys.extend([others[1] - pins[1], others[3] - pins[3]]);
         }
-        xs.sort_unstable();
-        ys.sort_unstable();
-        // Twice the coordinate of the middle of the two medians.
-        let median = |v: &[i128]| (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2;
-        let at = &self.cells[cell];
-        let height = self.rows[at.row].site_height;
-        let corner = |twice: i128, size: Dbu| {
-            ((twice - i128::from(size)) / 2).clamp(Dbu::MIN.into(), Dbu::MAX.into()) as Dbu
-        };
-        Some((corner(median(&xs), at.width), corner(median(&ys), height)))
+        (median_sum(xs), median_sum(ys))
     }
 
     fn swap_or_shift(&mut self, cell: usize) {
         if self.tried >= self.budget {
             return;
         }
-        let Some((x, y)) = self.optimal(cell) else {
+        let spans = self.spans(cell);
+        if spans.is_empty() {
             return;
-        };
+        }
+        let (y, _) = around(self.optimal(cell, &spans, self.cells[cell].orientation).1);
         let rows = &self.site_rows[&self.cells[cell].site];
         let distance = |row: usize| self.rows[row].y.abs_diff(y);
         let above = rows.partition_point(|&row| self.rows[row].y < y);
@@ -659,7 +693,11 @@ impl State {
 
         let mut candidates: Vec<Vec<Place>> = Vec::new();
         for row in near {
-            self.candidates(cell, row, x, &mut candidates);
+            // The offsets of the pins, so the best x, differ by orientation.
+            if let Some(orientation) = self.orientation_in(cell, row) {
+                let x = around(self.optimal(cell, &spans, orientation).0);
+                self.candidates(cell, row, orientation, x, &mut candidates);
+            }
         }
         let mut best: Option<(Gain, &[Place])> = None;
         for moves in &candidates {
@@ -674,11 +712,17 @@ impl State {
         }
     }
 
-    /// The moves of `cell` into `row` near `x`.
-    fn candidates(&self, cell: usize, row: usize, x: Dbu, out: &mut Vec<Vec<Place>>) {
-        let Some(orientation) = self.orientation_in(cell, row) else {
-            return;
-        };
+    /// The moves of `cell` into `row` near the best x, which lies between
+    /// `below` and `above`.
+    fn candidates(
+        &self,
+        cell: usize,
+        row: usize,
+        orientation: Orientation,
+        (below, above): (Dbu, Dbu),
+        out: &mut Vec<Vec<Place>>,
+    ) {
+        let x = below;
         let own = self.current(cell);
         let width = self.cells[cell].width;
         let (origin, pitch) = (self.rows[row].x, self.rows[row].site_width);
@@ -732,25 +776,28 @@ impl State {
                 })
                 .chain([(end, end)]);
             for (next, resume) in bounds {
-                let class = self.cells[cell].class.map_or(0, |region| region + 1);
-                for &(from, until) in &self.runs[class][row] {
+                for &(from, until) in self.runs_of(cell, row) {
                     let (from, until) = (from.max(left), until.min(next));
                     if until - from < width {
                         continue;
                     }
-                    let snapped = origin + (x.clamp(from, until - width) - origin) / pitch * pitch;
-                    let target = if snapped < from {
-                        snapped + pitch
-                    } else {
-                        snapped
-                    };
-                    if row != own.row || target != own.x {
-                        out.push(vec![Place {
-                            x: target,
-                            row,
-                            orientation,
-                            cell,
-                        }]);
+                    // The sites on either side of the best x: the HPWL is
+                    // convex in x, so no other site of the gap beats both.
+                    let last = until - width;
+                    let down = |at: Dbu| origin + (at - origin).div_euclid(pitch) * pitch;
+                    let low = down(below.clamp(from, last));
+                    let low = if low < from { low + pitch } else { low };
+                    let high = down(above.clamp(from, last) + (pitch - 1));
+                    let high = if high > last { high - pitch } else { high };
+                    for target in std::iter::once(low).chain((high != low).then_some(high)) {
+                        if (from..=last).contains(&target) && (row != own.row || target != own.x) {
+                            out.push(vec![Place {
+                                x: target,
+                                row,
+                                orientation,
+                                cell,
+                            }]);
+                        }
                     }
                 }
                 left = resume;
@@ -852,29 +899,35 @@ fn build_nets(
         &Scale::new(scale, technology.scale),
         &mut collector,
     );
+    let components = by_name(
+        design.components.iter().map(|c| c.name.as_str()),
+        Code::DuplicateComponent,
+        &mut collector,
+    );
+    let pins = by_name(
+        design.pins.iter().map(|p| p.name.as_str()),
+        Code::DuplicateTopLevelPin,
+        &mut collector,
+    );
     if let Some(error) = collector.finish() {
         return Err(DetailError::Metrics(error));
     }
-    let components: HashMap<&str, usize> = design
-        .components
-        .iter()
-        .enumerate()
-        .map(|(index, component)| (component.name.as_str(), index))
-        .collect();
-    let pins: HashMap<&str, usize> = design
-        .pins
-        .iter()
-        .enumerate()
-        .map(|(index, pin)| (pin.name.as_str(), index))
-        .collect();
     let movable: HashMap<usize, usize> = cells
         .iter()
         .enumerate()
         .map(|(cell, view)| (view.component, cell))
         .collect();
+    // A weight times a change of length must stay finite, or an infinite
+    // product would hide every other term of the weighted gain. Scaling by a
+    // power of two keeps the sign and the rounding of the sum.
+    let unit = if weights.iter().any(|&(_, weight)| weight > 2f64.powi(512)) {
+        2f64.powi(-512)
+    } else {
+        1.0
+    };
     let weights: HashMap<&str, f64> = weights
         .iter()
-        .map(|(name, weight)| (name.as_str(), *weight))
+        .map(|(name, weight)| (name.as_str(), *weight * unit))
         .collect();
 
     let mut offsets: PinOffsets = vec![Vec::new(); cells.len()];
@@ -961,7 +1014,7 @@ fn build_nets(
         nets.push(Net {
             fixed,
             moving,
-            weight: weights.get(name).copied().unwrap_or(1.0),
+            weight: weights.get(name).copied().unwrap_or(unit),
             hpwl: 0,
         });
     }

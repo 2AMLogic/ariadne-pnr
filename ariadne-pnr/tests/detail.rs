@@ -333,3 +333,71 @@ fn an_illegal_placement_and_a_bad_option_are_refused() {
         Err(DetailError::Illegal(_))
     ));
 }
+
+/// A row of four sites holding one cell of `model` at x = 0, on a net with a
+/// fixed pin whose centre is at `(x, y)`.
+fn one_cell(model: &str, x: u64, y: u64) -> Design {
+    let sections = section("COMPONENTS", &[format!("c {model} + PLACED ( 0 0 ) N")])
+        + &section("PINS", &[pin("p", x - 1, y - 1)])
+        + &section("NETS", &["p ( PIN p ) ( c A )".into()]);
+    parse(&source(1, 4, &sections))
+}
+
+#[test]
+fn a_shift_aims_the_pin_and_not_the_middle_of_the_cell() {
+    // The pin of `W3` is 70 DBU right of its corner.
+    let design = one_cell("W3", 270, 300);
+    assert_eq!(
+        check(&design, &DetailOptions::default()).stats.hpwl_after.0,
+        0
+    );
+}
+
+#[test]
+fn a_shift_tries_the_sites_on_both_sides_of_the_best_position() {
+    // The pin of `W1` is 40 DBU right of its corner: the best corner is 190.
+    let design = one_cell("W1", 230, 300);
+    let after = check(&design, &DetailOptions::default()).stats.hpwl_after;
+    assert_eq!(after.0, 2 * 10);
+}
+
+#[test]
+fn a_repeated_top_level_pin_is_refused() {
+    let sections = section("COMPONENTS", &["c W1 + PLACED ( 0 0 ) N".into()])
+        + &section("PINS", &[pin("p", 600, 300), pin("p", 200, 300)])
+        + &section("NETS", &["p ( PIN p ) ( c A )".into()]);
+    let design = parse(&source(1, 4, &sections));
+    let Err(DetailError::Metrics(error)) = improve(&design, &library(), &DetailOptions::default())
+    else {
+        panic!("a repeated pin name is ambiguous")
+    };
+    assert_eq!(
+        error.diagnostics[0].code.as_str(),
+        "duplicate_top_level_pin"
+    );
+}
+
+/// One shift shortens three nets and lengthens two by as much. Weighted, it
+/// loses, though the first product alone overflows.
+#[test]
+fn a_huge_weight_does_not_hide_a_weighted_loss() {
+    let mut pins = Vec::new();
+    let mut nets = Vec::new();
+    for (i, x) in [600, 600, 600, 0, 0].into_iter().enumerate() {
+        pins.push(pin(&format!("p{i}"), x, 300));
+        nets.push(format!("p{i} ( PIN p{i} ) ( c A )"));
+    }
+    let sections = section("COMPONENTS", &["c W1 + PLACED ( 0 0 ) N".into()])
+        + &section("PINS", &pins)
+        + &section("NETS", &nets);
+    let design = parse(&source(1, 4, &sections));
+    let mut options = DetailOptions::default();
+    options.net_weights = [5e305, 1.0, 1.0, 4e305, 4e305]
+        .into_iter()
+        .enumerate()
+        .map(|(i, weight)| (format!("p{i}"), weight))
+        .collect();
+    assert_eq!(check(&design, &options).design, design);
+    // Unweighted, the shift is a gain.
+    assert_ne!(check(&design, &DetailOptions::default()).design, design);
+}
