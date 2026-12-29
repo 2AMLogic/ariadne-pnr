@@ -27,9 +27,10 @@
 //! the via's other conductor. An implicit continuation starts with the new
 //! layer's default extension. A `NEW` path may state its own extension.
 //! A `TAPERRULE`, a nondefault rule, a polygon, a
-//! via `PATTERN` or a cut array beyond 4 096 cuts, a diagonal wire and an
-//! edge on half a database unit are refused as [`StreamError::Unsupported`]
-//! or [`StreamError::Inexact`]: nothing is approximated.
+//! via `PATTERN`, a generated cut with a nonpositive dimension, a cut array
+//! beyond 4 096 cuts, a diagonal wire and an edge on half a database unit are
+//! refused as [`StreamError::Unsupported`] or [`StreamError::Inexact`]:
+//! nothing is approximated.
 //!
 //! # Stream
 //!
@@ -601,6 +602,13 @@ where
                 }
             }
             ViaDefinition::Generated(rule) => {
+                let (cut_x, cut_y) = rule.cut_size;
+                if cut_x <= 0 || cut_y <= 0 {
+                    return Err(StreamError::Unsupported(
+                        "a generated cut with nonpositive dimensions",
+                        format!("via {name} (CUTSIZE {cut_x} {cut_y})"),
+                    ));
+                }
                 let (rows, columns) = rule.row_col.unwrap_or((1, 1));
                 if rule.pattern.is_some()
                     || rows < 1
@@ -615,7 +623,7 @@ where
                 let [bottom, cut, top] = &rule.layers;
                 // Every dimension of the rule in doubled units.
                 let doubled = |(x, y): (i64, i64)| (2 * i128::from(x), 2 * i128::from(y));
-                let (cx, cy) = doubled(rule.cut_size);
+                let (cx, cy) = doubled((cut_x, cut_y));
                 let (sx, sy) = doubled(rule.cut_spacing);
                 let (ox, oy) = doubled(rule.origin.unwrap_or((0, 0)));
                 let offset = rule.offset.unwrap_or([(0, 0); 2]);

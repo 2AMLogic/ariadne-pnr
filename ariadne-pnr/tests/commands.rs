@@ -1751,6 +1751,59 @@ fn gds_writes_the_library_stream_and_reports_it() {
     assert_eq!(std::fs::read(&again).unwrap(), bytes);
 }
 
+#[test]
+fn gds_refuses_generated_vias_with_nonpositive_cut_dimensions() {
+    let dir = scratch("gds-cutsize");
+    let gds = dir.join("out.gds");
+    let report = dir.join("report.json");
+    std::fs::write(&gds, "old GDS").unwrap();
+    std::fs::write(&report, "old report").unwrap();
+    let export = |cut_x, cut_y| {
+        let def = gds_design(
+            &dir,
+            &format!(
+                "VERSION 5.8 ; DESIGN cutsize ; UNITS DISTANCE MICRONS 1000 ;
+                 DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+                 VIAS 1 ;
+                   - V + VIARULE S1_Cut1_S2 + CUTSIZE {cut_x} {cut_y}
+                       + LAYERS S1 Cut1 S2 + CUTSPACING 14 14 + ENCLOSURE 5 5 8 8 ;
+                 END VIAS
+                 NETS 1 ; - a + FIXED S1 ( 200 200 ) V ; END NETS
+                 END DESIGN"
+            ),
+        );
+        gds_command(&def, Path::new(ROUTED_MAP))
+            .flag("--gds", &gds)
+            .flag("--output", &report)
+            .run()
+    };
+
+    for (cut_x, cut_y) in [(0, 26), (26, 0), (-26, 26), (26, -26)] {
+        let run = export(cut_x, cut_y);
+        assert_eq!(run.status, 1, "CUTSIZE {cut_x} {cut_y}: {}", run.stderr);
+        assert!(run.stdout.is_empty());
+        assert!(run
+            .stderr
+            .starts_with("ariadne-gds: unsupported_geometry: "));
+        assert!(run.stderr.contains("design.def: via V"), "{}", run.stderr);
+        let dimensions = format!("CUTSIZE {cut_x} {cut_y}");
+        assert!(run.stderr.contains(&dimensions), "{}", run.stderr);
+        assert_eq!(std::fs::read(&gds).unwrap(), b"old GDS");
+        assert_eq!(read(&report), "old report");
+        assert_eq!(entries(&dir), ["design.def", "out.gds", "report.json"]);
+    }
+
+    let run = export(26, 26);
+    assert_eq!((run.status, run.stderr.as_str()), (0, ""));
+    let report = read(&report);
+    assert!(report.contains(r#""rectangles":3,"vias":1,"#), "{report}");
+    // The fixture maps Cut1 to GDS layer 4.
+    assert!(
+        report.contains(r#"{"layer":4,"datatype":0,"rectangles":1}"#),
+        "{report}"
+    );
+}
+
 /// Runs a command with the same stdout a shell's `>>path` would provide.
 #[cfg(unix)]
 fn append_stdout(command: CommandLine, path: &Path) -> Output {
