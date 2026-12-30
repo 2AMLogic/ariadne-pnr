@@ -1358,3 +1358,20 @@ fn neighbouring_arrays_keep_the_spacing_of_the_array_they_would_make() {
         .to_string();
     assert!(error.contains("too close"), "{error}");
 }
+
+#[test]
+fn arrays_too_narrow_to_join_a_larger_one_keep_twice_the_array_spacing() {
+    // 4x4 arrays with cuts 44 and 54 apart, not governed below 5 cuts. A gap
+    // of 80 meets the ARRAYSPACING, yet a deck may still read the two as one
+    // array, whose inner cuts would then be too close.
+    let technology = replaced(
+        &generating(""),
+        "LAYER Cut2\n  TYPE CUT ;\n",
+        "LAYER Cut2\n  TYPE CUT ;\n  ARRAYSPACING CUTSPACING 0.08 ARRAYCUTS 5 SPACING 0.08 ;\n",
+    );
+    let error = two_straps_over(&technology, 300, 316)
+        .expect_err("80 apart")
+        .to_string();
+    assert!(error.contains("too close"), "{error}");
+    two_straps_over(&technology, 300, 396).expect("160 apart");
+}

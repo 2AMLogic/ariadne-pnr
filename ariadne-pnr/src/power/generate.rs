@@ -1021,6 +1021,11 @@ fn covers(outer: &ViaKind, inner: &ViaKind) -> bool {
 /// cuts come closer than the widest spacing of any of them, or than the
 /// layer's `ARRAYSPACING` asks of any array: neighbours can together make a
 /// larger array than either is.
+///
+/// An array whose own cuts are closer than that `ARRAYSPACING` asks must not
+/// become part of a larger one at all. LEF gives no distance within which
+/// cuts count as one array, and a DRC deck may group them beyond the spacing
+/// (GF180MCU's does up to 0.40 um against 0.36), so twice the spacing is kept.
 fn check_arrays(placed: &[Placed], kinds: &[ViaKind], technology: &Technology) -> Result<()> {
     let mut arrays = Vec::new();
     // The clearance along x and y of each cut layer, in doubled units.
@@ -1043,12 +1048,15 @@ fn check_arrays(placed: &[Placed], kinds: &[ViaKind], technology: &Technology) -
             continue;
         };
         let governed = array_spacing(&technology.layers[layer].kind, i64::MAX);
-        let own = |space: i64| 2 * i128::from(space.max(governed));
+        let (space_x, space_y) = made.cut_spacing;
+        let least = if space_x.min(space_y) < governed {
+            2 * governed
+        } else {
+            governed
+        };
+        let own = |space: i64| 2 * i128::from(space.max(least));
         let reach = reaches.entry(layer).or_insert((0, 0));
-        *reach = (
-            own(made.cut_spacing.0).max(reach.0),
-            own(made.cut_spacing.1).max(reach.1),
-        );
+        *reach = (own(space_x).max(reach.0), own(space_y).max(reach.1));
         arrays.push((layer, extent, via));
     }
     arrays.sort_unstable_by_key(|&(layer, extent, _)| (layer, extent));

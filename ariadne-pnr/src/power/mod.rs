@@ -65,7 +65,10 @@
 //!   arrays of one cut layer at nearby points whose cuts are closer than the
 //!   widest spacing of any array of that layer in the grid, or than the
 //!   widest `ARRAYSPACING` of the layer, since together they can make a
-//!   larger array. This refuses some placements the layer would allow.
+//!   larger array. Where any array of the layer has cuts closer than that
+//!   `ARRAYSPACING`, the arrays keep twice it, as a DRC deck may group cuts
+//!   further apart than the spacing. This refuses some placements the layer
+//!   would allow.
 //!
 //! # Obstructions
 //!
