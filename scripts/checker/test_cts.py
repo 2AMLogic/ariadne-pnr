@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -15,6 +16,7 @@ import cts
 
 LIBERTY = """
 library ("l") {
+    pulling_resistance_unit : "1kohm";
     slew_derate_from_library : 1.0;
     slew_lower_threshold_pct_rise : 20.0;
     slew_upper_threshold_pct_rise : 80.0;
@@ -271,7 +273,43 @@ class Model(unittest.TestCase):
 
     def test_layer_rc_units(self):
         setup = "set_layer_rc -layer met3 -capacitance 2e-04 -resistance 1.5e-04\n"
-        resistance, capacitance = cts.layer_rc(setup, "met3")
+        resistance, capacitance = cts.layer_rc(setup, "met3", LIBERTY)
+        self.assertAlmostEqual(resistance, 0.15)
+        self.assertAlmostEqual(capacitance, 0.2)
+
+
+class OtherLibraryStyle(unittest.TestCase):
+    """GF180MCU spells group names bare, states one `capacitance` per input
+    and writes its RC values resistance first."""
+
+    def test_bare_names_and_a_single_capacitance(self):
+        liberty = re.sub(r'\b(cell|pin) \("([^"]+)"\)', r"\1(\2)", LIBERTY)
+        liberty = liberty.replace("rise_capacitance :", "capacitance :")
+        self.assertNotEqual(liberty, LIBERTY)
+        self.assertEqual(
+            cts.buffer_model(liberty, "buf", slew=0.2), cts.buffer_model(LIBERTY, "buf", slew=0.2)
+        )
+
+    def test_the_request_resistance_follows_the_library_unit(self):
+        text = "UNITS DISTANCE MICRONS 2000 ;\n"
+        # SKY130 states kohm, GF180MCU bare ohm; the request is in ohm/DBU.
+        for stated, value, expected in (
+            ('"1kohm"', "1.5e-04", 1.5e-4 * 1000 / 2000),
+            ("1ohm", "2.25637e-04", 2.25637e-4 / 2000),
+        ):
+            with self.subTest(stated):
+                liberty = LIBERTY.replace('"1kohm"', stated)
+                setup = f"set_layer_rc -layer Metal4 -resistance {value} -capacitance 2e-04\n"
+                request = cts.cts_request(text, "clk", setup, liberty, [], {}, "Metal4")
+                self.assertAlmostEqual(request["wire"]["resistance_ohm_per_dbu"] / expected, 1.0)
+
+    def test_a_space_before_the_colon_is_optional(self):
+        pin = "rise_capacitance: 0.004;\ncapacitance : 0.001;\n"
+        self.assertEqual(cts.input_capacitance(pin), 0.004)
+
+    def test_rc_values_in_either_order(self):
+        setup = "set_layer_rc -layer Metal4 -resistance 1.5e-04 -capacitance 2e-04\n"
+        resistance, capacitance = cts.layer_rc(setup, "Metal4", LIBERTY)
         self.assertAlmostEqual(resistance, 0.15)
         self.assertAlmostEqual(capacitance, 0.2)
 

@@ -67,8 +67,12 @@ fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
 
 /// The `pins` and `def_geometry` parts of `power_connected` for a submission.
 fn judged(name: &str, cells: &str, submission: &str) -> (Part, Part) {
+    judged_with(name, TECH, cells, submission)
+}
+
+fn judged_with(name: &str, technology: &str, cells: &str, submission: &str) -> (Part, Part) {
     let dir = scratch(name);
-    write(&dir, "technology.lef", TECH);
+    write(&dir, "technology.lef", technology);
     write(&dir, "cells.lef", cells);
     write(&dir, "out.def", submission);
     let request = r#"{ "schema": "ariadne-pnr/check-request/1", "top": "AriadnePower",
@@ -1212,4 +1216,162 @@ fn an_aliased_supply_port_allows_its_net_name_on_a_signal_pin() {
     assert!(power
         .connections
         .contains(&Connection::Pin("VDD_PAD".into())));
+}
+
+/// [`TECH`] with a generate rule between the rail and strap layers, and
+/// `extra` inside the rule's first layer.
+fn generating(extra: &str) -> String {
+    let rule = format!(
+        "VIARULE Gen23 GENERATE\n  LAYER S3 ;\n    ENCLOSURE 0.02 0.004 ;\n{extra}\
+         \x20 LAYER S2 ;\n    ENCLOSURE 0.01 0.005 ;\n  LAYER Cut2 ;\n\
+         \x20   RECT ( -0.013 -0.013 ) ( 0.013 0.013 ) ;\n    SPACING 0.07 BY 0.08 ;\n\
+         END Gen23\nEND LIBRARY"
+    );
+    replaced(TECH, "END LIBRARY", &rule)
+}
+
+fn run_generating(technology: &str) -> Result<Outcome, PowerError> {
+    let mut tech = lef::parse(technology).expect("the technology reads");
+    lef::load_cells(CELLS, &mut tech).expect("the cells read");
+    let request = replaced(REQUEST, "S2_Cut2_S3", "Gen23");
+    let input = def::validate(DESIGN, &tech).expect("the design reads");
+    generate(&input, &tech, &Request::parse_json(&request)?)
+}
+
+#[test]
+fn a_via_rule_gives_each_crossing_the_cut_array_that_fits_it() {
+    let technology = generating("");
+    let outcome = run_generating(&technology).expect("the grid builds");
+    let text = def::write(&outcome.design).expect("the DEF writes");
+    // Straps 300 wide over rails 280 wide: with the larger enclosure of each
+    // axis, four columns and four rows of 26 DBU cuts fit. The layers are
+    // written bottom up whatever the rule's order.
+    for part in [
+        "VIAS 1 ;",
+        "- Gen23_4x4",
+        "+ VIARULE Gen23",
+        "+ CUTSIZE 26 26",
+        "+ LAYERS S2 Cut2 S3",
+        "+ CUTSPACING 44 54",
+        "+ ENCLOSURE 10 5 20 4",
+        "+ ROWCOL 4 4",
+        "( 2100 2800 ) Gen23_4x4",
+    ] {
+        assert!(text.contains(part), "{part} in\n{text}");
+    }
+    let (pins, geometry) = judged_with("generated", &technology, CELLS, &text);
+    assert_eq!(pins.status(), Status::Pass, "{:?}", pins.findings);
+    assert_eq!(geometry.status(), Status::Pass, "{:?}", geometry.findings);
+}
+
+#[test]
+fn a_via_rule_with_a_width_range_is_refused() {
+    let technology = generating("    WIDTH 0.14 TO 1.2 ;\n");
+    let error = run_generating(&technology)
+        .expect_err("the stage refuses")
+        .to_string();
+    assert!(error.contains("WIDTH range"), "{error}");
+}
+
+#[test]
+fn an_array_the_cut_layer_governs_takes_the_array_spacing() {
+    let spaced = |cuts: u32| {
+        let rule =
+            format!("LAYER Cut2\n  TYPE CUT ;\n  ARRAYSPACING CUTSPACING 0.08 ARRAYCUTS {cuts} SPACING 0.08 ;");
+        replaced(
+            &generating(""),
+            "LAYER Cut2\n  TYPE CUT ;\n",
+            &format!("{rule}\n"),
+        )
+    };
+    let written = |technology: &str| {
+        let outcome = run_generating(technology).expect("the grid builds");
+        def::write(&outcome.design).expect("the DEF writes")
+    };
+    // 4x4 at the rule's spacing is governed; at 0.08 um three fit each way.
+    let text = written(&spaced(4));
+    for part in ["- Gen23_3x3_80x80", "+ CUTSPACING 80 80", "+ ROWCOL 3 3"] {
+        assert!(text.contains(part), "{part} in\n{text}");
+    }
+    assert!(written(&spaced(5)).contains("- Gen23_4x4"));
+}
+
+/// The generating request with a second `VPWR` strap `shift` right of the
+/// first and `width` wide, on a new layer above it.
+fn two_straps(width: i64, shift: i64) -> Result<String, PowerError> {
+    two_straps_over(&generating(""), width, shift)
+}
+
+/// [`two_straps`] over a technology [`generating`] made.
+fn two_straps_over(technology: &str, width: i64, shift: i64) -> Result<String, PowerError> {
+    let technology = replaced(
+        technology,
+        "END LIBRARY",
+        "LAYER Cut3 TYPE CUT ; SPACING 0.04 ; END Cut3\n\
+         LAYER S4 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.4 ; WIDTH 0.14 ; END S4\n\
+         VIARULE Gen34 GENERATE\n LAYER S3 ; ENCLOSURE 0.02 0.004 ;\n\
+         LAYER S4 ; ENCLOSURE 0.01 0.005 ;\n\
+         LAYER Cut3 ; RECT ( -0.013 -0.013 ) ( 0.013 0.013 ) ; SPACING 0.07 BY 0.08 ;\n\
+         END Gen34\nEND LIBRARY",
+    );
+    let mut tech = lef::parse(&technology).expect("the technology reads");
+    lef::load_cells(CELLS, &mut tech).expect("the cells read");
+    let mut request = Request::parse_json(&replaced(REQUEST, "S2_Cut2_S3", "Gen23"))?;
+    request.vias.push("Gen34".into());
+    let mut strap = request.straps[0].clone();
+    strap.layer = "S4".into();
+    strap.width = width;
+    strap.offset += shift;
+    request.straps.push(strap);
+    let input = def::validate(DESIGN, &tech).expect("the design reads");
+    let outcome = generate(&input, &tech, &request)?;
+    Ok(def::write(&outcome.design).expect("the DEF writes"))
+}
+
+#[test]
+fn straps_of_different_widths_share_one_array_at_a_point() {
+    let text = two_straps(380, 0).expect("the grid builds");
+    assert!(text.contains("( 2100 2800 ) Gen23_4x5"), "{text}");
+    assert!(!text.contains("( 2100 2800 ) Gen23_4x4"), "{text}");
+}
+
+#[test]
+fn arrays_at_points_too_close_for_their_cuts_are_refused() {
+    let error = two_straps(300, 10)
+        .expect_err("the stage refuses")
+        .to_string();
+    assert!(error.contains("too close"), "{error}");
+}
+
+#[test]
+fn neighbouring_arrays_keep_the_spacing_of_the_array_they_would_make() {
+    // Two 4x4 arrays 80 DBU apart: more than their own 44, and neither is
+    // governed by an ARRAYSPACING that starts at 5 cuts.
+    two_straps(300, 316).expect("no rule asks for more");
+    let technology = replaced(
+        &generating(""),
+        "LAYER Cut2\n  TYPE CUT ;\n",
+        "LAYER Cut2\n  TYPE CUT ;\n  ARRAYSPACING CUTSPACING 0.08 ARRAYCUTS 5 SPACING 0.12 ;\n",
+    );
+    let error = two_straps_over(&technology, 300, 316)
+        .expect_err("together they are 4x8")
+        .to_string();
+    assert!(error.contains("too close"), "{error}");
+}
+
+#[test]
+fn arrays_too_narrow_to_join_a_larger_one_keep_twice_the_array_spacing() {
+    // 4x4 arrays with cuts 44 and 54 apart, not governed below 5 cuts. A gap
+    // of 80 meets the ARRAYSPACING, yet a deck may still read the two as one
+    // array, whose inner cuts would then be too close.
+    let technology = replaced(
+        &generating(""),
+        "LAYER Cut2\n  TYPE CUT ;\n",
+        "LAYER Cut2\n  TYPE CUT ;\n  ARRAYSPACING CUTSPACING 0.08 ARRAYCUTS 5 SPACING 0.08 ;\n",
+    );
+    let error = two_straps_over(&technology, 300, 316)
+        .expect_err("80 apart")
+        .to_string();
+    assert!(error.contains("too close"), "{error}");
+    two_straps_over(&technology, 300, 396).expect("160 apart");
 }

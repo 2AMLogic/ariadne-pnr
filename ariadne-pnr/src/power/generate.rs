@@ -11,10 +11,10 @@ use crate::check::wiring::{
 use crate::def::{
     self, Blockage, BlockagePurpose, Component, Connection, Design, Net, NetKind, Orientation, Pin,
     PinDirection, PinName, PinRule, PinShape, Placement, Port, Position, Route, RoutePoint,
-    RouteSegment, RouteStatus, Use, ViaGeometry, ViaReference, EVERY_COMPONENT,
+    RouteSegment, RouteStatus, Use, ViaDefinition, ViaGeometry, ViaReference, EVERY_COMPONENT,
 };
 use crate::geometry::{on_component, polygon_meets_span};
-use crate::lef::{Direction, LayerKind, Macro, MacroClass, PinUse, Shape, Technology};
+use crate::lef::{Direction, LayerKind, Macro, MacroClass, PinUse, Shape, Technology, ViaRule};
 use crate::route::{patch_candidates, ShapeIndex, ShapeIndexEntry};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -98,12 +98,29 @@ impl Wire {
     }
 }
 
-/// A LEF via by its two conductor layers, lower first, with the shapes about
-/// its origin in doubled units.
+/// A requested name: a fixed via, or a rule to generate vias from.
+struct ViaSource<'a> {
+    name: String,
+    conductors: (usize, usize),
+    form: ViaForm<'a>,
+}
+
+enum ViaForm<'a> {
+    Fixed(Vec<(usize, Rect)>),
+    Rule(&'a ViaRule),
+}
+
+/// The most cut rows or columns of a generated via.
+const MAX_ARRAY_SIDE: i64 = 64;
+
+/// A via by its two conductor layers, lower first, with the shapes about its
+/// origin in doubled units.
 struct ViaKind {
     name: String,
     conductors: (usize, usize),
     shapes: Vec<(usize, Rect)>,
+    /// The DEF `VIAS` entry of a via generated from a rule.
+    definition: Option<def::Via>,
 }
 
 /// One via placed in the grid.
@@ -356,33 +373,59 @@ impl ViaChain {
     }
 }
 
+/// The layer pair of a crossing, lower first, and the x and y extent its
+/// wires share: the vertical wire's width and the horizontal wire's.
+type Crossing = (usize, usize, i64, i64);
+
+fn crossing(horizontal: &Wire, vertical: &Wire) -> Crossing {
+    let (a, b) = (horizontal.layer, vertical.layer);
+    (a.min(b), a.max(b), vertical.width, horizontal.width)
+}
+
 /// The via chains the request's vias form, and their checks.
 struct Vias {
     kinds: Vec<ViaKind>,
-    /// The kinds that join a layer pair, lower layer first.
-    chains: BTreeMap<(usize, usize), ViaChain>,
+    /// The kinds that join the layers of a crossing, stacked from the lower.
+    chains: BTreeMap<Crossing, ViaChain>,
 }
 
-fn vias(design: &Design, technology: &Technology, request: &Request) -> Result<Vec<ViaKind>> {
-    let mut kinds: Vec<ViaKind> = Vec::new();
+fn via_sources<'a>(
+    design: &Design,
+    technology: &'a Technology,
+    request: &Request,
+) -> Result<Vec<ViaSource<'a>>> {
+    let mut sources: Vec<ViaSource> = Vec::new();
     for name in &request.vias {
-        let via = technology
-            .vias
-            .iter()
-            .find(|via| via.name == *name)
-            .ok_or_else(|| PowerError::UnknownVia(name.clone()))?;
-        if design.vias.iter().any(|via| via.name == *name) {
-            return Err(conflict(format!(
-                "the DEF defines its own via {name}, which would replace the LEF via"
-            )));
-        }
-        let shapes = lef_via_shapes(via, technology, design.scale)
-            .map_err(|(_, message)| PowerError::IncompatibleVia(message))?;
-        let mut conductors: Vec<usize> = shapes
-            .iter()
-            .map(|&(layer, _)| layer)
-            .filter(|&layer| !matches!(technology.layers[layer].kind, LayerKind::Cut(_)))
-            .collect();
+        let (mut conductors, form) =
+            if let Some(via) = technology.vias.iter().find(|via| via.name == *name) {
+                if design.vias.iter().any(|via| via.name == *name) {
+                    return Err(conflict(format!(
+                        "the DEF defines its own via {name}, which would replace the LEF via"
+                    )));
+                }
+                let shapes = lef_via_shapes(via, technology, design.scale)
+                    .map_err(|(_, message)| PowerError::IncompatibleVia(message))?;
+                let conductors: Vec<usize> = shapes
+                    .iter()
+                    .map(|&(layer, _)| layer)
+                    .filter(|&layer| !matches!(technology.layers[layer].kind, LayerKind::Cut(_)))
+                    .collect();
+                (conductors, ViaForm::Fixed(shapes))
+            } else if let Some(rule) = technology.via_rules.iter().find(|r| r.name == *name) {
+                if rule.routing.iter().any(|side| side.width.is_some()) {
+                    return Err(PowerError::IncompatibleVia(format!(
+                        "{name} has a WIDTH range, which the stage does not apply"
+                    )));
+                }
+                let conductors = rule
+                    .routing
+                    .iter()
+                    .map(|side| layer_index(technology, &side.name))
+                    .collect::<Result<_>>()?;
+                (conductors, ViaForm::Rule(rule))
+            } else {
+                return Err(PowerError::UnknownVia(name.clone()));
+            };
         conductors.sort_unstable();
         conductors.dedup();
         let &[low, high] = conductors.as_slice() else {
@@ -390,30 +433,160 @@ fn vias(design: &Design, technology: &Technology, request: &Request) -> Result<V
                 "{name} does not join two conductor layers"
             )));
         };
-        if let Some(other) = kinds.iter().find(|k| k.conductors == (low, high)) {
+        if let Some(other) = sources.iter().find(|k| k.conductors == (low, high)) {
             return Err(PowerError::IncompatibleVia(format!(
                 "{} and {name} join the same layers",
                 other.name
             )));
         }
-        kinds.push(ViaKind {
+        sources.push(ViaSource {
             name: name.clone(),
             conductors: (low, high),
-            shapes,
+            form,
         });
     }
-    Ok(kinds)
+    Ok(sources)
+}
+
+/// The cut spacing the `ARRAYSPACING` of a cut layer asks of an array whose
+/// shorter side has `cuts` cuts: zero when it governs no such array.
+/// `LONGARRAY` and `WIDTH` only narrow where a statement applies, so ignoring
+/// them errs towards the wider spacing, as does taking the largest
+/// `arraySpacing` for every cut, which also keeps sub-arrays that far apart.
+fn array_spacing(layer: &LayerKind, cuts: i64) -> i64 {
+    let LayerKind::Cut(layer) = layer else {
+        return 0;
+    };
+    let needed = layer.array_spacing.iter().filter_map(|rule| {
+        let governing = rule.arrays.iter().filter(|&&(from, _)| cuts >= from);
+        let widest = governing.map(|&(_, spacing)| spacing).max()?;
+        Some(widest.max(rule.cut_spacing))
+    });
+    needed.max().unwrap_or(0)
+}
+
+/// The array a rule gives a crossing of `width` by `height`: as many cuts
+/// each way as fit with the rule's enclosures on both conductors, and at
+/// least one.
+fn generated_via(
+    rule: &ViaRule,
+    technology: &Technology,
+    (width, height): (i64, i64),
+) -> Result<(def::Via, Vec<(usize, Rect)>)> {
+    let invalid = || {
+        PowerError::IncompatibleVia(format!(
+            "{} gives no cut array: its cut RECT, SPACING or ENCLOSURE cannot be built",
+            rule.name
+        ))
+    };
+    let [a, b] = [&rule.routing[0], &rule.routing[1]];
+    let (bottom, top) = if layer_index(technology, &a.name)? < layer_index(technology, &b.name)? {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let [(x0, y0), (x1, y1)] = rule.cut.rect;
+    let cut = (
+        x1.checked_sub(x0).ok_or_else(invalid)?.saturating_abs(),
+        y1.checked_sub(y0).ok_or_else(invalid)?.saturating_abs(),
+    );
+    let enclosure = [bottom.enclosure, top.enclosure];
+    // The count along one side and the edge-to-edge spacing of its cuts,
+    // which is at least `least`.
+    let side = |length: i64, cut: i64, pitch: i64, enclosure: i64, least: i64| {
+        let sizes = 1..=MAX_LENGTH;
+        if !sizes.contains(&cut)
+            || !sizes.contains(&pitch)
+            || pitch < cut
+            || cut % 2 != 0
+            || !(0..=MAX_LENGTH).contains(&enclosure)
+            || !(0..=MAX_LENGTH).contains(&least)
+        {
+            return Err(invalid());
+        }
+        let spare = length - 2 * enclosure - cut;
+        let space = (pitch - cut).max(least);
+        let count = (spare.max(0) / (cut + space) + 1).min(MAX_ARRAY_SIDE);
+        Ok((count, space))
+    };
+    let sides = |least| -> Result<_> {
+        let across = side(
+            width,
+            cut.0,
+            rule.cut.spacing.0,
+            enclosure[0].0.max(enclosure[1].0),
+            least,
+        )?;
+        let along = side(
+            height,
+            cut.1,
+            rule.cut.spacing.1,
+            enclosure[0].1.max(enclosure[1].1),
+            least,
+        )?;
+        Ok((across, along))
+    };
+    let cut_layer = layer_index(technology, &rule.cut.name)?;
+    let ((mut columns, mut space_x), (mut rows, mut space_y)) = sides(0)?;
+    // An array the layer's ARRAYSPACING governs takes its wider spacing,
+    // which may leave room for fewer cuts.
+    let least = array_spacing(&technology.layers[cut_layer].kind, columns.min(rows));
+    if least > 0 {
+        ((columns, space_x), (rows, space_y)) = sides(least)?;
+    }
+    let layers = [&bottom.name, &rule.cut.name, &top.name];
+    // Every via of a rule has its cut size and enclosures, so rows, columns
+    // and any widened spacing tell two definitions apart.
+    let mut name = format!("{}_{rows}x{columns}", rule.name);
+    if (space_x, space_y) != (rule.cut.spacing.0 - cut.0, rule.cut.spacing.1 - cut.1) {
+        name = format!("{name}_{space_x}x{space_y}");
+    }
+    let definition = def::Via {
+        name,
+        definition: ViaDefinition::Generated(Box::new(def::GeneratedVia {
+            rule: rule.name.clone(),
+            cut_size: cut,
+            layers: layers.map(Clone::clone),
+            cut_spacing: (space_x, space_y),
+            enclosure,
+            row_col: Some((rows, columns)),
+            origin: None,
+            offset: None,
+            pattern: None,
+        })),
+    };
+    // Doubled units: the array's half extent is its full extent in DBU.
+    let half_x =
+        i128::from(columns) * i128::from(cut.0) + i128::from(columns - 1) * i128::from(space_x);
+    let half_y = i128::from(rows) * i128::from(cut.1) + i128::from(rows - 1) * i128::from(space_y);
+    let mut shapes = Vec::new();
+    for row in 0..i128::from(rows) {
+        for column in 0..i128::from(columns) {
+            let x = -half_x + 2 * column * i128::from(cut.0 + space_x);
+            let y = -half_y + 2 * row * i128::from(cut.1 + space_y);
+            shapes.push((
+                cut_layer,
+                [x, y, x + 2 * i128::from(cut.0), y + 2 * i128::from(cut.1)],
+            ));
+        }
+    }
+    for (conductor, (ex, ey)) in [bottom, top].into_iter().zip(enclosure) {
+        let x = half_x + 2 * i128::from(ex);
+        let y = half_y + 2 * i128::from(ey);
+        shapes.push((layer_index(technology, &conductor.name)?, [-x, -y, x, y]));
+    }
+    Ok((definition, shapes))
 }
 
 /// The vias that lead from `low` up to `high`, stepping upwards only.
-fn chain(kinds: &[ViaKind], low: usize, high: usize) -> Option<Vec<usize>> {
+fn chain(sources: &[ViaSource], low: usize, high: usize) -> Option<Vec<usize>> {
     if low == high {
         return Some(Vec::new());
     }
-    for (index, kind) in kinds.iter().enumerate() {
-        let (from, to) = kind.conductors;
+    for (index, source) in sources.iter().enumerate() {
+        let (from, to) = source.conductors;
         if from == low && to <= high {
-            if let Some(mut rest) = chain(kinds, to, high) {
+            if let Some(mut rest) = chain(sources, to, high) {
                 rest.insert(0, index);
                 return Some(rest);
             }
@@ -423,32 +596,70 @@ fn chain(kinds: &[ViaKind], low: usize, high: usize) -> Option<Vec<usize>> {
 }
 
 impl Vias {
-    /// Chains for every pair of layers on which wires of one net may cross.
+    /// Chains for every crossing of wires of one net.
     fn new(
-        kinds: Vec<ViaKind>,
-        pairs: &BTreeSet<(usize, usize)>,
+        sources: &[ViaSource],
+        crossings: &BTreeSet<Crossing>,
+        design: &Design,
         technology: &Technology,
     ) -> Result<Self> {
+        let mut kinds: Vec<ViaKind> = Vec::new();
+        let mut names: HashMap<String, usize> = HashMap::new();
         let mut chains = BTreeMap::new();
-        let mut used = vec![false; kinds.len()];
-        for &key in pairs {
-            let found = chain(&kinds, key.0, key.1).ok_or_else(|| {
+        let mut used = vec![false; sources.len()];
+        for &key in crossings {
+            let (low, high, width, height) = key;
+            let found = chain(sources, low, high).ok_or_else(|| {
                 PowerError::IncompatibleVia(format!(
                     "no chain of the requested vias joins {} and {}",
-                    technology.layers[key.0].name, technology.layers[key.1].name
+                    technology.layers[low].name, technology.layers[high].name
                 ))
             })?;
-            for &index in &found {
+            let mut stack = Vec::with_capacity(found.len());
+            for index in found {
                 used[index] = true;
+                let source = &sources[index];
+                let (definition, shapes) = match &source.form {
+                    ViaForm::Fixed(shapes) => (None, shapes.clone()),
+                    ViaForm::Rule(rule) => {
+                        let (via, shapes) = generated_via(rule, technology, (width, height))?;
+                        (Some(via), shapes)
+                    }
+                };
+                let name = definition
+                    .as_ref()
+                    .map_or_else(|| source.name.clone(), |via| via.name.clone());
+                let kind = match names.get(&name) {
+                    Some(&kind) => kind,
+                    None => {
+                        if definition.is_some()
+                            && (design.vias.iter().any(|via| via.name == name)
+                                || technology.vias.iter().any(|via| via.name == name))
+                        {
+                            return Err(conflict(format!(
+                                "a via named {name} already exists, so none can be generated"
+                            )));
+                        }
+                        names.insert(name.clone(), kinds.len());
+                        kinds.push(ViaKind {
+                            name,
+                            conductors: source.conductors,
+                            shapes,
+                            definition,
+                        });
+                        kinds.len() - 1
+                    }
+                };
+                stack.push(kind);
             }
             let components = via_stack_components(
-                found.iter().map(|&i| kinds[i].shapes.as_slice()),
+                stack.iter().map(|&i| kinds[i].shapes.as_slice()),
                 technology,
             );
             chains.insert(
                 key,
                 ViaChain {
-                    kinds: found,
+                    kinds: stack,
                     components,
                 },
             );
@@ -456,7 +667,7 @@ impl Vias {
         if let Some(index) = used.iter().position(|used| !used) {
             return Err(PowerError::IncompatibleVia(format!(
                 "{} joins no layers that the rails and straps need joined",
-                kinds[index].name
+                sources[index].name
             )));
         }
         Ok(Self { kinds, chains })
@@ -718,9 +929,15 @@ fn strap_wires(
 
 /// Place each required via stack after checking that its metal connects
 /// the two particular wires at this crossing.
-fn connect(wires: &[Wire], vias: &Vias, request: &Request) -> Result<Vec<Placed>> {
+fn connect(
+    wires: &[Wire],
+    vias: &Vias,
+    request: &Request,
+    technology: &Technology,
+) -> Result<Vec<Placed>> {
     let mut placed = Vec::new();
-    let mut seen = HashSet::new();
+    // The via of each supply, layer pair and location, by its place in `placed`.
+    let mut seen = HashMap::new();
     let (horizontal, vertical): (Vec<_>, Vec<_>) = wires.iter().partition(|wire| wire.horizontal);
     if horizontal.len().saturating_mul(vertical.len()) > 100 * MAX_WIRES {
         return Err(PowerError::InvalidDimension(
@@ -738,8 +955,7 @@ fn connect(wires: &[Wire], vias: &Vias, request: &Request) -> Result<Vec<Placed>
             if a.layer == b.layer {
                 continue;
             }
-            let key = (a.layer.min(b.layer), a.layer.max(b.layer));
-            let stack = &vias.chains[&key];
+            let stack = &vias.chains[&crossing(a, b)];
             if !stack.joins(a, b) {
                 let names: Vec<_> = stack
                     .kinds
@@ -759,17 +975,112 @@ fn connect(wires: &[Wire], vias: &Vias, request: &Request) -> Result<Vec<Placed>
                 });
             }
             for &kind in &stack.kinds {
-                if seen.insert((a.supply, kind, b.at, a.at)) {
+                let key = (a.supply, vias.kinds[kind].conductors, b.at, a.at);
+                let Some(&index) = seen.get(&key) else {
+                    seen.insert(key, placed.len());
                     placed.push(Placed {
                         supply: a.supply,
                         kind,
                         at: (b.at, a.at),
                     });
+                    continue;
+                };
+                // Wires of different widths ask for different arrays here.
+                // One array serves both when its metal holds the other's.
+                let old: &mut Placed = &mut placed[index];
+                if covers(&vias.kinds[kind], &vias.kinds[old.kind]) {
+                    old.kind = kind;
+                } else if !covers(&vias.kinds[old.kind], &vias.kinds[kind]) {
+                    return Err(PowerError::IncompatibleVia(format!(
+                        "{} and {} are both needed at {} {}, and neither holds the other",
+                        vias.kinds[old.kind].name, vias.kinds[kind].name, b.at, a.at
+                    )));
                 }
             }
         }
     }
+    check_arrays(&placed, &vias.kinds, technology)?;
     Ok(placed)
+}
+
+/// Whether every pad of `inner` lies within a pad of `outer` on its layer.
+fn covers(outer: &ViaKind, inner: &ViaKind) -> bool {
+    let conductor = |layer: usize| layer == inner.conductors.0 || layer == inner.conductors.1;
+    inner
+        .shapes
+        .iter()
+        .filter(|&&(layer, _)| conductor(layer))
+        .all(|&(layer, b)| {
+            outer.shapes.iter().any(|&(other, a)| {
+                other == layer && a[0] <= b[0] && a[1] <= b[1] && a[2] >= b[2] && a[3] >= b[3]
+            })
+        })
+}
+
+/// Refuses generated arrays of one cut layer, at different crossings, whose
+/// cuts come closer than the widest spacing of any of them, or than the
+/// layer's `ARRAYSPACING` asks of any array: neighbours can together make a
+/// larger array than either is.
+///
+/// An array whose own cuts are closer than that `ARRAYSPACING` asks must not
+/// become part of a larger one at all. LEF gives no distance within which
+/// cuts count as one array, and a DRC deck may group them beyond the spacing
+/// (GF180MCU's does up to 0.40 um against 0.36), so twice the spacing is kept.
+fn check_arrays(placed: &[Placed], kinds: &[ViaKind], technology: &Technology) -> Result<()> {
+    let mut arrays = Vec::new();
+    // The clearance along x and y of each cut layer, in doubled units.
+    let mut reaches = BTreeMap::new();
+    for via in placed {
+        let kind = &kinds[via.kind];
+        let Some(ViaDefinition::Generated(made)) =
+            kind.definition.as_ref().map(|via| &via.definition)
+        else {
+            continue;
+        };
+        let cuts = || {
+            pads(via, kinds)
+                .filter(|&(layer, _)| layer != kind.conductors.0 && layer != kind.conductors.1)
+        };
+        let Some(layer) = cuts().next().map(|(layer, _)| layer) else {
+            continue;
+        };
+        let Some(extent) = bounding(cuts().flat_map(|(_, r)| [(r[0], r[1]), (r[2], r[3])])) else {
+            continue;
+        };
+        let governed = array_spacing(&technology.layers[layer].kind, i64::MAX);
+        let (space_x, space_y) = made.cut_spacing;
+        let least = if space_x.min(space_y) < governed {
+            2 * governed
+        } else {
+            governed
+        };
+        let own = |space: i64| 2 * i128::from(space.max(least));
+        let reach = reaches.entry(layer).or_insert((0, 0));
+        *reach = (own(space_x).max(reach.0), own(space_y).max(reach.1));
+        arrays.push((layer, extent, via));
+    }
+    arrays.sort_unstable_by_key(|&(layer, extent, _)| (layer, extent));
+    for (index, &(layer, a, first)) in arrays.iter().enumerate() {
+        let (x, y) = reaches[&layer];
+        for &(other, b, second) in &arrays[index + 1..] {
+            // Sorted by their left edges: none further on is nearer.
+            if other != layer || b[0] >= a[2] + x {
+                break;
+            }
+            if b[1] < a[3] + y && a[1] < b[3] + y {
+                return Err(PowerError::IncompatibleVia(format!(
+                    "the cuts of {} at {} {} and {} at {} {} are too close",
+                    kinds[first.kind].name,
+                    first.at.0,
+                    first.at.1,
+                    kinds[second.kind].name,
+                    second.at.0,
+                    second.at.1
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Metal the grid must keep off, and which supply may touch it.
@@ -1566,7 +1877,7 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
         [(a, b), (c, d)]
     }))
     .expect("there is a row");
-    let kinds = vias(design, technology, request)?;
+    let sources = via_sources(design, technology, request)?;
     let obstacles = obstacles(design, technology)?;
     let bottom = bottom_supply(design, technology, request, &rows)?;
     let mut wires = rail_wires(&rows, bottom, rail_layer, request, &obstacles)?;
@@ -1576,26 +1887,27 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
     }
     // A cut strap is reported as such, ahead of what it leaves unconnected.
     check_clear(&wires[rails..], &[], &[], &obstacles, &[], request)?;
-    // The layer pairs on which a horizontal and a vertical wire may cross.
-    let layers = |horizontal| -> BTreeSet<(usize, usize)> {
+    // The crossings of a horizontal and a vertical wire of one supply, by
+    // the distinct layers and widths.
+    let forms = |horizontal| -> BTreeSet<(usize, usize, i64)> {
         wires
             .iter()
             .filter(|w| w.horizontal == horizontal)
-            .map(|w| (w.supply, w.layer))
+            .map(|w| (w.supply, w.layer, w.width))
             .collect()
     };
-    let (flat, upright) = (layers(true), layers(false));
-    let pairs: BTreeSet<(usize, usize)> = flat
+    let (flat, upright) = (forms(true), forms(false));
+    let crossings: BTreeSet<Crossing> = flat
         .iter()
-        .flat_map(|&(supply, a)| {
+        .flat_map(|&(supply, a, height)| {
             upright
                 .iter()
-                .filter(move |&&(other, b)| other == supply && a != b)
-                .map(move |&(_, b)| (a.min(b), a.max(b)))
+                .filter(move |&&(other, b, _)| other == supply && a != b)
+                .map(move |&(_, b, width)| (a.min(b), a.max(b), width, height))
         })
         .collect();
-    let vias = Vias::new(kinds, &pairs, technology)?;
-    let placed = connect(&wires, &vias, request)?;
+    let vias = Vias::new(&sources, &crossings, design, technology)?;
+    let placed = connect(&wires, &vias, request, technology)?;
     let foreign = foreign(design, technology, request)?;
     check_clear(&wires, &placed, &vias.kinds, &obstacles, &foreign, request)?;
     let patches = area_patches(
@@ -1636,9 +1948,73 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
         }
     }
     install(&mut output, records);
+    // Only the vias the grid places are defined.
+    let drawn: BTreeSet<usize> = placed.iter().map(|via| via.kind).collect();
+    output.vias.extend(
+        drawn
+            .iter()
+            .filter_map(|&kind| vias.kinds[kind].definition.clone()),
+    );
     verify(&output, technology, request, &rows, &wires, &mut report)?;
     Ok(Outcome {
         design: output,
         report,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two routing layers, a cut layer with `ARRAYSPACING` and a rule over it.
+    const TECH: &str = "VERSION 5.8 ;\nUNITS DATABASE MICRONS 1000 ; END UNITS\n\
+        LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 0.4 ; WIDTH 0.14 ; END M1\n\
+        LAYER V1 TYPE CUT ; SPACING 0.04 ;\n\
+        ARRAYSPACING CUTSPACING 0.08 ARRAYCUTS 4 SPACING 0.08 ; END V1\n\
+        LAYER M2 TYPE ROUTING ; DIRECTION VERTICAL ; PITCH 0.4 ; WIDTH 0.14 ; END M2\n\
+        VIARULE G GENERATE\n LAYER M1 ; ENCLOSURE 0.02 0.005 ;\n\
+        LAYER M2 ; ENCLOSURE 0.01 0.005 ;\n\
+        LAYER V1 ; RECT ( -0.013 -0.013 ) ( 0.013 0.013 ) ; SPACING 0.07 BY 0.08 ;\n\
+        END G\nEND LIBRARY\n";
+
+    fn kind(technology: &Technology, size: (i64, i64)) -> ViaKind {
+        let (via, shapes) =
+            generated_via(&technology.via_rules[0], technology, size).expect("the array builds");
+        ViaKind {
+            name: via.name.clone(),
+            conductors: (0, 2),
+            shapes,
+            definition: Some(via),
+        }
+    }
+
+    #[test]
+    fn arrays_of_one_shape_and_different_spacing_have_different_names() {
+        let technology = crate::lef::parse(TECH).expect("the technology reads");
+        // 3x3 at the rule's spacing, and 4x4 widened to 3x3.
+        assert_eq!(kind(&technology, (240, 240)).name, "G_3x3");
+        assert_eq!(kind(&technology, (300, 280)).name, "G_3x3_80x80");
+    }
+
+    #[test]
+    fn an_array_between_two_does_not_hide_that_they_are_too_close() {
+        let technology = crate::lef::parse(TECH).expect("the technology reads");
+        // A small array and a widened one.
+        let kinds = [kind(&technology, (100, 100)), kind(&technology, (300, 280))];
+        let placed = |kind, at| Placed {
+            supply: 0,
+            kind,
+            at,
+        };
+        // The outer two have cuts 60 apart, under their 80. The middle one,
+        // far off in y, sorts between them and is further than its own 54.
+        let outer = [placed(1, (0, 0)), placed(1, (298, 0))];
+        assert!(check_arrays(&outer, &kinds, &technology).is_err());
+        let all = [
+            placed(1, (0, 0)),
+            placed(0, (180, 10_000)),
+            placed(1, (298, 0)),
+        ];
+        assert!(check_arrays(&all, &kinds, &technology).is_err());
+    }
 }

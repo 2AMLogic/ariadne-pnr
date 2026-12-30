@@ -47,6 +47,27 @@ class Publication(unittest.TestCase):
         stage = json.loads(published.read_text())["stages"]["power"]
         self.assertEqual((stage["openroad_errors"], len(stage["openroad_diagnostics"])), (0, 20))
 
+    def test_a_failed_placement_check_of_any_placed_stage_prevents_publication(self):
+        for stage in chain.PLACED:
+            def openroad(name, *arguments, failing=f"check-{stage}"):
+                log, findings = self.openroad(name, *arguments)
+                if name == failing:
+                    log = "ARIADNE CHECK_PLACEMENT failed DPL-0033\n"
+                    (arguments[1] / "logs" / f"{name}.out").write_text(log)
+                return log, findings
+
+            with self.subTest(stage), patch.object(chain, "openroad", side_effect=openroad):
+                with self.assertRaisesRegex(SystemExit, f"did not pass the {stage} DEF"):
+                    chain.run("serv", self.work, None)
+                self.assertFalse((self.work / "serv" / "chain.json").exists())
+
+    def test_a_failed_power_grid_prevents_publication(self):
+        verdicts = {"supplies": {"VPWR": "passed", "VGND": "failed: PSM-0069"}}
+        with patch.object(chain, "power_grid", return_value=verdicts):
+            with self.assertRaisesRegex(SystemExit, "check_power_grid VGND"):
+                chain.run("serv", self.work, None)
+        self.assertFalse((self.work / "serv" / "chain.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

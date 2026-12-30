@@ -35,17 +35,23 @@ def def_name(stage):
 
 
 def chain(design, work, directory, binaries):
-    """One run of the chain into `directory`. Returns the build directory, the
-    files that two runs must agree on and the wall time of each step."""
+    """One run of the SKY130 chain into `directory`. Returns the build
+    directory, the files that two runs must agree on and the wall time of each
+    step."""
     run, submission = driver.prepare(design, work, directory)
     steps = {}
     driver.synthesize(run, submission, work, steps)
     for name in (*LEF, "cells.lib"):
         shutil.copyfile(submission / name, run / name)
-    shutil.copyfile(HERE / "cts-rc.tcl", run / "cts-rc.tcl")
-
     floorplan = json.loads((HERE / "designs" / design / "floorplan.json").read_text())
     settings = json.loads((HERE / "designs" / design / "chain.json").read_text())
+    return stages(run, work, binaries, floorplan, settings, steps)
+
+
+def stages(run, work, binaries, floorplan, settings, steps):
+    """The engine's commands on the `netlist.v`, LEF pair and `cells.lib` of
+    the directory `run`. Every PDK choice is in `floorplan` and `settings`."""
+    shutil.copyfile(HERE / "cts-rc.tcl", run / "cts-rc.tcl")
     top = floorplan["hdl_toplevel"]
     lef = place.lef_arguments(LEF)
     made = ["netlist.v"]
@@ -84,12 +90,16 @@ def chain(design, work, directory, binaries):
     net = ports[port]
     liberty = (run / "cells.lib").read_text()
     pins, _, _ = cts.clock_loads(components, nets, net, port, liberty)
-    buffers = [cts.buffer_model(liberty, cell, matched=True)[0] for cell in cts.BUFFERS]
+    tree = settings["cts"]
+    buffers = [
+        cts.buffer_model(liberty, cell, matched=True, slew=tree["slew_ns"])[0]
+        for cell in tree["buffers"]
+    ]
     steps["layer_rc"], setup = driver.measured(
         "layer-rc", ["openroad", "-no_init", "-exit", "cts-rc.tcl"], run, work,
-        extra_env={"OPENROAD_CHECKER_RC": driver.TOOLS["layer_rc"]},
+        extra_env={"OPENROAD_CHECKER_RC": driver.TOOLS[tree["layer_rc"]]},
     )  # fmt: skip
-    request = cts.cts_request(text, net, setup, buffers, pins)
+    request = cts.cts_request(text, net, setup, liberty, buffers, pins, tree["wire_layer"])
     (run / "cts-request.json").write_text(json.dumps(request, indent=2) + "\n")
     made.append("cts-request.json")
     stage("cts", "ariadne-cts", "--request", "cts-request.json", source="place")
@@ -147,11 +157,9 @@ def power_grid(name, script, run, work, supplies):
     return {"supplies": verdicts, "diagnostics": findings[:20]}
 
 
-def equivalence(run, work):
+def equivalence(run, work, top):
     """`klt equiv` of the netlist the chain started from and the one written
     from its last DEF."""
-    top = json.loads((run / "synth.json").read_text())["hdl_toplevel"]
-
     def side(netlist):
         return {"sources": [str(run / netlist)], "top": top, "liberty": str(run / "cells.lib")}
 
@@ -173,17 +181,21 @@ def equivalence(run, work):
         sys.exit(f"klt equiv wrote no report; see {run}/logs/equiv.err")
 
 
-def run(design, work, binaries):
+def run(design, work, binaries, *, build=None, settings_name="chain.json"):
     """One attempt in a fresh directory. Publishes `<work>/<design>/chain.json`
-    once every stage reads in OpenROAD, `check_placement` passes the last DEF,
-    the netlists are equivalent and the two runs agree."""
-    if not (HERE / "designs" / design / "chain.json").exists():
+    once every stage reads in OpenROAD, `check_placement` passes every placed DEF,
+    `check_power_grid` passes both supplies, the netlists are equivalent and
+    the two runs agree. `build` runs the chain once, `chain` by default, with
+    the settings of `settings_name`."""
+    build = build or chain
+    if not (HERE / "designs" / design / settings_name).exists():
         sys.exit(f"no chain settings for {design}")
+    settings = json.loads((HERE / "designs" / design / settings_name).read_text())
     runs = work / design / "chain-runs"
     runs.mkdir(parents=True, exist_ok=True)
     attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=runs))
-    first, made, steps = chain(design, work, attempt / "1", binaries)
-    second, _, repeat = chain(design, work, attempt / "2", binaries)
+    first, made, steps = build(design, work, attempt / "1", binaries)
+    second, _, repeat = build(design, work, attempt / "2", binaries)
     different = [name for name in made if (first / name).read_bytes() != (second / name).read_bytes()]
     if different:
         sys.exit(f"two runs wrote different {', '.join(different)}; see {attempt}")
@@ -216,10 +228,13 @@ def run(design, work, binaries):
             result["check_placement"] = place.check_verdict(log)
         summary["stages"][stage] = result
 
-    settings = json.loads((HERE / "designs" / design / "chain.json").read_text())
     supplies = [supply["net"] for supply in settings["power"]["supplies"]]
     summary["check_power_grid"] = power_grid("power-grid", "check-power.tcl", first, work, supplies)
-    steps["equiv"], summary["equivalence"] = equivalence(first, work)
+    floorplan = settings.get("floorplan") or json.loads(
+        (HERE / "designs" / design / "floorplan.json").read_text()
+    )
+    top = floorplan["hdl_toplevel"]
+    steps["equiv"], summary["equivalence"] = equivalence(first, work, top)
     summary["repeat"] = {"files": made, "identical": True}
 
     result = json.dumps(summary, indent=2) + "\n"
@@ -231,8 +246,13 @@ def run(design, work, binaries):
         for stage, found in summary["stages"].items()
         if found["openroad_read"] == "failed" or found["openroad_errors"]
     ]
-    if summary["stages"]["power"]["check_placement"]["verdict"] != "passed":
-        failed.append("check_placement found violations in the final DEF")
+    failed += [
+        f"check_placement did not pass the {stage} DEF"
+        for stage, found in summary["stages"].items()
+        if stage in PLACED and found["check_placement"]["verdict"] != "passed"
+    ]
+    grids = summary["check_power_grid"].get("supplies", {})
+    failed += [f"check_power_grid {net}: {verdict}" for net, verdict in grids.items() if verdict != "passed"]
     if summary["equivalence"]["status"] != "equivalent":
         failed.append(f"klt equiv: {summary['equivalence']['status']}")
     if failed:

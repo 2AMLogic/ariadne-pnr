@@ -1,15 +1,20 @@
-"""Map the committed counter to GF180MCU, place it and check the DEF with OpenROAD."""
+"""Run the engine's pre-route chain on the committed counter mapped to
+GF180MCU and hold it to OpenROAD and `klt equiv`, as `chain.py` does for
+SKY130. `docs/counter-gf180mcu.md` records the results."""
 
 import argparse
+import json
 import os
+import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
-from run import HERE, MANIFEST, fetch, pdk_root, pinned
+import chain
+from run import HERE, MANIFEST, fetch, openroad_shim, pdk_root, pinned
 
 REPO = HERE.parent.parent
+SETTINGS = "chain-gf180mcuD.json"
 
 
 def logged(command, log, *, cwd, env=None):
@@ -19,28 +24,25 @@ def logged(command, log, *, cwd, env=None):
         sys.exit(f"{command[0]} exited {result.returncode}. See {log}")
 
 
-def stage(run, binary, *arguments):
-    subprocess.run(
-        ["cargo", "run", "--locked", "--release", "--manifest-path", REPO / "Cargo.toml",
-         "--bin", binary, "--", "--lef", "tech.lef", "--lef", "cells.lef", *arguments],
-        cwd=run, check=True,
-    )
-
-
-def place_counter(work):
-    work.mkdir(parents=True, exist_ok=True)
-    run = Path(tempfile.mkdtemp(prefix="counter-gf180mcuD-", dir=work.resolve()))
-    print(f"Run directory: {run}", flush=True)
+def install(run):
+    """The pinned PDK files and RTL, copied into `run`."""
     spec = MANIFEST["gf180mcu_pdk"]
     pdk = (pdk_root() / spec["name"]).resolve()
     if f"open_pdks {spec['open_pdks']}" not in (pdk / "SOURCES").read_text().splitlines():
         sys.exit(f"{pdk}/SOURCES does not identify open_pdks {spec['open_pdks']}")
+    run.mkdir(parents=True, exist_ok=True)
     for name, entry in spec["files"].items():
-        source = pdk / entry["path"]
-        pinned(source, entry["sha256"])
-        (run / name).symlink_to(source)
+        shutil.copyfile(pdk / entry["path"], run / name)
+        pinned(run / name, entry["sha256"])
     fetch("counter", run)
 
+
+def build(design, work, directory, binaries):
+    """One run of the chain into `directory`, as `chain.chain` is for SKY130."""
+    settings = json.loads((HERE / "designs" / design / SETTINGS).read_text())
+    run = directory / "build"
+    install(run)
+    openroad_shim(work)
     pair_log = run / "lef-pair.log"
     logged(
         ["cargo", "test", "--locked", "-p", "ariadne-pnr", "--test", "lef_installed_pair", "--", "--nocapture"],
@@ -50,10 +52,11 @@ def place_counter(work):
     if "ARIADNE PAIR OK" not in pair_log.read_text():
         sys.exit(f"Missing installed LEF pair result in {pair_log}")
 
-    synthesis = """
+    top = settings["floorplan"]["hdl_toplevel"]
+    synthesis = f"""
         read_liberty -lib cells.lib
         read_verilog counter.v
-        synth -top counter -flatten -noabc
+        synth -top {top} -flatten -noabc
         dfflibmap -liberty cells.lib
         abc -liberty cells.lib
         clean -purge
@@ -62,25 +65,14 @@ def place_counter(work):
     """
     # Keep ABC's temporary files and compiled Liberty cache local to this run.
     logged(["yosys", "-p", synthesis], run / "synth.log", cwd=run, env=os.environ | {"TMPDIR": "."})
-    stage(run, "ariadne-init-floorplan", "--netlist", "netlist.v", "--top", "counter",
-          "--site", "GF018hv5v_mcu_sc7", "--utilization", "40", "--core-margin", "5",
-          "--def-out", "floorplan.def", "--output", "floorplan.json")
-    stage(run, "ariadne-place-pins", "--def", "floorplan.def", "--hor-layer", "Metal1",
-          "--ver-layer", "Metal2", "--def-out", "pinned.def", "--output", "pins.json")
-    stage(run, "ariadne-place", "--def", "pinned.def", "--def-out", "placed.def", "--output", "place.json")
-
-    oracle_log = run / "openroad.log"
-    logged(
-        ["openroad", "-no_init", "-exit", HERE / "check-placement.tcl"], oracle_log, cwd=run,
-        env=os.environ | {"OPENROAD_CHECKER_LEF": "tech.lef cells.lef", "OPENROAD_CHECKER_DEF": "placed.def"},
-    )
-    lines = oracle_log.read_text().splitlines()
-    if any("[ERROR" in line for line in lines) or "ARIADNE CHECK_PLACEMENT passed" not in lines:
-        sys.exit(f"OpenROAD placement check failed. See {oracle_log}")
-    print(f"ARIADNE CHECK_PLACEMENT passed ({run / 'placed.def'})")
+    return chain.stages(run, work, binaries, settings["floorplan"], settings, {})
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work", type=Path, required=True, help="parent for a fresh run directory")
-    place_counter(parser.parse_args().work)
+    parser.add_argument("--work", type=Path, required=True, help="directory for every output")
+    parser.add_argument("--bin", type=Path, required=True, help="the directory of the ariadne release binaries")
+    args = parser.parse_args()
+    work = args.work.resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    chain.run("counter", work, args.bin.resolve(), build=build, settings_name=SETTINGS)

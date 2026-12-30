@@ -368,6 +368,20 @@ fn cut_layer(lines: &mut Vec<String>, cut: &CutLayer, scale: DbuScale) -> Result
     if let Some(width) = cut.width {
         lines.push(format!("  WIDTH {} ;", decimal(width)?));
     }
+    for rule in &cut.array_spacing {
+        let mut line = "  ARRAYSPACING".to_owned();
+        if rule.long_array {
+            line.push_str(" LONGARRAY");
+        }
+        if let Some(width) = rule.via_width {
+            line += &format!(" WIDTH {}", decimal(width)?);
+        }
+        line += &format!(" CUTSPACING {}", decimal(rule.cut_spacing)?);
+        for &(cuts, spacing) in &rule.arrays {
+            line += &format!(" ARRAYCUTS {cuts} SPACING {}", decimal(spacing)?);
+        }
+        lines.push(line + " ;");
+    }
     for rule in &cut.enclosures {
         let side = match rule.side {
             Some(Side::Above) => " ABOVE",

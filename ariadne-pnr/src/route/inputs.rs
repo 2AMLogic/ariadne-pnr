@@ -3230,6 +3230,14 @@ impl<'a> Derive<'a> {
         }
         for layer in &self.tech.layers {
             if let LayerKind::Cut(cut) = &layer.kind {
+                if !cut.array_spacing.is_empty() {
+                    self.add(
+                        Status::Unverified,
+                        "spacing_rules_unmodelled",
+                        &layer.name,
+                        "via cuts are not checked against the cut layer ARRAYSPACING",
+                    );
+                }
                 if cut.width.is_some() {
                     self.add(
                         Status::Unverified,

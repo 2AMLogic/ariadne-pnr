@@ -244,6 +244,34 @@ impl<'a> Parser<'a> {
         ahead.peek().text == ";"
     }
 
+    /// An `ARRAYSPACING` statement after its keyword, up to its terminator.
+    fn array_spacing(&mut self) -> Result<ArraySpacing> {
+        let long_array = self.tokens.eat("LONGARRAY");
+        let via_width = if self.tokens.eat("WIDTH") {
+            Some(self.distance()?)
+        } else {
+            None
+        };
+        self.tokens.expect("CUTSPACING")?;
+        let cut_spacing = self.distance()?;
+        let mut arrays = Vec::new();
+        while self.tokens.eat("ARRAYCUTS") {
+            let token = self.tokens.next();
+            let cuts = token
+                .text
+                .parse()
+                .map_err(|_| token.span.error("ARRAYCUTS needs a whole number"))?;
+            self.tokens.expect("SPACING")?;
+            arrays.push((cuts, self.distance()?));
+        }
+        Ok(ArraySpacing {
+            long_array,
+            via_width,
+            cut_spacing,
+            arrays,
+        })
+    }
+
     /// “SPACINGTABLE PARALLELRUNLENGTH lengths WIDTH rows ;”: at least one
     /// run length, then one `WIDTH` row or more, each of a least width, an
     /// optional greatest width and one spacing per run length. The optional
@@ -820,6 +848,7 @@ impl<'a> Parser<'a> {
                     })
                 }
                 "ENCLOSURE" => cut.enclosures.push(self.enclosure()?),
+                "ARRAYSPACING" => cut.array_spacing.push(self.array_spacing()?),
                 _ if is_layer_antenna(&key) => cut.antenna.push(self.antenna_rule(key, true)?),
                 _ => {
                     let unknown = "expected a cut property or END";

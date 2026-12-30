@@ -1,0 +1,94 @@
+{
+  "floorplan": {
+    "hdl_toplevel": "counter",
+    "floorplan": {
+      "site": "GF018hv5v_mcu_sc7",
+      "utilization_pct": 40,
+      "aspect_ratio": 1.0,
+      "core_margin_um": 5.0
+    },
+    "constraints": {
+      "clock_port": "clk"
+    }
+  },
+  "cts": {
+    "buffers": [
+      "gf180mcu_fd_sc_mcu7t5v0__clkbuf_4",
+      "gf180mcu_fd_sc_mcu7t5v0__clkbuf_8",
+      "gf180mcu_fd_sc_mcu7t5v0__clkbuf_12"
+    ],
+    "wire_layer": "Metal4",
+    "slew_ns": 0.1439,
+    "layer_rc": "gf180_layer_rc"
+  },
+  "pins": {
+    "hor_layer": "Metal1",
+    "ver_layer": "Metal2"
+  },
+  "tap": {
+    "macro": "gf180mcu_fd_sc_mcu7t5v0__filltie",
+    "max_distance_dbu": 30000
+  },
+  "fillers": [
+    "gf180mcu_fd_sc_mcu7t5v0__fill_1",
+    "gf180mcu_fd_sc_mcu7t5v0__fill_2",
+    "gf180mcu_fd_sc_mcu7t5v0__fill_4",
+    "gf180mcu_fd_sc_mcu7t5v0__fill_8",
+    "gf180mcu_fd_sc_mcu7t5v0__fill_16",
+    "gf180mcu_fd_sc_mcu7t5v0__fill_32",
+    "gf180mcu_fd_sc_mcu7t5v0__fill_64"
+  ],
+  "power": {
+    "schema": "ariadne-pnr/power-request/1",
+    "supplies": [
+      {
+        "net": "VDD",
+        "use": "POWER"
+      },
+      {
+        "net": "VSS",
+        "use": "GROUND"
+      }
+    ],
+    "rails": {
+      "layer": "Metal1",
+      "width": 1200
+    },
+    "straps": [
+      {
+        "net": "VDD",
+        "layer": "Metal4",
+        "width": 3200,
+        "pitch": 54000,
+        "offset": 13500
+      },
+      {
+        "net": "VSS",
+        "layer": "Metal4",
+        "width": 3200,
+        "pitch": 54000,
+        "offset": 40500
+      },
+      {
+        "net": "VDD",
+        "layer": "Metal5",
+        "width": 3200,
+        "pitch": 54000,
+        "offset": 13500
+      },
+      {
+        "net": "VSS",
+        "layer": "Metal5",
+        "width": 3200,
+        "pitch": 54000,
+        "offset": 40500
+      }
+    ],
+    "vias": [
+      "Via1_GEN_HH",
+      "Via2_GEN_HH",
+      "Via3_GEN_HH",
+      "Via4_GEN_HH"
+    ]
+  }
+}

@@ -1,4 +1,14 @@
 {
+  "cts": {
+    "buffers": [
+      "sky130_fd_sc_hd__clkbuf_4",
+      "sky130_fd_sc_hd__clkbuf_8",
+      "sky130_fd_sc_hd__clkbuf_16"
+    ],
+    "wire_layer": "met3",
+    "slew_ns": 0.122474,
+    "layer_rc": "layer_rc"
+  },
   "pins": { "hor_layer": "met3", "ver_layer": "met2" },
   "tap": { "macro": "sky130_fd_sc_hd__tapvpwrvgnd_1", "max_distance_dbu": 14000 },
   "fillers": [
