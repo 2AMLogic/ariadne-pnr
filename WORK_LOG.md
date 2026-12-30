@@ -10,8 +10,48 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-30
+
+- **PR #345**: Run and verify the full pre-route chain on the GF180MCU counter
+- **PR #348**: Select clock buffers that fit between fixed obstacles
+- **Issue #342** (closed): Run and verify the full pre-route command chain on the GF180MCU counter against OpenROAD and klt equiv
+- **Issue #346** (closed): ariadne-cts: leave out buffers wider than every free run
+
 ### 2026-12-29
 
+- **PR #343**: fix: converge on all 62 SKY130 counter signal nets
+- **PR #339**: feat(power): give each supply without a port a top-level pin on a strap
+- **PR #340**: Reduce the counter's detailed-route violations with node history (partial, #321)
+- **PR #333**: Add a detailed-placement pass that shortens wires after legalization
+- **PR #337**: Run the pre-route flow on SERV with the engine's own commands
+- **PR #335**: cts: connect new buffer supply pins to the design's supply nets
+- **PR #332**: cts: bound the modeled clock transition during buffer insertion
+- **PR #322**: fix(route): second routing attempt, pin tracks and same-net notch fill (#315)
+- **PR #329**: Place and verify the counter on GF180MCU
+- **PR #330**: docs: PicoRV32 SKY130 placement compared with OpenROAD
+- **PR #320**: route: derive conflicts per used move so SERV-sized blocks fit
+- **PR #319**: feat: check process antenna ratios on routed wiring
+- **PR #318**: power: meet minimum AREA on via-stack layers
+- **PR #312**: Reuse JSON field checks in stage request readers
+- **PR #308**: route, check, lef: model LEF routing-layer minimum AREA
+- **PR #311**: Consolidate bounded-list count serialization in metrics JSON
+- **PR #310**: refactor: share exit handling across the DEF stage commands
+- **Issue #321** (closed): Make detailed routing of the SKY130 counter converge
+- **Issue #331** (closed): ariadne-power adds no top-level supply pin, so the flow's DEF has no supply terminal
+- **Issue #324** (closed): Add a detailed-placement pass that shortens wires after legalization
+- **Issue #323** (closed): Run the whole pre-route flow on SERV with the engine's own commands and check each stage with OpenROAD
+- **Issue #334** (closed): ariadne-cts refuses a design that ariadne-power has wired
+- **Issue #328** (closed): Enforce max_transition_ps clock-slew bounds during ariadne-cts buffer insertion
+- **Issue #315** (closed): Find why detailed routing of the SKY130 counter does not converge, and route it
+- **Issue #325** (closed): Take the counter from netlist to placement on the installed GF180MCU PDK
+- **Issue #326** (closed): Place PicoRV32 on SKY130 with the engine and compare it with OpenROAD
+- **Issue #316** (closed): Bound the detailed-routing graph by region so that SERV-sized blocks fit
+- **Issue #317** (closed): Check process antenna ratios on routed wiring
+- **Issue #303** (closed): power: via stacks leave intermediate-layer pads below the layer's minimum AREA
+- **Issue #276** (closed): Reuse JSON field checks in stage request readers
+- **Issue #301** (closed): Model LEF routing-layer minimum AREA rules in lef, check, and detailed-routing via-landing metal emission
+- **Issue #269** (closed): Consolidate repeated bounded-list count serialization in metrics JSON
+- **Issue #294** (closed): Share exit handling across the DEF stage commands
 - **PR #309**: refactor: centralize DEF placement position lookup
 - **PR #302**: CTS: buffer level by level when detour balance overloads every stage
 - **PR #307**: refactor: share octilinear polygon edge validation across LEF and DEF
