@@ -138,7 +138,10 @@
 //!   ([`BufferError::UnknownCell`]), with the named pins
 //!   ([`BufferError::UnknownPin`]), exactly one `INPUT` and one `OUTPUT`
 //!   signal pin ([`BufferError::NotABuffer`]). Each master has one electrical
-//!   model ([`BufferError::ConflictingBufferModel`]).
+//!   model ([`BufferError::ConflictingBufferModel`]). The planners leave
+//!   out cells wider than every free run of their LEF site when a narrower
+//!   candidate fits. Free runs come from [`legalize::site_intervals`], so
+//!   movable cells can make room during legalization.
 //! - **Supply pins.** A supply pin of a buffer gets no connection of its own
 //!   when exactly one net has a `( * pin )` connection for it and that net's
 //!   `USE` is the pin's kind (power or ground). A lone such net of no `USE`
@@ -869,7 +872,16 @@ impl<'a> Cells<'a> {
     ) -> Result<Self, BufferError> {
         let macros = technology.macro_index();
         let scale = Scale::new(scale, technology.scale);
+        let mut widest_run = HashMap::new();
+        for run in legalize::site_intervals(design, technology)? {
+            let site = design.rows[run.row].site.as_str();
+            let width = i128::from(run.sites) * i128::from(run.site_width);
+            let widest = widest_run.entry(site).or_insert(0);
+            *widest = width.max(*widest);
+        }
         let mut all = Vec::with_capacity(request.buffers.len());
+        let mut by_limit = Vec::new();
+        let mut fitting = Vec::new();
         let mut models = HashMap::new();
         for (index, candidate) in request.buffers.iter().enumerate() {
             let cell = candidate.cell.as_str();
@@ -965,6 +977,17 @@ impl<'a> Cells<'a> {
             };
             let input_offset = offset(&candidate.input)?;
             offset(&candidate.output)?;
+            if request.max_transition_ps.is_none() || candidate.slew.is_some() {
+                by_limit.push(index);
+                if macro_
+                    .site
+                    .as_deref()
+                    .and_then(|site| widest_run.get(site))
+                    .is_some_and(|&width| geometry.size.0 <= width)
+                {
+                    fitting.push(index);
+                }
+            }
             all.push(Cell {
                 index,
                 cell,
@@ -979,9 +1002,12 @@ impl<'a> Cells<'a> {
                 supplies,
             });
         }
-        let mut by_limit: Vec<usize> = (0..all.len())
-            .filter(|&index| request.max_transition_ps.is_none() || all[index].slew.is_some())
-            .collect();
+        // With no fitting candidate, keep the original electrical limits.
+        // A direct tree can still succeed, and the legalizer reports the
+        // placement failure if the tree actually requires a buffer.
+        if !fitting.is_empty() {
+            by_limit = fitting;
+        }
         if by_limit.is_empty() {
             return Err(BufferError::TransitionModelMissing);
         }
