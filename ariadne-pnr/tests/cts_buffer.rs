@@ -16,6 +16,7 @@ use ariadne_pnr::def::{
 };
 use ariadne_pnr::legalize;
 use ariadne_pnr::power;
+use ariadne_pnr::repair::SlewDriver;
 use common::*;
 use std::collections::HashMap;
 
@@ -310,6 +311,107 @@ fn sixteen_sinks_of_unequal_loads_balance_with_two_buffer_cells() {
         .collect();
     assert!(cells.contains(&"CtsBufStrong"));
     assert_eq!(buffered.report.sinks.total(), 16);
+}
+
+/// Three six-site runs. The driver and the two sinks can move within
+/// them, while the one-site taps stay fixed.
+fn tapped_row() -> Design {
+    sized(
+        "tapped",
+        1,
+        20,
+        vec![
+            cell("u_clk", "CtsDrv", (0, 0)),
+            fixed("tap0", "CtsFill", (6 * SITE, 0)),
+            cell("s0", "CtsFF", (8 * SITE, 0)),
+            fixed("tap1", "CtsFill", (13 * SITE, 0)),
+            cell("s1", "CtsFF", (15 * SITE, 0)),
+        ],
+        vec![],
+        vec![net(
+            "clk",
+            vec![comp("u_clk", "CK"), comp("s0", "CK"), comp("s1", "CK")],
+        )],
+    )
+}
+
+fn library_with_strong_buffer_width(wide_sites: i64) -> ariadne_pnr::lef::Technology {
+    let mut technology = library();
+    let wide = technology
+        .macros
+        .iter_mut()
+        .find(|m| m.name == "CtsBufStrong")
+        .unwrap();
+    wide.size = Some((wide_sites * SITE, ROW));
+    technology
+}
+
+#[test]
+fn buffer_selection_respects_the_widest_free_run() {
+    let design = tapped_row();
+    let narrow = buffer(8.0, 1.0, 1.0, 10.0);
+    let wide = strong_buffer(12.0, 2.0, 0.5, 8.0);
+    // Only the wide cell can drive the 10 fF merge. With the narrow
+    // cell alone CTS buffers a 5 fF sink instead.
+    for (wide_sites, candidates, expected) in [
+        (7, vec![narrow.clone()], "CtsBuf"),
+        (6, vec![wide.clone(), narrow.clone()], "CtsBufStrong"),
+        (7, vec![wide, narrow], "CtsBuf"),
+    ] {
+        let technology = library_with_strong_buffer_width(wide_sites);
+        let mut request = request("clk", UNIT, candidates, 5.0);
+        let slew = Some(SlewDriver {
+            intrinsic_slew_ps: 1.0,
+            slew_ps_per_ff: 1.0,
+        });
+        for cell in &mut request.buffers {
+            cell.slew = slew;
+        }
+        request.source_slew = slew;
+        request.max_transition_ps = Some(100.0);
+        let buffered = insert(&design, &technology, &request).unwrap_or_else(|e| {
+            panic!("expected {expected} with a {wide_sites}-site strong cell: {e}")
+        });
+        verify(&buffered, &request, &[5.0; 2]);
+        let transition = buffered.report.summary.transition.unwrap();
+        assert!(transition.worst_ps[2].unwrap() <= 100.0);
+        assert_eq!(buffered.report.summary.buffers, 1);
+        let inserted = &buffered.report.buffers.kept[0];
+        assert_eq!(inserted.cell, expected);
+        assert_eq!(request.buffers[inserted.cell_index].cell, expected);
+        assert!(buffered
+            .design
+            .components
+            .iter()
+            .any(|component| component.name == inserted.component && component.model == expected));
+        for tap in design
+            .components
+            .iter()
+            .filter(|c| matches!(c.placement, Placement::Fixed(_)))
+        {
+            assert!(buffered.design.components.contains(tap));
+        }
+        assert!(legalize::verify(&buffered.design, &technology)
+            .unwrap()
+            .is_legal());
+    }
+}
+
+#[test]
+fn an_oversized_buffer_is_an_error_only_when_needed() {
+    let design = tapped_row();
+    let technology = library_with_strong_buffer_width(7);
+    let wide = strong_buffer(8.0, 1.0, 1.0, 10.0);
+    let required = request("clk", UNIT, vec![wide.clone()], 5.0);
+    assert!(matches!(
+        insert(&design, &technology, &required),
+        Err(BufferError::Legalize(legalize::LegalizeError::Unassigned { component }))
+            if component == "clk_buf1"
+    ));
+
+    let direct = request("clk", UNIT, vec![wide], 4.0);
+    let buffered = insert(&design, &technology, &direct).unwrap();
+    assert_eq!(buffered.report.summary.buffers, 0);
 }
 
 #[test]
