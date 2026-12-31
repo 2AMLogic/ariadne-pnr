@@ -1,6 +1,5 @@
 //! The report as JSON, under the schema of the module's documentation.
 use super::buffer::{Items, Report, Status, SCHEMA};
-use crate::legalize::Stats;
 use crate::metrics::json::Writer;
 
 fn status(w: &mut Writer<'_>, status: Status) {
@@ -23,34 +22,6 @@ fn counts<T>(w: &mut Writer<'_>, items: &Items<T>) {
     w.usize(items.kept.len());
     w.key("omitted");
     w.usize(items.omitted);
-}
-
-impl Stats {
-    /// The legalizer's figures, spelled as `repair` spells them.
-    fn write_figures(&self, w: &mut Writer<'_>) {
-        w.begin_object();
-        for (key, value) in [
-            ("cells", self.cells),
-            ("obstacles", self.obstacles),
-            ("intervals", self.intervals),
-        ] {
-            w.key(key);
-            w.usize(value);
-        }
-        for (key, value) in [
-            ("row_trials", self.row_trials),
-            ("interval_trials", self.interval_trials),
-            ("merges", self.merges),
-        ] {
-            w.key(key);
-            w.int(i128::from(value));
-        }
-        w.key("squared_displacement_dbu2");
-        w.float(self.squared_displacement);
-        w.key("l1_displacement_dbu");
-        w.float(self.l1_displacement);
-        w.end_object();
-    }
 }
 
 impl Report {
@@ -302,7 +273,7 @@ impl Report {
         w.end_object();
 
         w.key("legalization");
-        self.legalization.write_figures(&mut w);
+        self.legalization.write_json(&mut w);
 
         w.end_object();
         out
