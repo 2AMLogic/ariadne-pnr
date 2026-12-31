@@ -41,6 +41,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent / "checker"))
 import run as checker  # noqa: E402  the baseline's pins and request
 import tokens  # noqa: E402
+from budget import Budget, SETTLE  # noqa: E402
 
 INPUTS = ("input.v", "floorplan.def", "tech.lef", "cells.lef", "cells.lib", "physical.lib")
 REQUIRED = ("routed.def", "output.v")
@@ -64,9 +65,6 @@ LIMITS = {"routed.def": 512 << 20, "output.v": 128 << 20, "output.gds": 1 << 30}
 MAX_ENTRIES = 16
 MAX_DONE = 256
 MAX_REPORT = 64 << 20
-# Seconds the supervisor waits, once the container has stopped, for turns the
-# proxy is still reading to their usage.
-SETTLE = 180
 NO_FOLLOW_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 NO_FOLLOW_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
@@ -587,11 +585,27 @@ def settled(args, since, spent, wait):
         try:
             report = tokens.metered(args.meter, since, None)
         except (OSError, ValueError):
-            return spent
-        if not report.get("in_flight") or time.monotonic() >= deadline:
+            return None
+        if not report.get("in_flight"):
             known = report["sessions"] and not report["incomplete_turns"] and None not in report["credits"].values()
             return sum(report["credits"].values()) if known else None
+        if time.monotonic() >= deadline:
+            return None
         time.sleep(1)
+
+
+def settled_budget(budget, wait):
+    state = budget.drained(wait)
+    if state["reason"] is None:
+        return {"reason": "accounting unavailable", "credits": None}
+    unknown = state["unknown"] or state["reserved"]
+    result = {"reason": state["reason"], "credits": None if unknown else state["charged"] / tokens.CREDIT_SCALE,
+              "bounded_turns": state["bounded_turns"]}
+    if state["reserved"]:
+        result["reserved_credits"] = state["reserved"] / tokens.CREDIT_SCALE
+        if not state["unknown"]:
+            result["credit_upper_bound"] = (state["charged"] + state["reserved"]) / tokens.CREDIT_SCALE
+    return result
 
 
 def running(container):
@@ -625,10 +639,25 @@ def supervise(work, args):
     deadline = started_at + args.limit
     reason, spent = None, None
     metered = False
+    budget = Budget(args.meter) if args.meter else None
+    if budget and not budget.path.exists():
+        budget = None  # historical meter and store runs have no admission controller
     try:
         while reason is None:
             grace_expired = time.time() - started_at > args.grace
-            if args.cap:
+            if budget:
+                try:
+                    state = budget.state()
+                    reason = state["reason"]
+                    if args.cap is not None and state["cap"] / tokens.CREDIT_SCALE != args.cap:
+                        reason = "proxy cap differs from supervisor cap"
+                    elif reason is None and state["charged"] >= state["cap"]:
+                        reason = "credit cap"
+                    elif reason is None and grace_expired and not (state["charged"] or state["reserved"]):
+                        reason = "accounting unavailable"
+                except sqlite3.Error:
+                    reason = "accounting unavailable"
+            elif args.cap:
                 try:
                     spent, turns = credits_since(args, since)
                     metered = metered or bool(turns)
@@ -644,7 +673,7 @@ def supervise(work, args):
                     if metered or grace_expired:
                         reason, spent = "accounting unavailable", None
             if time.time() >= deadline:
-                reason = "time limit"
+                reason = reason or "time limit"
             elif done_marker(work) is not None:
                 reason = reason or "done"
             elif not running(args.container):
@@ -652,12 +681,24 @@ def supervise(work, args):
             if reason is None:
                 time.sleep(args.poll)
     finally:
+        reason = reason or "the supervisor failed"
+        if budget:
+            try:
+                reason = budget.stop(reason)  # fence admissions before stopping the client
+            except sqlite3.Error:
+                reason = "accounting unavailable"
         while not stop(args.container):
             print(f"{args.container} is still running; trying again", file=sys.stderr, flush=True)
             time.sleep(args.poll)
-        spent = settled(args, since, spent, SETTLE)
-        append(work, {"record": "stopped", "at": now(), "reason": reason or "the supervisor failed",
-                      "credits": spent, "cap": args.cap, "metered_by": "proxy" if args.meter else "store"})
+        if budget:
+            try:
+                result = settled_budget(budget, SETTLE)
+            except sqlite3.Error:
+                result = {"reason": "accounting unavailable", "credits": None}
+        else:
+            result = {"reason": reason, "credits": settled(args, since, spent, SETTLE)}
+        append(work, {"record": "stopped", "at": now(), **result, "cap": args.cap,
+                      "metered_by": "proxy" if args.meter else "store"})
 
 
 def table(work, args):
@@ -682,8 +723,12 @@ def table(work, args):
             missing = "" if r.get("judged", True) else " The run is incomplete."
             print(f"\n`DONE` {named} at {r['at']}.{missing}")
         if r.get("record") == "stopped":
-            spent = "unknown" if r.get("credits") is None else f"{r['credits']:.0f}"
+            spent = "unknown" if r.get("credits") is None else str(r["credits"])
             print(f"\nStopped at {r['at']}: {r['reason']}. Credits: {spent}, cap: {r.get('cap') or 'none'}.")
+            if r.get("bounded_turns"):
+                print(f"The meter counted {r['bounded_turns']} turn(s) at an upper bound.")
+            if r.get("credit_upper_bound") is not None:
+                print(f"Including outstanding reservations, at most {r['credit_upper_bound']} credits.")
 
 
 def main():

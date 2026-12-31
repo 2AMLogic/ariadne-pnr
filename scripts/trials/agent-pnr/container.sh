@@ -10,7 +10,7 @@
 #   container.sh workspace --work DIR --repo REPO --commit SHA
 #   container.sh network   --name NAME [--remove]
 #   container.sh proxy     --name NAME --network NET --image IMAGE --upstream URL --prefix PATH
-#                          --key-file FILE --meter DIR
+#                          --key-file FILE --meter DIR [--cap CREDITS]
 #   container.sh start     --name NAME --work DIR --image IMAGE --limit SECONDS [--network NET --agent]
 #                          [--cap CREDITS --meter DIR | --cap CREDITS --store DIR --session ID]
 #   container.sh probe     --name NAME --work DIR
@@ -184,7 +184,7 @@ build)
     done
     [[ -d "$context/vendor" && -f "$context/config.toml" ]] || die "build needs --context with vendor/ and config.toml"
     mkdir -p "$context/agent"
-    install -m 644 "$HERE/proxy.py" "$context/agent/proxy.py"
+    install -m 644 "$HERE"/{proxy.py,budget.py,tokens.py} "$context/agent/"
     if [[ "$agent" == yes ]]; then
         python3 - "$HERE/agent.json" "$context/agent" <<'EOF'
 import hashlib, json, sys
@@ -247,7 +247,7 @@ EOF
 FROM $BASE
 COPY vendor /opt/vendor
 COPY config.toml /opt/cargo-config.toml
-COPY agent/proxy.py /opt/agent/proxy.py
+COPY agent/proxy.py agent/budget.py agent/tokens.py /opt/agent/
 LABEL trial.papers="$papers" trial.agent="$agent"
 EOF
     [[ "$papers" == yes ]] && echo 'COPY papers.verified /papers' >>"$context/Dockerfile"
@@ -363,6 +363,8 @@ proxy)
     prefix='/api/coding/paas/v4'
     key=''
     meter=''
+    cap_args=()
+    cap_label=uncapped
     while (($#)); do
         case "$1" in
             --name) name="$2" ;;
@@ -372,6 +374,11 @@ proxy)
             --prefix) prefix="$2" ;;
             --key-file) key="$2" ;;
             --meter) meter="$2" ;;
+            --cap)
+                [[ "$2" =~ ^[1-9][0-9]*$ ]] || die "--cap needs a positive whole number of credits"
+                cap_args=(--cap "$2")
+                cap_label="$2"
+                ;;
             *) die "unexpected argument $1" ;;
         esac
         shift 2
@@ -382,12 +389,12 @@ proxy)
     mkdir -p "$meter"
     # On the network with a route out, then on the run's own, where the agent
     # finds it as `model`.
-    docker run --detach --name "$name-proxy" --network "$network-out" \
+    docker run --detach --name "$name-proxy" --label "trial.credit-cap=$cap_label" --network "$network-out" \
         --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp --pids-limit 64 \
         --cpus 1 --memory 512m --user "$(id -u):$(id -g)" \
         --volume "$(readlink -f "$key"):/run/proxy/key:ro" --volume "$(readlink -f "$meter"):/run/proxy/meter" \
         "$image" python3 -B /opt/agent/proxy.py --upstream "$upstream" --prefix "$prefix" \
-            --key-file /run/proxy/key --meter /run/proxy/meter
+            --key-file /run/proxy/key --meter /run/proxy/meter "${cap_args[@]}"
     docker network connect --alias model "$network" "$name-proxy"
     ;;
 start)
@@ -401,6 +408,8 @@ start)
     proxy='http://model:8080/api/coding/paas/v4'
     upstream='https://api.z.ai'
     watch=()
+    cap=''
+    meter=''
     while (($#)); do
         case "$1" in
             --name) name="$2" ;;
@@ -412,7 +421,9 @@ start)
             --proxy) proxy="$2" ;;
             --upstream) upstream="$2" ;;
             --agent) agent=yes; shift; continue ;;
-            --cap|--meter|--store|--session|--directory|--grace) watch+=("$1" "$2") ;;
+            --cap) cap="$2"; watch+=("$1" "$2") ;;
+            --meter) meter="$2"; watch+=("$1" "$2") ;;
+            --store|--session|--directory|--grace) watch+=("$1" "$2") ;;
             *) die "unexpected argument $1" ;;
         esac
         shift 2
@@ -423,6 +434,15 @@ start)
     if [[ "$network" != none ]]; then
         [[ "$(docker network inspect --format '{{.Internal}}' "$network")" == true ]] \
             || die "$network is not an internal network; make one with container.sh network"
+    fi
+    if [[ "$network" != none && -n "$cap" ]]; then
+        [[ -n "$meter" && "$proxy" == 'http://model:8080/api/coding/paas/v4' ]] \
+            || die "a networked credit cap needs --meter and the trial proxy"
+        [[ "$(docker network inspect --format '{{range .Containers}}{{println .Name}}{{end}}' "$network")" == "$name-proxy" ]] \
+            || die "the trial proxy must be the only member of the run network before launch"
+        proxy_budget="$(docker inspect --format '{{index .Config.Labels "trial.credit-cap"}} {{range .Mounts}}{{if eq .Destination "/run/proxy/meter"}}{{.Source}}{{end}}{{end}}' "$name-proxy")"
+        [[ "$proxy_budget" == "$cap $(readlink -f "$meter")" ]] || die "--cap and --meter must match the running proxy"
+        python3 "$HERE/budget.py" "$meter" --cap "$cap" || die "the proxy has no matching fresh hard cap"
     fi
     require_unused_run "$work"
     python3 "$HERE/trial.py" check-inputs --inputs "$work/inputs" --copy "$work/workspace/inputs"
@@ -513,7 +533,12 @@ exec)
     ;;
 stop)
     docker stop --time 10 "$1"
-    docker stop --time 10 "$1-proxy" >/dev/null 2>&1 || true
+    cap_label="$(docker inspect --format '{{if .State.Running}}{{index .Config.Labels "trial.credit-cap"}}{{else}}stopped{{end}}' "$1-proxy" 2>/dev/null)" || exit 0
+    [[ "$cap_label" != stopped ]] || exit 0
+    if [[ "$cap_label" =~ ^[0-9]+$ ]]; then
+        docker exec "$1-proxy" python3 -B /opt/agent/budget.py /run/proxy/meter --drain
+    fi
+    docker stop --time 10 "$1-proxy" >/dev/null
     ;;
 *)
     die "unknown command $cmd"

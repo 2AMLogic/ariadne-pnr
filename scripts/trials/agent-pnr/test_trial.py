@@ -616,6 +616,29 @@ class Workspace(unittest.TestCase):
         self.assertIn("not an internal network", start.stderr)
         self.assertFalse((self.work / "started").exists())
 
+    def test_networked_cap_requires_the_proxys_own_fresh_budget(self):
+        self.assertEqual(self.workspace().returncode, 0)
+        meter = self.work / "meter"
+        meter.mkdir()
+        docker = self.work / "docker"
+        docker.write_text("""#!/bin/sh
+case "$*" in
+    *Internal*) echo true ;;
+    *Containers*) echo trial-proxy ;;
+    *Mounts*) echo "134000 $FIXTURE_METER" ;;
+    *) exit 1 ;;
+esac
+""")
+        docker.chmod(0o755)
+        command = ["bash", self.container, "start", "--work", self.work, "--name", "trial", "--image",
+                   "fixture", "--limit", "86400", "--network", "fixture", "--agent", "--meter", str(meter)]
+        env = {**os.environ, "PATH": f"{self.work}{os.pathsep}{os.environ['PATH']}", "FIXTURE_METER": str(meter)}
+        for cap, error in (("100", "must match the running proxy"), ("134000", "no matching fresh hard cap")):
+            refused = subprocess.run([*command, "--cap", cap], env=env, capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(error, refused.stderr)
+            self.assertFalse((self.work / "started").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
