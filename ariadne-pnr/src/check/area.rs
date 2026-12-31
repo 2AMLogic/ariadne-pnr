@@ -9,6 +9,7 @@
 //! `[x0, y0, x1, y1]` in twice the database units, so an area is in quarters
 //! of a square database unit.
 
+use super::wiring::Sets;
 use crate::geometry::DbuScale;
 
 type Rect = [i128; 4];
@@ -165,24 +166,16 @@ pub(crate) fn small_islands(
         let Some(required) = minimum(layer) else {
             continue;
         };
-        let mut roots: Vec<usize> = (0..group.len()).collect();
-        fn root(roots: &mut [usize], mut at: usize) -> usize {
-            while roots[at] != at {
-                roots[at] = roots[roots[at]];
-                at = roots[at];
-            }
-            at
-        }
+        let mut sets = Sets::singletons(group.len());
         let rects: Vec<Rect> = group.iter().map(|&i| metal[i].rect).collect();
         super::wiring::touching_pairs(&rects, |a, b| {
             if super::wiring::metal_contact(&rects[a], &rects[b]) {
-                let (x, y) = (root(&mut roots, a), root(&mut roots, b));
-                roots[x.max(y)] = x.min(y);
+                sets.join(a, b);
             }
         });
         let mut pieces = std::collections::BTreeMap::<usize, Vec<usize>>::new();
         for (at, &index) in group.iter().enumerate() {
-            pieces.entry(root(&mut roots, at)).or_default().push(index);
+            pieces.entry(sets.find(at)).or_default().push(index);
         }
         let first_of_group = found.len();
         for mut members in pieces.into_values() {
