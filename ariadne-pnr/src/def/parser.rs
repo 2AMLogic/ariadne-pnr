@@ -1,6 +1,6 @@
 use super::*;
 use crate::diagnostic::{Diagnostic, Span};
-use crate::tokens::{Token, Tokens};
+use crate::tokens::{set_once, Token, Tokens};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
@@ -269,14 +269,6 @@ pub(super) struct NetSpans {
 struct Parser<'a> {
     tokens: Tokens<'a>,
     index: SourceIndex,
-}
-
-fn set_once<T>(field: &mut Option<T>, key: Token<'_>, value: T) -> Result<()> {
-    if field.is_some() {
-        return Err(key.span.error(format_args!("duplicate {}", key.text)));
-    }
-    *field = Some(value);
-    Ok(())
 }
 
 fn require_header(key: Token<'_>, name: &Option<String>, scale: &Option<DbuScale>) -> Result<()> {

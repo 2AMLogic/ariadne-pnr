@@ -1,7 +1,7 @@
 use super::*;
 use crate::diagnostic::{Diagnostic, Span};
 use crate::geometry::CoordinateError;
-use crate::tokens::{Token, Tokens};
+use crate::tokens::{set_once, Token, Tokens};
 use std::collections::HashSet;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -194,14 +194,6 @@ fn is_layer_antenna(key: &Token<'_>) -> bool {
         "ANTENNAAREADIFFREDUCEPWL",
     ];
     KEYWORDS.iter().any(|keyword| key.is_keyword(keyword))
-}
-
-fn set_once<T>(field: &mut Option<T>, key: Token<'_>, value: T) -> Result<()> {
-    if field.is_some() {
-        return Err(key.span.error(format_args!("duplicate {}", key.text)));
-    }
-    *field = Some(value);
-    Ok(())
 }
 
 fn required<T>(field: Option<T>, key: &str, end: Token<'_>) -> Result<T> {
