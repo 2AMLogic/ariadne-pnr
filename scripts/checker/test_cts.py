@@ -139,17 +139,17 @@ cell ("ff") {
             Path(command[command.index("--output") + 1]).write_text(json.dumps(result))
             return subprocess.CompletedProcess(command, 0, stderr="")
 
-        def openroad(name, script, out, work, env):
+        def measured_openroad(name, script, cwd, work, *, extra_env=None):
             if name == "layer-rc":
-                return "set_layer_rc -layer met3 -capacitance 2e-04 -resistance 1.5e-04\n"
+                return {}, "set_layer_rc -layer met3 -capacitance 2e-04 -resistance 1.5e-04\n"
             if name == "cts-openroad":
-                Path(env["OPENROAD_CHECKER_OUT"]).write_text(buffered_def)
-                return ""
+                Path(extra_env["OPENROAD_CHECKER_OUT"]).write_text(buffered_def)
+                return {}, ""
             if name.startswith("check-"):
-                return "ARIADNE CHECK_PLACEMENT passed\n"
+                return {}, "ARIADNE CHECK_PLACEMENT passed\n"
             self.assertTrue(name.startswith("time-"), name)
             slew = 0.15 if name == "time-engine-slew" else 0.1
-            return f"ARIADNE ARRIVAL f1/CLK 0.5 0.5 {slew}\nARIADNE ARRIVAL f2/CLK 0.5 0.5 {slew}\n"
+            return {}, f"ARIADNE ARRIVAL f1/CLK 0.5 0.5 {slew}\nARIADNE ARRIVAL f2/CLK 0.5 0.5 {slew}\n"
 
         self.stdout = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         pdk = cts.driver.MANIFEST["pdk"] | {"files": files}
@@ -160,7 +160,7 @@ cell ("ff") {
         )
         self.enterContext(patch.object(cts.place, "version", return_value="test"))
         self.enterContext(patch.object(cts, "BUFFERS", ["buf"]))
-        self.enterContext(patch.object(cts, "openroad", side_effect=openroad))
+        self.enterContext(patch.object(cts.driver, "measured_openroad", side_effect=measured_openroad))
         self.enterContext(patch.object(cts.shutil, "which", return_value="docker"))
         self.enterContext(patch.object(cts.subprocess, "run", side_effect=engine))
 

@@ -142,6 +142,10 @@ def measured(name, command, cwd, work, allowed=(0,), *, extra_env=None):
     return step, (logs / f"{name}.out").read_text()
 
 
+def measured_openroad(name, script, cwd, work, *, extra_env=None):
+    return measured(name, ["openroad", "-no_init", "-exit", script], cwd, work, extra_env=extra_env)
+
+
 def fetch(design, directory):
     """Bring the design's pinned files into `directory`: downloaded from its
     repository at its commit, or copied from `committed` under this directory
@@ -281,8 +285,8 @@ def floorplan(design, work, directory):
     # `klt place-and-route` to the floorplan stage, then `place-pins.tcl` on
     # its checkpoint: `floorplan.def`, with every port placed.
     steps["floorplan"], _ = measured("floorplan", [*PLACE_AND_ROUTE, "floorplan.json"], run, work)
-    steps["place_pins"], _ = measured(
-        "place_pins", ["openroad", "-no_init", "-exit", "place-pins.tcl"], run, work,
+    steps["place_pins"], _ = measured_openroad(
+        "place_pins", "place-pins.tcl", run, work,
         extra_env={
             "OPENROAD_CHECKER_DB": str(run / f".klt/place-and-route/{top}_floorplan.odb"),
             "OPENROAD_CHECKER_OUT": str(run / "floorplan.def"),
@@ -304,9 +308,7 @@ def baseline(design, work):
     os.environ["OPENROAD_CHECKER_DB"] = str(run / f".klt/place-and-route/{top}_route.odb")
     os.environ["OPENROAD_CHECKER_OUT"] = str(run / "rcx.spef")
     os.environ["OPENROAD_CHECKER_RULES"] = TOOLS["rcx_rules"]
-    steps["extract_spef"], _ = measured(
-        "extract_spef", ["openroad", "-no_init", "-exit", "extract-spef.tcl"], run, work
-    )
+    steps["extract_spef"], _ = measured_openroad("extract_spef", "extract-spef.tcl", run, work)
 
     for name, source in (
         ("input.v", run / "netlist.v"),
@@ -566,8 +568,8 @@ def checker_submission(run, submission, work, top, *, reference, routed, netlist
     shutil.copyfile(Path(merged["gds_path"]), submission / "output.gds")
     repairs = {k: merged.get(k) for k in ("from_def", "min_area_repair", "via_pad_trim", "power_stack_repair")}
 
-    steps["extract_spef"], _ = measured(
-        "extract_spef", ["openroad", "-no_init", "-exit", "extract-spef-def.tcl"], run, work,
+    steps["extract_spef"], _ = measured_openroad(
+        "extract_spef", "extract-spef-def.tcl", run, work,
         extra_env={
             "OPENROAD_CHECKER_TECH_LEF": str(submission / "tech.lef"),
             "OPENROAD_CHECKER_CELL_LEF": str(submission / "cells.lef"),

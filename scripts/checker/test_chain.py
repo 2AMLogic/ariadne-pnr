@@ -1,4 +1,4 @@
-"""Exercise the chain runner's publication gate without a PDK or a tool."""
+"""Exercise the chain runner's diagnostics and publication gate without a PDK or a tool."""
 
 import contextlib
 import io
@@ -9,6 +9,33 @@ from pathlib import Path
 from unittest.mock import patch
 
 import chain
+
+
+class Openroad(unittest.TestCase):
+    def test_stage_invocation_and_diagnostics(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        run = work / "build"
+        logs = run / "logs"
+        logs.mkdir(parents=True)
+        stdout = "ARIADNE IMPORT OK\n[WARNING TEST-1] from stdout\n"
+        stderr = "[WARNING ODB-0220] ignored\n[ERROR TEST-2] from stderr\n"
+        (logs / "read-route.err").write_text(stderr)
+        with patch.object(chain.driver, "measured", return_value=({}, stdout)) as measured:
+            log, findings = chain.openroad(
+                "read-route", "import-def.tcl", run, work, "route", {"OPENROAD_CHECKER_DEF": "custom.def"}
+            )
+        measured.assert_called_once_with(
+            "read-route", ["openroad", "-no_init", "-exit", "import-def.tcl"], run, work,
+            extra_env={
+                "OPENROAD_CHECKER_LEF": f"{run / 'tech.lef'} {run / 'cells.lef'}",
+                "OPENROAD_CHECKER_TECH_LEF": str(run / "tech.lef"),
+                "OPENROAD_CHECKER_CELL_LEF": str(run / "cells.lef"),
+                "OPENROAD_CHECKER_DEF": "custom.def",
+            },
+        )
+        self.assertEqual((run / "import-def.tcl").read_bytes(), (chain.HERE / "import-def.tcl").read_bytes())
+        self.assertEqual(log, stdout + stderr)
+        self.assertEqual(findings, ["[WARNING TEST-1] from stdout", "[ERROR TEST-2] from stderr"])
 
 
 class Publication(unittest.TestCase):
