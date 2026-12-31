@@ -8,6 +8,7 @@ use super::{
 use crate::def::{Design, Orientation, Placement, Position};
 use crate::geometry::Dbu;
 use crate::lef::Technology;
+use crate::metrics::json::Writer;
 use dashu_base::Abs;
 use dashu_ratio::RBig;
 use std::collections::{HashMap, HashSet};
@@ -56,6 +57,34 @@ pub struct Stats {
     pub squared_displacement: f64,
     /// `sum(|x - x_target| + |y - y_target|)` in DEF DBU.
     pub l1_displacement: f64,
+}
+
+impl Stats {
+    /// Writes the legalization object shared by the CTS and repair reports.
+    pub(crate) fn write_json(&self, w: &mut Writer<'_>) {
+        w.begin_object();
+        for (key, value) in [
+            ("cells", self.cells),
+            ("obstacles", self.obstacles),
+            ("intervals", self.intervals),
+        ] {
+            w.key(key);
+            w.usize(value);
+        }
+        for (key, value) in [
+            ("row_trials", self.row_trials),
+            ("interval_trials", self.interval_trials),
+            ("merges", self.merges),
+        ] {
+            w.key(key);
+            w.int(i128::from(value));
+        }
+        w.key("squared_displacement_dbu2");
+        w.float(self.squared_displacement);
+        w.key("l1_displacement_dbu");
+        w.float(self.l1_displacement);
+        w.end_object();
+    }
 }
 
 /// The free site intervals of the design's rows, in increasing `(y, x)`:
