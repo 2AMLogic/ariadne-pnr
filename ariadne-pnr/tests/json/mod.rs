@@ -139,11 +139,6 @@ impl Json {
     }
 
     pub fn at(&self, key: &str) -> &Json {
-        self.at_opt(key)
-            .unwrap_or_else(|| panic!("no member {key}: {}", self.show()))
-    }
-
-    pub fn at_opt(&self, key: &str) -> Option<&Json> {
         match self {
             Self::Object(members) => members
                 .iter()
@@ -151,6 +146,7 @@ impl Json {
                 .map(|(_, value)| value),
             _ => None,
         }
+        .unwrap_or_else(|| panic!("no member {key}: {}", self.show()))
     }
 
     pub fn items(&self) -> std::slice::Iter<'_, Json> {
