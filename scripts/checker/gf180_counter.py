@@ -1,6 +1,4 @@
-"""Run the engine's pre-route chain on the committed counter mapped to
-GF180MCU and hold it to OpenROAD and `klt equiv`, as `chain.py` does for
-SKY130. `docs/counter-gf180mcu.md` records the results."""
+"""Route and check the committed counter on the pinned GF180MCU library."""
 
 import argparse
 import json
@@ -11,6 +9,9 @@ import sys
 from pathlib import Path
 
 import chain
+import cts
+import place
+import run as driver
 from run import HERE, MANIFEST, fetch, openroad_shim, pdk_root, pinned
 
 REPO = HERE.parent.parent
@@ -65,7 +66,63 @@ def build(design, work, directory, binaries):
     """
     # Keep ABC's temporary files and compiled Liberty cache local to this run.
     logged(["yosys", "-p", synthesis], run / "synth.log", cwd=run, env=os.environ | {"TMPDIR": "."})
-    return chain.stages(run, work, binaries, settings["floorplan"], settings, {})
+    run, made, steps = chain.stages(run, work, binaries, settings["floorplan"], settings, {})
+    check_design(run, directory / "submission", work, binaries, top, settings["checker"], made, steps)
+    return run, made, steps
+
+
+def verify_route(run):
+    """Check the reported net names and terminal counts against the powered DEF."""
+    _, ports, nets = cts.netlist((run / chain.def_name("power")).read_text())
+    for port, net in ports.items():
+        if net in nets:
+            nets[net].add(("PIN", port))
+    required = {name: len(ends) for name, ends in nets.items() if len(ends) >= 2}
+    routing = json.loads((run / "route.json").read_text())
+    routed = {n["name"]: n["terminals"] for n in routing["nets"]}
+    if (routed != required or routing["nets_omitted"] or len(routing["nets"]) != len(required)
+            or routing["totals"]["nets"] != len(required)):
+        sys.exit(f"route report does not cover the powered DEF's signal terminals: {run}")
+
+
+def checker_request(top, checker):
+    check = driver.request(top)
+    check["drc"]["deck"] = checker["deck"]
+    check["metrics"]["sta"].update({key: checker[key] for key in ("cell_library", "corner")})
+    rule_name = Path(MANIFEST["gf180mcu_pdk"]["files"]["rcx.rules"]["path"]).name
+    check["metrics"]["extractor"] = f"OpenRCX of OpenROAD {driver.TOOLS['openroad']}, {rule_name}"
+    layers = checker["layer_map"]
+    check["stack"].update(
+        conductors=[{"name": name, "layer": layer} for name, layer in layers.items() if name.startswith("Metal")],
+        vias=[{"name": f"Via{i}", "layer": layers[f"Via{i}"], "between": [f"Metal{i}", f"Metal{i+1}"]}
+              for i in range(1, 5)],
+        wells=["Nwell", "Pwell"],
+    )
+    return check
+
+
+def check_design(run, submission, work, binaries, top, checker, made, steps):
+    verify_route(run)
+    layers = checker["layer_map"]
+    (run / "layer-map.json").write_text(json.dumps(layers, indent=2) + "\n")
+    steps["route_gds"], _ = driver.measured(
+        "route-gds", [str(binaries / "ariadne-gds"), *place.lef_arguments(chain.LEF),
+                      "--def", chain.def_name("route"), "--layer-map", "layer-map.json",
+                      "--gds", "route.gds", "--output", "gds.json"], run, work,
+    )
+    made.extend(["layer-map.json", "route.gds", "gds.json"])
+
+    submission.mkdir()
+    for name in (*chain.LEF, "cells.lib"):
+        shutil.copyfile(run / name, submission / name)
+    (submission / "physical.lib").write_text(
+        driver.physical_liberty((run / "cells.lef").read_text(), (run / "cells.lib").read_text())
+    )
+    shutil.copyfile(HERE / "extract-spef-def.tcl", run / "extract-spef-def.tcl")
+    chain.check_routed(
+        run, submission, work, binaries, top, made, steps, pdk=MANIFEST["gf180mcu_pdk"]["name"],
+        rules=run / "rcx.rules", check_request=checker_request(top, checker), output_dbu_um=0.0005,
+    )
 
 
 if __name__ == "__main__":
@@ -75,4 +132,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    chain.run("counter", work, args.bin.resolve(), build=build, settings_name=SETTINGS)
+    chain.run("counter", work, args.bin.resolve(), build=build, settings_name=SETTINGS, allow_unverified=True)

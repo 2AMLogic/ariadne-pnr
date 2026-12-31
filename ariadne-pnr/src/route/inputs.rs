@@ -84,8 +84,8 @@
 //! nets is a short. Same-net metal can join. After the search, [`Inputs::route`] reports
 //! potential same-net conductor spacing gaps left by selected shapes, on
 //! each affected layer, after checking whether the net's other metal fills
-//! the gap. A gap between two shapes of the route that one rectangle closes
-//! ([wiring](super::flow#wiring)) is cleared only after the joined metal passes
+//! the gap. A rectangle can bridge a new shape to a pin or another new shape
+//! ([wiring](super::flow#wiring)). The gap clears only after the joined metal passes
 //! its spacing check. [`super::flow::routed_wiring`] draws the accepted fill. These findings leave the result of the connectivity search intact.
 //!
 //! Two cuts on one cut layer are too close when their edge gap is less than
@@ -181,9 +181,10 @@
 //! entirely of access wires.
 //!
 //! - *Via*: at each crossing within reach, consider every legal via whose
-//!   connected pad shares area or an edge with the port. Retain its pad as an
-//!   attachment and make the transition available to the owning net. The search
-//!   chooses and pays for any new via it traverses.
+//!   connected pad meets the port. If their corners form a narrow neck, add
+//!   a landing that fits one wire width on both sides and clears obstacles.
+//!   Retain the pad as an attachment and make the transition available to the
+//!   owning net. The search chooses and pays for any new via it traverses.
 //! - *Pin*: another terminal on the same net can meet existing pin metal
 //!   within the width of a wire at a crossing, even if the center misses
 //!   the pin or a blockage prevents any via. A shared edge conducts and a
@@ -727,10 +728,9 @@ impl Inputs {
             .get(id.candidate)
     }
 
-    /// A flush path from a pad's crossing to the pin edge for DEF readers that
-    /// follow centerlines. Emit it only if its entire width is inside a pad
-    /// already selected by the search, so the metal is identical.
-    pub(super) fn pad_path_end(&self, id: AccessId) -> Option<[i64; 2]> {
+    /// Points from a pad's crossing to a pin for readers that follow DEF
+    /// centerlines. Every stroke must fit in the selected metal.
+    pub(super) fn pad_path(&self, id: AccessId) -> Option<Vec<[i64; 2]>> {
         let access = self.access(id)?;
         let layer = access.node.layer;
         let center = [2 * i128::from(access.node.x), 2 * i128::from(access.node.y)];
@@ -748,7 +748,7 @@ impl Inputs {
         {
             return None;
         }
-        for pin in pins {
+        for pin in pins.clone() {
             // Project the crossing to the nearest point on this pin. A straight
             // centerline reaches it if the crossing is aligned on either axis.
             let end = [
@@ -767,10 +767,17 @@ impl Inputs {
             if access.shapes.iter().any(|pad| {
                 contains_point(pad, (path[0], path[1])) && contains_point(pad, (path[2], path[3]))
             }) {
-                return Some([
+                return Some(vec![[
                     i64::try_from(end[0] / 2).ok()?,
                     i64::try_from(end[1] / 2).ok()?,
-                ]);
+                ]]);
+            }
+        }
+        for pin in pins {
+            for pad in &access.shapes {
+                if let Some(points) = bent_pad_path(pin, pad, center, half) {
+                    return Some(points);
+                }
             }
         }
         None
@@ -1022,11 +1029,18 @@ impl Inputs {
 
     fn route_nets(&self, nets: &[Net], options: &Options) -> Result<Routing, DetailedError> {
         let graph = self.graph()?;
-        let obstacles = self.obstacle_metal();
-        let mut fixed = HashMap::<&str, MoveShapes>::new();
-        for &(net, shape) in &obstacles {
-            if let Some(name) = net {
-                fixed.entry(name).or_default().push(shape);
+        let mut obstacles = Vec::new();
+        let mut fixed = HashMap::<&str, FixedMetal>::new();
+        for (obstacle, shape) in self.obstacle_metal() {
+            let owner = obstacle.net.as_deref();
+            obstacles.push((owner, shape));
+            if let Some(net) = owner {
+                let metal = fixed.entry(net).or_default();
+                if obstacle.source == Source::Pin {
+                    metal.pins.push(shape);
+                } else {
+                    metal.wiring.push(shape);
+                }
             }
         }
         let guides: Vec<_> = nets
@@ -1043,23 +1057,20 @@ impl Inputs {
     }
 
     /// Existing obstacles on routing layers, with their graph-layer indices.
-    fn obstacle_metal(&self) -> Vec<(Option<&str>, LayerRect)> {
+    fn obstacle_metal(&self) -> impl Iterator<Item = (&Obstacle, LayerRect)> {
         let layers: HashMap<_, _> = self
             .routing_spacing
             .iter()
             .enumerate()
             .map(|(i, (name, _))| (name.as_str(), i))
             .collect();
-        self.obstacles
-            .iter()
-            .filter_map(|obstacle| {
-                let &layer = layers.get(obstacle.layer.as_str())?;
-                Some((
-                    obstacle.net.as_deref(),
-                    LayerRect::new(layer, obstacle.rect).with_width(obstacle.rule_width),
-                ))
-            })
-            .collect()
+        self.obstacles.iter().filter_map(move |obstacle| {
+            let &layer = layers.get(obstacle.layer.as_str())?;
+            Some((
+                obstacle,
+                LayerRect::new(layer, obstacle.rect).with_width(obstacle.rule_width),
+            ))
+        })
     }
 
     /// Append the routing metal the move `m` draws.
@@ -1104,7 +1115,7 @@ impl Inputs {
         &self,
         graph: &Graph,
         routes: &[Vec<usize>],
-        fixed: &HashMap<&str, MoveShapes>,
+        fixed: &HashMap<&str, FixedMetal>,
         obstacles: &[(Option<&str>, LayerRect)],
         guides: &[Vec<Vec<Rect>>],
     ) -> Result<detailed::SpacingCheck, DetailedError> {
@@ -1118,7 +1129,13 @@ impl Inputs {
             .filter(|(_, route)| !route.is_empty())
         {
             let name = self.nets[net].name.as_str();
-            let mut metal = fixed.get(name).cloned().unwrap_or_default();
+            let mut metal = MoveShapes::new();
+            let mut first_pin = 0;
+            if let Some(fixed) = fixed.get(name) {
+                metal.extend_from_slice(&fixed.wiring);
+                first_pin = metal.len();
+                metal.extend_from_slice(&fixed.pins);
+            }
             let old = metal.len();
             let mut owners = Vec::new();
             for &index in route {
@@ -1131,7 +1148,7 @@ impl Inputs {
             }
             for (i, j, fill) in same_net_gaps(
                 &metal,
-                old,
+                first_pin..old,
                 &self.routing_spacing,
                 &self.contacts.widths,
                 &guides[net],
@@ -1284,6 +1301,12 @@ impl ConflictSource for Nearby {
             probes,
         }
     }
+}
+
+#[derive(Default)]
+struct FixedMetal {
+    wiring: MoveShapes,
+    pins: MoveShapes,
 }
 
 /// The kernel accepts a physical access as long as the span of its coordinate grid.
@@ -1439,12 +1462,13 @@ type Opening = (usize, usize, Option<Rect>);
 /// same net can fill its gap, including a continuation of either shape.
 fn same_net_gaps(
     metal: &[LayerRect],
-    old: usize,
+    pins: Range<usize>,
     layers: &[(String, RoutingSpacing)],
     widths: &[i64],
     guide: &[Vec<Rect>],
     remaining: &mut usize,
 ) -> Result<Vec<Opening>, DetailedError> {
+    let old = pins.end;
     let bins = Bins::new(metal.iter().map(LayerRect::extent), &[])
         .map_err(|_| DetailedError::TooManySpacingChecks)?;
     let mut gaps = Vec::new();
@@ -1472,9 +1496,9 @@ fn same_net_gaps(
             // close the gap. An existing pin can close a gap against itself.
             let allowed = |k: usize| (j < old || k >= old).then(|| metal[k].rect);
             if !gap_covered(shape, other, &bins, allowed, remaining)? {
-                // Only between two shapes of the route: a gap against the
-                // metal the net already has stays a finding.
-                let mut fill = (j >= old)
+                // A selected shape can close a notch against a pin or
+                // another selected shape. Existing wiring stays fixed.
+                let mut fill = (j >= pins.start)
                     .then(|| notch_fill(&shape.rect, other, widths[shape.layer]))
                     .flatten();
                 if let (Some(rect), Some(plane)) = (fill, guide.get(shape.layer)) {
@@ -1544,6 +1568,56 @@ fn union_bounds(a: Rect, b: Rect) -> Rect {
         a[1].min(b[1]),
         a[2].max(b[2]),
         a[3].max(b[3]),
+    ]
+}
+
+/// The most rectangles [`maximal_rects`] works on before it stops joining.
+const MAX_JOINED_RECTS: usize = 256;
+
+/// The largest rectangles inside the union of `shapes`, so that a width
+/// test sees the metal and not how it was cut into rectangles. Past
+/// [`MAX_JOINED_RECTS`] some pieces stay apart, which only understates it.
+fn maximal_rects(shapes: &[Rect]) -> Vec<Rect> {
+    let inside = |a: &Rect, b: &Rect| a[0] >= b[0] && a[1] >= b[1] && a[2] <= b[2] && a[3] <= b[3];
+    let mut out: Vec<Rect> = Vec::new();
+    let mut queue = shapes.to_vec();
+    while let Some(next) = queue.pop() {
+        if out.iter().any(|r| inside(&next, r)) {
+            continue;
+        }
+        out.retain(|r| !inside(r, &next));
+        if out.len() < MAX_JOINED_RECTS {
+            for other in &out {
+                // The rectangle spanning both on one axis, over the range
+                // they share on the other.
+                for along in 0..2 {
+                    let cross = 1 - along;
+                    let mut joined = next;
+                    joined[along] = next[along].min(other[along]);
+                    joined[along + 2] = next[along + 2].max(other[along + 2]);
+                    joined[cross] = next[cross].max(other[cross]);
+                    joined[cross + 2] = next[cross + 2].min(other[cross + 2]);
+                    let (dx, dy) = gap(&next, other);
+                    if [dx, dy][along] <= 0 && has_area(&joined) {
+                        queue.push(joined);
+                    }
+                }
+            }
+        }
+        out.push(next);
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Grow a shape in doubled units so that its edges fall on whole database
+/// units, as DEF writes them. An odd wire width puts them on halves.
+fn whole_units([x0, y0, x1, y1]: Rect) -> Rect {
+    [
+        x0 - x0.rem_euclid(2),
+        y0 - y0.rem_euclid(2),
+        x1 + x1.rem_euclid(2),
+        y1 + y1.rem_euclid(2),
     ]
 }
 
@@ -4913,6 +4987,7 @@ impl<'a> Derive<'a> {
         net: &str,
         routing: usize,
         rect: &Rect,
+        pins: &[Rect],
         out: &mut Vec<Access>,
         opened: &mut BTreeSet<usize>,
         remaining: &mut usize,
@@ -5002,14 +5077,43 @@ impl<'a> Derive<'a> {
                 for m in ctx.exits_at(node).filter(|&m| {
                     self.via_clears_access(ctx, net, m, tech, std::slice::from_ref(rect))
                 }) {
-                    let pads = || Self::pads(ctx, m, tech);
-                    charge_access(remaining, pads().count())?;
+                    let pads: Vec<_> = Self::pads(ctx, m, tech).collect();
+                    let mut shapes = maximal_rects(&pads);
+                    // A corner can conduct while leaving a neck narrower than
+                    // the pin or pad. Land a full wire width on both sides.
+                    if !pins.iter().any(|pin| {
+                        shapes
+                            .iter()
+                            .any(|pad| full_width_contact(pin, pad, 2 * half))
+                    }) {
+                        let Some(bridge) =
+                            pins.iter().find_map(|pin| pin_bridge(pin, center, half))
+                        else {
+                            continue;
+                        };
+                        shapes.push(whole_units(bridge));
+                        let width = pad_width(&shapes);
+                        if shapes
+                            .iter()
+                            .flat_map(|&pad| added_metal(pad, rect))
+                            .any(|r| {
+                                self.shape_blocked(
+                                    ctx.bins,
+                                    &LayerRect::new(tech, r).with_width(width),
+                                    Some(net),
+                                )
+                            })
+                        {
+                            continue;
+                        }
+                    }
+                    charge_access(remaining, shapes.len())?;
                     opened.insert(m);
                     out.push(Access {
                         node,
                         cost: 0,
                         kind: AccessKind::Via,
-                        shapes: pads().collect(),
+                        shapes,
                     });
                 }
             }
@@ -5119,14 +5223,30 @@ impl<'a> Derive<'a> {
         remaining: &mut usize,
     ) -> Result<Terminal, Error> {
         let mut access = Vec::new();
+        let mut metal = BTreeMap::<usize, Vec<Rect>>::new();
+        for shape in &self.shapes[shapes.clone()] {
+            let shape = &shape.geometry;
+            metal.entry(shape.layer).or_default().push(shape.rect);
+        }
+        for rects in metal.values_mut() {
+            *rects = maximal_rects(rects);
+        }
         for shape in &self.shapes[shapes.clone()] {
             let shape = &shape.geometry;
             if let Some(routing) = self.routing(shape.layer) {
+                // The joined pin metal that holds this shape.
+                let [x0, y0, x1, y1] = shape.rect;
+                let pins: Vec<_> = metal[&shape.layer]
+                    .iter()
+                    .copied()
+                    .filter(|p| p[0] <= x0 && p[1] <= y0 && p[2] >= x1 && p[3] >= y1)
+                    .collect();
                 self.access(
                     ctx,
                     net,
                     routing,
                     &shape.rect,
+                    &pins,
                     &mut access,
                     opened,
                     remaining,
@@ -5492,6 +5612,65 @@ fn added_metal([x0, y0, x1, y1]: Rect, pin: &Rect) -> impl Iterator<Item = Rect>
     ]
     .into_iter()
     .filter(has_area)
+}
+
+/// Reach a diagonally offset pin with two flush strokes inside the same
+/// selected pad. The endpoint lies on the pin, preferably a half width in
+/// from its sides. Both centerlines use integral DEF coordinates.
+fn bent_pad_path(pin: &Rect, pad: &Rect, start: [i128; 2], half: i128) -> Option<Vec<[i64; 2]>> {
+    if !contains_point(pad, (start[0], start[1])) {
+        return None;
+    }
+    for along in 0..2 {
+        let cross = 1 - along;
+        let mut end = start;
+        let mut bend = start;
+        // Leave room for the first stroke's width across its centerline.
+        if start[along] - half < pad[along] || start[along] + half > pad[along + 2] {
+            continue;
+        }
+        let nearest = |axis: usize, pad_inset: i128, pin_inset: i128| {
+            let lo = (pad[axis] + pad_inset).max(pin[axis] + pin_inset);
+            let hi = (pad[axis + 2] - pad_inset).min(pin[axis + 2] - pin_inset);
+            let (lo, hi) = (lo + lo.rem_euclid(2), hi - hi.rem_euclid(2));
+            (lo <= hi).then(|| start[axis].clamp(lo, hi))
+        };
+        let landing = nearest(cross, half, half).or_else(|| nearest(cross, half, 0));
+        let (Some(x), Some(y)) = (landing, nearest(along, 0, 0)) else {
+            continue;
+        };
+        end[cross] = x;
+        bend[cross] = x;
+        end[along] = y;
+        let mut points = Vec::new();
+        for (from, to) in [(start, bend), (bend, end)] {
+            if to != from {
+                points.push([
+                    i64::try_from(to[0] / 2).ok()?,
+                    i64::try_from(to[1] / 2).ok()?,
+                ]);
+            }
+        }
+        if !points.is_empty() {
+            return Some(points);
+        }
+    }
+    None
+}
+
+/// For two rectangles joined at their corners, the narrowest cross section
+/// runs diagonally between the two reentrant corners. A shared edge is the
+/// same test with zero overlap on one axis.
+fn full_width_contact(pin: &Rect, pad: &Rect, width: i128) -> bool {
+    let width = width.min(rect_width(*pin)).min(rect_width(*pad)) as u128;
+    let (dx, dy) = gap(pin, pad);
+    dx <= 0
+        && dy <= 0
+        && dx
+            .unsigned_abs()
+            .saturating_pow(2)
+            .saturating_add(dy.unsigned_abs().saturating_pow(2))
+            >= width * width
 }
 
 /// Join an offset pin that can itself fit a width square to the square
@@ -6055,6 +6234,31 @@ mod tests {
 #[cfg(test)]
 mod notch_tests {
     use super::notch_fill;
+
+    #[test]
+    fn a_new_pad_can_bridge_a_pin_inside_its_guide() {
+        use super::{same_net_gaps, LayerRect, RoutingSpacing, MAX_SHAPE_PROBES};
+        let metal = [
+            LayerRect::new(0, [0, 0, 200, 80]),
+            LayerRect::new(0, [40, 90, 120, 170]),
+        ];
+        let layers = [(
+            "M1".into(),
+            RoutingSpacing {
+                baseline: 40,
+                increases: vec![],
+            },
+        )];
+        let gaps = |guide| {
+            let mut probes = MAX_SHAPE_PROBES;
+            same_net_gaps(&metal, 0..1, &layers, &[30], &[vec![guide]], &mut probes).unwrap()
+        };
+        assert_eq!(
+            gaps([0, 0, 200, 170]),
+            vec![(1, 0, Some([40, 80, 120, 90]))]
+        );
+        assert_eq!(gaps([0, 90, 200, 170]), vec![(1, 0, None)]);
+    }
 
     #[test]
     fn a_notch_is_filled_over_the_shared_span_alone() {

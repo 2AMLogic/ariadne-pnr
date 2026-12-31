@@ -1,6 +1,5 @@
 # Writes the parasitics of a routed DEF with OpenRCX, from the LEF pair and
-# the DEF alone, with no checkpoint. The rule file is the one the pinned
-# OpenROAD image ships for sky130hd; it is read in place, never copied here.
+# the DEF alone, with no checkpoint. The caller selects the extraction rules for the PDK.
 #
 # TECH_LEF, CELL_LEF, DEF, RULES and OUT come from the environment (the
 # openroad wrapper forwards OPENROAD_* variables into its container).

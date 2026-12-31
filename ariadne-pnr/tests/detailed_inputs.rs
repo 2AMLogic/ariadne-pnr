@@ -2005,6 +2005,108 @@ fn via_access_requires_a_landing_pad_in_contact_with_the_pin() {
         .all(|s| s.points.len() == 1));
 }
 
+/// A large via pad and a port may overlap at their corners without
+/// providing a wire-width connection on that layer.
+#[test]
+fn a_via_attachment_requires_a_full_width_join_to_the_pin() {
+    let design = format!(
+        "{HEADER}{TRACKS}PINS 1 ; - p + NET n + LAYER M1 ( 200 240 ) ( 360 390 )
+         + PLACED ( 0 0 ) N ; END PINS NETS 1 ; - n ( PIN p ) ; END NETS END DESIGN"
+    );
+    let tech = TECH.replace("SPACING 0.14 ;", "SPACING 0.01 ;");
+    let inputs = derive_from(&design, &tech).unwrap();
+    let choices = &terminal(&inputs, "n", "PIN p").access;
+    let at_pad = |a: &Access| a.kind == AccessKind::Via && a.node == node(1, 140, 170);
+    let candidate = choices.iter().position(at_pad).unwrap();
+    // The pad spans (55,85) to (225,255). The 25 by 15 DBU overlap needs
+    // a landing that holds the full 140 DBU wire on both sides of the join.
+    assert!(choices[candidate].shapes.contains(&[140, 200, 680, 760]));
+    let selected = Move::Access(AccessId {
+        net: 0,
+        terminal: 0,
+        candidate,
+    });
+    let wires = flow::wiring(&inputs, &[vec![selected]]).unwrap();
+    let path = &wires[0][0].segments[0].points;
+    assert_eq!(
+        path.iter().map(|p| p.location).collect::<Vec<_>>(),
+        [(140, 170), (140, 310), (200, 310)]
+    );
+    // Metal in the added corner blocks this candidate, even though it
+    // leaves the original pad and pin unobstructed.
+    let blocked = design.replace(
+        "NETS 1 ;",
+        "BLOCKAGES 1 ; - LAYER M1 RECT ( 260 135 ) ( 270 145 ) ; END BLOCKAGES NETS 1 ;",
+    );
+    let blocked = derive_from(&blocked, &tech).unwrap();
+    assert!(!blocked
+        .nets
+        .iter()
+        .flat_map(|net| &net.terminals)
+        .flat_map(|pin| &pin.access)
+        .any(at_pad));
+}
+
+/// The M1 corner contact above, routed to a second pin on `Li`.
+fn corner_contact(m1_pin: &str) -> String {
+    format!(
+        "{HEADER}{TRACKS}PINS 2 ;
+         - p + NET n {m1_pin} + PLACED ( 0 0 ) N ;
+         - q + NET n + LAYER Li ( 100 135 ) ( 180 205 ) + PLACED ( 0 0 ) N ; END PINS
+         NETS 1 ; - n ( PIN p ) ( PIN q ) ; END NETS END DESIGN"
+    )
+}
+
+/// The technology of the corner contact: the one via, 10 DBU M1 spacing.
+fn corner_tech() -> String {
+    let (before, v2) = TECH.split_once("VIA V2_VIA").unwrap();
+    let (_, after) = v2.split_once("END V2_VIA").unwrap();
+    format!("{before}{after}").replace("SPACING 0.14 ;", "SPACING 0.01 ;")
+}
+
+fn route_def(design: &str, tech: &str) -> String {
+    let routed = flow::route(
+        &def::parse(design).unwrap(),
+        &library(tech),
+        &flow::Options::default(),
+    )
+    .expect("the design routes");
+    def::write(&routed.design).expect("the DEF writes")
+}
+
+/// How a pad or a pin is cut into rectangles does not change its metal, so
+/// it must not change the join.
+#[test]
+fn a_split_pad_or_pin_is_joined_like_a_single_rectangle() {
+    let tech = corner_tech();
+    let whole = corner_contact("+ LAYER M1 ( 200 240 ) ( 360 390 )");
+    let expected = route_def(&whole, &tech);
+    let layer = "LAYER M1 ; RECT ( -0.085 -0.085 ) ( 0.085 0.085 ) ;";
+    let split = tech.replace(
+        layer,
+        "LAYER M1 ; RECT ( -0.085 -0.085 ) ( 0.085 0.074 ) ;
+         RECT ( -0.085 0.074 ) ( 0.085 0.085 ) ;",
+    );
+    assert_ne!(split, tech);
+    assert_eq!(route_def(&whole, &split), expected);
+    let split_pin =
+        corner_contact("+ LAYER M1 ( 200 240 ) ( 360 251 ) + LAYER M1 ( 200 251 ) ( 360 390 )");
+    // The split pin takes the same full-width landing.
+    let landing = "NEW M1 ( 140 170 0 ) RECT ( -70 -70 200 210 )";
+    assert!(expected.contains(landing), "{expected}");
+    let routed = route_def(&split_pin, &tech);
+    assert!(routed.contains(landing), "{routed}");
+}
+
+/// A 141 DBU wire is 70.5 DBU either side of its centre. The landing still
+/// has to fall on whole database units for DEF to hold it.
+#[test]
+fn an_odd_width_landing_is_written_in_whole_database_units() {
+    let tech = corner_tech().replace("WIDTH 0.14 ;", "WIDTH 0.141 ;");
+    let design = corner_contact("+ LAYER M1 ( 200 240 ) ( 360 390 )");
+    route_def(&design, &tech);
+}
+
 /// A pad reaches beyond its track stop. Keep its checked rectangle, but
 /// give an extractor a path endpoint on the pin even when no via is taken.
 #[test]
@@ -2874,9 +2976,10 @@ fn a_split_pad_draws_the_rectangles_from_pin_to_stop() {
     assert!(routed.success);
     assert_eq!(routed.vias, 0);
     assert_eq!(routed.routes[0].len(), 2);
+    // The two pieces are one pad, drawn as one rectangle.
     assert_eq!(
         inputs.nets[0].terminals[0].access[0].shapes,
-        [r(70, 70, 130, 102), r(70, 102, 130, 130)]
+        [r(70, 70, 130, 130)]
     );
     let drawn = physical_connectivity(&tech, &design, &["H", "V"], &inputs, &routed.routes);
     assert_eq!(drawn.status(), check::Status::Pass, "{:?}", drawn.findings);

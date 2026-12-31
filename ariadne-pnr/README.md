@@ -683,6 +683,10 @@ cargo run -p ariadne-pnr --bin ariadne-init-floorplan -- \
 
 Use `--die X0 Y0 X1 Y1 --core X0 Y0 X1 Y1` instead of `--utilization`,
 `--aspect-ratio` (height over width) and `--core-margin` to give the boxes.
+`--tracks FILE` reads a platform track grid, one `LAYER X|Y OFFSET PITCH`
+record per line, in microns. Layers and axes omitted from the file use the
+LEF grid. The GF180 counter uses the seven-track library's `tracks.info`.
+
 The `ariadne_pnr::init_floorplan` module documents the Verilog subset, row
 snapping, the track rule and the typed errors. The netlist reader is the
 engine's own; `ariadne-check` reads netlists through Yosys and shares no code
