@@ -423,13 +423,10 @@ def spread(values, unit):
 # --- The experiment ----------------------------------------------------------
 
 
-def openroad(name, script, out, work, env):
-    _, log = driver.measured(name, ["openroad", "-no_init", "-exit", script], out, work, extra_env=env)
-    return log
-
-
 def time_tree(name, placed, sinks, out, work, env):
-    log = openroad(f"time-{name}", "time-clock.tcl", out, work, env | {"OPENROAD_CHECKER_DEF": str(placed)})
+    _, log = driver.measured_openroad(
+        f"time-{name}", "time-clock.tcl", out, work, extra_env=env | {"OPENROAD_CHECKER_DEF": str(placed)}
+    )
     found, missing, extra = arrivals(log, sinks)
     (out / f"arrivals-{name}.json").write_text(json.dumps(found, indent=2) + "\n")
     result = {
@@ -511,7 +508,7 @@ def run(design, work, cts):
         "OPENROAD_CHECKER_CLOCK_PORT": port,
         "OPENROAD_CHECKER_PERIOD": str(constraints["clock_period_ns"]),
     }
-    setup = openroad("layer-rc", "cts-rc.tcl", out, work, env)
+    _, setup = driver.measured_openroad("layer-rc", "cts-rc.tcl", out, work, extra_env=env)
     models = [buffer_model(liberty, cell) for cell in BUFFERS]
     request = cts_request(text, net, setup, liberty, [entry for entry, _ in models], pins)
     (out / "request.json").write_text(json.dumps(request, indent=2) + "\n")
@@ -626,9 +623,9 @@ def run(design, work, cts):
         if (out / name.format("")).read_bytes() != (out / name.format("-repeat")).read_bytes():
             stop("two runs of ariadne-cts wrote different outputs")
 
-    openroad(
+    driver.measured_openroad(
         "cts-openroad", "cts-openroad.tcl", out, work,
-        env | {
+        extra_env=env | {
             "OPENROAD_CHECKER_DEF": str(placed),
             "OPENROAD_CHECKER_OUT": str(out / "openroad.def"),
             "OPENROAD_CHECKER_BUFFERS": " ".join(BUFFERS),
@@ -643,8 +640,8 @@ def run(design, work, cts):
     names += ("engine-slew",) if slew_built else ()
     for name in names:
         tree = out / f"{name}.def"
-        log = openroad(
-            f"check-{name}", "check-placement.tcl", out, work, env | {"OPENROAD_CHECKER_DEF": str(tree)}
+        _, log = driver.measured_openroad(
+            f"check-{name}", "check-placement.tcl", out, work, extra_env=env | {"OPENROAD_CHECKER_DEF": str(tree)}
         )
         figures, timed[name] = time_tree(name, tree, sinks, out, work, env)
         summary[name] = {

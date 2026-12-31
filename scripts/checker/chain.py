@@ -122,8 +122,8 @@ def stages(run, work, binaries, floorplan, settings, steps):
         cts.buffer_model(liberty, cell, matched=True, slew=tree["slew_ns"])[0]
         for cell in tree["buffers"]
     ]
-    steps["layer_rc"], setup = driver.measured(
-        "layer-rc", ["openroad", "-no_init", "-exit", "cts-rc.tcl"], run, work,
+    steps["layer_rc"], setup = driver.measured_openroad(
+        "layer-rc", "cts-rc.tcl", run, work,
         extra_env={"OPENROAD_CHECKER_RC": driver.TOOLS[tree["layer_rc"]]},
     )  # fmt: skip
     request = cts.cts_request(text, net, setup, liberty, buffers, pins, tree["wire_layer"])
@@ -167,9 +167,7 @@ def openroad(name, script, run, work, stage, extra=None):
         "OPENROAD_CHECKER_DEF": str(run / def_name(stage)),
     }
     shutil.copyfile(HERE / script, run / script)
-    _, log = driver.measured(
-        name, ["openroad", "-no_init", "-exit", script], run, work, extra_env=env | (extra or {})
-    )
+    _, log = driver.measured_openroad(name, script, run, work, extra_env=env | (extra or {}))
     log += (run / "logs" / f"{name}.err").read_text()
     findings = [
         line

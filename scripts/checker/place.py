@@ -201,8 +201,8 @@ def run(design, work, placer, metrics):
     openroad = out / "openroad"
     openroad.mkdir()
     lef_env = {"OPENROAD_CHECKER_LEF": " ".join(str(path) for path in lef)}
-    _, log = driver.measured(
-        "place-openroad", ["openroad", "-no_init", "-exit", "place.tcl"], out, work,
+    _, log = driver.measured_openroad(
+        "place-openroad", "place.tcl", out, work,
         extra_env=lef_env | {
             "OPENROAD_CHECKER_DEF": str(floorplan),
             "OPENROAD_CHECKER_GLOBAL": str(openroad / "global.def"),
@@ -217,8 +217,8 @@ def run(design, work, placer, metrics):
         expected = summary["floorplan"]["components"]
         if components != expected:
             sys.exit(f"{placed} declares {components} components, floorplan has {expected}")
-        _, log = driver.measured(
-            f"check-{name}", ["openroad", "-no_init", "-exit", "check-placement.tcl"], out, work,
+        _, log = driver.measured_openroad(
+            f"check-{name}", "check-placement.tcl", out, work,
             extra_env=lef_env | {"OPENROAD_CHECKER_DEF": str(placed)},
         )
         summary[name]["check_placement"] = check_verdict(log)
