@@ -6,8 +6,8 @@ use ariadne_pnr::def::{self, Design, PinShape, Placement};
 use ariadne_pnr::lef::{self, Technology};
 use ariadne_pnr::metrics::pin_bounds;
 use ariadne_pnr::place::pins::{place_pins, PinPlaceError, PinPlaceOptions, PlacedPins};
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const TECH: &str = "tests/fixtures/pins/technology.lef";
 const CELLS: &str = "tests/fixtures/pins/macros.lef";
@@ -55,6 +55,91 @@ fn rect_of(design: &Design, name: &str) -> (String, [i128; 4]) {
         panic!("a rectangle");
     };
     (layer.clone(), pin_bounds(pin).unwrap())
+}
+
+fn area_tech() -> String {
+    read(TECH)
+        .replace("MANUFACTURINGGRID 0.005", "MANUFACTURINGGRID 0.004")
+        .replace("WIDTH 0.1 ;", "WIDTH 0.01 ;")
+        .replace("END Across", "  AREA 0.000144 ;\nEND Across")
+        .replace("END Up", "  AREA 0.000193 ;\nEND Up")
+}
+
+/// One pin and one track per edge, so every usable slot appears in the DEF.
+fn four_slots(blockages: &str) -> Design {
+    let mut design = open_die(&format!(
+        "PINS 4 ; - b + NET b ; - r + NET r ; - t + NET t ; - l + NET l ; END PINS\n{blockages}\n"
+    ));
+    for tracks in &mut design.tracks {
+        tracks.count = 1;
+    }
+    design
+}
+
+#[test]
+fn pin_area_uses_the_minimum_grid_depth_on_each_layer() {
+    let tech = lef::parse(&area_tech()).unwrap();
+    let design = four_slots("");
+    let placed = place_pins(&design, &tech, &options()).unwrap();
+    let written = def::validate(&def::write(&placed.design).unwrap(), &tech).unwrap();
+    // WIDTH 10 rounds to 12. Across meets AREA 144 at depth 12. On Up,
+    // depth 16 gives only 192, so AREA 193 needs the next grid line.
+    for (pin, layer, expected) in [
+        ("b", "Up", [192, 0, 204, 20]),
+        ("r", "Across", [3988, 192, 4000, 204]),
+        ("t", "Up", [192, 3980, 204, 4000]),
+        ("l", "Across", [0, 192, 12, 204]),
+    ] {
+        assert_eq!(rect_of(&written, pin), (layer.into(), expected));
+    }
+}
+
+#[test]
+fn default_depth_without_area_writes_the_width_sized_def() {
+    let design = four_slots("");
+    let mut expected = design.clone();
+    expected.pins = open_die(
+        "PINS 4 ;
+         - b + NET b + LAYER Up ( -50 0 ) ( 50 100 ) + PLACED ( 200 0 ) N ;
+         - r + NET r + LAYER Across ( -100 -50 ) ( 0 50 ) + PLACED ( 4000 200 ) N ;
+         - t + NET t + LAYER Up ( -50 -100 ) ( 50 0 ) + PLACED ( 200 4000 ) N ;
+         - l + NET l + LAYER Across ( 0 -50 ) ( 100 50 ) + PLACED ( 0 200 ) N ;
+         END PINS\n",
+    )
+    .pins;
+    assert_eq!(
+        def::write(&run(&design).unwrap().design).unwrap(),
+        def::write(&expected).unwrap()
+    );
+}
+
+#[test]
+fn pin_area_depth_must_fit_the_die_and_clear_obstacles() {
+    let tech = lef::parse(&area_tech()).unwrap();
+    // Both obstacles clear a 12-deep bottom pin. A 20-deep pin comes
+    // within the metal spacing of 100 or overlaps the placement blockage.
+    for obstacle in [
+        "LAYER Up RECT ( 192 116 ) ( 204 120 )",
+        "PLACEMENT RECT ( 192 16 ) ( 204 20 )",
+    ] {
+        let design = four_slots(&format!("BLOCKAGES 1 ; - {obstacle} ; END BLOCKAGES"));
+        let error = place_pins(&design, &tech, &options()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PinPlaceError::TooFewSlots {
+                    needed: 4,
+                    available: 3
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    // At width 12 the full 4000-DBU die still falls one square DBU short.
+    let tech = lef::parse(&area_tech().replace("0.000193", "0.048001")).unwrap();
+    let error = place_pins(&four_slots(""), &tech, &options()).unwrap_err();
+    assert!(matches!(error, PinPlaceError::Depth { layer } if layer == "Up"));
 }
 
 /// Whether two rectangles touch or are closer than `spacing` on both axes.
@@ -396,28 +481,78 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-fn command(binary: &str, def: &std::path::Path, def_out: &std::path::Path) -> Command {
+fn command(binary: &str, tech: &Path, def: &Path, def_out: &Path) -> Command {
     let mut command = Command::new(binary);
     command
-        .args(["--lef", TECH, "--lef", CELLS, "--def"])
+        .arg("--lef")
+        .arg(tech)
+        .args(["--lef", CELLS, "--def"])
         .arg(def)
         .arg("--def-out")
         .arg(def_out);
     command
 }
 
-fn place_command(def: &std::path::Path, def_out: &std::path::Path) -> Output {
-    command(env!("CARGO_BIN_EXE_ariadne-place-pins"), def, def_out)
-        .args(["--hor-layer", "Across", "--ver-layer", "Up"])
-        .output()
-        .unwrap()
+fn place_command(tech: &Path, def: &Path, def_out: &Path) -> Command {
+    let mut command = command(env!("CARGO_BIN_EXE_ariadne-place-pins"), tech, def, def_out);
+    command.args(["--hor-layer", "Across", "--ver-layer", "Up"]);
+    command
+}
+
+#[test]
+fn explicit_pin_area_depth_is_checked_after_grid_rounding() {
+    let tech = area_tech();
+    let design = four_slots("");
+    let shallow = PinPlaceOptions {
+        depth: Some(16),
+        ..options()
+    };
+    let error = place_pins(&design, &lef::parse(&tech).unwrap(), &shallow).unwrap_err();
+    assert!(matches!(error, PinPlaceError::MinArea { layer, required_depth: 20 } if layer == "Up"));
+
+    let dir = scratch("area-depth");
+    let lef = dir.join("tech.lef");
+    let input = dir.join("in.def");
+    let def_out = dir.join("out.def");
+    std::fs::write(&lef, tech).unwrap();
+    std::fs::write(&input, def::write(&design).unwrap()).unwrap();
+    let place = |depth| {
+        place_command(&lef, &input, &def_out)
+            .args(["--depth", depth])
+            .output()
+            .unwrap()
+    };
+    let refused = place("16");
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let message = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        message.contains("Up") && message.contains("AREA"),
+        "{message}"
+    );
+    assert!(refused.stdout.is_empty());
+    assert!(!def_out.exists());
+
+    let accepted = place("17");
+    assert!(accepted.status.success(), "{accepted:?}");
+    let written = parse(&std::fs::read_to_string(def_out).unwrap());
+    for (pin, expected) in [
+        ("b", (12, 20)),
+        ("t", (12, 20)),
+        ("r", (20, 12)),
+        ("l", (20, 12)),
+    ] {
+        let (_, [x0, y0, x1, y1]) = rect_of(&written, pin);
+        assert_eq!((x1 - x0, y1 - y0), expected);
+    }
 }
 
 #[test]
 fn the_command_writes_the_library_result_and_the_placer_accepts_it() {
     let dir = scratch("command");
     let first = dir.join("first.def");
-    let output = place_command(DESIGN.as_ref(), &first);
+    let output = place_command(TECH.as_ref(), DESIGN.as_ref(), &first)
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{output:?}");
     let library_result = run(&parse(&read(DESIGN))).unwrap();
     let written = format!("{}\n", def::write(&library_result.design).unwrap());
@@ -428,12 +563,15 @@ fn the_command_writes_the_library_result_and_the_placer_accepts_it() {
     );
 
     let second = dir.join("second.def");
-    let again = place_command(DESIGN.as_ref(), &second);
+    let again = place_command(TECH.as_ref(), DESIGN.as_ref(), &second)
+        .output()
+        .unwrap();
     assert_eq!(again.stdout, output.stdout);
     assert_eq!(std::fs::read(&second).unwrap(), written.as_bytes());
 
     let placed = command(
         env!("CARGO_BIN_EXE_ariadne-place"),
+        TECH.as_ref(),
         &first,
         &dir.join("placed.def"),
     )
@@ -455,7 +593,9 @@ fn the_command_writes_nothing_when_refused() {
     let text = read(DESIGN).replace("DO 10 STEP 400", "DO 1 STEP 400");
     std::fs::write(&input, text).unwrap();
     let def_out = dir.join("out.def");
-    let output = place_command(&input, &def_out);
+    let output = place_command(TECH.as_ref(), &input, &def_out)
+        .output()
+        .unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(

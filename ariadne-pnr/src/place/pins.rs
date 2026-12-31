@@ -14,9 +14,11 @@
 //! edges, on the `TRACKS Y` of each layer. `ver_layers` are vertical routing
 //! layers: they serve the bottom and top edges, on `TRACKS X`. A slot is one
 //! layer, edge and track. Its rectangle starts on the die edge, is the
-//! layer's `WIDTH` across the track and `depth` into the die (`depth` is the
-//! width unless given), both rounded up to the manufacturing grid, with its
-//! low side across the track rounded down to it.
+//! layer's `WIDTH` across the track and `depth` into the die. Both dimensions
+//! round up to the manufacturing grid, and the low side across the track
+//! rounds down to it. The default depth is the smallest grid multiple at
+//! least as large as the rounded width that meets the layer's minimum `AREA`.
+//! An explicit depth must satisfy the same limits after rounding.
 //!
 //! A slot exists when the rectangle lies inside the die and
 //!
@@ -31,8 +33,7 @@
 //! - clears the slots kept before it. Slots are kept in track order along
 //!   each layer and edge, which keeps as many as fit.
 //!
-//! The layer's `WIDTH` and `SPACING` / `SPACINGTABLE` are what is enforced.
-//! `MINWIDTH` and minimum `AREA` are not modelled.
+//! Placement uses the routing `WIDTH` independently of `MINWIDTH`.
 //!
 //! A slot is checked for clearance, not for routability: metal next to the
 //! die edge can leave a legal pin that [`crate::route`] finds no access to.
@@ -88,8 +89,9 @@ pub struct PinPlaceOptions {
     pub hor_layers: Vec<String>,
     /// Vertical routing layers, for pins on the bottom and top edges.
     pub ver_layers: Vec<String>,
-    /// How far a pin reaches into the die, in DEF DBU. The layer's width
-    /// when `None`.
+    /// Depth into the die in DEF DBU, rounded up to the manufacturing grid.
+    /// `None` uses the smallest grid depth meeting the rounded width and
+    /// layer minimum area. A smaller explicit depth is refused after rounding.
     pub depth: Option<Dbu>,
 }
 
@@ -224,6 +226,11 @@ pub enum PinPlaceError {
     Depth {
         layer: String,
     },
+    /// The explicit depth, after rounding, gives less than the layer's `AREA`.
+    MinArea {
+        layer: String,
+        required_depth: i128,
+    },
     DuplicatePin(String),
     /// A pin with both placed and unplaced ports.
     PartlyPlacedPin(String),
@@ -269,6 +276,10 @@ impl fmt::Display for PinPlaceError {
             Self::Depth { layer } => write!(
                 f,
                 "the pin depth on {layer} is below the layer width or exceeds the die"
+            ),
+            Self::MinArea { layer, required_depth } => write!(
+                f,
+                "pins on {layer} need a depth of at least {required_depth} DBU to meet the layer's minimum AREA"
             ),
             Self::DuplicatePin(pin) => write!(f, "two pins are named {pin}"),
             Self::PartlyPlacedPin(pin) => {
@@ -629,11 +640,21 @@ fn slots(
             let rules = RoutingSpacing::from_layer(routing).expect("checked to have spacing");
             let extra = Extra::of(design, &layer.name);
             let width = up(i128::from(routing.width));
-            let depth = up(options.depth.map_or(width, i128::from));
+            let area = i128::from(routing.min_area.unwrap_or(0));
+            let min_depth = width.max(up((area + width - 1) / width));
+            let depth = options
+                .depth
+                .map_or(min_depth, |depth| up(i128::from(depth)));
             let extent = if horizontal { x1 - x0 } else { y1 - y0 };
             if depth < width || depth > extent {
                 return Err(PinPlaceError::Depth {
                     layer: layer.name.clone(),
+                });
+            }
+            if depth < min_depth {
+                return Err(PinPlaceError::MinArea {
+                    layer: layer.name.clone(),
+                    required_depth: min_depth,
                 });
             }
             let axis = if horizontal { Axis::Y } else { Axis::X };

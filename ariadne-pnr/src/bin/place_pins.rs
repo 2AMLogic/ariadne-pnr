@@ -31,7 +31,8 @@ Usage: ariadne-place-pins --lef FILE [--lef FILE ...] --def FILE --def-out FILE
   --output FILE      write the report here instead of standard output
   --hor-layer NAME   horizontal layer for the left and right edges (repeatable)
   --ver-layer NAME   vertical layer for the bottom and top edges (repeatable)
-  --depth N          DEF units a pin reaches into the die (default: layer width)
+  --depth N          pin depth in DEF units, rounded up to the manufacturing grid
+                     (default: smallest grid depth meeting layer WIDTH and AREA)
   --help             print this text
 
 The report is the ariadne-pnr/pin-place/1 schema of the
