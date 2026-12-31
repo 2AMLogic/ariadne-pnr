@@ -58,7 +58,7 @@
 //! `ANTENNAMAX*CAR` of hierarchical blocks is not read by the LEF reader.
 
 use super::gates::Sides;
-use super::wiring::{antenna_nets, metal_contact, touching_pairs, AntennaNet};
+use super::wiring::{antenna_nets, metal_contact, touching_pairs, AntennaNet, Sets};
 use super::{area, Finding, Gate, Part, Status};
 use crate::def::{Design, PinName};
 use crate::lef::{
@@ -305,19 +305,6 @@ struct Judge<'a> {
     per_micron: f64,
 }
 
-fn root(sets: &mut [usize], mut at: usize) -> usize {
-    while sets[at] != at {
-        sets[at] = sets[sets[at]];
-        at = sets[at];
-    }
-    at
-}
-
-fn join(sets: &mut [usize], a: usize, b: usize) {
-    let (a, b) = (root(sets, a), root(sets, b));
-    sets[a.max(b)] = a.min(b);
-}
-
 impl<'a> Judge<'a> {
     fn macro_pin(&self, pin: PinName<'_>) -> Option<&'a Pin> {
         match pin {
@@ -361,7 +348,7 @@ impl<'a> Judge<'a> {
         for (at, &(layer, _)) in net.shapes.iter().enumerate() {
             by_layer.entry(layer).or_default().push(at);
         }
-        let mut sets: Vec<usize> = (0..net.shapes.len()).collect();
+        let mut sets = Sets::singletons(net.shapes.len());
         let mut histories = vec![
             vec![
                 History {
@@ -387,7 +374,7 @@ impl<'a> Judge<'a> {
             let rects: Vec<Rect> = here.iter().map(|&i| net.shapes[i].1).collect();
             touching_pairs(&rects, |a, b| {
                 if metal_contact(&rects[a], &rects[b]) {
-                    join(&mut sets, here[a], here[b]);
+                    sets.join(here[a], here[b]);
                 }
             });
             // Cuts to the routing metal under or over them.
@@ -407,7 +394,7 @@ impl<'a> Judge<'a> {
                         && r[0].max(s[0]) < r[2].min(s[2])
                         && r[1].max(s[1]) < r[3].min(s[3])
                     {
-                        join(&mut sets, both[a], both[b]);
+                        sets.join(both[a], both[b]);
                     }
                 });
             }
@@ -422,7 +409,7 @@ impl<'a> Judge<'a> {
                 let mut made = shapes.iter().filter(|&&i| net.shapes[i].0 <= step);
                 if let Some(&first) = made.next() {
                     for &other in made {
-                        join(&mut sets, first, other);
+                        sets.join(first, other);
                     }
                 }
             }
@@ -448,7 +435,7 @@ impl<'a> Judge<'a> {
         pins: &[Option<&Pin>],
         step: usize,
         is_cut: bool,
-        sets: &mut [usize],
+        sets: &mut Sets,
         by_layer: &BTreeMap<usize, Vec<usize>>,
         histories: &mut [Vec<History>],
         judgement: &mut Judgement,
@@ -466,12 +453,12 @@ impl<'a> Judge<'a> {
             .iter()
             .map(|(_, shapes)| {
                 let made = shapes.iter().find(|&&i| net.shapes[i].0 <= step);
-                made.map(|&i| root(sets, i))
+                made.map(|&i| sets.find(i))
             })
             .collect();
         let mut metal: HashMap<usize, Vec<Rect>> = HashMap::new();
         for &i in by_layer.get(&step).into_iter().flatten() {
-            let node = root(sets, i);
+            let node = sets.find(i);
             metal.entry(node).or_default().push(net.shapes[i].1);
         }
         // The ports of each node that carry a macro pin.

@@ -97,17 +97,23 @@ pub(crate) fn slabs(points: &[(i128, i128)]) -> Option<Vec<Rect>> {
     Some(found)
 }
 
-/// Disjoint sets of terminals and shapes.
+/// Disjoint sets of nodes, such as terminals and shapes. The representative
+/// of a set is its smallest node.
 #[derive(Clone, Default)]
-struct Sets(Vec<usize>);
+pub(super) struct Sets(Vec<usize>);
 
 impl Sets {
+    /// `count` nodes, numbered from zero, each in a set of its own.
+    pub(super) fn singletons(count: usize) -> Self {
+        Sets((0..count).collect())
+    }
+
     fn add(&mut self) -> usize {
         self.0.push(self.0.len());
         self.0.len() - 1
     }
 
-    fn find(&mut self, mut at: usize) -> usize {
+    pub(super) fn find(&mut self, mut at: usize) -> usize {
         while self.0[at] != at {
             self.0[at] = self.0[self.0[at]];
             at = self.0[at];
@@ -115,7 +121,7 @@ impl Sets {
         at
     }
 
-    fn join(&mut self, a: usize, b: usize) {
+    pub(super) fn join(&mut self, a: usize, b: usize) {
         let (a, b) = (self.find(a), self.find(b));
         self.0[a.max(b)] = a.min(b);
     }
@@ -1893,4 +1899,22 @@ pub(crate) fn def_geometry(
     }
     signal.detail("shapes_drawn", &drawing.shapes.to_string());
     (signal, supply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Sets;
+
+    #[test]
+    fn the_smallest_node_represents_its_set() {
+        let mut sets = Sets::singletons(5);
+        sets.join(4, 3);
+        sets.join(3, 1);
+        sets.join(4, 1);
+        let roots: Vec<usize> = (0..5).map(|at| sets.find(at)).collect();
+        assert_eq!(roots, [0, 1, 2, 1, 1]);
+        assert_eq!(sets.add(), 5);
+        sets.join(5, 0);
+        assert_eq!(sets.find(5), 0);
+    }
 }
