@@ -17,6 +17,18 @@ impl Token<'_> {
     }
 }
 
+pub(crate) fn set_once<T>(
+    field: &mut Option<T>,
+    key: Token<'_>,
+    value: T,
+) -> Result<(), Diagnostic> {
+    if field.is_some() {
+        return Err(key.span.error(format_args!("duplicate {}", key.text)));
+    }
+    *field = Some(value);
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) struct Tokens<'a> {
     source: &'a str,
