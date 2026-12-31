@@ -13,6 +13,7 @@
 //! ```text
 //! cargo test -p ariadne-pnr --test repair_slew_sta -- --nocapture
 //! ```
+mod builders;
 #[path = "repair/common.rs"]
 mod common;
 #[path = "repair/slew.rs"]

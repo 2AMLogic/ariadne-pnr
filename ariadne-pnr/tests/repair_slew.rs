@@ -3,6 +3,7 @@
 //! documented model and the fixture's coordinates, not read from the pass.
 //! The per-pin figures of a branched net are checked beside the model, in
 //! `src/repair/slew.rs`.
+mod builders;
 #[path = "repair/common.rs"]
 mod common;
 #[path = "repair/slew.rs"]

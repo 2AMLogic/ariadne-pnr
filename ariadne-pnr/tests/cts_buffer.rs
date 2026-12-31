@@ -5,6 +5,7 @@
 //! determinism of the DEF and the JSON, and the bound of the report. Every
 //! figure the tests assert is computed here by hand from the fixture, never
 //! read back from the pass, except where a test says it compares the two.
+mod builders;
 #[path = "cts/common.rs"]
 mod common;
 

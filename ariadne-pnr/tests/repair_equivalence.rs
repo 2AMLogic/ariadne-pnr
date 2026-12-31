@@ -12,6 +12,7 @@
 //! ```text
 //! cargo test -p ariadne-pnr --test repair_equivalence -- --nocapture
 //! ```
+mod builders;
 #[path = "repair/common.rs"]
 mod common;
 

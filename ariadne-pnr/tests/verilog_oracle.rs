@@ -9,6 +9,7 @@
 //! ```text
 //! cargo test -p ariadne-pnr --test verilog_oracle -- --nocapture
 //! ```
+mod builders;
 #[path = "repair/common.rs"]
 mod common;
 
