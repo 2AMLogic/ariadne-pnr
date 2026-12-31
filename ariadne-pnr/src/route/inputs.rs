@@ -1571,6 +1571,56 @@ fn union_bounds(a: Rect, b: Rect) -> Rect {
     ]
 }
 
+/// The most rectangles [`maximal_rects`] works on before it stops joining.
+const MAX_JOINED_RECTS: usize = 256;
+
+/// The largest rectangles inside the union of `shapes`, so that a width
+/// test sees the metal and not how it was cut into rectangles. Past
+/// [`MAX_JOINED_RECTS`] some pieces stay apart, which only understates it.
+fn maximal_rects(shapes: &[Rect]) -> Vec<Rect> {
+    let inside = |a: &Rect, b: &Rect| a[0] >= b[0] && a[1] >= b[1] && a[2] <= b[2] && a[3] <= b[3];
+    let mut out: Vec<Rect> = Vec::new();
+    let mut queue = shapes.to_vec();
+    while let Some(next) = queue.pop() {
+        if out.iter().any(|r| inside(&next, r)) {
+            continue;
+        }
+        out.retain(|r| !inside(r, &next));
+        if out.len() < MAX_JOINED_RECTS {
+            for other in &out {
+                // The rectangle spanning both on one axis, over the range
+                // they share on the other.
+                for along in 0..2 {
+                    let cross = 1 - along;
+                    let mut joined = next;
+                    joined[along] = next[along].min(other[along]);
+                    joined[along + 2] = next[along + 2].max(other[along + 2]);
+                    joined[cross] = next[cross].max(other[cross]);
+                    joined[cross + 2] = next[cross + 2].min(other[cross + 2]);
+                    let (dx, dy) = gap(&next, other);
+                    if [dx, dy][along] <= 0 && has_area(&joined) {
+                        queue.push(joined);
+                    }
+                }
+            }
+        }
+        out.push(next);
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Grow a shape in doubled units so that its edges fall on whole database
+/// units, as DEF writes them. An odd wire width puts them on halves.
+fn whole_units([x0, y0, x1, y1]: Rect) -> Rect {
+    [
+        x0 - x0.rem_euclid(2),
+        y0 - y0.rem_euclid(2),
+        x1 + x1.rem_euclid(2),
+        y1 + y1.rem_euclid(2),
+    ]
+}
+
 fn rect_width([x0, y0, x1, y1]: Rect) -> i128 {
     (x1 - x0).min(y1 - y0)
 }
@@ -4937,6 +4987,7 @@ impl<'a> Derive<'a> {
         net: &str,
         routing: usize,
         rect: &Rect,
+        pins: &[Rect],
         out: &mut Vec<Access>,
         opened: &mut BTreeSet<usize>,
         remaining: &mut usize,
@@ -5026,17 +5077,21 @@ impl<'a> Derive<'a> {
                 for m in ctx.exits_at(node).filter(|&m| {
                     self.via_clears_access(ctx, net, m, tech, std::slice::from_ref(rect))
                 }) {
-                    let mut shapes: Vec<_> = Self::pads(ctx, m, tech).collect();
+                    let pads: Vec<_> = Self::pads(ctx, m, tech).collect();
+                    let mut shapes = maximal_rects(&pads);
                     // A corner can conduct while leaving a neck narrower than
                     // the pin or pad. Land a full wire width on both sides.
-                    if !shapes
-                        .iter()
-                        .any(|pad| full_width_contact(rect, pad, 2 * half))
-                    {
-                        let Some(bridge) = pin_bridge(rect, center, half) else {
+                    if !pins.iter().any(|pin| {
+                        shapes
+                            .iter()
+                            .any(|pad| full_width_contact(pin, pad, 2 * half))
+                    }) {
+                        let Some(bridge) =
+                            pins.iter().find_map(|pin| pin_bridge(pin, center, half))
+                        else {
                             continue;
                         };
-                        shapes.push(bridge);
+                        shapes.push(whole_units(bridge));
                         let width = pad_width(&shapes);
                         if shapes
                             .iter()
@@ -5168,14 +5223,30 @@ impl<'a> Derive<'a> {
         remaining: &mut usize,
     ) -> Result<Terminal, Error> {
         let mut access = Vec::new();
+        let mut metal = BTreeMap::<usize, Vec<Rect>>::new();
+        for shape in &self.shapes[shapes.clone()] {
+            let shape = &shape.geometry;
+            metal.entry(shape.layer).or_default().push(shape.rect);
+        }
+        for rects in metal.values_mut() {
+            *rects = maximal_rects(rects);
+        }
         for shape in &self.shapes[shapes.clone()] {
             let shape = &shape.geometry;
             if let Some(routing) = self.routing(shape.layer) {
+                // The joined pin metal that holds this shape.
+                let [x0, y0, x1, y1] = shape.rect;
+                let pins: Vec<_> = metal[&shape.layer]
+                    .iter()
+                    .copied()
+                    .filter(|p| p[0] <= x0 && p[1] <= y0 && p[2] >= x1 && p[3] >= y1)
+                    .collect();
                 self.access(
                     ctx,
                     net,
                     routing,
                     &shape.rect,
+                    &pins,
                     &mut access,
                     opened,
                     remaining,
