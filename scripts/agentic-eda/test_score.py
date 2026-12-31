@@ -335,5 +335,107 @@ class SummariseDrc(unittest.TestCase):
         self.assertEqual(self.summarise(0, None), (0, None))
 
 
+class OpenRoadLibraryTest(unittest.TestCase):
+    """score() looks a layout's libraries up once and OpenROAD gets that choice."""
+
+    MASTER = "fakeram45_64x32"
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = work.name
+        design = score.design_dir("ng45", "bp_fe")
+        platform = score.platform_dir("ng45")
+        table = score.NODES["ng45"]
+        self.macro_lib = os.path.join(design, "lib", self.MASTER + ".lib")
+        self.in_image = {
+            os.path.join(platform, entry)
+            for entry in [table["tech_lef"], *table["std_lefs"], *table["liberty"]]
+        }
+        self.in_image |= {
+            os.path.join(design, "lef", self.MASTER + ".lef"),
+            self.macro_lib,
+        }
+
+    def run_score(self, in_image):
+        """score() on one layout; the OpenROAD result, the lookups, the calls."""
+        source = os.path.join(self.work, "input")
+        with open(source, "w", encoding="utf-8") as handle:
+            handle.write("input\n")
+        layout = {
+            "id": "ng45-bp_fe",
+            "source": "release",
+            "node": "ng45",
+            "design": "bp_fe",
+            "slug": "ng45-bp_fe",
+            "top": "bp_fe_top",
+            "def_path": source,
+            "verilog_path": source,
+            "def_guest": "/data/work/unpacked/ng45-bp_fe.def",
+            "verilog_guest": "/data/work/unpacked/ng45-bp_fe.v",
+            "seconds": {},
+        }
+        args = argparse.Namespace(
+            work=self.work,
+            results=None,
+            structure_only=False,
+            recount=False,
+            skip_klayout=True,
+            ariadne_check=None,
+            openroad_timeout=60,
+            cc_model="model",
+            spef_round_trip=False,
+        )
+        root = os.path.join(self.work, "ng45-bp_fe")
+
+        def stub(command, log_path, timeout=None):
+            if "/data/scripts/layout_stats.py" in command:
+                stats = {
+                    "instances": {"by_master": {self.MASTER: 1}},
+                    "area": {"status": "unverified"},
+                    "grid": {"status": "unverified"},
+                    "design": {"dbu_per_micron": 2000},
+                }
+                score.dump(stats, os.path.join(root, "stats", "stats.json"))
+            else:
+                session = os.path.basename(log_path)[: -len(".log")]
+                score.dump({"timing": {}}, os.path.join(root, session, "score.json"))
+            return 0
+
+        files = [
+            {"label": label, "headline": "flow", "path": "/data/work/%s.sdc" % label}
+            for label in ("flow", "other")
+        ]
+        with (
+            mock.patch.object(score, "IN_IMAGE", in_image),
+            mock.patch.object(score, "run", side_effect=stub),
+            mock.patch.object(score, "collateral", wraps=score.collateral) as lookup,
+            mock.patch.object(
+                score, "constraints_for", return_value=(files, {})
+            ) as constraints,
+            mock.patch.object(score, "write_caller") as caller,
+            mock.patch("builtins.print"),
+        ):
+            score.score(layout, args)
+        result = score.load(os.path.join(root, "score.json"))
+        return result["openroad"], lookup, constraints, caller
+
+    def test_every_session_reads_the_one_selection(self):
+        _, lookup, _, caller = self.run_score(self.in_image)
+        self.assertEqual(lookup.call_count, 1)
+        self.assertEqual(caller.call_count, 2)
+        for call in caller.call_args_list:
+            self.assertIn(self.macro_lib, call[0][1]["lib"])
+
+    def test_a_missing_model_is_reported_before_the_constraints(self):
+        result, _, constraints, caller = self.run_score(
+            self.in_image - {self.macro_lib}
+        )
+        self.assertEqual(result["status"], "unverified")
+        self.assertIn("cannot supply " + self.MASTER, result["reason"])
+        constraints.assert_not_called()
+        caller.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
