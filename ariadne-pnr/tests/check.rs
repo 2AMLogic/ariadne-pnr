@@ -2135,20 +2135,22 @@ fn drc_judges_the_layout_the_request_names() {
     ));
     let drc = gate(&report, "drc_clean");
     assert_eq!(drc.status(), Status::Pass, "{:?}", drc.checks);
-    let details: Vec<_> = drc.checks[0]
-        .details
-        .iter()
-        .map(|(name, value)| (*name, value.as_str()))
-        .collect();
+    let details = details(drc);
     for (name, value) in [
         ("deck", "sky130"),
-        ("deck_released", "false"),
         ("rules_checked", "6"),
+        ("rules_skipped", "0"),
         ("layers_without_rules", "0"),
     ] {
         assert!(details.contains(&(name, value)), "{name}: {details:?}");
     }
-    // The hash follows the installed `klt`'s deck, so only its form is fixed.
+    // The installed klt deck determines both its release flag and its hash.
+    assert!(
+        details
+            .iter()
+            .any(|(name, value)| *name == "deck_released" && matches!(*value, "true" | "false")),
+        "deck_released: {details:?}"
+    );
     assert!(details.iter().any(|(name, value)| *name == "deck_hash"
         && value.strip_prefix("sha256:").is_some_and(
             |hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())

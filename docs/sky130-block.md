@@ -1,16 +1,106 @@
 # A small SKY130 block through the engine
 
-The engine places the 50-cell `sky130_fd_sc_hd` counter and routes all 62
-signal nets. The independent DEF geometry check finds zero opens and shorts.
-The requested SKY130 layout deck finds zero signal-net spacing violations
-and two nwell-width violations. The floorplan has no supply wiring.
+The powered counter routes all 64 signal nets and passes all eight
+`ariadne-check` gates. The earlier [place-and-route run](#completed-counter-run-321)
+routed 62 nets before clock buffering and recorded two nwell-width violations
+and disconnected supply pins.
+
+## Powered and routed counter (#350)
+
+On 2026-12-31, two independent runs from synthesis produced the same 25
+files, including the routed DEF, route report, GDS, SPEF and checker report.
+OpenROAD read every stage DEF, passed `check_placement` from placement through
+routing, and passed `check_power_grid` for both VPWR and VGND on `8-route.def`.
+
+### Reproduce the full chain
+
+Run this from the repository root with the [baseline prerequisites](checker-baselines.md#reproducing)
+and the SKY130 PDK installed. The runner synthesizes and flattens the committed
+counter RTL for each run. All eight physical stages use Ariadne binaries.
+The counter’s [chain settings](../scripts/checker/designs/counter/chain.json)
+select the cells, layer RC, pin depth, supply geometry and routing grid.
+
+```sh
+CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked -p ariadne-pnr --bins
+work=$(mktemp -d /tmp/ariadne-powered-counter.XXXXXX)
+python3 scripts/checker/run.py chain counter --work "$work" --bin "$PWD/target/release"
+jq '{versions, stages, check_power_grid, routing, check, repeat}' "$work/counter/chain.json"
+
+set -- "$work"/counter/chain-runs/attempt-*
+run="$1/1"
+jq '.gates[] | {name, status}' "$run/submission/report.json"
+rg 'PSM-0040|ARIADNE POWER_GRID' "$run/build/logs/power-grid.out"
+klt drc "$run/submission/output.gds" --deck sky130 --top counter --format json > "$work/drc.json"
+jq '{status, violation_count, deck: .provenance.deck}' "$work/drc.json"
+```
+
+Each stage reads the preceding DEF. The checker takes the synthesized
+`netlist.v` and the placed signal ports in `2-pins.def` as its reference.
+`ariadne-verilog` writes the submitted netlist from `8-route.def`, including
+the two inserted clock buffers. KLayout merges the routed DEF with the cell
+GDS views and OpenRCX extracts the SPEF. Only the submitted SPEF’s `*DATE`
+header uses a fixed timestamp. The raw extraction remains in `build/rcx.spef`
+for each run.
+
+| Command | Stage result | SHA-256 of output DEF |
+|---|---|---|
+| `ariadne-init-floorplan` | 50 mapped cells, 11 rows, 41.935 µm square die | `b0db0ca77ba011d873177cf439de77cd368e6070eb2b33b3184b895a07581057` |
+| `ariadne-place-pins` | 21 ports on `met2` and `met3`, 800 DBU depth | `e3b74ef1c4a467ac2138e47051198be4b395294b628d6f987d9214e129236aed` |
+| `ariadne-tap` | 22 taps, two per row | `57ec4975c7a05c968a04397166b357382d70d7c65cb394ea83d49f799a175640` |
+| `ariadne-place` | 50 movable cells legalized around the taps, 172 iterations at seed 1 | `6a2589e78c28bd38f06481cc1fe72d5481e5852a79733439201a487b19995bc0` |
+| `ariadne-cts` | Eight sinks, two `clkbuf_2` buffers | `bf0c03867f27aece990b46650e5c34255d555321cb652c9844783cb7d0aadafe` |
+| `ariadne-fill` | 86 fillers covering 403 sites, zero empty sites | `9a91ff8adac65b3a863312f6f9a052c8aa8039e15689d5f5db2447545b51c78e` |
+| `ariadne-power` | Six rails, two straps and 19 vias per supply | `d76271ce4eb21ee729d990787ea0e2409364bd1b2b2ced1b5bc5ec25cdf50d25` |
+| `ariadne-route --gcell-size 4600 2720` | 64 nets, zero unjoined terminals and zero violations | `f3826cda01ac6096ba0fc11f869a8206b7bfd6c3937f6daea0dad263b9d097b1` |
+
+The 800 DBU pin depth meets the minimum area on both pin layers. At
+`f1d0248` the layer defaults from #351 give 485 DBU on `met2` and 800 DBU
+on `met3`. That configuration reached the search limit with contested moves
+on `met1`. The recorded run uses 800 DBU on both layers and a routing grid
+spanning ten placement sites by one row. With the default search
+limits, global routing took two passes and detailed routing took 22. The
+router reported 1,144.400 µm of wire, 462 vias and 22 diagnostics for
+unsupported or unverified input rules.
+
+| Check | Result on the routed counter |
+|---|---|
+| `ariadne-check` | **Pass** on inputs, DEF/netlist agreement, equivalence, placement, signal routing, supply connectivity, antenna and DRC. |
+| `power_connected` | All 598 supply pin bindings pass. The metal connectivity check covers 322 pins and sets aside 276 well-only pins under the request’s well-stack definition. |
+| `check_power_grid` | OpenROAD reports all shapes connected on each of VPWR and VGND (`PSM-0040`). Each net has a top-level terminal on `met5`. |
+| `klt drc --deck sky130` | Clean. The released deck checked 109 rules, classified 58 as inapplicable and skipped zero. It found zero violations, including zero nwell-width markers. The stream contains 18 layers without deck rules. Deck SHA-256 `e11392e92a6911256ea6c4e446ac0595a4432d1dd01187477aaac85647ba2db0`. |
+| OpenRCX and OpenSTA | All 64 nets, 21 signal ports and 190 instance pins occur in the SPEF. OpenSTA reports zero unannotated or partially annotated drivers. At the 20 ns clock period, setup WNS is 18.6635 ns and TNS is zero. Hold WNS is −69.89 ps and TNS is −427.15 ps. |
+| `klt equiv` | The synthesized and final netlists are sequentially equivalent at induction depth 4. |
+
+| Compared output | SHA-256 |
+|---|---|
+| `build/netlist.v` | `2653746389d03599961d15cf087f17532e837624cbcba2d63e08c355a3d7b46e` |
+| `build/final.v` | `a20c1a3b6cecc971a4d4c2e251401583d19eecf3306fbab1dddbd8da73104692` |
+| `build/route.json` | `5a0a7b68c495ddad20d0e08f675db3722b2c4b1b17b7c9265b327b3c1bb29dc7` |
+| `submission/output.gds` | `c42e5ba05a5fb4212b626850386bf7ad0c7e92b10eca82a3d4edb61bf5819b05` |
+| `submission/output.spef` | `ae1bcef20d2f99058fcecddf1f0b2348d744a3aade1b5d1ebf30edd496883690` |
+| `submission/report.json` | `09158e50dbe4b5c4c9c5468735d0b1e502bf38c3c7a5a17f93cdd43f6e1fa75a` |
+
+The release build used rustc 1.99.0 (`b940084d7`), Yosys 0.67+post
+(`b8e7da6f`), klt 0.10.14, KLayout Python 0.30.14 and OpenROAD
+`26Q3-1510-g6cb3f2b704`. The [manifest](../scripts/checker/manifest.json)
+pins the image and the three sky130A library files from open_pdks
+`f6eeac7dad085ffcc829ccfd721f7b4ce39edcf7`. This worker ran the OpenROAD
+executable and RC files extracted from that image locally, with a local copy
+of GNU time, because it had no Docker socket.
+
+### Defects found at the power-to-route boundary
+
+| Observation | Correction and PDK-free regression |
+|---|---|
+| A power strap blocked a net with a single-layer coarse guide. On a 2,040 DBU diagnostic grid the retry still had only `li1` and `met1` available to reach `_53_/B2` on `_17_`. | Widen the retry from the layers already open on the first pass. `a_single_layer_guide_can_retry_across_a_power_strap` routes across a full-height supply strap on another layer and checks the original power wiring. |
+| A landing pad could reach a port past the DEF path endpoint. On an initial counter run OpenRCX recorded 14 of 21 ports. | Emit a flush path to an aligned pin edge when its full width fits inside the existing pad. `a_pad_contact_writes_a_flush_path_to_the_pin_within_its_metal` checks the path and retained patch. `via_access_requires_a_landing_pad_in_contact_with_the_pin` also checks the narrower-pad case. |
+
+## Result
 
 The first measurements were taken on 2026-12-28 at `01551cf` (base
 `23e127d`). The stops below record the development of the router through
 #340. The [completed counter run](#completed-counter-run-321) uses the same
 design with the default placement and routing options.
-
-## Result
 
 | Stage | Outcome |
 |---|---|

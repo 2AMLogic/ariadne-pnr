@@ -12,7 +12,7 @@
 `manifest.json` pins the upstream RTL by commit and SHA-256, a design kept in
 this repository by SHA-256 alone, the PDK files by SHA-256 and the tools by
 version. The results are in `docs/checker-baselines.md` for the baselines,
-`docs/sky130-block.md` for the engine run, `docs/placement-serv-sky130.md`
+`docs/sky130-block.md` for both counter routing runs, `docs/placement-serv-sky130.md`
 for the placement comparison, `docs/cts-serv-sky130.md` for the clock
 trees and `docs/pre-route-serv-sky130.md` for the chain of the engine's own
 pre-route commands. The runner uses the standard library and
@@ -470,51 +470,10 @@ def engine_attempt(design, work, attempt, engine_binary, checker):
     routing = json.loads((run / "route.json").read_text())
     summary["placement"] = {k: v for k, v in placement.items() if k != "records"}
     summary["routing"] = {k: v for k, v in routing.items() if k not in ("nets", "detailed", "coarse")}
-    for name, source in (
-        ("input.v", run / "netlist.v"),
-        ("floorplan.def", run / "floorplan.def"),
-        ("routed.def", run / "routed.def"),
-        ("output.v", run / "netlist.v"),
-    ):
-        shutil.copyfile(source, submission / name)
-
-    # The layout: klt merges the routed DEF with the cells' GDS views.
-    merge = run / "merge.json"
-    merge.write_text(
-        json.dumps(
-            {
-                "schema": "klt.place-and-route.request/1",
-                "engine": "openroad",
-                "hdl_toplevel": top,
-                "pdk": {"cell_library": "sky130_fd_sc_hd", "corner": "tt_025C_1v80"},
-            }
-        )
+    summary["merge"] = checker_submission(
+        run, submission, work, top, reference=run / "floorplan.def", routed=run / "routed.def",
+        netlist=run / "netlist.v", steps=steps,
     )
-    with open(logs / "merge.out", "wb") as out, open(logs / "merge.err", "wb") as err:
-        status = subprocess.run(
-            ["klt", "place-and-route", "--format", "json", "merge.json", "--from-def", "routed.def"],
-            cwd=run,
-            env=environment(work),
-            stdout=out,
-            stderr=err,
-        ).returncode
-    if status:
-        sys.exit(f"the DEF to GDS merge exited {status}; see {logs}/merge.out and .err")
-    merged = json.loads((logs / "merge.out").read_text())
-    shutil.copyfile(Path(merged["gds_path"]), submission / "output.gds")
-    summary["merge"] = {k: merged.get(k) for k in ("from_def", "min_area_repair", "via_pad_trim", "power_stack_repair")}
-
-    # The parasitics: OpenRCX on the routed DEF.
-    os.environ["OPENROAD_CHECKER_TECH_LEF"] = str(submission / "tech.lef")
-    os.environ["OPENROAD_CHECKER_CELL_LEF"] = str(submission / "cells.lef")
-    os.environ["OPENROAD_CHECKER_DEF"] = str(run / "routed.def")
-    os.environ["OPENROAD_CHECKER_OUT"] = str(run / "rcx.spef")
-    os.environ["OPENROAD_CHECKER_RULES"] = TOOLS["rcx_rules"]
-    steps["extract_spef"], _ = measured(
-        "extract_spef", ["openroad", "-no_init", "-exit", "extract-spef-def.tcl"], run, work
-    )
-    shutil.copyfile(run / "rcx.spef", submission / "output.spef")
-    (submission / "request.json").write_text(json.dumps(request(top), indent=2) + "\n")
 
     # Record diagnostics from reading the routed DEF back into OpenROAD.
     os.environ["OPENROAD_CHECKER_TECH_LEF"] = str(submission / "tech.lef")
@@ -545,6 +504,63 @@ def engine_attempt(design, work, attempt, engine_binary, checker):
         }
         (submission / "report.json").write_text(one)
     return summary
+
+
+def checker_submission(run, submission, work, top, *, reference, routed, netlist, steps):
+    """Assemble the checker inputs from an engine result. The reference DEF
+    places the input ports, and the output netlist describes the final cells."""
+    for name, source in (
+        ("input.v", run / "netlist.v"),
+        ("floorplan.def", reference),
+        ("routed.def", routed),
+        ("output.v", netlist),
+    ):
+        shutil.copyfile(source, submission / name)
+
+    # KLayout also loads LEFs beside the DEF. Give the merger a directory
+    # containing only the DEF so that the request supplies the library once.
+    merge_dir = run / "merge"
+    merge_dir.mkdir()
+    shutil.copyfile(routed, merge_dir / "routed.def")
+    logs = run / "logs"
+    merge = merge_dir / "merge.json"
+    merge.write_text(
+        json.dumps(
+            {
+                "schema": "klt.place-and-route.request/1",
+                "engine": "openroad",
+                "hdl_toplevel": top,
+                "pdk": {"cell_library": "sky130_fd_sc_hd", "corner": "tt_025C_1v80"},
+            }
+        )
+    )
+    with open(logs / "merge.out", "wb") as out, open(logs / "merge.err", "wb") as err:
+        status = subprocess.run(
+            ["klt", "place-and-route", "--format", "json", "merge.json", "--from-def", "routed.def"],
+            cwd=merge_dir,
+            env=environment(work),
+            stdout=out,
+            stderr=err,
+        ).returncode
+    if status:
+        sys.exit(f"the DEF to GDS merge exited {status}; see {logs}/merge.out and .err")
+    merged = json.loads((logs / "merge.out").read_text())
+    shutil.copyfile(Path(merged["gds_path"]), submission / "output.gds")
+    repairs = {k: merged.get(k) for k in ("from_def", "min_area_repair", "via_pad_trim", "power_stack_repair")}
+
+    steps["extract_spef"], _ = measured(
+        "extract_spef", ["openroad", "-no_init", "-exit", "extract-spef-def.tcl"], run, work,
+        extra_env={
+            "OPENROAD_CHECKER_TECH_LEF": str(submission / "tech.lef"),
+            "OPENROAD_CHECKER_CELL_LEF": str(submission / "cells.lef"),
+            "OPENROAD_CHECKER_DEF": str(routed),
+            "OPENROAD_CHECKER_RULES": TOOLS["rcx_rules"],
+            "OPENROAD_CHECKER_OUT": str(run / "rcx.spef"),
+        },
+    )
+    shutil.copyfile(run / "rcx.spef", submission / "output.spef")
+    (submission / "request.json").write_text(json.dumps(request(top), indent=2) + "\n")
+    return repairs
 
 
 if __name__ == "__main__":

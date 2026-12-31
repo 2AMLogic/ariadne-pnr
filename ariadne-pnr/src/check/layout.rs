@@ -1449,6 +1449,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn drc_reports_both_deck_release_states() {
+        for released in [true, false] {
+            let report = crate::check::json::parse(&format!(
+                r#"{{"status":"clean","provenance":{{"deck":{{"released":{released}}}}}}}"#
+            ))
+            .unwrap();
+            let part = drc_verdict(&report, 1);
+            assert_eq!(part.status(), Status::Pass);
+            assert!(part
+                .details
+                .contains(&("deck_released", released.to_string())));
+        }
+    }
+
+    #[test]
     fn only_more_probes_than_the_limit_are_refused() {
         assert_eq!(within_limit(MAX_PROBES), Ok(()));
         let failure = within_limit(MAX_PROBES + 1).expect_err("over the limit");

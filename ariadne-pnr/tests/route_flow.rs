@@ -1828,6 +1828,45 @@ fn a_coarse_tree_on_one_layer_opens_that_layers_via_neighbours() {
     assert_eq!(again.report.to_json(), routed.report.to_json());
 }
 
+/// Both pins are in one coarse cell on horizontal S2. The power strap
+/// divides every S2 track in two. The via neighbours S1 and S3 are
+/// vertical, so it takes the next horizontal layer, Lok, to cross.
+#[test]
+fn a_single_layer_guide_can_retry_across_a_power_strap() {
+    let lib = library();
+    let design = def::validate(
+        "VERSION 5.8 ; DESIGN crossing ; UNITS DISTANCE MICRONS 1000 ;
+         DIEAREA ( 0 0 ) ( 5040 3360 ) ;
+         GCELLGRID X 0 DO 2 STEP 5040 ; GCELLGRID Y 0 DO 2 STEP 3360 ;
+         TRACKS Y 140 DO 12 STEP 280 LAYER Lok S2 ;
+         TRACKS X 210 DO 12 STEP 420 LAYER S1 S3 ;
+         PINS 2 ;
+           - a + NET n + LAYER S2 ( -70 -70 ) ( 70 70 ) + PLACED ( 1050 1540 ) N ;
+           - b + NET n + LAYER S2 ( -70 -70 ) ( 70 70 ) + PLACED ( 3990 1540 ) N ;
+         END PINS
+         NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS
+         SPECIALNETS 1 ; - vdd + USE POWER + ROUTED S2 280 ( 2520 0 ) ( 2520 3360 ) ;
+         END SPECIALNETS END DESIGN",
+        &lib,
+    )
+    .unwrap();
+    let options = Options::default();
+    let first = flow::guided_inputs(&design, &lib, &options).unwrap();
+    assert!(
+        !first
+            .inputs
+            .route_guided(&first.regions, &options.detailed)
+            .unwrap()
+            .success
+    );
+    let routed = flow::route(&design, &lib, &options).unwrap();
+    assert!(routed.report.nets[0]
+        .by_layer
+        .iter()
+        .any(|(layer, length)| layer == "Lok" && *length > 0));
+    assert_eq!(routed.design.special_nets, design.special_nets);
+}
+
 /// [`Guides::layered`] is public and the via spans of [`inputs::Inputs`] are
 /// too: a span the graph rejects is rejected before it opens any layer.
 #[test]
