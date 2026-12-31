@@ -765,14 +765,18 @@ cargo run -p ariadne-pnr --bin ariadne-place-pins -- \
     --def-out pinned.def --hor-layer Across --ver-layer Up
 ```
 
-Supply pins, `SPECIAL` pins and placed pins are left as they are. A pin is
-the layer's `WIDTH` across its track and `--depth` into the die (the width
-unless given), clears by `SPACING` or `SPACINGTABLE` the other pins, placed
-macro metal, blockages and existing wiring, and stays out of hard placement
-blockages. That is a clearance check, not a routability check: metal near
-the edge can leave a legal pin the router cannot reach. Pin placement models neither `MINWIDTH` nor minimum `AREA`, so a
-square pin can be below a process's minimum area; give `--depth` where that
-matters.
+Supply pins, `SPECIAL` pins and placed pins are left as they are. A new pin
+uses the layer's `WIDTH` across its track, rounded up to the manufacturing
+grid. By default the pin starts square and extends into the die by the fewest
+grid steps needed to meet the layer's minimum `AREA`. An explicit `--depth`
+rounds up to the grid. The resulting depth must be at least the rounded width,
+give enough area and fit inside the die. Pin placement uses `WIDTH`
+independently of `MINWIDTH`.
+
+The full rectangle clears other pins, placed macro metal, routing blockages
+and existing wiring by `SPACING` or `SPACINGTABLE`, and stays out of hard
+placement blockages. Metal near the edge can still leave a legal pin the
+router cannot reach.
 The die must be a rectangle, the LEF and DEF must state the same database
 units, and each named layer needs `TRACKS` in the DEF.
 
