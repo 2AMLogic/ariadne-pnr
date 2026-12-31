@@ -67,10 +67,11 @@ The first three paths are relative to
   tap on this 5 V library. A 20 µm run had nine such violations.
   `ariadne-tap` measures along the row from a point to the tap's farther edge,
   so 15 µm is on the safe side of the rule.
-- **Buffers.** At 15 µm the widest run between taps is 49 sites and
-  `clkbuf_16` is 50 sites wide, so it has no legal position and is not offered.
-  `ariadne-cts` does not drop an unplaceable cell from its choice by itself
-  ([#346](https://github.com/2AMLogic/ariadne-pnr/issues/346)).
+- **Buffers.** At 15 µm the widest run between taps was 49 sites. The
+  recorded run offered only `clkbuf_4`, `clkbuf_8` and `clkbuf_12` because
+  `clkbuf_16` needs 50 sites. CTS now filters out candidates wider than
+  every free run of their site when a narrower candidate fits.
+  [Fix for #346 (PR #348)](https://github.com/2AMLogic/ariadne-pnr/pull/348)
 - **Vias.** The technology LEF holds 56 fixed `VIA`s and 16
   `VIARULE ... GENERATE` rules. A request naming `Via1_HH` to `Via4_HH` wires
   the grid with one cut at each crossing, and `check_power_grid` passes both
@@ -147,7 +148,7 @@ or tap-distance rule:
 | `ariadne-power` | `vias` took only fixed `VIA` names, so a cut array could not be sized to its crossing | added: a request may name a generate rule (`a_via_rule_gives_each_crossing_the_cut_array_that_fits_it` in `tests/power.rs`) |
 | `ariadne-place` | With taps 15 µm apart the greedy legalizer filled the only runs wide enough for a flip-flop (29 sites) with narrow cells and failed | fixed: a further attempt takes the widest cells first (`a_wide_cell_that_comes_late_still_gets_the_only_run_that_holds_it` in `tests/legalize.rs`) |
 | CTS request script | The Liberty and RC readers assumed SKY130 spellings | fixed in `cts.py` (`OtherLibraryStyle` in `test_cts.py`) |
-| `ariadne-cts` | A listed buffer wider than every free run fails the stage instead of being left out | open ([#346](https://github.com/2AMLogic/ariadne-pnr/issues/346)); avoided by the buffer list |
+| `ariadne-cts` | CTS could select a buffer too wide for every free run and then fail legalization | The run excluded `clkbuf_16`. [PR #348](https://github.com/2AMLogic/ariadne-pnr/pull/348) fixed [#346](https://github.com/2AMLogic/ariadne-pnr/issues/346). |
 
 No regression test here needs a PDK file.
 
