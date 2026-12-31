@@ -48,7 +48,7 @@ class Publication(unittest.TestCase):
         self.assertEqual((stage["openroad_errors"], len(stage["openroad_diagnostics"])), (0, 20))
 
     def test_a_failed_placement_check_of_any_placed_stage_prevents_publication(self):
-        for stage in ("place", "cts", "fill", "power"):
+        for stage in chain.PRE_ROUTE[chain.PRE_ROUTE.index("place"):]:
             def openroad(name, *arguments, failing=f"check-{stage}"):
                 log, findings = self.openroad(name, *arguments)
                 if name == failing:
