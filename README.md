@@ -2,7 +2,12 @@
 
 A from-scratch, MIT-licensed Rust physical implementation engine — LEF/DEF data model, analytical global placement, legalization, clock-tree synthesis, and detailed routing — exposing deterministic JSON cost and congestion surfaces to AI hardware agents.
 
-**Status: LEF/DEF 5.8 front end and physical metrics.** The Rust crate reads and writes LEF
+**Ariadne takes a mapped Verilog netlist and LEF to a routed DEF.** The
+8-bit SKY130 counter passed all eight `ariadne-check` gates after placement,
+clock-tree synthesis, fill, power-grid generation and signal routing.
+[SKY130 counter run](docs/sky130-block.md#powered-and-routed-counter-350)
+
+The Rust crate reads and writes LEF
 technology and macro abstracts, including pins and obstructions, and DEF
 floorplans, placement, connectivity, vias, and routed wiring. It uses exact
 database-unit geometry and validates DEF references against the LEF library.
