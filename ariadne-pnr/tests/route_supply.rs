@@ -1187,6 +1187,23 @@ fn special_wire_bends_and_coincident_points_cover_their_metal() {
 const VIA: &str = "VIAS 1 ; - v + RECT M1 ( -5 -5 ) ( 5 5 ) + RECT V1 ( -2 -2 ) ( 2 2 ) \
     + RECT M2 ( -5 -5 ) ( 5 5 ) ; END VIAS ";
 
+/// Supply reads only the two pads of a generated via, so an array of 10^12
+/// cuts, far past the 4096 the drawing stages accept, costs no more than
+/// one cut, and a PATTERN is covered by the same envelope.
+#[test]
+fn generated_via_supply_reads_the_pads_without_enumerating_cuts() {
+    for pattern in ["", " + PATTERN 2_F_1_D"] {
+        let huge = format!(
+            "VIAS 1 ; - g + VIARULE r + CUTSIZE 4 4 + LAYERS M1 V1 M2 \
+             + CUTSPACING 2 2 + ENCLOSURE 1 1 1 1 + ROWCOL 1000000 1000000{pattern} ; END VIAS "
+        );
+        let supply = strapped(&format!("{huge}{}", special("+ ROUTED M2 8 ( 50 20 ) g")))
+            .expect("the pads alone give the supply");
+        // Both pads cover the whole die, so no track is left.
+        assert_capacities(&supply, &[0; 6], &[0; 6]);
+    }
+}
+
 /// The metal of a special net's via removes tracks on every routing layer
 /// it covers, turned by its orientation, while the cut layer counts
 /// nothing and a via edge keeps the kernel's unlimited capacity. The wire
