@@ -4,6 +4,7 @@
 //! legalized and verified, and the policies of the module documentation
 //! hold for what the pass leaves alone. Each figure the tests assert is
 //! computed here by hand from the fixture, never read back from the pass.
+mod builders;
 #[path = "repair/common.rs"]
 mod common;
 

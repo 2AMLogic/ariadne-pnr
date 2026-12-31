@@ -6,6 +6,7 @@
 //! with the fixture LEFs. Two of the buffers target sites that fixed
 //! fillers hold, so legalization moves them: the designed wire loses its
 //! balance and the rebalancing restores it.
+mod builders;
 #[path = "cts/common.rs"]
 mod common;
 

@@ -70,6 +70,7 @@ const PORTS: &str = r#""port_capacitance_ff": [
     { "pin": "clk", "capacitance_ff": 2.0 }
   ]"#;
 
+mod builders;
 #[path = "cts/common.rs"]
 mod common;
 #[path = "repair/common.rs"]

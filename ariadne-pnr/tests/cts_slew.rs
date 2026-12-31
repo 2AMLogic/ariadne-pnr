@@ -2,6 +2,7 @@
 //! library of `cts/common.rs`. Every transition asserted is summed here from
 //! the nodes of the trees by the documented estimate, independently of the
 //! module. No external tool runs.
+mod builders;
 #[path = "cts/common.rs"]
 mod common;
 
