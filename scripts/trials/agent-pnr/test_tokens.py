@@ -203,6 +203,38 @@ class Metered(unittest.TestCase):
         self.assertEqual(report["tokens"], {"input": 1000, "cache_read": 0, "cache_write": 0, "output": 50, "reasoning": 0})
         self.assertAlmostEqual(report["credits"]["glm-5.4"], (1000 * 4.6 + 50 * 16) / 10_000)
 
+    def test_cut_bound_uses_only_an_observed_matching_turn_in_the_window(self):
+        self.row(1, id=1, request_bytes=1000, output_bytes=50)
+        self.row(2, id=2, extends_cut_turn=1, usage=self.usage(prompt=800, cached=750))
+        for since, until, expected in ((0, 2, 1000), (0, 3, 850), (2, 3, 50)):
+            with self.subTest(since=since, until=until):
+                report = tokens.metered(self.meter, rfc(since), rfc(until))
+                self.assertEqual(report["tokens"]["input"], expected)
+                self.assertEqual(report["by_model"]["glm-5.4"]["input"], expected)
+        self.assertAlmostEqual(report["credits"]["glm-5.4"], (50 * 4.6 + 750 * 1.1 + 10 * 16) / 10_000)
+
+    def test_only_the_last_of_two_consecutive_cuts_can_be_revised(self):
+        self.row(1, id=1, request_bytes=1000, output_bytes=12)
+        self.row(2, id=2, extends_cut_turn=1, request_bytes=1100, output_bytes=15)
+        self.row(3, id=3, extends_cut_turn=2, usage=self.usage(prompt=500, cached=475))
+        report = tokens.metered(self.meter, rfc(0), None)
+        self.assertEqual((report["bounded_turns"], report["turns"]), (2, 1))
+        self.assertEqual(report["tokens"]["input"], 1000 + 500 + 25)
+        self.assertEqual(report["tokens"]["output"], 12 + 15 + 5)
+
+    def test_fallback_when_followup_is_unlinked_unpriced_or_a_looser_bound(self):
+        self.row(1, id=1, request_bytes=1000, output_bytes=50)
+        self.row(2, id=2, usage=self.usage(prompt=40, cached=0))
+        self.row(3, id=3, request_bytes=100, output_bytes=5)
+        self.row(4, id=4, extends_cut_turn=3, usage=self.usage(prompt=200, cached=200))
+        self.row(5, id=5, request_bytes=500, output_bytes=0)
+        self.row(6, id=6, extends_cut_turn=5, status=429)
+        self.row(7, id=7, request_bytes=300, output_bytes=10)
+        self.row(8, id=8, extends_cut_turn=7, usage=self.usage(prompt=2, cached=0), model="other")
+        result = tokens.metered(self.meter, rfc(0), None)
+        self.assertEqual(result["by_model"]["glm-5.4"]["input"], 1940)
+        self.assertEqual(result["bounded_turns"], 4)
+
     def test_a_turn_in_flight_has_no_tokens_yet(self):
         self.row(1, event="start", id=1, turn=None, status=None, ended=None)
         report = tokens.metered(self.meter, rfc(0), None)

@@ -22,26 +22,39 @@ The results are in `docs/trials/agent-pnr-results.md`.
 | `tokens.py (--store DIR --session ID \| --meter DIR) --since RFC3339 [--until RFC3339]` | host | OpenCode's data directory, or the proxy's |
 | `python3 -m unittest discover -s scripts/trials/agent-pnr -p 'test_*.py'` | host | nothing |
 
+The paper build uses `qpdf` on the host to select Elmore's article from the
+pinned journal scan. The excerpt pin was made with qpdf 11.9.0. The image
+contains 11 PDFs under `/papers`, each named by the digest of its contents.
+
 Without `--network`, the container has no network at all and is worked through
 `container.sh exec`: the way of the first pilot. With it, the container joins
 the network `container.sh network` made, whose only other member is the proxy,
 and with `--agent` it runs the agent itself: one OpenCode run on the brief.
 
+Generate the baseline with the tools recorded in the starting commit's
+`docs/checker-baselines.md`. Its request pins the same checker tools as
+the judging image.
+
 ```sh
-python3 scripts/checker/run.py baseline serv --work /tmp/checker
+start_commit=be16f531c69fe0eeeb3c05d48b67b5a4375ae27c
+start_source=$(mktemp -d)
+git archive "$start_commit" | tar -x -C "$start_source"
+python3 "$start_source/scripts/checker/run.py" baseline serv --work /tmp/checker
 python3 scripts/trials/agent-pnr/trial.py stage --design serv --work /tmp/trial --baseline /tmp/checker
-scripts/trials/agent-pnr/container.sh vendor --repo "$PWD" --out /tmp/agent-pnr-image
+scripts/trials/agent-pnr/container.sh vendor --repo "$start_source" --out /tmp/agent-pnr-image
 scripts/trials/agent-pnr/container.sh agent --out /tmp/agent-pnr-image/agent
-scripts/trials/agent-pnr/container.sh build --context /tmp/agent-pnr-image --no-papers --agent --tag agent-pnr:START
-scripts/trials/agent-pnr/container.sh judge-image --repo "$PWD" --commit START --vendor /tmp/agent-pnr-image --tag agent-pnr-judge:START
-scripts/trials/agent-pnr/container.sh workspace --work /tmp/trial --repo "$PWD" --commit START
+cp scripts/trials/agent-pnr/papers.json /tmp/agent-pnr-image/
+scripts/trials/agent-pnr/container.sh papers --list /tmp/agent-pnr-image/papers.json --out /tmp/agent-pnr-image/papers
+scripts/trials/agent-pnr/container.sh build --context /tmp/agent-pnr-image --agent --tag agent-pnr:be16f53-papers
+scripts/trials/agent-pnr/container.sh judge-image --repo "$PWD" --commit "$start_commit" --vendor /tmp/agent-pnr-image --tag agent-pnr-judge:be16f53
+scripts/trials/agent-pnr/container.sh workspace --work /tmp/trial --repo "$PWD" --commit "$start_commit"
 scripts/trials/agent-pnr/container.sh network --name run
-scripts/trials/agent-pnr/container.sh proxy --name agent-pnr --network agent-pnr-run --image agent-pnr:START \
+scripts/trials/agent-pnr/container.sh proxy --name agent-pnr --network agent-pnr-run --image agent-pnr:be16f53-papers \
     --upstream https://api.z.ai --prefix /api/coding/paas/v4 --key-file /elsewhere/key --meter /tmp/trial/meter
-scripts/trials/agent-pnr/container.sh start --name agent-pnr --work /tmp/trial --image agent-pnr:START --limit 3600 \
-    --network agent-pnr-run --agent --cap CREDITS --meter /tmp/trial/meter
+scripts/trials/agent-pnr/container.sh start --name agent-pnr --work /tmp/trial --image agent-pnr:be16f53-papers --limit 86400 \
+    --network agent-pnr-run --agent --cap 134000 --meter /tmp/trial/meter
 scripts/trials/agent-pnr/container.sh probe --name agent-pnr --work /tmp/trial --key-file /elsewhere/key
-python3 scripts/trials/agent-pnr/trial.py judge --work /tmp/trial --image agent-pnr-judge:START
+python3 scripts/trials/agent-pnr/trial.py judge --work /tmp/trial --image agent-pnr-judge:be16f53
 python3 scripts/trials/agent-pnr/trial.py table --work /tmp/trial
 python3 scripts/trials/agent-pnr/tokens.py --meter /tmp/trial/meter --since RFC3339 --until RFC3339
 ```
@@ -118,10 +131,12 @@ apart from the judge. It stops the container at the limit, at `/out/DONE`, at
 `--cap` plan credits counted from the container's start, or when they cannot
 be counted: a model has no multipliers, or a turn was answered in a way the
 proxy cannot bound. A turn the host answered without its usage is counted at
-an upper bound, its bytes, and reported as such. `--grace` (600 seconds)
-allows time for an
-initial session and metered turn to appear. The credits are counted from the
-proxy's meter (`--meter`) or from a harness's store (`--store` with `--session`
+a byte bound and reported as such. The next serial turn can reduce the
+input bound if the proxy verifies its prompt includes the cut turn's input.
+The meter charges the smaller of the original request's byte count and the
+following prompt's token count at the uncached input rate. `--grace` (600 seconds) allows
+time for an initial session and metered turn to appear. The credits are
+counted from the proxy's meter (`--meter`) or from a harness's store (`--store` with `--session`
 or `--directory`). The supervisor records the stop only once the container is
 seen not to run, and its credits once no turn is in flight or 180 seconds have
 passed: the proxy reads an answer to its usage even after the harness stops

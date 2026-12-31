@@ -204,7 +204,7 @@ EOF
     fi
     if [[ "$papers" == yes ]]; then
         python3 - "$context" <<'EOF'
-import hashlib, json, shutil, sys
+import hashlib, json, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 context = Path(sys.argv[1])
@@ -223,7 +223,24 @@ for entry in entries:
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != entry["sha256"]:
         sys.exit(f"{entry['reference']}: {path.name} is not the file the list pins")
-    (verified / path.name).write_bytes(data)
+    digest = entry["sha256"]
+    if "excerpt" in entry:
+        excerpt = entry["excerpt"]
+        pages = excerpt["pdf_pages"]
+        if not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", pages):
+            sys.exit(f"{entry['reference']}: expected one PDF page range")
+        # Extract from the bytes just checked. A journal issue stays on the host.
+        with tempfile.TemporaryDirectory() as tmp:
+            issue = Path(tmp) / "issue.pdf"
+            issue.write_bytes(data)
+            article = Path(tmp) / "article.pdf"
+            subprocess.run(["qpdf", "--empty", "--deterministic-id", "--pages", str(issue),
+                            pages, "--", str(article)], check=True)
+            data = article.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != excerpt["sha256"]:
+            sys.exit(f"{entry['reference']}: the extracted pages differ from the pin")
+    (verified / f"{digest}.pdf").write_bytes(data)
 EOF
     fi
     cat >"$context/Dockerfile" <<EOF
