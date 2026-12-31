@@ -1391,25 +1391,10 @@ impl<'a> Definitions<'a> {
                             via: name.to_owned(),
                         });
                     }
-                    // The array of cuts in doubled units, centred on the origin.
-                    let (cx, cy) = twice_dbu(rule.cut_size);
-                    let (sx, sy) = twice_dbu(rule.cut_spacing);
-                    let (ox, oy) = twice_dbu(rule.origin.unwrap_or((0, 0)));
-                    let offset = rule.offset.unwrap_or([(0, 0); 2]);
-                    let width = i128::from(columns) * cx + i128::from(columns - 1) * sx;
-                    let height = i128::from(rows) * cy + i128::from(rows - 1) * sy;
-                    // `cx` and `sx` are even, so half the array is exact.
-                    let (left, low) = (ox - width / 2, oy - height / 2);
-                    for (side, layer) in [bottom, top].into_iter().enumerate() {
-                        let (ex, ey) = twice_dbu(rule.enclosure[side]);
-                        let (dx, dy) = twice_dbu(offset[side]);
-                        land(
-                            layer,
-                            Polygon::of_rect([
-                                (left - ex + dx, low - ey + dy),
-                                (left + width + ex + dx, low + height + ey + dy),
-                            ]),
-                        )?;
+                    // Only the pads carry metal here, so no cut is enumerated.
+                    let (pads, _) = rule.rectangles(rows, columns);
+                    for ([left, low, right, high], layer) in pads.into_iter().zip([bottom, top]) {
+                        land(layer, Polygon::of_rect([(left, low), (right, high)]))?;
                     }
                 }
             }

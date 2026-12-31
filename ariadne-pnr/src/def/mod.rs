@@ -767,6 +767,52 @@ pub struct GeneratedVia {
     pub pattern: Option<String>,
 }
 
+/// An axis-aligned rectangle `[left, low, right, high]` in doubled database units.
+type DoubledRect = [i128; 4];
+
+impl GeneratedVia {
+    /// The metal pads, bottom then top, and the cuts in row-major order of
+    /// a `rows` by `columns` array, relative to the via origin in doubled
+    /// database units, which keep the centred array exact. PATTERN is not
+    /// interpreted.
+    ///
+    /// The cuts are made only as they are drawn, so reading the pads alone
+    /// costs the same for any array. The caller checks that `rows` and
+    /// `columns` are positive, and bounds them before enumerating cuts.
+    pub(crate) fn rectangles(
+        &self,
+        rows: i64,
+        columns: i64,
+    ) -> ([DoubledRect; 2], impl Iterator<Item = DoubledRect>) {
+        let double = |(x, y): (Dbu, Dbu)| (2 * i128::from(x), 2 * i128::from(y));
+        let (cx, cy) = double(self.cut_size);
+        let (sx, sy) = double(self.cut_spacing);
+        let (ox, oy) = double(self.origin.unwrap_or((0, 0)));
+        let offset = self.offset.unwrap_or([(0, 0); 2]);
+        let width = i128::from(columns) * cx + i128::from(columns - 1) * sx;
+        let height = i128::from(rows) * cy + i128::from(rows - 1) * sy;
+        // `cx` and `sx` are even, so half the array is exact.
+        let (left, low) = (ox - width / 2, oy - height / 2);
+        let pads = [0, 1].map(|side| {
+            let (ex, ey) = double(self.enclosure[side]);
+            let (dx, dy) = double(offset[side]);
+            [
+                left - ex + dx,
+                low - ey + dy,
+                left + width + ex + dx,
+                low + height + ey + dy,
+            ]
+        });
+        let cuts = (0..i128::from(rows)).flat_map(move |row| {
+            (0..i128::from(columns)).map(move |column| {
+                let (x, y) = (left + column * (cx + sx), low + row * (cy + sy));
+                [x, y, x + cx, y + cy]
+            })
+        });
+        (pads, cuts)
+    }
+}
+
 /// Where a component or a pin sits. An unplaced one has no location.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
@@ -796,7 +842,7 @@ pub struct Position {
 
 #[cfg(test)]
 mod tests {
-    use super::{Orientation, Placement, Position};
+    use super::{GeneratedVia, Orientation, Placement, Position};
 
     #[test]
     fn placement_position() {
@@ -808,5 +854,48 @@ mod tests {
         assert_eq!(Placement::Fixed(position).position(), Some(position));
         assert_eq!(Placement::Cover(position).position(), Some(position));
         assert_eq!(Placement::Unplaced.position(), None);
+    }
+
+    fn generated() -> GeneratedVia {
+        GeneratedVia {
+            rule: "r".into(),
+            cut_size: (5, 7),
+            layers: ["M1".into(), "V1".into(), "M2".into()],
+            cut_spacing: (2, 3),
+            enclosure: [(2, 1), (1, 3)],
+            row_col: Some((2, 3)),
+            origin: Some((-3, 4)),
+            offset: Some([(1, -2), (-2, 1)]),
+            pattern: None,
+        }
+    }
+
+    /// Hand-computed in doubled units: cuts of 10 by 14 spaced 4 by 6 make
+    /// an array of 38 by 34 about (-6, 8).
+    #[test]
+    fn generated_via_rectangles_are_centred_offset_and_row_major() {
+        let (pads, cuts) = generated().rectangles(2, 3);
+        assert_eq!(pads, [[-27, -15, 19, 23], [-31, -13, 11, 33]]);
+        assert_eq!(
+            cuts.collect::<Vec<_>>(),
+            [
+                [-25, -9, -15, 5],
+                [-11, -9, -1, 5],
+                [3, -9, 13, 5],
+                [-25, 11, -15, 25],
+                [-11, 11, -1, 25],
+                [3, 11, 13, 25],
+            ]
+        );
+
+        let plain = GeneratedVia {
+            row_col: None,
+            origin: None,
+            offset: None,
+            ..generated()
+        };
+        let (pads, cuts) = plain.rectangles(1, 1);
+        assert_eq!(pads, [[-9, -9, 9, 9], [-7, -13, 7, 13]]);
+        assert_eq!(cuts.collect::<Vec<_>>(), [[-5, -7, 5, 7]]);
     }
 }

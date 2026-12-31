@@ -587,35 +587,11 @@ where
                     ));
                 }
                 let [bottom, cut, top] = &rule.layers;
-                // Every dimension of the rule in doubled units.
-                let doubled = |(x, y): (i64, i64)| (2 * i128::from(x), 2 * i128::from(y));
-                let (cx, cy) = doubled((cut_x, cut_y));
-                let (sx, sy) = doubled(rule.cut_spacing);
-                let (ox, oy) = doubled(rule.origin.unwrap_or((0, 0)));
-                let offset = rule.offset.unwrap_or([(0, 0); 2]);
-                let width = i128::from(columns) * cx + i128::from(columns - 1) * sx;
-                let height = i128::from(rows) * cy + i128::from(rows - 1) * sy;
-                // `cx` and `sx` are even, so half the array is exact.
-                let (left, low) = (ox - width / 2, oy - height / 2);
+                let (pads, cuts) = rule.rectangles(rows, columns);
                 let cut = layer_of(cut)?;
-                for row in 0..i128::from(rows) {
-                    for column in 0..i128::from(columns) {
-                        let (x, y) = (left + column * (cx + sx), low + row * (cy + sy));
-                        shapes.push((cut, [x, y, x + cx, y + cy]));
-                    }
-                }
-                for (side, layer) in [bottom, top].into_iter().enumerate() {
-                    let (ex, ey) = doubled(rule.enclosure[side]);
-                    let (dx, dy) = doubled(offset[side]);
-                    shapes.push((
-                        layer_of(layer)?,
-                        [
-                            left - ex + dx,
-                            low - ey + dy,
-                            left + width + ex + dx,
-                            low + height + ey + dy,
-                        ],
-                    ));
+                shapes.extend(cuts.map(|rect| (cut, rect)));
+                for (pad, layer) in pads.into_iter().zip([bottom, top]) {
+                    shapes.push((layer_of(layer)?, pad));
                 }
             }
         }

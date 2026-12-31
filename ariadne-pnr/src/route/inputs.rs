@@ -3686,31 +3686,12 @@ impl<'a> Derive<'a> {
                 }
                 self.charge_via_shapes((rows * columns) as usize + 2)?;
                 drawing.obstacle_only = !self.generator_allows(&via.name, rule);
-                let (cx, cy) = doubled(rule.cut_size);
-                let (sx, sy) = doubled(rule.cut_spacing);
-                let (ox, oy) = doubled(rule.origin.unwrap_or((0, 0)));
-                let offset = rule.offset.unwrap_or([(0, 0); 2]);
-                let width = i128::from(columns) * cx + i128::from(columns - 1) * sx;
-                let height = i128::from(rows) * cy + i128::from(rows - 1) * sy;
-                let (left, low) = (ox - width / 2, oy - height / 2);
-                for row in 0..i128::from(rows) {
-                    for column in 0..i128::from(columns) {
-                        let (x, y) = (left + column * (cx + sx), low + row * (cy + sy));
-                        drawing.add_outline([LayerRect::new(cut, [x, y, x + cx, y + cy])]);
-                    }
+                let (pads, cuts) = rule.rectangles(rows, columns);
+                for rect in cuts {
+                    drawing.add_outline([LayerRect::new(cut, rect)]);
                 }
-                for (side, layer) in [bottom, top].into_iter().enumerate() {
-                    let (ex, ey) = doubled(rule.enclosure[side]);
-                    let (dx, dy) = doubled(offset[side]);
-                    drawing.add_outline([LayerRect::new(
-                        layer,
-                        [
-                            left - ex + dx,
-                            low - ey + dy,
-                            left + width + ex + dx,
-                            low + height + ey + dy,
-                        ],
-                    )]);
+                for (pad, layer) in pads.into_iter().zip([bottom, top]) {
+                    drawing.add_outline([LayerRect::new(layer, pad)]);
                 }
             }
         }

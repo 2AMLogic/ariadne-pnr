@@ -1392,6 +1392,76 @@ fn retained_wiring_cannot_use_a_known_illegal_via() {
     }
 }
 
+/// A 2 by 3 array with a shifted origin and separate pad offsets: cuts in
+/// row-major order then the pads, computed by hand and compared with
+/// KLayout's own reading of the DEF. Cuts of odd size have half-unit edges,
+/// which the stream refuses.
+#[test]
+fn a_generated_array_streams_in_order_and_matches_the_independent_def_reader() {
+    let text = DEF
+        .replace(
+            "NETS 5 ;",
+            "VIAS 1 ;\n    - array + VIARULE r + CUTSIZE 26 26 + LAYERS S1 Cut1 S2 \
+             + CUTSPACING 40 40 + ENCLOSURE 20 10 10 30 + ROWCOL 2 3 \
+             + ORIGIN -30 40 + OFFSET 10 -20 -20 10 ;\nEND VIAS\nNETS 5 ;",
+        )
+        .replace(
+            "- n5 ( u0 A ) ;",
+            "- n5 ( u0 A ) + ROUTED S1 ( 4000 2000 ) array ;",
+        );
+    let shapes = stream(&text);
+    let drawn: Vec<_> = shapes.of_net("n5").map(|shape| shape.rect).collect();
+    assert_eq!(
+        drawn,
+        [
+            [3891, 1994, 3917, 2020],
+            [3957, 1994, 3983, 2020],
+            [4023, 1994, 4049, 2020],
+            [3891, 2060, 3917, 2086],
+            [3957, 2060, 3983, 2086],
+            [4023, 2060, 4049, 2086],
+            [3881, 1964, 4079, 2076],
+            [3861, 1974, 4039, 2126],
+        ]
+    );
+
+    let odd = text.replace("CUTSIZE 26 26", "CUTSIZE 25 27");
+    let refused = gds::route_geometry(&design(&odd), &library(), &map());
+    assert!(
+        matches!(refused, Err(gds::StreamError::Inexact(..))),
+        "{refused:?}"
+    );
+
+    if !on_path("klayout", "-v") {
+        eprintln!("SKIPPED: comparing DEF and GDS requires klayout on PATH");
+        return;
+    }
+    let dir = temp("via-array");
+    for (name, contents) in [
+        ("technology.lef", TECH),
+        ("macros.lef", CELLS),
+        ("layer_map.json", LAYER_MAP),
+        ("compare.py", include_str!("compare-route-geometry.py")),
+        ("routed.def", text.as_str()),
+    ] {
+        std::fs::write(dir.join(name), contents).unwrap();
+    }
+    std::fs::write(dir.join("routed.gds"), shapes.gdsii().unwrap()).unwrap();
+    let output = Command::new("klayout")
+        .args(["-b", "-r", "compare.py"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("DEF and GDS route geometry agree"),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A 40-DBU pad overhang exposes an outgoing half-width extension (70 DBU)
 /// that the fixture's ordinary 85-DBU pad covers.
 #[test]
