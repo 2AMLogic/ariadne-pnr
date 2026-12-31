@@ -280,11 +280,16 @@ def sandbox(image, scratch, references, command, timeout):
 def extract_spef(image, inputs, scratch, timeout):
     """OpenRCX on the submitted DEF. The agent gets the status alone."""
     references = {name: inputs / name for name in ("tech.lef", "cells.lef")}
-    references["extract-def.tcl"] = HERE / "extract-def.tcl"
-    variables = {"TECH": "tech.lef", "CELLS": "cells.lef", "DEF": "routed.def",
-                 "RULES": checker.TOOLS["rcx_rules"], "OUT": "output.spef"}
-    command = ["env", *(f"OPENROAD_TRIAL_{k}={v}" for k, v in variables.items()),
-               "openroad", "-no_init", "-exit", "extract-def.tcl"]
+    references["extract-def.tcl"] = checker.HERE / "extract-spef-def.tcl"
+    command = [
+        "env",
+        "OPENROAD_CHECKER_TECH_LEF=tech.lef",
+        "OPENROAD_CHECKER_CELL_LEF=cells.lef",
+        "OPENROAD_CHECKER_DEF=routed.def",
+        f"OPENROAD_CHECKER_RULES={checker.TOOLS['rcx_rules']}",
+        "OPENROAD_CHECKER_OUT=output.spef",
+        "openroad", "-no_init", "-exit", "extract-def.tcl",
+    ]
     status = sandbox(image, scratch, references, command, timeout)
     if status is None:
         return {"status": "timeout"}
