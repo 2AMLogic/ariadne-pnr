@@ -277,6 +277,7 @@ use super::detailed::{
     self, wire_rect, AccessId, Candidate, ConflictSource, DetailedError, Direction, Graph, Landing,
     Layer, Move, Neighbours, Net, Node, Options, Routing, Via, MAX_CANDIDATES, MAX_FACTOR,
 };
+use super::{gap, rect_width};
 use crate::def::{
     self, Axis, Blockage, BlockagePurpose, Component, Design, Net as DefNet, PhysicalNet, PinName,
     PinRule, PinShape, Position, RoutePoint, RouteSegment, Taper, ViaDefinition, ViaGeometry,
@@ -1379,14 +1380,6 @@ fn has_area(r: &Rect) -> bool {
     r[0] < r[2] && r[1] < r[3]
 }
 
-/// The gap between two shapes on each axis: negative when they overlap.
-fn gap(a: &Rect, b: &Rect) -> (i128, i128) {
-    (
-        a[0].max(b[0]) - a[2].min(b[2]),
-        a[1].max(b[1]) - a[3].min(b[3]),
-    )
-}
-
 /// Whether two shapes share an area, an edge alone not counting.
 fn overlaps(a: &Rect, b: &Rect) -> bool {
     let (x, y) = gap(a, b);
@@ -1619,10 +1612,6 @@ fn whole_units([x0, y0, x1, y1]: Rect) -> Rect {
         x1 + x1.rem_euclid(2),
         y1 + y1.rem_euclid(2),
     ]
-}
-
-fn rect_width([x0, y0, x1, y1]: Rect) -> i128 {
-    (x1 - x0).min(y1 - y0)
 }
 
 fn pad_width(pads: &[Rect]) -> i128 {

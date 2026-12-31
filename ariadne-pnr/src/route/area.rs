@@ -13,6 +13,7 @@
 use super::coverage::covers;
 use super::detailed;
 use super::inputs::{Inputs, RoutingSpacing};
+use super::{gap, rect_width};
 use crate::check::area::{self, Island, Metal};
 use crate::check::drawn_metal;
 use crate::def::Design;
@@ -66,17 +67,6 @@ pub(crate) struct Shape {
     /// The net, indexed as the design's physical nets; `None` for metal
     /// that is foreign to every net.
     pub net: Option<usize>,
-}
-
-pub(crate) fn short_side([x0, y0, x1, y1]: Rect) -> i128 {
-    (x1 - x0).min(y1 - y0)
-}
-
-fn gap(a: &Rect, b: &Rect) -> (i128, i128) {
-    (
-        a[0].max(b[0]) - a[2].min(b[2]),
-        a[1].max(b[1]) - a[3].min(b[3]),
-    )
 }
 
 /// A uniform grid over the shapes of each layer.
@@ -183,7 +173,7 @@ impl Field<'_> {
                 shape.net == Some(net) && dx < 0 && dy < 0
             })
             .map(|shape| shape.rule_width)
-            .fold(short_side(patch), i128::max);
+            .fold(rect_width(patch), i128::max);
         let own: Vec<Rect> = near
             .iter()
             .map(|&i| &self.index.shapes[i])
@@ -562,7 +552,7 @@ pub(super) fn patches(
                                     Shape {
                                         layer,
                                         rect: patch,
-                                        rule_width: short_side(patch),
+                                        rule_width: rect_width(patch),
                                         net: Some(net),
                                     },
                                     &rules.spacing,
@@ -600,7 +590,7 @@ pub(super) fn patches(
                 net,
                 layer,
                 rect: patch,
-                rule_width: short_side(patch),
+                rule_width: rect_width(patch),
                 wired: true,
             };
             own.push(metal);
@@ -608,7 +598,7 @@ pub(super) fn patches(
             field.index.push(Shape {
                 layer,
                 rect: patch,
-                rule_width: short_side(patch),
+                rule_width: rect_width(patch),
                 net: Some(net),
             });
             // Anchor the wire at a point of the net on the piece, if any.
@@ -682,7 +672,7 @@ mod tests {
             field.index.push(Shape {
                 layer: 0,
                 rect,
-                rule_width: short_side(rect),
+                rule_width: rect_width(rect),
                 net,
             });
         };
