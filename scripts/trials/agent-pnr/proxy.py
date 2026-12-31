@@ -24,6 +24,7 @@ Standard library only.
 
 import argparse
 import gzip
+import hashlib
 import http.client
 import json
 import ssl
@@ -60,22 +61,70 @@ class Meter:
         self.lock = threading.Lock()
         self.in_flight = 0
         self.turns = 0
+        self.cut_prompt = None
 
-    def enter(self):
-        """Count a turn as in flight, returning its number and how many others were."""
+    def enter(self, body):
+        """Only the immediately following, serial request can refine a cut turn."""
         with self.lock:
             self.turns += 1
+            turn = self.turns
             others, self.in_flight = self.in_flight, self.in_flight + 1
-            return self.turns, others
+            cut, self.cut_prompt = self.cut_prompt, None
+        extends = None
+        if not others and cut and prompt_prefix(body, cut[0]) == cut:
+            extends = turn - 1
+        return turn, others, extends
 
-    def leave(self):
+    def finish(self, body, row):
+        cut = None
+        if (not row["overlap"] and 200 <= row.get("status", 0) < 300
+                and (not row.get("usage") or row.get("ended") in ("closed", "upstream"))):
+            cut = prompt_prefix(body)
         with self.lock:
+            self._append(row)
+            if row["id"] == self.turns:
+                self.cut_prompt = cut
             self.in_flight -= 1
 
+    def _append(self, row):
+        with open(self.path, "a") as stream:
+            stream.write(json.dumps({"at": now(), **row}, sort_keys=True) + "\n")
+
     def write(self, **row):
-        line = json.dumps({"at": now(), **row}, sort_keys=True) + "\n"
-        with self.lock, open(self.path, "a") as stream:
-            stream.write(line)
+        with self.lock:
+            self._append(row)
+
+
+def prompt_prefix(body, length=None):
+    """Identify a whole request with its message history cut to `length`.
+    Keep only the digest and message count in memory between requests."""
+    try:
+        request = json.loads(body)
+    except ValueError:
+        return None
+    messages = request.get("messages") if isinstance(request, dict) else None
+    if not isinstance(messages, list) or not messages:
+        return None
+    if length is None:
+        length = len(messages)
+    if len(messages) < length:
+        return None
+    if len(messages) > length:
+        # GLM-5.4 preserves earlier reasoning by default. Dropping it, or
+        # adding a system instruction that supersedes an earlier one, can
+        # shorten a rendered prompt even with an unchanged message prefix.
+        thinking = request.get("thinking", {})
+        if (request.get("model") != "glm-5.4" or not isinstance(thinking, dict)
+                or thinking.get("clear_thinking", False) is not False
+                or "truncation" in request
+                or any(not isinstance(m, dict) or m.get("role") not in ("user", "assistant", "tool")
+                       for m in messages[length:])):
+            return None
+    request["messages"] = messages[:length]
+    # Include the model, tools and settings. Preserve object order because a
+    # tool schema can itself become text in the model's prompt.
+    data = json.dumps(request, separators=(",", ":")).encode()
+    return length, hashlib.sha256(data).digest()
 
 
 class TooLarge(Exception):
@@ -149,7 +198,9 @@ class Proxy(BaseHTTPRequestHandler):
         row = {"method": self.command, "path": self.path, "turn": turn, "request": described(body),
                "request_bytes": len(body), "output_bytes": 0}
         if turn:
-            row["id"], row["overlap"] = self.meter.enter()
+            row["id"], row["overlap"], extends = self.meter.enter(body)
+            if extends is not None:
+                row["extends_cut_turn"] = extends
             self.meter.write(event="start", id=row["id"], path=self.path, request=row["request"])
             row["event"] = "end"
         started = time.monotonic()
@@ -168,10 +219,11 @@ class Proxy(BaseHTTPRequestHandler):
                 except OSError:
                     pass
         finally:
-            if turn:
-                self.meter.leave()
             row["seconds"] = round(time.monotonic() - started, 1)
-            self.meter.write(**row)
+            if turn:
+                self.meter.finish(body, row)
+            else:
+                self.meter.write(**row)
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = forward
 

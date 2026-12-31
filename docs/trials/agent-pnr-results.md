@@ -1,8 +1,8 @@
 # Agent place-and-route trial: results
 
-The record of #79, beside its [protocol](agent-pnr-protocol.md). The full
-run has not been made and is not approved. This page holds the pilot of
-2026-12-25, the confined pilot of 2026-12-26, and what they showed.
+The operator approved a 24-hour confined SERV run with a hard cap of 134,000
+plan credits once the meter revision and paper pins land. This page records
+the two pilots run under the [trial protocol](agent-pnr-protocol.md).
 
 ## Status
 
@@ -11,7 +11,7 @@ run has not been made and is not approved. This page holds the pilot of
 | Protocol committed | Yes, at `036a61d` on `feature/issue-79`, before the pilot |
 | Pilot run, token estimate posted | Yes, 2026-12-25; [below](#token-use) |
 | Confined pilot run, credit rate and progress posted | 2026-12-26, one hour in the real harness at a cap of 4 000 credits; [below](#the-confined-pilot) |
-| Operator's decision | 2026-12-26, on #79: a one-hour pilot in the real harness first. Asked for again after it, with its estimate; the 24-hour run is not approved |
+| Operator's decision | [December 29 ruling](https://github.com/2AMLogic/ariadne-pnr/issues/79#issuecomment-8198200263), `tighten-then-run`. Land the revised cut-turn bound and paper pins, then run SERV for up to 24 hours at 134,000 credits. |
 | Proxy built and probed | 2026-12-26, for `zai-coding-plan/glm-5.4`; [the probe](agent-pnr-confined-pilot-probe.json) |
 | Full run, second design, comparison, recommendation | Not started |
 

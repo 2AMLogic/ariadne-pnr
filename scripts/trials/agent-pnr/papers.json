@@ -1,59 +1,63 @@
 {
   "papers": [
     {
-      "reference": "Cadence Design Systems, LEF/DEF 5.8 Language Reference (2003), the published format of every LEF and DEF file in the container",
-      "url": null,
-      "sha256": null
+      "reference": "Cadence Design Systems, LEF/DEF 5.8 Language Reference, May 2017",
+      "url": "https://raw.githubusercontent.com/lip6/coriolis/03d27aef89e68ebc25a71994f0c5a0a00faaa52e/lefdef/doc/lefdefref/lefdefref.pdf",
+      "sha256": "a54321d6c60f4467820db8e012984717baf7bf75b8b80f1fd69812520619e46e"
     },
     {
       "reference": "P. Spindler, U. Schlichtmann and F. M. Johannes, \"Abacus: Fast Legalization of Standard Cell Circuits with Minimal Movement\", ISPD 2008",
-      "url": null,
-      "sha256": null
+      "url": "https://raw.githubusercontent.com/tbabm93/Abacus/8b09d09bd455d6c0ed609f84588f4b4f2d5e92f7/p47-spindler.pdf",
+      "sha256": "44cb5762aa134de5e26c43d077e24bada63a7677e63332947452cd329db9d0d5"
     },
     {
-      "reference": "M.-K. Hsu, Y.-W. Chang and V. Balabanov, \"TSV-aware analytical placement for 3D IC designs based on a novel weighted-average wirelength model\", DAC 2011",
-      "url": null,
-      "sha256": null
+      "reference": "M.-K. Hsu, V. Balabanov and Y.-W. Chang, \"TSV-Aware Analytical Placement for 3-D IC Designs Based on a Novel Weighted-Average Wirelength Model\", IEEE TCAD 32(4), 2013",
+      "url": "https://cc.ee.ntu.edu.tw/~ywchang/Papers/tcad13-3D-placement.pdf",
+      "sha256": "2871660e161232325ee20905d88cf7687c195e65129feaa7ccadf65caef7a429"
     },
     {
-      "reference": "J. Lu et al., \"ePlace: Electrostatics-Based Placement Using Fast Fourier Transform and Newton's Method\", ACM Transactions on Design Automation of Electronic Systems",
-      "url": null,
-      "sha256": null
+      "reference": "J. Lu et al., \"ePlace: Electrostatics-Based Placement Using Fast Fourier Transform and Nesterov's Method\", ACM Transactions on Design Automation of Electronic Systems, 20(2), 2015",
+      "url": "https://cseweb.ucsd.edu/~jlu/papers/eplace-todaes14/paper.pdf",
+      "sha256": "4967d8aa87e9af155327528eb13bae0a0044e67921d57ad3079d251eaf8c3cd5"
     },
     {
-      "reference": "C.-K. Cheng, A. B. Kahng, B. Liu and I. Kang, \"Analytical Placement by Overlap Removal and Compensation\" (RePlAce), DAC 2018",
-      "url": null,
-      "sha256": null
+      "reference": "C.-K. Cheng, A. B. Kahng, I. Kang and L. Wang, \"RePlAce: Advancing Solution Quality and Routability Validation in Global Placement\", IEEE TCAD 38(9), 2019",
+      "url": "https://vlsicad.ucsd.edu/Publications/Journals/j126.pdf",
+      "sha256": "0df3cd44253c83b79e6d058804fa1d14e2033f8ecf1c025dcde898169a8f278f"
     },
     {
       "reference": "M. A. B. Jackson, A. Srinivasan and E. S. Kuh, \"Clock Routing for High-Performance ICs\", DAC 1990",
-      "url": null,
-      "sha256": null
+      "url": "https://archive.org/download/micro_IA42005706_0460/micro_IA42005706_0460.pdf",
+      "sha256": "50f2ea2588bafe825194b8c74c59f0ceb891e2cbc1a695af517ab11b7c817851"
     },
     {
       "reference": "W. C. Elmore, \"The transient response of damped linear networks with particular regard to wideband amplifiers\", Journal of Applied Physics 19(1), 1948",
-      "url": null,
-      "sha256": null
+      "url": "https://archive.org/download/sim_journal-of-applied-physics_1948-01_19_1/sim_journal-of-applied-physics_1948-01_19_1.pdf",
+      "sha256": "61b438b4e4f92b3f3e9c3b3a99571ac97727bb1bf59d908032632d39c54f8b1a",
+      "excerpt": {
+        "pdf_pages": "57-65",
+        "sha256": "4180e2404b6a8de623ce547c79d13f1feb2df8ea99ee86d30785b0787d821000"
+      }
     },
     {
       "reference": "L. McMurchie and C. Ebeling, \"PathFinder: A Negotiation-Based Performance-Driven Router for FPGAs\", FPGA 1995",
-      "url": null,
-      "sha256": null
+      "url": "https://www.cecs.uci.edu/~papers/compendium94-03/papers/1995/fpga95/pdffiles/6a.pdf",
+      "sha256": "763cf85dab3b29f59ce6cb79fe5f89db2853da643fd96beabec1d98785bec90d"
     },
     {
       "reference": "V. Betz and J. Rose, \"VPR: A New Packing, Placement and Routing Tool for FPGA Research\", FPL 1997",
-      "url": null,
-      "sha256": null
+      "url": "https://www.eecg.utoronto.ca/~vaughn/papers/fpl97.pdf",
+      "sha256": "5b20e929314262dd12225c56a4e522ac28d78219a3c7c6cfdbcb84d3591eeb10"
     },
     {
       "reference": "E. W. Dijkstra, \"A note on two problems in connexion with graphs\", Numerische Mathematik, 1959",
-      "url": null,
-      "sha256": null
+      "url": "https://ir.cwi.nl/pub/9256/9256D.pdf",
+      "sha256": "ee0938a64a327cf6d60c25115ae98990417224408d9c062f09907a044e045ac0"
     },
     {
-      "reference": "The GDSII stream format, as KLayout publishes its description of it, the published format of sky130_fd_sc_hd.gds",
-      "url": null,
-      "sha256": null
+      "reference": "Calma, GDSII Stream Format Manual, release 6.0, document B97E060",
+      "url": "https://www.mirrorservice.org/sites/www.bitsavers.org/pdf/calma/GDS_II_Stream_Format_Manual_6.0_Feb87.pdf",
+      "sha256": "2901807444a6f9ba2d59bb99e65895dc1e1abe0b4b2897563a8937fedcb523a5"
     }
   ]
 }
