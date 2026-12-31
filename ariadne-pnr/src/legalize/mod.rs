@@ -328,7 +328,7 @@ impl Rect {
     }
 
     /// The area the rectangle shares with `other`, in squared DBU.
-    fn shared_area(&self, other: &Rect) -> i128 {
+    pub(crate) fn shared_area(&self, other: &Rect) -> i128 {
         (i128::from(self.x1.min(other.x1)) - i128::from(self.x0.max(other.x0))).max(0)
             * (i128::from(self.y1.min(other.y1)) - i128::from(self.y0.max(other.y0))).max(0)
     }

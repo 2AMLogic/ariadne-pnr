@@ -398,11 +398,6 @@ fn orientation_index(orientation: Orientation) -> usize {
         .expect("rows take only horizontal orientations")
 }
 
-fn shared_area(a: &legalize::Rect, b: &legalize::Rect) -> i128 {
-    (i128::from(a.x1.min(b.x1)) - i128::from(a.x0.max(b.x0))).max(0)
-        * (i128::from(a.y1.min(b.y1)) - i128::from(a.y0.max(b.y0))).max(0)
-}
-
 impl State {
     fn new(
         design: &Design,
@@ -458,7 +453,7 @@ impl State {
             state.enlist(cell);
             let footprint = state.footprint(state.current(cell));
             for (occupied, (rect, _)) in state.occupied.iter_mut().zip(&state.caps) {
-                *occupied += shared_area(rect, &footprint);
+                *occupied += rect.shared_area(&footprint);
             }
         }
         for net in 0..state.nets.len() {
@@ -597,7 +592,7 @@ impl State {
     /// arrives, so no step exceeds the occupancy before or after.
     fn occupancy_after(&self, cap: usize, moves: &[Place]) -> Option<i128> {
         let rect = &self.caps[cap].0;
-        let area = |place| shared_area(rect, &self.footprint(place));
+        let area = |place| rect.shared_area(&self.footprint(place));
         let left = moves.iter().fold(self.occupied[cap], |total, place| {
             total - area(self.current(place.cell))
         });
