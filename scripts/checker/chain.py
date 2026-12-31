@@ -1,11 +1,11 @@
-"""Chains the engine's own pre-route commands from a mapped netlist to a
-placed, tapped, clock-buffered, filled and powered DEF, and holds the stages
-to OpenROAD and to `klt equiv`. `docs/pre-route-serv-sky130.md` records the
-results. Run by `run.py chain`.
+"""Run the physical stages from the mapped netlist and check them with
+OpenROAD and `klt equiv`. A design with routing settings also builds a GDS
+and SPEF submission and runs `ariadne-check`. See `docs/sky130-block.md`
+for the counter and `docs/pre-route-serv-sky130.md` for SERV.
 
-The whole chain, synthesis included, runs twice in two directories and every
-DEF, netlist and report must come out with the same bytes. Wall times are
-kept apart, in `times.json`."""
+Two runs from synthesis must agree on every engine DEF, netlist and report.
+Routed chains also compare the GDS, SPEF, checker request and checker report.
+Wall times are kept separately in `times.json`."""
 
 import json
 import re
@@ -20,12 +20,10 @@ import run as driver
 
 HERE = Path(__file__).resolve().parent
 LEF = place.LEF
-# The stages in the order they run. Supply wiring is last: `ariadne-power`
-# binds the pins of every instance it finds, the buffers and fillers among
-# them.
-STAGES = ("floorplan", "pins", "tap", "place", "cts", "fill", "power")
-# The stages whose DEF has every instance placed.
-PLACED = ("place", "cts", "fill", "power")
+# Power binds the pins of all instances, including CTS buffers and fillers.
+PRE_ROUTE = ("floorplan", "pins", "tap", "place", "cts", "fill", "power")
+STAGES = (*PRE_ROUTE, "route")
+PLACED = STAGES[STAGES.index("place"):]
 # The LEF statement of the cell LEF that OpenROAD warns about on every read.
 LEF_WARNING = "[WARNING ODB-0220]"
 
@@ -45,7 +43,28 @@ def chain(design, work, directory, binaries):
         shutil.copyfile(submission / name, run / name)
     floorplan = json.loads((HERE / "designs" / design / "floorplan.json").read_text())
     settings = json.loads((HERE / "designs" / design / "chain.json").read_text())
-    return stages(run, work, binaries, floorplan, settings, steps)
+    run, made, steps = stages(run, work, binaries, floorplan, settings, steps)
+    if "route" in settings:
+        top = floorplan["hdl_toplevel"]
+        driver.checker_submission(
+            run, submission, work, top,
+            reference=run / def_name("pins"), routed=run / def_name("route"),
+            netlist=run / "final.v", steps=steps,
+        )
+        # OpenRCX stamps its DATE header with wall time. Keep the original in
+        # build/rcx.spef and give the submitted copy a reproducible header.
+        spef = submission / "output.spef"
+        data, dates = re.subn(
+            rb'^\*DATE "[^"\r\n]*"$', b'*DATE "1970-01-01 00:00:00 UTC"', spef.read_bytes(), flags=re.M
+        )
+        if dates != 1:
+            sys.exit(f"expected a single SPEF date in {spef}")
+        spef.write_bytes(data)
+        steps["check"], report = driver.verdict("check", submission, binaries / "ariadne-check", work)
+        (submission / "report.json").write_text(report)
+        for name in ("output.gds", "output.spef", "request.json", "report.json"):
+            made.append(f"../submission/{name}")
+    return run, made, steps
 
 
 def stages(run, work, binaries, floorplan, settings, steps):
@@ -72,9 +91,11 @@ def stages(run, work, binaries, floorplan, settings, steps):
         "--aspect-ratio", str(shape["aspect_ratio"]),
         "--core-margin", str(shape["core_margin_um"]),
     )  # fmt: skip
+    pins = settings["pins"]
+    depth = ["--depth", str(pins["depth_dbu"])] if "depth_dbu" in pins else []
     stage(
-        "pins", "ariadne-place-pins", "--hor-layer", settings["pins"]["hor_layer"],
-        "--ver-layer", settings["pins"]["ver_layer"], source="floorplan",
+        "pins", "ariadne-place-pins", "--hor-layer", pins["hor_layer"],
+        "--ver-layer", pins["ver_layer"], *depth, source="floorplan",
     )  # fmt: skip
     stage(
         "tap", "ariadne-tap", "--tap", settings["tap"]["macro"],
@@ -110,10 +131,16 @@ def stages(run, work, binaries, floorplan, settings, steps):
     made.append("power-request.json")
     stage("power", "ariadne-power", "--request", "power-request.json", source="fill")
 
+    final_stage = "power"
+    if "route" in settings:
+        x, y = settings["route"]["gcell_size_dbu"]
+        stage("route", "ariadne-route", "--gcell-size", str(x), str(y), source="power")
+        final_stage = "route"
+
     steps["verilog"], _ = driver.measured(
         "verilog",
         [
-            str(binaries / "ariadne-verilog"), *lef, "--def", def_name("power"),
+            str(binaries / "ariadne-verilog"), *lef, "--def", def_name(final_stage),
             "--liberty", "cells.lib", "--verilog-out", "final.v", "--output", "verilog.json",
         ],
         run,
@@ -146,10 +173,10 @@ def openroad(name, script, run, work, stage, extra=None):
     return log, findings
 
 
-def power_grid(name, script, run, work, supplies):
+def power_grid(name, script, run, work, supplies, stage):
     """What `check_power_grid` said of each supply."""
     log, findings = openroad(
-        name, script, run, work, "power", {"OPENROAD_CHECKER_SUPPLIES": " ".join(supplies)}
+        name, script, run, work, stage, {"OPENROAD_CHECKER_SUPPLIES": " ".join(supplies)}
     )
     verdicts = dict(re.findall(r"^ARIADNE POWER_GRID (\S+) (.+)$", log, re.M))
     if sorted(verdicts) != sorted(supplies):
@@ -184,9 +211,9 @@ def equivalence(run, work, top):
 def run(design, work, binaries, *, build=None, settings_name="chain.json"):
     """One attempt in a fresh directory. Publishes `<work>/<design>/chain.json`
     once every stage reads in OpenROAD, `check_placement` passes every placed DEF,
-    `check_power_grid` passes both supplies, the netlists are equivalent and
-    the two runs agree. `build` runs the chain once, `chain` by default, with
-    the settings of `settings_name`."""
+    `check_power_grid` passes both supplies on the final DEF, the netlists are
+    equivalent, any routed submission passes its checker and the two runs agree.
+    `build` runs the chain once, with the settings of `settings_name`."""
     build = build or chain
     if not (HERE / "designs" / design / settings_name).exists():
         sys.exit(f"no chain settings for {design}")
@@ -211,7 +238,8 @@ def run(design, work, binaries, *, build=None, settings_name="chain.json"):
         "netlist_sha256": driver.sha256(first / "netlist.v"),
         "stages": {},
     }
-    for stage in STAGES:
+    sequence = STAGES if "route" in settings else PRE_ROUTE
+    for stage in sequence:
         _, findings = openroad(f"read-{stage}", "import-def.tcl", first, work, stage)
         log = (first / "logs" / f"read-{stage}.out").read_text()
         imported = re.search(r"^ARIADNE IMPORT OK (.+)$", log, re.M)
@@ -229,12 +257,17 @@ def run(design, work, binaries, *, build=None, settings_name="chain.json"):
         summary["stages"][stage] = result
 
     supplies = [supply["net"] for supply in settings["power"]["supplies"]]
-    summary["check_power_grid"] = power_grid("power-grid", "check-power.tcl", first, work, supplies)
+    summary["check_power_grid"] = power_grid("power-grid", "check-power.tcl", first, work, supplies, sequence[-1])
     floorplan = settings.get("floorplan") or json.loads(
         (HERE / "designs" / design / "floorplan.json").read_text()
     )
     top = floorplan["hdl_toplevel"]
     steps["equiv"], summary["equivalence"] = equivalence(first, work, top)
+    if "route" in settings:
+        routing = json.loads((first / "route.json").read_text())
+        report = json.loads((first.parent / "submission" / "report.json").read_text())
+        summary["routing"] = routing["totals"]
+        summary["check"] = {"verdict": report["verdict"], "gates": driver.statuses(report)}
     summary["repeat"] = {"files": made, "identical": True}
 
     result = json.dumps(summary, indent=2) + "\n"
@@ -255,6 +288,11 @@ def run(design, work, binaries, *, build=None, settings_name="chain.json"):
     failed += [f"check_power_grid {net}: {verdict}" for net, verdict in grids.items() if verdict != "passed"]
     if summary["equivalence"]["status"] != "equivalent":
         failed.append(f"klt equiv: {summary['equivalence']['status']}")
+    if "route" in settings:
+        if summary["routing"]["unrouted"] or summary["routing"]["violations"]:
+            failed.append("the route left unjoined terminals or violations")
+        if summary["check"]["verdict"] != "pass":
+            failed.append(f"ariadne-check: {summary['check']['verdict']}")
     if failed:
         sys.exit(f"{'; '.join(failed)}; see {attempt}")
     pending = attempt / "chain.json.tmp"

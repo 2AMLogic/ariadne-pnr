@@ -670,6 +670,8 @@ pub struct Inputs {
     pub layers: Vec<Layer>,
     pub vias: Vec<Via>,
     contacts: ContactGeometry,
+    /// Ranges in `obstacles` of the original pin metal, indexed by net and terminal.
+    port_shapes: Vec<Vec<Range<usize>>>,
     /// LEF layer names and width-dependent clearance, in graph order.
     routing_spacing: Vec<(String, RoutingSpacing)>,
     /// The moves no net may use, in graph order.
@@ -723,6 +725,55 @@ impl Inputs {
             .get(id.terminal)?
             .access
             .get(id.candidate)
+    }
+
+    /// A flush path from a pad's crossing to the pin edge for DEF readers that
+    /// follow centerlines. Emit it only if its entire width is inside a pad
+    /// already selected by the search, so the metal is identical.
+    pub(super) fn pad_path_end(&self, id: AccessId) -> Option<[i64; 2]> {
+        let access = self.access(id)?;
+        let layer = access.node.layer;
+        let center = [2 * i128::from(access.node.x), 2 * i128::from(access.node.y)];
+        let half = i128::from(self.contacts.widths[layer]);
+        let port = self.port_shapes.get(id.net)?.get(id.terminal)?.clone();
+        let pins = self
+            .obstacles
+            .get(port)?
+            .iter()
+            .filter(|shape| shape.layer == self.layer_name(layer))
+            .map(|shape| &shape.rect);
+        if pins
+            .clone()
+            .any(|pin| contains_point(pin, (center[0], center[1])))
+        {
+            return None;
+        }
+        for pin in pins {
+            // Project the crossing to the nearest point on this pin. A straight
+            // centerline reaches it if the crossing is aligned on either axis.
+            let end = [
+                center[0].clamp(pin[0], pin[2]),
+                center[1].clamp(pin[1], pin[3]),
+            ];
+            if end.iter().any(|v| v % 2 != 0) {
+                continue;
+            }
+            let Some(cross) = (0..2).find(|&axis| end[axis] == center[axis]) else {
+                continue;
+            };
+            let mut path = rect((center[0], center[1]), (end[0], end[1]));
+            path[cross] -= half;
+            path[cross + 2] += half;
+            if access.shapes.iter().any(|pad| {
+                contains_point(pad, (path[0], path[1])) && contains_point(pad, (path[2], path[3]))
+            }) {
+                return Some([
+                    i64::try_from(end[0] / 2).ok()?,
+                    i64::try_from(end[1] / 2).ok()?,
+                ]);
+            }
+        }
+        None
     }
 
     /// The kernel graph. Net, terminal and candidate indices refer to
@@ -3114,7 +3165,8 @@ impl<'a> Derive<'a> {
             shapes: &move_shapes,
             bounded: built.is_some(),
         };
-        let (nets, opened) = self.terminals(&ctx, &pins)?;
+        let mut port_shapes = Vec::new();
+        let (nets, opened) = self.terminals(&ctx, &pins, &mut port_shapes)?;
         let indices: BTreeMap<_, _> = nets
             .iter()
             .enumerate()
@@ -3190,6 +3242,7 @@ impl<'a> Derive<'a> {
             layers,
             vias,
             contacts,
+            port_shapes,
             drawing,
             routing_spacing: grids
                 .iter()
@@ -5315,6 +5368,7 @@ impl<'a> Derive<'a> {
         &mut self,
         ctx: &Ctx,
         pins: &PlacedPins<'a>,
+        port_shapes: &mut Vec<Vec<Range<usize>>>,
     ) -> Result<(Vec<NetInput>, BTreeMap<usize, usize>), Error> {
         let design = self.design;
         let mut reserved = BTreeMap::new();
@@ -5329,6 +5383,7 @@ impl<'a> Derive<'a> {
             let excluded = self.unrouted.contains(name);
             let mut opened = existing.remove(name).unwrap_or_default();
             let mut terminals = Vec::new();
+            let mut shapes = Vec::new();
             let mut missing = Vec::new();
             let mut unresolved = false;
             let mut done = BTreeSet::new();
@@ -5386,6 +5441,7 @@ impl<'a> Derive<'a> {
                             missing.push(label);
                             continue;
                         }
+                        shapes.push(port.clone());
                         terminals.push(self.terminal(
                             ctx,
                             name,
@@ -5407,6 +5463,7 @@ impl<'a> Derive<'a> {
                         .filter(|&m| ctx.blocked[m])
                         .map(|m| (m, routed.len())),
                 );
+                port_shapes.push(shapes);
                 routed.push(NetInput {
                     name: name.to_owned(),
                     terminals,

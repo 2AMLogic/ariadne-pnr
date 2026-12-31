@@ -2142,8 +2142,9 @@ fn drc_judges_the_layout_the_request_names() {
         .collect();
     for (name, value) in [
         ("deck", "sky130"),
-        ("deck_released", "false"),
+        ("deck_released", "true"),
         ("rules_checked", "6"),
+        ("rules_skipped", "0"),
         ("layers_without_rules", "0"),
     ] {
         assert!(details.contains(&(name, value)), "{name}: {details:?}");

@@ -73,7 +73,8 @@
 //!
 //! - *Wider guides.* Each net a finding names (of the first
 //!   [`detailed::MAX_FINDINGS`] findings) opens, over each of its cells, the
-//!   layers a via from the cell's layer occupies. A coarse route may use only
+//!   next via-neighbour layers. For a single-layer guide this expands from the
+//!   neighbours already open on the first attempt. A coarse route may use only
 //!   a layer on which the cells' own metal blocks every turn, as `li1` does
 //!   in SKY130, so that no path inside the guide joins two pins.
 //! - *Pin tracks* ([`Inputs::pin_tracks`]). A pin that only an off-track via
@@ -92,6 +93,8 @@
 //! runs on each layer state extension 0 at both ends. A via ends its run.
 //! A following run starts with `NEW` and an explicit, flush point on the
 //! destination layer. This draws the rectangle the detailed router checked.
+//! A pad reaching an aligned pin past a track stop also gets a flush path
+//! to the pin edge when the path fits within the pad metal.
 //! Paths and vias precede the one-point terminal patches so OpenRCX can
 //! start ordering a net on its connected wiring.
 //! Track stubs and perpendicular jogs are flush-ended paths from their node
@@ -503,25 +506,26 @@ impl Guides {
         }
         for &net in unfinished {
             let cells = &mut self.nets[net];
-            // Single-layer nets already open their via neighbours in layered().
-            if cells
+            // The first attempt implicitly opens one hop for a single-layer
+            // guide. The retry opens one more hop beyond that effective guide.
+            let single_layer = cells
                 .first()
-                .is_some_and(|first| cells.iter().all(|c| c.layer == first.layer))
-            {
-                continue;
-            }
-            let extra: Vec<_> = cells
-                .iter()
-                .flat_map(|cell| {
-                    neighbours[cell.layer].iter().map(|&layer| GuideCell {
-                        layer,
-                        rect: cell.rect,
+                .is_some_and(|first| cells.iter().all(|c| c.layer == first.layer));
+            let hops = if single_layer { 2 } else { 1 };
+            for _ in 0..hops {
+                let extra: Vec<_> = cells
+                    .iter()
+                    .flat_map(|cell| {
+                        neighbours[cell.layer].iter().map(|&layer| GuideCell {
+                            layer,
+                            rect: cell.rect,
+                        })
                     })
-                })
-                .collect();
-            cells.extend(extra);
-            cells.sort_unstable();
-            cells.dedup();
+                    .collect();
+                cells.extend(extra);
+                cells.sort_unstable();
+                cells.dedup();
+            }
         }
     }
 
@@ -1106,6 +1110,8 @@ fn access_wiring(
         let stroke = &fills[0];
         fills = if end == [x, y] { &fills[..1] } else { &[] };
         extension = dbu(2 * i128::from(x.min(vx)) - stroke[0])?;
+    } else if let Some(contact) = inputs.pad_path_end(id) {
+        end = contact;
     }
     if end != [x, y] {
         let points = [(x, y), (end[0], end[1])].map(|(x, y)| {

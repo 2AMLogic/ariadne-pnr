@@ -48,7 +48,7 @@ class Publication(unittest.TestCase):
         self.assertEqual((stage["openroad_errors"], len(stage["openroad_diagnostics"])), (0, 20))
 
     def test_a_failed_placement_check_of_any_placed_stage_prevents_publication(self):
-        for stage in chain.PLACED:
+        for stage in ("place", "cts", "fill", "power"):
             def openroad(name, *arguments, failing=f"check-{stage}"):
                 log, findings = self.openroad(name, *arguments)
                 if name == failing:
@@ -60,6 +60,40 @@ class Publication(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, f"did not pass the {stage} DEF"):
                     chain.run("serv", self.work, None)
                 self.assertFalse((self.work / "serv" / "chain.json").exists())
+
+    def test_routed_chain_compares_the_reports_and_requires_a_checker_pass(self):
+        published = self.work / "counter" / "chain.json"
+
+        def build(design, work, directory, binaries):
+            run, _, steps = self.chain(design, work, directory / "build", binaries)
+            submission = directory / "submission"
+            submission.mkdir()
+            report = {"verdict": verdict, "gates": []}
+            (submission / "report.json").write_text(json.dumps(report))
+            vias = 2 if different and directory.name == "2" else 1
+            totals = {"unrouted": unrouted, "violations": violations, "vias": vias}
+            (run / "route.json").write_text(json.dumps({"totals": totals}))
+            return run, ["route.json", "../submission/report.json"], steps
+
+        verdict, different = "pass", False
+        unrouted, violations = 0, 0
+        grids = {"supplies": {"VPWR": "passed", "VGND": "passed"}}
+        with patch.object(chain, "power_grid", return_value=grids) as grid:
+            chain.run("counter", self.work, None, build=build)
+            self.assertEqual(grid.call_args.args[-1], "route")
+        previous = published.read_bytes()
+        verdict = "unverified"
+        with self.assertRaisesRegex(SystemExit, "ariadne-check: unverified"):
+            chain.run("counter", self.work, None, build=build)
+        verdict, different = "pass", True
+        with self.assertRaisesRegex(SystemExit, "different route.json"):
+            chain.run("counter", self.work, None, build=build)
+        different = False
+        for unrouted, violations in ((1, 0), (0, 1)):
+            with self.subTest(unrouted=unrouted, violations=violations):
+                with self.assertRaisesRegex(SystemExit, "unjoined terminals or violations"):
+                    chain.run("counter", self.work, None, build=build)
+        self.assertEqual(published.read_bytes(), previous)
 
     def test_a_failed_power_grid_prevents_publication(self):
         verdicts = {"supplies": {"VPWR": "passed", "VGND": "failed: PSM-0069"}}

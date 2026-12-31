@@ -1985,6 +1985,60 @@ fn via_access_requires_a_landing_pad_in_contact_with_the_pin() {
     assert!(!has_via(&misses));
     let contact = from_def(&design.replace("130 450", "130 439"));
     assert!(has_via(&contact));
+    // A full-width (280 DBU) centerline would protrude beyond the 200 DBU
+    // pad. Keep the pad alone for this contact.
+    let candidate = terminal(&contact, "n", "PIN p")
+        .access
+        .iter()
+        .position(|a| a.kind == AccessKind::Via && a.node == node(2, 140, 340))
+        .unwrap();
+    let selected = Move::Access(AccessId {
+        net: 0,
+        terminal: 0,
+        candidate,
+    });
+    let wires = flow::wiring(&contact, &[vec![selected]]).unwrap();
+    assert_eq!(wires[0].len(), 1);
+    assert!(wires[0]
+        .iter()
+        .flat_map(|r| &r.segments)
+        .all(|s| s.points.len() == 1));
+}
+
+/// A pad reaches beyond its track stop. Keep its checked rectangle, but
+/// give an extractor a path endpoint on the pin even when no via is taken.
+#[test]
+fn a_pad_contact_writes_a_flush_path_to_the_pin_within_its_metal() {
+    let design = format!(
+        "{HEADER}{TRACKS}PINS 1 ; - p + NET n + LAYER M1 ( 100 240 ) ( 180 270 )
+         + PLACED ( 0 0 ) N ; END PINS NETS 1 ; - n ( PIN p ) ; END NETS END DESIGN"
+    );
+    let inputs = from_def(&design);
+    let candidate = terminal(&inputs, "n", "PIN p")
+        .access
+        .iter()
+        .position(|a| a.kind == AccessKind::Via && a.node == node(1, 140, 170))
+        .unwrap();
+    let access = Move::Access(AccessId {
+        net: 0,
+        terminal: 0,
+        candidate,
+    });
+    let nets = flow::wiring(&inputs, &[vec![access]]).unwrap();
+    let points: Vec<_> = nets[0]
+        .iter()
+        .flat_map(|r| &r.segments)
+        .map(|s| &s.points)
+        .collect();
+    assert_eq!(points.len(), 2);
+    assert_eq!(
+        points[0]
+            .iter()
+            .map(|p| (p.location, p.extension))
+            .collect::<Vec<_>>(),
+        [((140, 170), Some(0)), ((140, 240), Some(0))]
+    );
+    assert_eq!(points[1][0].patches, [[-85, -85, 85, 85]]);
 }
 
 #[test]
