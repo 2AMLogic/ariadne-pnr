@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-30T09:38:39Z (snapshot; compare against live labels)_
+_Generated: 2026-12-31T01:29:24Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -43,13 +43,13 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-_None._
+- **#350**: Run the whole engine chain, power grid and fill included, through ariadne-route on the SKY130 counter and get an ariadne-check pass (PR #353)
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#353**: feat: route and verify the powered SKY130 counter
 
 ## Approved (Awaiting Merge)
 
@@ -62,7 +62,7 @@ _None._
 Issues carrying `loom:curated`.
 
 - **#79**: Trial: one agent builds an end-to-end place-and-route flow against the independent checker *(curated)*
-- **#193**: Add timing-driven placement net weighting and gate buffering/sizing from chronos timing JSON *(curated)*
+- **#350**: Run the whole engine chain, power grid and fill included, through ariadne-route on the SKY130 counter and get an ariadne-check pass *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -73,6 +73,7 @@ Issues carrying `loom:curated`.
 - **#341**: Share the DEF object builders between the CTS and repair test fixtures *(hermit)*
 - **#344**: Reuse rectangle overlap for PARTIAL placement occupancy *(hermit)*
 - **#347**: Inline the single-use Json::at_opt lookup in the flow tests *(hermit)*
+- **#354**: Retire the place_route example now that ariadne-place and ariadne-route do its job *(hermit)*
 
 ## Epics
 
@@ -86,11 +87,11 @@ _None._
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
-| In Progress (`loom:building`) | 0 |
+| In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 1 |
-| PRs awaiting review | 0 |
+| PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 2 |
-| Architect / Hermit proposals | 7 |
+| Architect / Hermit proposals | 8 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

@@ -10,6 +10,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-31
+
+- **PR #352**: fix: size placed pins to the routing layer minimum area
+- **Issue #351** (closed): ariadne-place-pins: size each pin shape to its layer's minimum AREA
+
 ### 2026-12-30
 
 - **PR #345**: Run and verify the full pre-route chain on the GF180MCU counter
