@@ -569,6 +569,35 @@ class Workspace(unittest.TestCase):
         return subprocess.run(["bash", self.container, "workspace", "--work", self.work,
                                "--repo", self.repo, "--commit", "HEAD"], capture_output=True, text=True)
 
+    def test_an_operator_stop_closes_admission_before_it_stops_the_agent(self):
+        meter = self.root / "meter"
+        meter.mkdir()
+        budget = trial.Budget(meter)
+        budget.create(10)
+        seen = self.root / "seen"
+        # `docker exec` runs budget.py here; stopping the agent notes the reason then on record.
+        docker = self.root / "bin" / "docker"
+        docker.parent.mkdir()
+        docker.write_text(f"""#!{sys.executable}
+import subprocess, sys
+sys.path.insert(0, {str(self.container.parent)!r})
+from budget import Budget
+args = sys.argv[1:]
+if args[0] == "inspect":
+    print(10)
+elif args[0] == "exec":
+    sys.exit(subprocess.run([sys.executable, {str(self.container.with_name("budget.py"))!r},
+                             {str(meter)!r}, args[-1]]).returncode)
+else:
+    with open({str(seen)!r}, "a") as log:
+        print(args[-1], Budget({str(meter)!r}).state()["reason"], file=log)
+""")
+        docker.chmod(0o755)
+        stopped = subprocess.run(["bash", self.container, "stop", "trial"], capture_output=True, text=True,
+                                 env={**os.environ, "PATH": f"{docker.parent}{os.pathsep}{os.environ['PATH']}"})
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertEqual(seen.read_text().splitlines(), ["trial operator stop", "trial-proxy operator stop"])
+
     def test_workspace_cannot_be_replaced_after_it_is_prepared(self):
         prepared = self.workspace()
         self.assertEqual(prepared.returncode, 0, prepared.stderr)
@@ -615,6 +644,29 @@ class Workspace(unittest.TestCase):
         self.assertEqual(start.returncode, 2)
         self.assertIn("not an internal network", start.stderr)
         self.assertFalse((self.work / "started").exists())
+
+    def test_networked_cap_requires_the_proxys_own_fresh_budget(self):
+        self.assertEqual(self.workspace().returncode, 0)
+        meter = self.work / "meter"
+        meter.mkdir()
+        docker = self.work / "docker"
+        docker.write_text("""#!/bin/sh
+case "$*" in
+    *Internal*) echo true ;;
+    *Containers*) echo trial-proxy ;;
+    *Mounts*) echo "134000 $FIXTURE_METER" ;;
+    *) exit 1 ;;
+esac
+""")
+        docker.chmod(0o755)
+        command = ["bash", self.container, "start", "--work", self.work, "--name", "trial", "--image",
+                   "fixture", "--limit", "86400", "--network", "fixture", "--agent", "--meter", str(meter)]
+        env = {**os.environ, "PATH": f"{self.work}{os.pathsep}{os.environ['PATH']}", "FIXTURE_METER": str(meter)}
+        for cap, error in (("100", "must match the running proxy"), ("134000", "no matching fresh hard cap")):
+            refused = subprocess.run([*command, "--cap", cap], env=env, capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(error, refused.stderr)
+            self.assertFalse((self.work / "started").exists())
 
 
 if __name__ == "__main__":

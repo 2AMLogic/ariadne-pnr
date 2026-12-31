@@ -13,7 +13,7 @@ The results are in `docs/trials/agent-pnr-results.md`.
 | `container.sh judge-image --repo REPO --commit SHA --vendor DIR --tag TAG` | host, network | `container.sh vendor` |
 | `container.sh workspace --work DIR --repo REPO --commit SHA` | host | `trial.py stage` |
 | `container.sh network --name NAME [--remove]` | host | `docker` |
-| `container.sh proxy --name NAME --network NET --image IMAGE --upstream URL --prefix PATH --key-file FILE --meter DIR` | host | the image, a credential file on the host |
+| `container.sh proxy --name NAME --network NET --image IMAGE --upstream URL --prefix PATH --key-file FILE --meter DIR --cap CREDITS` | host | the image, a credential file on the host |
 | `container.sh start --name NAME --work DIR --image IMAGE --limit SECONDS [--network NET --agent]` | host | the image, the workspace |
 | `trial.py supervise`, left running by `container.sh start` | host | `docker` |
 | `trial.py judge --work DIR --image JUDGE_IMAGE` | host | `docker`, the judging image, an installed sky130A |
@@ -50,7 +50,7 @@ scripts/trials/agent-pnr/container.sh judge-image --repo "$PWD" --commit "$start
 scripts/trials/agent-pnr/container.sh workspace --work /tmp/trial --repo "$PWD" --commit "$start_commit"
 scripts/trials/agent-pnr/container.sh network --name run
 scripts/trials/agent-pnr/container.sh proxy --name agent-pnr --network agent-pnr-run --image agent-pnr:be16f53-papers \
-    --upstream https://api.z.ai --prefix /api/coding/paas/v4 --key-file /elsewhere/key --meter /tmp/trial/meter
+    --upstream https://api.z.ai --prefix /api/coding/paas/v4 --key-file /elsewhere/key --meter /tmp/trial/meter --cap 134000
 scripts/trials/agent-pnr/container.sh start --name agent-pnr --work /tmp/trial --image agent-pnr:be16f53-papers --limit 86400 \
     --network agent-pnr-run --agent --cap 134000 --meter /tmp/trial/meter
 scripts/trials/agent-pnr/container.sh probe --name agent-pnr --work /tmp/trial --key-file /elsewhere/key
@@ -126,22 +126,33 @@ leaves an incomplete run in the ledger and makes `judge` exit nonzero.
 
 ## Stopping
 
-`container.sh start` needs `--limit` and leaves `trial.py supervise` running,
-apart from the judge. It stops the container at the limit, at `/out/DONE`, at
-`--cap` plan credits counted from the container's start, or when they cannot
-be counted: a model has no multipliers, or a turn was answered in a way the
-proxy cannot bound. A turn the host answered without its usage is counted at
-a byte bound and reported as such. The next serial turn can reduce the
-input bound if the proxy verifies its prompt includes the cut turn's input.
-The meter charges the smaller of the original request's byte count and the
-following prompt's token count at the uncached input rate. `--grace` (600 seconds) allows
-time for an initial session and metered turn to appear. The credits are
-counted from the proxy's meter (`--meter`) or from a harness's store (`--store` with `--session`
-or `--directory`). The supervisor records the stop only once the container is
-seen not to run, and its credits once no turn is in flight or 180 seconds have
-passed: the proxy reads an answer to its usage even after the harness stops
-reading it. Its messages are in `supervise.log`. The container also ends
-itself at the limit.
+For a hard ceiling, pass the same whole-credit `--cap` and host `--meter`
+directory to `proxy` and `start`. The proxy creates `budget.sqlite3` in that
+directory. A capped network launch checks the proxy on the internal network,
+its meter mount and its fresh budget before starting the agent.
+
+The capped proxy admits single text completions for Coding Plan GLM-5.4 with
+local function tools. It reserves 692.06016 credits per call, enough for the
+full context at the uncached rate and the maximum output, including reasoning.
+An overlap needs its own reservation. An unpriced request or insufficient
+balance closes admission before the upstream call. Complete usage releases
+the unused credits. A cut or ambiguous upstream failure retains the full
+charge. A verified following prompt can reduce the cut's input charge.
+See the [cap preflight and rate calculation](../../../docs/trials/agent-pnr-results.md#hard-cap-preflight).
+
+`trial.py supervise` stops the agent at the deadline, at `/out/DONE`, or
+when the proxy closes admission. The proxy continues reading outstanding
+responses after the client stops. The host ledger records the stop reason,
+credits and number of bounded turns. If reservations are still outstanding
+after 180 seconds, the ledger records unknown settled credits and the known
+upper bound. The proxy keeps recording late usage in the meter. A restarted
+proxy refuses to reset an existing budget.
+`container.sh stop` closes admission as `operator stop` before it stops the
+agent. An HTTP 429 whose provider code says the quota or balance is used up, or
+the plan expired, closes it as `provider quota` and charges nothing for that
+request; any other failure keeps the conservative charge. A settlement that
+cannot be written is retried, and no request is admitted meanwhile. The historical pilot meters and
+store-based supervisor remain readable with `tokens.py`.
 
 ## Tokens
 

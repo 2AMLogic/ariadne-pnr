@@ -26,21 +26,28 @@ from pathlib import Path
 # 2026-12-25 at https://docs.z.ai/devpack/overview, which also halves credits
 # off-peak; the hours are not stated there, so every estimate here is the
 # standard rate, an upper bound.
-WEIGHTS = {"glm-5.4": (4.6, 1.1, 16.0)}
+# A unit is 1/100,000 credit. Keep reservations and refunds exact at the cap.
+CREDIT_SCALE = 100_000
+WEIGHTS = {"glm-5.4": (46, 11, 160)}
 
 
 def instant(spec):
     return datetime.datetime.fromisoformat(spec.replace("Z", "+00:00")).timestamp() * 1000
 
 
-def credits(tokens, model):
-    """Plan credits of `tokens` on `model`, or None for a model not in WEIGHTS."""
+def credit_units(tokens, model):
     weights = WEIGHTS.get(model)
     if weights is None:
         return None
     uncached, cached, output = weights
     return (tokens["input"] * uncached + tokens["cache_read"] * cached
-            + (tokens["output"] + tokens["reasoning"]) * output) / 10_000
+            + (tokens["output"] + tokens["reasoning"]) * output)
+
+
+def credits(tokens, model):
+    """Plan credits of `tokens` on `model`, or None for a model not in WEIGHTS."""
+    units = credit_units(tokens, model)
+    return None if units is None else units / CREDIT_SCALE
 
 
 def token_counts(token):
@@ -116,13 +123,20 @@ def bound(row):
             "output": row["output_bytes"], "reasoning": 0}
 
 
+def input_reduction(previous_cut, row, model, turn):
+    """Uncached tokens refunded from a cut whose entire prompt was observed again."""
+    if previous_cut and (row.get("extends_cut_turn"), model) == previous_cut[:2]:
+        prompt = counted(row["usage"].get("prompt_tokens"))
+        if prompt and prompt >= turn["cache_read"]:
+            return max(0, previous_cut[2] - prompt)
+    return 0
+
+
 def metered(meter, since, until):
-    """Tokens of what `proxy.py` metered in [`since`, `until`): every turn, and
-    any other response that reported `usage`. A turn the
-    model refused, or that never got an answer, spent nothing. One that was
-    answered without its usage is counted at an upper bound, as `bound` says,
-    and reported apart. A turn that started and has not ended is in flight: it
-    has no tokens yet."""
+    """Sum usage in [`since`, `until`) by model, with an upper bound for
+    unconfirmed turns. Capped meters record the reserved token bound. Older
+    meters use the byte bound for an answered turn without usage. Outstanding
+    turns are counted separately until their end rows arrive."""
     path = Path(meter) / "meter.jsonl"
     rows = []
     if path.exists():
@@ -151,15 +165,19 @@ def metered(meter, since, until):
                 finished.add(row.get("id"))
             previous_cut, pending_cut = pending_cut, None
             status = row.get("status")
-            if type(status) is not int or status >= 400:
+            if row.get("cost_unknown"):
+                incomplete += 1
+                continue
+            hard_bound = row.get("token_bound")
+            if hard_bound is None and (type(status) is not int or status >= 400):
                 failed += 1
                 continue
             model = row.get("model") or (row.get("request") or {}).get("model") or "unknown"
-            turn = classes(row.get("usage"))
+            turn = None if hard_bound else classes(row.get("usage"))
             if turn is None:
                 if row.get("turn") and type(row.get("request_bytes")) is int and type(row.get("output_bytes")) is int:
                     bounded += 1
-                    turn = bound(row)
+                    turn = hard_bound or bound(row)
                     if counted(row.get("id")) is not None:
                         pending_cut = (row["id"], model, turn["input"])
                 else:
@@ -167,15 +185,10 @@ def metered(meter, since, until):
                     continue
             else:
                 turns += 1
-                if previous_cut and (row.get("extends_cut_turn"), model) == previous_cut[:2]:
-                    # The proxy verified that this request contains the entire
-                    # cut prompt. Its total prompt count bounds that earlier
-                    # input, but its cache discount belongs to this turn alone.
-                    prompt = counted(row["usage"].get("prompt_tokens"))
-                    if prompt and prompt >= turn["cache_read"]:
-                        reduction = max(0, previous_cut[2] - prompt)
-                        used["input"] -= reduction
-                        by_model[model]["input"] -= reduction
+                reduction = input_reduction(previous_cut, row, model, turn)
+                if reduction:
+                    used["input"] -= reduction
+                    by_model[model]["input"] -= reduction
             totals = by_model.setdefault(model, dict.fromkeys(used, 0))
             for name, value in turn.items():
                 used[name] += value
@@ -271,7 +284,7 @@ def text(report):
     if report.get("in_flight"):
         lines.append(f"{report['in_flight']} assistant turns are in flight")
     if report.get("bounded_turns"):
-        lines.append(f"{report['bounded_turns']} assistant turns were answered without their usage and are counted at their upper bound")
+        lines.append(f"{report['bounded_turns']} assistant turns are counted at an upper bound")
     if report.get("failed_turns"):
         lines.append(f"{report['failed_turns']} turns got no answer from the model")
     for row in report.get("refused", []):
