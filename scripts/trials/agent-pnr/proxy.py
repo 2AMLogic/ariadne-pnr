@@ -25,6 +25,7 @@ import gzip
 import hashlib
 import http.client
 import json
+import sqlite3
 import ssl
 import sys
 import threading
@@ -57,6 +58,13 @@ class AdmissionRefused(ValueError):
     pass
 
 
+# Business codes of an HTTP 429 that says the plan's quota or balance is used
+# up, or the plan has expired. The request was not served and the run is over.
+# Rate limits and overload (1302, 1305) are not among them.
+# https://docs.z.ai/api-reference/api-code
+QUOTA_CODES = {"1113", "1308", "1309", "1310", "1314", "1316", "1317", "1318", "1319", "1320", "1321"}
+# Seconds between attempts to write a settlement that failed.
+RETRY = 1
 CAP_MODEL = "glm-5.4"
 # The provider specifies 1M context and 128K output. Use the larger binary
 # interpretation of each and price the entire input as uncached.
@@ -110,7 +118,8 @@ class Meter:
 
     def __init__(self, directory, cap=None):
         self.path = Path(directory) / "meter.jsonl"
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
+        self.unsettled = set()  # turns whose settlement failed and is being retried
         self.in_flight = 0
         self.turns = 0
         self.cut_prompt = None
@@ -131,8 +140,10 @@ class Meter:
     def enter(self, body, path=None, request=None):
         """Reserve before forwarding. Only a following serial request can refine a cut."""
         with self.lock:
+            # No admission while the budget lags the meter.
+            self.lock.wait_for(lambda: not self.unsettled)
             if self.budget:
-                reason = self.budget.reserve(self.reservation)
+                reason = self.budget.reserve(self.turns + 1, self.reservation)
                 if reason:
                     raise AdmissionRefused(reason)
             self.turns += 1
@@ -151,6 +162,9 @@ class Meter:
     def charge(self, row):
         """Only final, consistent GLM usage releases a reservation. A missing tail
         can conceal generation and reasoning even when no bytes reached the proxy."""
+        if quota_refusal(row):
+            self.previous_cut = None
+            return 0
         usage = row.get("usage") or {}
         counts = tokens.classes(usage)
         prompt, completion = tokens.counted(usage.get("prompt_tokens")), tokens.counted(usage.get("completion_tokens"))
@@ -181,10 +195,26 @@ class Meter:
                 charge = self.charge(row)
             self._append(row)
             if self.budget:
-                self.budget.settle(self.reservation, charge, "token_bound" in row, row.get("cost_unknown", False))
+                self.settle(row["id"], charge, "token_bound" in row, row.get("cost_unknown", False))
             if row["id"] == self.turns:
                 self.cut_prompt = cut
             self.in_flight -= 1
+
+    def settle(self, turn, *charge):
+        """Write the turn's charge to the budget, retrying until it is there.
+        The caller holds the meter lock. Waiting releases it, so other turns are
+        still recorded, while `enter` admits none."""
+        while True:
+            try:
+                self.budget.settle(turn, *charge)
+                break
+            except sqlite3.Error as error:
+                if turn not in self.unsettled:
+                    print(f"proxy.py: turn {turn} is not settled, retrying: {error}", file=sys.stderr, flush=True)
+                self.unsettled.add(turn)
+                self.lock.wait(RETRY)
+        self.unsettled.discard(turn)
+        self.lock.notify_all()
 
     def _append(self, row):
         with open(self.path, "a") as stream:
@@ -225,6 +255,10 @@ def prompt_prefix(body, length=None):
     # tool schema can itself become text in the model's prompt.
     data = json.dumps(request, separators=(",", ":")).encode()
     return length, hashlib.sha256(data).digest()
+
+
+def quota_refusal(row):
+    return row.get("status") == 429 and row.get("error_code") in QUOTA_CODES
 
 
 class TooLarge(Exception):
@@ -463,6 +497,12 @@ class Proxy(BaseHTTPRequestHandler):
             raise UpstreamFailed(TooLarge())
         if "json" in (response.getheader("Content-Type") or ""):
             self.note(row, data)
+        if self.meter.budget and quota_refusal(row):
+            # Before the answer leaves, so that a retry cannot be admitted.
+            try:
+                self.meter.budget.stop("provider quota")
+            except sqlite3.Error:
+                pass  # the unreleased reservation still counts against the cap
         row["ended"] = "done"
         if not gone:
             try:
@@ -488,6 +528,9 @@ class Proxy(BaseHTTPRequestHandler):
             row["usage"] = document["usage"]
         if isinstance(document.get("model"), str):
             row["model"] = document["model"]
+        error = document.get("error")
+        if isinstance(error, dict) and type(error.get("code")) in (str, int):
+            row["error_code"] = str(error["code"])[:16]
         for choice in document.get("choices") or []:
             delta = choice.get("delta") if isinstance(choice, dict) else None
             if not isinstance(delta, dict):

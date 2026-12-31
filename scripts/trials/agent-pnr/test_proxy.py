@@ -3,6 +3,7 @@ import http.client
 import http.server
 import json
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -58,11 +59,13 @@ class Model(http.server.BaseHTTPRequestHandler):
         # On a cut it generated 131,072 output tokens from 1,200 uncached
         # inputs, though only a few bytes reach the meter. Ordinary turns
         # charge for the counts in USAGE at the standard plan rates.
-        if self.path.endswith("/chat/completions") and mode != "refuse":
+        if self.path.endswith("/chat/completions") and mode not in ("refuse", "1302", "1310"):
             bill = "210.2672" if mode in ("cut", "drop", "partial usage") else "0.266"
             Model.bills.append(Decimal(bill))
         if self.path.endswith("/models"):
             self.reply(json.dumps({"data": [{"id": "glm-5.4"}]}).encode())
+        elif mode in ("1302", "1310"):
+            self.reply(json.dumps({"error": {"code": mode, "message": "limit"}}).encode(), status=429)
         elif mode == "refuse":
             self.reply(json.dumps({"error": {"message": "rate limited"}}).encode(), status=429)
         elif mode == "drop":
@@ -270,6 +273,59 @@ class Proxy(unittest.TestCase):
         with mock.patch.object(trial, "SETTLE", 0):
             record = self.assert_stop("time limit", None)
         self.assertEqual((record["reserved_credits"], record["credit_upper_bound"]), (692.06016, 692.06016))
+
+    def test_cap_retries_a_failed_settlement_and_admits_nothing_meanwhile(self):
+        self.capped(1400)
+        budget = proxy.Proxy.meter.budget
+        settle, failed, recovered = budget.settle, threading.Event(), threading.Event()
+
+        def failing(*args):
+            if not recovered.is_set():
+                failed.set()
+                raise sqlite3.OperationalError("disk I/O error")
+            settle(*args)
+
+        with mock.patch.object(budget, "settle", failing), mock.patch.object(proxy, "RETRY", 0.01), \
+                mock.patch.object(proxy.sys, "stderr"):
+            self.request("POST", self.chat, self.body)
+            self.assertTrue(failed.wait(5))
+            answered = []
+            second = threading.Thread(target=lambda: answered.append(self.request("POST", self.chat, self.body)))
+            second.start()
+            second.join(0.3)
+            self.assertEqual((answered, len(Model.seen)), ([], 1))
+            recovered.set()
+            second.join(5)
+        self.assertEqual(answered[0][0].status, 200)
+        self.rows(2)
+        budget.settle(1, 69206016, 1, False)  # a repeated settlement changes nothing
+        budget.stop("operator stop")
+        self.assert_stop("operator stop", 0.532)
+        self.assertEqual(tokens.metered(self.meter, "2000-01-01T00:00:00Z", None)["credits"]["glm-5.4"], 0.532)
+
+    def test_cap_stops_on_an_exhausted_quota_at_the_first_refusal(self):
+        self.capped(693)
+        Model.mode = "1310"
+        self.assertEqual(self.request("POST", self.chat, self.body)[0].status, 429)
+        # Closed before the answer left the proxy.
+        self.assertEqual(proxy.Proxy.meter.budget.state()["reason"], "provider quota")
+        self.rows()
+        Model.mode = None
+        self.assertEqual(self.request("POST", self.chat, self.body)[0].status, 403)
+        self.assertEqual(len(Model.seen), 1)
+        self.assert_stop("provider quota", 0)
+
+    def test_cap_keeps_a_rate_limit_charged_without_calling_it_quota(self):
+        self.capped(1400)
+        Model.mode = "1302"
+        self.assertEqual(self.request("POST", self.chat, self.body)[0].status, 429)
+        self.rows()
+        self.assertIsNone(proxy.Proxy.meter.budget.state()["reason"])
+        Model.mode = None
+        self.assertEqual(self.request("POST", self.chat, self.body)[0].status, 200)
+        self.rows(2)
+        proxy.Proxy.meter.budget.stop("operator stop")
+        self.assert_stop("operator stop", 692.32616, bounded=1)
 
     def test_a_stream_passes_through_unchanged_and_is_metered(self):
         response, data = self.request("POST", PREFIX + "/chat/completions",

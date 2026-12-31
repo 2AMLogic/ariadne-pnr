@@ -539,7 +539,7 @@ scripts/trials/agent-pnr/container.sh judge-image --repo "$PWD" --commit be16f53
 scripts/trials/agent-pnr/container.sh workspace --work /tmp/trial --repo "$PWD" --commit be16f531c69fe0eeeb3c05d48b67b5a4375ae27c
 scripts/trials/agent-pnr/container.sh network --name pilot
 scripts/trials/agent-pnr/container.sh proxy --name agent-pnr --network agent-pnr-pilot --image agent-pnr:be16f53-nopapers \
-    --upstream https://api.z.ai --prefix /api/coding/paas/v4 --key-file /elsewhere/key --meter /tmp/trial/meter
+    --upstream https://api.z.ai --prefix /api/coding/paas/v4 --key-file /elsewhere/key --meter /tmp/trial/meter --cap 4000
 scripts/trials/agent-pnr/container.sh start --name agent-pnr --work /tmp/trial --image agent-pnr:be16f53-nopapers --limit 3600 \
     --network agent-pnr-pilot --agent --cap 4000 --meter /tmp/trial/meter
 scripts/trials/agent-pnr/container.sh probe --name agent-pnr --work /tmp/trial --key-file /elsewhere/key
@@ -547,6 +547,11 @@ python3 scripts/trials/agent-pnr/trial.py judge --work /tmp/trial --image agent-
 python3 scripts/trials/agent-pnr/trial.py table --work /tmp/trial
 python3 scripts/trials/agent-pnr/tokens.py --meter /tmp/trial/meter --since RFC3339 --until RFC3339
 ```
+
+The pilot's proxy had no `--cap`: its supervisor polled the meter. The current
+harness needs the cap on both commands and reserves the maximum cost of each
+turn before forwarding it, so a run with these commands stops at a different
+point and charges a cut turn differently from the figures above.
 
 `/elsewhere/key` holds the plan's credential. It is not in the repository and
 never enters the agent's container. The model's answers are not seeded: the

@@ -569,6 +569,35 @@ class Workspace(unittest.TestCase):
         return subprocess.run(["bash", self.container, "workspace", "--work", self.work,
                                "--repo", self.repo, "--commit", "HEAD"], capture_output=True, text=True)
 
+    def test_an_operator_stop_closes_admission_before_it_stops_the_agent(self):
+        meter = self.root / "meter"
+        meter.mkdir()
+        budget = trial.Budget(meter)
+        budget.create(10)
+        seen = self.root / "seen"
+        # `docker exec` runs budget.py here; stopping the agent notes the reason then on record.
+        docker = self.root / "bin" / "docker"
+        docker.parent.mkdir()
+        docker.write_text(f"""#!{sys.executable}
+import subprocess, sys
+sys.path.insert(0, {str(self.container.parent)!r})
+from budget import Budget
+args = sys.argv[1:]
+if args[0] == "inspect":
+    print(10)
+elif args[0] == "exec":
+    sys.exit(subprocess.run([sys.executable, {str(self.container.with_name("budget.py"))!r},
+                             {str(meter)!r}, args[-1]]).returncode)
+else:
+    with open({str(seen)!r}, "a") as log:
+        print(args[-1], Budget({str(meter)!r}).state()["reason"], file=log)
+""")
+        docker.chmod(0o755)
+        stopped = subprocess.run(["bash", self.container, "stop", "trial"], capture_output=True, text=True,
+                                 env={**os.environ, "PATH": f"{docker.parent}{os.pathsep}{os.environ['PATH']}"})
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertEqual(seen.read_text().splitlines(), ["trial operator stop", "trial-proxy operator stop"])
+
     def test_workspace_cannot_be_replaced_after_it_is_prepared(self):
         prepared = self.workspace()
         self.assertEqual(prepared.returncode, 0, prepared.stderr)

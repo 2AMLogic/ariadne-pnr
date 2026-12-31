@@ -146,7 +146,12 @@ responses after the client stops. The host ledger records the stop reason,
 credits and number of bounded turns. If reservations are still outstanding
 after 180 seconds, the ledger records unknown settled credits and the known
 upper bound. The proxy keeps recording late usage in the meter. A restarted
-proxy refuses to reset an existing budget. The historical pilot meters and
+proxy refuses to reset an existing budget.
+`container.sh stop` closes admission as `operator stop` before it stops the
+agent. An HTTP 429 whose provider code says the quota or balance is used up, or
+the plan expired, closes it as `provider quota` and charges nothing for that
+request; any other failure keeps the conservative charge. A settlement that
+cannot be written is retried, and no request is admitted meanwhile. The historical pilot meters and
 store-based supervisor remain readable with `tokens.py`.
 
 ## Tokens

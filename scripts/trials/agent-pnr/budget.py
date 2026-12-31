@@ -35,13 +35,14 @@ class Budget:
                 reason TEXT, unknown INTEGER NOT NULL, bounded_turns INTEGER NOT NULL,
                 CHECK (reserved >= 0 AND charged >= 0 AND charged + reserved <= cap)
             )""")
+            db.execute("CREATE TABLE turns (id INTEGER PRIMARY KEY, units INTEGER NOT NULL)")
             db.execute("INSERT INTO budget VALUES (?, 0, 0, NULL, 0, 0)", (cap * CREDIT_SCALE,))
 
     def state(self):
         with self.transaction() as db:
             return db.execute("SELECT * FROM budget").fetchone()
 
-    def reserve(self, units):
+    def reserve(self, turn, units):
         with self.transaction() as db:
             state = db.execute("SELECT * FROM budget").fetchone()
             if state["reason"]:
@@ -49,13 +50,19 @@ class Budget:
             if units > state["cap"] - state["reserved"] - state["charged"]:
                 db.execute("UPDATE budget SET reason = 'credit cap'")
                 return "credit cap"
+            db.execute("INSERT INTO turns VALUES (?, ?)", (turn, units))
             db.execute("UPDATE budget SET reserved = reserved + ?", (units,))
             return None
 
-    def settle(self, reserved, charge, bounded, unknown):
+    def settle(self, turn, charge, bounded, unknown):
+        """Apply a turn's charge once: a retry of a settled turn changes nothing."""
         with self.transaction() as db:
+            found = db.execute("SELECT units FROM turns WHERE id = ?", (turn,)).fetchone()
+            if found is None:
+                return
+            db.execute("DELETE FROM turns WHERE id = ?", (turn,))
             db.execute("UPDATE budget SET reserved = reserved - ?, charged = charged + ?, "
-                       "bounded_turns = bounded_turns + ?", (reserved, charge, bounded))
+                       "bounded_turns = bounded_turns + ?", (found["units"], charge, bounded))
             if unknown:
                 db.execute("UPDATE budget SET reason = 'accounting unavailable', unknown = 1")
 
@@ -78,10 +85,13 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--cap", type=int, help="expected cap of a fresh proxy")
+    mode.add_argument("--close", action="store_true", help="close admission as an operator stop")
     mode.add_argument("--drain", action="store_true", help="close admission and wait for outstanding reservations")
     args = parser.parse_args()
     budget = Budget(args.directory)
-    if args.drain:
+    if args.close:
+        budget.stop("operator stop")
+    elif args.drain:
         budget.stop("operator stop")
         if budget.drained(SETTLE)["reserved"]:
             parser.exit(1, "the agent has stopped and the proxy is still waiting for usage\n")

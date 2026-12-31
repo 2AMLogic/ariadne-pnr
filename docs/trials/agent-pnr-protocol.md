@@ -283,7 +283,10 @@ applies the first three; what was submitted before the stop is still judged.
   turns carry a conservative charge. An outstanding reservation at the
   settlement timeout is reported separately. [Preflight evidence](agent-pnr-results.md#hard-cap-preflight)
 - **The plan runs out.** If the model refuses before any of these, the run
-  ends and is recorded as ended by quota, at the level reached.
+  ends and is recorded as ended by quota, at the level reached. With a cap,
+  the proxy records this as `provider quota` on the first HTTP 429 whose
+  [provider code](https://docs.z.ai/api-reference/api-code) says the quota or
+  balance is used up or the plan expired; a rate limit does not end the run.
 - **A harness fault.** If the proxy, the container or the channel fails, the
   run starts again from a fresh conversation, and the partial ledger is kept
   and reported.

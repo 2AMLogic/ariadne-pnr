@@ -532,8 +532,14 @@ exec)
     docker exec --workdir /work "$name" "$@"
     ;;
 stop)
+    cap_label="$(docker inspect --format '{{if .State.Running}}{{index .Config.Labels "trial.credit-cap"}}{{else}}stopped{{end}}' "$1-proxy" 2>/dev/null)" || cap_label=stopped
+    # Close admission first: the supervisor records why the run stopped as soon
+    # as it sees the client gone. A failure here must not keep the client running.
+    if [[ "$cap_label" =~ ^[0-9]+$ ]]; then
+        docker exec "$1-proxy" python3 -B /opt/agent/budget.py /run/proxy/meter --close \
+            || echo "container.sh: could not close the proxy's admission before the stop" >&2
+    fi
     docker stop --time 10 "$1"
-    cap_label="$(docker inspect --format '{{if .State.Running}}{{index .Config.Labels "trial.credit-cap"}}{{else}}stopped{{end}}' "$1-proxy" 2>/dev/null)" || exit 0
     [[ "$cap_label" != stopped ]] || exit 0
     if [[ "$cap_label" =~ ^[0-9]+$ ]]; then
         docker exec "$1-proxy" python3 -B /opt/agent/budget.py /run/proxy/meter --drain
