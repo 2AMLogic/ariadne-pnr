@@ -42,6 +42,22 @@
       "cells.lib": {
         "path": "libs.ref/gf180mcu_fd_sc_mcu7t5v0/lib/gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib",
         "sha256": "330aa9439255e3870ad7adfb987cd4d7bcfa7b6f9fb0cd0a712400e9bd80e38a"
+      },
+      "rcx.rules": {
+        "path": "libs.tech/librelane/rules.openrcx.gf180mcuD.nom",
+        "sha256": "d83a04ea28af9b74a097fb479bbab9ed52859a1e3428b33d3151cb5afae62ddf"
+      },
+      "cells.gds": {
+        "path": "libs.ref/gf180mcu_fd_sc_mcu7t5v0/gds/gf180mcu_fd_sc_mcu7t5v0.gds",
+        "sha256": "024fdb3942ff4ebf7bce891443c5ff2a5052539a9583d6e864ba0d777d2ad64f"
+      },
+      "gf180mcu.map": {
+        "path": "libs.tech/klayout/tech/gf180mcu.map",
+        "sha256": "ac49b08c732c00945c054bce61a4d7f413f84887e0e4e1a66fd20018db2f5d28"
+      },
+      "tracks.info": {
+        "path": "libs.tech/librelane/gf180mcu_fd_sc_mcu7t5v0/tracks.info",
+        "sha256": "935c5e4117b760249a971b322cf30ac475cc0fbaa8debddd0382de262ec81a30"
       }
     }
   },

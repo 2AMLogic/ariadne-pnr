@@ -473,6 +473,57 @@ fn flow(dir: &Path, lefs: [&str; 2], layers: [&str; 2]) -> [PathBuf; 4] {
 }
 
 #[test]
+fn platform_tracks_override_only_the_named_layer_and_axis() {
+    let dir = temp("platform-tracks");
+    let tracks = dir.join("tracks.info");
+    let output = dir.join("floorplan.def");
+    std::fs::write(&tracks, "# offset and pitch, in microns\nup X 0.28 0.56\n").unwrap();
+    let make = || {
+        command(
+            env!("CARGO_BIN_EXE_ariadne-init-floorplan"),
+            &[
+                "--lef",
+                TECH,
+                "--lef",
+                CELLS,
+                "--netlist",
+                COUNTER,
+                "--top",
+                "counter",
+                "--site",
+                "unithd",
+                "--utilization",
+                "40",
+                "--tracks",
+                tracks.to_str().unwrap(),
+                "--def-out",
+                output.to_str().unwrap(),
+            ],
+        )
+    };
+    let made = make();
+    assert!(made.status.success(), "{made:?}");
+    let text = std::fs::read_to_string(&output).unwrap();
+    assert!(text
+        .lines()
+        .any(|l| l.starts_with("TRACKS X 280 ") && l.ends_with("STEP 560 LAYER up ;")));
+    assert!(text
+        .lines()
+        .any(|l| l.starts_with("TRACKS Y 345 ") && l.ends_with("STEP 690 LAYER up ;")));
+    for invalid in [
+        "up X 0.28",
+        "via X 0.28 0.56",
+        "up Y 0 0",
+        "up X 0 1\nup X 0 1",
+    ] {
+        std::fs::write(&tracks, invalid).unwrap();
+        assert!(!make().status.success(), "{invalid}");
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), text);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn the_counter_goes_through_pins_and_placement_the_same_way_twice() {
     let (first, second) = (temp("first"), temp("second"));
     let outputs = flow(&first, [TECH, CELLS], ["met1", "up"]);

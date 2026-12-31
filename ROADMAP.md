@@ -1,19 +1,16 @@
 # Roadmap
 
-Checked on 2026-12-31 against `main` at [`16e4657`](https://github.com/2AMLogic/ariadne-pnr/commit/16e46574af8f5a2fe4eda34c5ada053da114f783) and the open issues on that date.
+Updated on 2026-12-31 with the routed GF180MCU counter result.
 
 Ariadne takes a mapped Verilog netlist and LEF through floorplanning,
 placement, clock-tree synthesis (CTS), power-grid generation and routing.
-The 8-bit SKY130 counter was the first design to pass all eight
-`ariadne-check` gates using this flow. The next target is the same counter on GF180MCU.
-[SKY130 counter (PR #353)](https://github.com/2AMLogic/ariadne-pnr/pull/353)
+The 8-bit counter has passed all eight `ariadne-check` gates on both
+SKY130 and GF180MCU.
+[SKY130 counter (PR #353)](https://github.com/2AMLogic/ariadne-pnr/pull/353) ·
+[GF180MCU counter](docs/counter-gf180mcu.md)
 
 ## Current work
 
-- **Route the GF180MCU counter.** Start from the powered `gf180mcuD` DEF,
-  route its signals, extract parasitics and run the checker with the GF180
-  inputs. Compare the routed artifacts and checker reports from two runs.
-  [Issue #357](https://github.com/2AMLogic/ariadne-pnr/issues/357)
 - **Prepare the confined SERV trial.** The operator approved a 24-hour run
   after the trial harness tightens its credit accounting for interrupted
   turns and pins the papers available to the agent.
@@ -27,7 +24,7 @@ The 8-bit SKY130 counter was the first design to pass all eight
 | Design and inputs | Recorded result |
 |---|---|
 | 8-bit counter on installed SKY130 | All 64 signal nets routed after CTS, fill and power. Two runs from synthesis produced identical routed DEF, GDS, SPEF and checker reports. All eight gates passed. [Run and reproduction command](docs/sky130-block.md#powered-and-routed-counter-350) |
-| 8-bit counter on installed GF180MCU | The run reached a tapped, placed, clock-buffered, filled and powered DEF. OpenROAD checked placement and both supply grids, and `klt equiv` proved netlist equivalence. The recorded DRC measurements are pre-route. [Run and reproduction command](docs/counter-gf180mcu.md) |
+| 8-bit counter on installed GF180MCU | All 62 signal nets routed. Two builds produced 28 identical artifacts, including routed DEF, GDS, SPEF and checker reports. All eight gates passed. The separate native DRC deck reported nine findings. [Run and reproduction command](docs/counter-gf180mcu.md) |
 | SERV and PicoRV32 on SKY130 | SERV reached a powered DEF with placement, supply and equivalence checks. PicoRV32 has a placement comparison against OpenROAD. [SERV run](docs/pre-route-serv-sky130.md) · [PicoRV32 run](docs/placement-picorv32-sky130.md) |
 
 Of the four synthetic fixture sets, SKY130-like and SG13G2-like are OpenROAD

@@ -73,8 +73,9 @@
 //!
 //! - *Wider guides.* Each net a finding names (of the first
 //!   [`detailed::MAX_FINDINGS`] findings) opens, over each of its cells, the
-//!   next via-neighbour layers. For a single-layer guide this expands from the
-//!   neighbours already open on the first attempt. A coarse route may use only
+//!   via-neighbour layers. In a mixed guide a second hop can reach a parallel
+//!   layer where the cell holds a track crossing. This keeps a long access
+//!   stub from spanning a gap with no crossing. A coarse route may use only
 //!   a layer on which the cells' own metal blocks every turn, as `li1` does
 //!   in SKY130, so that no path inside the guide joins two pins.
 //! - *Pin tracks* ([`Inputs::pin_tracks`]). A pin that only an off-track via
@@ -110,7 +111,8 @@
 //! draws its pads. Attachments sharing a via write and count it once. Its
 //! guides also take the cell of the via's origin on the pin's layer.
 //!
-//! A notch between two new shapes of one net, closer than the layer's spacing
+//! A notch between a new shape and a pin or another new shape of the same net,
+//! closer than the layer's spacing
 //! and facing each other over at least a wire width, is filled by one more
 //! `RECT` across the gap, in a wire of its own, if the fill lies in the net's
 //! layer guide. The search checks the joined conductor at the spacing tier
@@ -500,25 +502,32 @@ impl Guides {
             if let Some(coarse) = supply.layer(inputs.layer_name(layer)) {
                 neighbours[coarse] = via_neighbours(inputs, layer)
                     .into_iter()
-                    .filter_map(|other| supply.layer(inputs.layer_name(other)))
+                    .filter_map(|other| {
+                        supply.layer(inputs.layer_name(other)).map(|id| (id, other))
+                    })
                     .collect();
             }
         }
         for &net in unfinished {
             let cells = &mut self.nets[net];
-            // The first attempt implicitly opens one hop for a single-layer
-            // guide. The retry opens one more hop beyond that effective guide.
-            let single_layer = cells
+            // A single-layer guide already opens its first neighbours. For
+            // mixed guides, add a second hop only where a via can turn onto
+            // that layer without spanning a gap in the guide.
+            let single = cells
                 .first()
                 .is_some_and(|first| cells.iter().all(|c| c.layer == first.layer));
-            let hops = if single_layer { 2 } else { 1 };
-            for _ in 0..hops {
+            for hop in 0..2 {
                 let extra: Vec<_> = cells
                     .iter()
                     .flat_map(|cell| {
-                        neighbours[cell.layer].iter().map(|&layer| GuideCell {
-                            layer,
-                            rect: cell.rect,
+                        neighbours[cell.layer].iter().filter_map(|&(layer, graph)| {
+                            (hop == 0
+                                || single
+                                || cell_has_crossing(&inputs.layers[graph], cell.rect))
+                            .then_some(GuideCell {
+                                layer,
+                                rect: cell.rect,
+                            })
                         })
                     })
                     .collect();
@@ -540,6 +549,20 @@ impl Guides {
             .map(|(layer, count)| (layers[layer].clone(), count))
             .collect()
     }
+}
+
+/// Whether a track and a stop of the requested layer meet inside this GCell.
+fn cell_has_crossing(layer: &detailed::Layer, rect: Rect) -> bool {
+    let in_cell = |positions: &[i64], low, high| {
+        positions
+            .get(positions.partition_point(|&p| p < low))
+            .is_some_and(|&p| p <= high)
+    };
+    let (xs, ys) = match layer.direction {
+        detailed::Direction::Horizontal => (&layer.stops, &layer.tracks),
+        detailed::Direction::Vertical => (&layer.tracks, &layer.stops),
+    };
+    in_cell(xs, rect.x0, rect.x1) && in_cell(ys, rect.y0, rect.y1)
 }
 
 /// The other graph layers a via from graph layer `from` occupies.
@@ -1094,6 +1117,7 @@ fn access_wiring(
     let mut fills = access.shapes.as_slice();
     let mut end = [x, y];
     let mut extension = 0;
+    let mut path = Vec::new();
     if let Some(axis) = access.stub_axis(inputs.layers[layer].direction) {
         let (stroke, landing) = fills.split_first().expect("a stub has a stroke");
         let near = 2 * i128::from(end[axis]);
@@ -1110,18 +1134,21 @@ fn access_wiring(
         let stroke = &fills[0];
         fills = if end == [x, y] { &fills[..1] } else { &[] };
         extension = dbu(2 * i128::from(x.min(vx)) - stroke[0])?;
-    } else if let Some(contact) = inputs.pad_path_end(id) {
-        end = contact;
+    } else if let Some(contact) = inputs.pad_path(id) {
+        path = contact;
     }
     if end != [x, y] {
-        let points = [(x, y), (end[0], end[1])].map(|(x, y)| {
+        path.push(end);
+    }
+    if !path.is_empty() {
+        let points = std::iter::once([x, y]).chain(path).map(|[x, y]| {
             let mut p = point(x, y, &[]);
             p.extension = Some(extension);
             p
         });
         stubs.push(Route {
             status: RouteStatus::Routed,
-            segments: vec![segment(inputs.layer_name(layer), Vec::from(points))],
+            segments: vec![segment(inputs.layer_name(layer), points.collect())],
         });
     }
     if !fills.is_empty() || access.shapes.is_empty() {
@@ -1681,6 +1708,39 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_retry_reaches_a_parallel_layer_along_a_mixed_guide() {
+        let tech = crate::lef::parse(include_str!(
+            "../../tests/fixtures/sky130_like/technology.lef"
+        ))
+        .unwrap();
+        let design = def::parse(
+            "VERSION 5.8 ; DESIGN t ; UNITS DISTANCE MICRONS 1000 ;
+            DIEAREA ( 0 0 ) ( 2800 2800 ) ;
+            GCELLGRID X 0 DO 3 STEP 1400 ; GCELLGRID Y 0 DO 3 STEP 1400 ; END DESIGN",
+        )
+        .unwrap();
+        let inputs = inputs::derive(&design, &tech).unwrap();
+        let supply =
+            supply::supply(&design, &tech, 1, supply::PlacedObstructions::Included).unwrap();
+        let cell = |name, x| GuideCell {
+            layer: supply.layer(name).unwrap(),
+            rect: Rect {
+                x0: x,
+                y0: 0,
+                x1: x + 1400,
+                y1: 1400,
+            },
+        };
+        let guide = vec![cell("Lok", 0), cell("S1", 1400)];
+        let mut guides = Guides {
+            nets: vec![guide.clone(), guide.clone()],
+        };
+        guides.widen(&inputs, &supply, &BTreeSet::from([0]));
+        assert!(guides.nets[0].contains(&cell("S2", 0)));
+        assert_eq!(guides.nets[1], guide);
+    }
 
     #[test]
     fn the_json_counts_the_nets_it_does_not_list_and_totals_them() {

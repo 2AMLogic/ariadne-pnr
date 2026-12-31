@@ -46,25 +46,30 @@ def chain(design, work, directory, binaries):
     run, made, steps = stages(run, work, binaries, floorplan, settings, steps)
     if "route" in settings:
         top = floorplan["hdl_toplevel"]
-        driver.checker_submission(
-            run, submission, work, top,
-            reference=run / def_name("pins"), routed=run / def_name("route"),
-            netlist=run / "final.v", steps=steps,
-        )
-        # OpenRCX stamps its DATE header with wall time. Keep the original in
-        # build/rcx.spef and give the submitted copy a reproducible header.
-        spef = submission / "output.spef"
-        data, dates = re.subn(
-            rb'^\*DATE "[^"\r\n]*"$', b'*DATE "1970-01-01 00:00:00 UTC"', spef.read_bytes(), flags=re.M
-        )
-        if dates != 1:
-            sys.exit(f"expected a single SPEF date in {spef}")
-        spef.write_bytes(data)
-        steps["check"], report = driver.verdict("check", submission, binaries / "ariadne-check", work)
-        (submission / "report.json").write_text(report)
-        for name in ("output.gds", "output.spef", "request.json", "report.json"):
-            made.append(f"../submission/{name}")
+        check_routed(run, submission, work, binaries, top, made, steps)
     return run, made, steps
+
+
+def check_routed(run, submission, work, binaries, top, made, steps, *, pdk=None, **options):
+    """Merge and extract the final DEF, run the checker and compare its submission."""
+    driver.checker_submission(
+        run, submission, work, top,
+        reference=run / def_name("pins"), routed=run / def_name("route"),
+        netlist=run / "final.v", steps=steps, pdk=pdk, **options,
+    )
+    # OpenRCX stamps its DATE header with wall time. Keep the original in
+    # build/rcx.spef and give the submitted copy a reproducible header.
+    spef = submission / "output.spef"
+    data, dates = re.subn(
+        rb'^\*DATE "[^"\r\n]*"$', b'*DATE "1970-01-01 00:00:00 UTC"', spef.read_bytes(), flags=re.M
+    )
+    if dates != 1:
+        sys.exit(f"expected a single SPEF date in {spef}")
+    spef.write_bytes(data)
+    steps["check"], report = driver.verdict("check", submission, binaries / "ariadne-check", work, pdk=pdk)
+    (submission / "report.json").write_text(report)
+    for name in ("output.gds", "output.spef", "request.json", "report.json"):
+        made.append(f"../submission/{name}")
 
 
 def stages(run, work, binaries, floorplan, settings, steps):
@@ -84,11 +89,12 @@ def stages(run, work, binaries, floorplan, settings, steps):
         made.extend([def_name(name), f"{name}.json"])
 
     shape = floorplan["floorplan"]
+    tracks = ["--tracks", shape["tracks"]] if "tracks" in shape else []
     stage(
         "floorplan", "ariadne-init-floorplan",
         "--netlist", "netlist.v", "--top", top, "--site", shape["site"],
         "--utilization", str(shape["utilization_pct"]),
-        "--aspect-ratio", str(shape["aspect_ratio"]),
+        "--aspect-ratio", str(shape["aspect_ratio"]), *tracks,
         "--core-margin", str(shape["core_margin_um"]),
     )  # fmt: skip
     pins = settings["pins"]
@@ -208,72 +214,32 @@ def equivalence(run, work, top):
         sys.exit(f"klt equiv wrote no report; see {run}/logs/equiv.err")
 
 
-def run(design, work, binaries, *, build=None, settings_name="chain.json"):
-    """One attempt in a fresh directory. Publishes `<work>/<design>/chain.json`
-    once every stage reads in OpenROAD, `check_placement` passes every placed DEF,
-    `check_power_grid` passes both supplies on the final DEF, the netlists are
-    equivalent, any routed submission passes its checker and the two runs agree.
-    `build` runs the chain once, with the settings of `settings_name`."""
-    build = build or chain
-    if not (HERE / "designs" / design / settings_name).exists():
-        sys.exit(f"no chain settings for {design}")
-    settings = json.loads((HERE / "designs" / design / settings_name).read_text())
-    runs = work / design / "chain-runs"
-    runs.mkdir(parents=True, exist_ok=True)
-    attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=runs))
-    first, made, steps = build(design, work, attempt / "1", binaries)
-    second, _, repeat = build(design, work, attempt / "2", binaries)
-    different = [name for name in made if (first / name).read_bytes() != (second / name).read_bytes()]
-    if different:
-        sys.exit(f"two runs wrote different {', '.join(different)}; see {attempt}")
-
-    summary = {
-        "design": design,
-        "versions": {
-            "yosys": place.version(work, "yosys", "-V"),
-            "klt": place.version(work, "klt", "--version"),
-            "openroad": place.version(work, "openroad", "-version"),
-            "rustc": place.version(work, "rustc", "--version"),
-        },
-        "netlist_sha256": driver.sha256(first / "netlist.v"),
-        "stages": {},
-    }
-    sequence = STAGES if "route" in settings else PRE_ROUTE
+def verify_def(run, work, sequence, settings, top, steps):
+    summary = {"stages": {}}
     for stage in sequence:
-        _, findings = openroad(f"read-{stage}", "import-def.tcl", first, work, stage)
-        log = (first / "logs" / f"read-{stage}.out").read_text()
+        _, findings = openroad(f"read-{stage}", "import-def.tcl", run, work, stage)
+        log = (run / "logs" / f"read-{stage}.out").read_text()
         imported = re.search(r"^ARIADNE IMPORT OK (.+)$", log, re.M)
-        text = (first / def_name(stage)).read_text()
+        text = (run / def_name(stage)).read_text()
         result = {
-            "sha256": driver.sha256(first / def_name(stage)),
+            "sha256": driver.sha256(run / def_name(stage)),
             "components": place.def_count(text, "COMPONENTS"),
             "openroad_read": imported[1] if imported else "failed",
             "openroad_errors": sum(line.startswith("[ERROR") for line in findings),
             "openroad_diagnostics": findings[:20],
         }
         if stage in PLACED:
-            log, _ = openroad(f"check-{stage}", "check-placement.tcl", first, work, stage)
+            log, _ = openroad(f"check-{stage}", "check-placement.tcl", run, work, stage)
             result["check_placement"] = place.check_verdict(log)
         summary["stages"][stage] = result
 
     supplies = [supply["net"] for supply in settings["power"]["supplies"]]
-    summary["check_power_grid"] = power_grid("power-grid", "check-power.tcl", first, work, supplies, sequence[-1])
-    floorplan = settings.get("floorplan") or json.loads(
-        (HERE / "designs" / design / "floorplan.json").read_text()
-    )
-    top = floorplan["hdl_toplevel"]
-    steps["equiv"], summary["equivalence"] = equivalence(first, work, top)
-    if "route" in settings:
-        routing = json.loads((first / "route.json").read_text())
-        report = json.loads((first.parent / "submission" / "report.json").read_text())
-        summary["routing"] = routing["totals"]
-        summary["check"] = {"verdict": report["verdict"], "gates": driver.statuses(report)}
-    summary["repeat"] = {"files": made, "identical": True}
+    summary["check_power_grid"] = power_grid("power-grid", "check-power.tcl", run, work, supplies, sequence[-1])
+    steps["equiv"], summary["equivalence"] = equivalence(run, work, top)
+    return summary
 
-    result = json.dumps(summary, indent=2) + "\n"
-    (attempt / "times.json").write_text(json.dumps({"1": steps, "2": repeat}, indent=2) + "\n")
-    (attempt / "chain.json").write_text(result)
-    print(result, end="")
+
+def verification_failures(summary):
     failed = [
         f"OpenROAD did not read the {stage} DEF cleanly"
         for stage, found in summary["stages"].items()
@@ -288,10 +254,66 @@ def run(design, work, binaries, *, build=None, settings_name="chain.json"):
     failed += [f"check_power_grid {net}: {verdict}" for net, verdict in grids.items() if verdict != "passed"]
     if summary["equivalence"]["status"] != "equivalent":
         failed.append(f"klt equiv: {summary['equivalence']['status']}")
+    return failed
+
+
+def run(design, work, binaries, *, build=None, settings_name="chain.json", allow_unverified=False):
+    """One attempt in a fresh directory. Publishes `<work>/<design>/chain.json`
+    once every stage reads in OpenROAD, `check_placement` passes every placed DEF,
+    `check_power_grid` passes both supplies on the final DEF, the netlists are
+    equivalent, the routed checker verdict is accepted and the two runs agree.
+    `build` runs the chain once, with the settings of `settings_name`."""
+    build = build or chain
+    if not (HERE / "designs" / design / settings_name).exists():
+        sys.exit(f"no chain settings for {design}")
+    settings = json.loads((HERE / "designs" / design / settings_name).read_text())
+    runs = work / design / "chain-runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=runs))
+    first, made, steps = build(design, work, attempt / "1", binaries)
+    second, repeated_files, repeat = build(design, work, attempt / "2", binaries)
+    if made != repeated_files:
+        sys.exit(f"two runs listed different artifacts; see {attempt}")
+    different = [name for name in made if (first / name).read_bytes() != (second / name).read_bytes()]
+    if different:
+        sys.exit(f"two runs wrote different {', '.join(different)}; see {attempt}")
+
+    summary = {
+        "design": design,
+        "versions": {
+            "yosys": place.version(work, "yosys", "-V"),
+            "klt": place.version(work, "klt", "--version"),
+            "openroad": place.version(work, "openroad", "-version"),
+            "rustc": place.version(work, "rustc", "--version"),
+        },
+        "netlist_sha256": driver.sha256(first / "netlist.v"),
+    }
+    sequence = STAGES if "route" in settings else PRE_ROUTE
+    floorplan = settings.get("floorplan") or json.loads((HERE / "designs" / design / "floorplan.json").read_text())
+    top = floorplan["hdl_toplevel"]
+    summary.update(verify_def(first, work, sequence, settings, top, steps))
+    if "route" in settings:
+        summary["repeat_verification"] = verify_def(second, work, ["route"], settings, top, repeat)
+        routing = json.loads((first / "route.json").read_text())
+        report = json.loads((first.parent / "submission" / "report.json").read_text())
+        summary["routing"] = routing["totals"]
+        summary["check"] = {"verdict": report["verdict"], "gates": driver.statuses(report)}
+    summary["repeat"] = {
+        "files": made, "identical": True, "sha256": {name: driver.sha256(first / name) for name in made},
+    }
+
+    result = json.dumps(summary, indent=2) + "\n"
+    (attempt / "times.json").write_text(json.dumps({"1": steps, "2": repeat}, indent=2) + "\n")
+    (attempt / "chain.json").write_text(result)
+    print(result, end="")
+    failed = verification_failures(summary)
+    if "repeat_verification" in summary:
+        failed.extend(verification_failures(summary["repeat_verification"]))
     if "route" in settings:
         if summary["routing"]["unrouted"] or summary["routing"]["violations"]:
             failed.append("the route left unjoined terminals or violations")
-        if summary["check"]["verdict"] != "pass":
+        acceptable = {"pass", "unverified"} if allow_unverified else {"pass"}
+        if summary["check"]["verdict"] not in acceptable:
             failed.append(f"ariadne-check: {summary['check']['verdict']}")
     if failed:
         sys.exit(f"{'; '.join(failed)}; see {attempt}")

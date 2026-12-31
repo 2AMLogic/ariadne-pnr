@@ -3,6 +3,7 @@
     "hdl_toplevel": "counter",
     "floorplan": {
       "site": "GF018hv5v_mcu_sc7",
+      "tracks": "tracks.info",
       "utilization_pct": 40,
       "aspect_ratio": 1.0,
       "core_margin_um": 5.0
@@ -25,6 +26,19 @@
     "hor_layer": "Metal1",
     "ver_layer": "Metal2"
   },
+  "checker": {
+    "deck": "gf180mcu",
+    "cell_library": "gf180mcu_fd_sc_mcu7t5v0",
+    "corner": "tt_025C_5v00",
+    "layer_map": {
+      "Metal1": [34, 0], "Via1": [35, 0],
+      "Metal2": [36, 0], "Via2": [38, 0],
+      "Metal3": [42, 0], "Via3": [40, 0],
+      "Metal4": [46, 0], "Via4": [41, 0],
+      "Metal5": [81, 0]
+    }
+  },
+  "route": { "gcell_size_dbu": [7840, 7840] },
   "tap": {
     "macro": "gf180mcu_fd_sc_mcu7t5v0__filltie",
     "max_distance_dbu": 30000

@@ -18,6 +18,8 @@ mod cli;
 
 use ariadne_pnr::geometry::{Dbu, DbuScale};
 use ariadne_pnr::init_floorplan::{init_floorplan, Options, Outline};
+use ariadne_pnr::lef::{AxisValues, LayerKind, Technology};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -31,6 +33,7 @@ Usage: ariadne-init-floorplan --lef FILE [--lef FILE ...] --netlist FILE
                                | --die X0 Y0 X1 Y1 --core X0 Y0 X1 Y1)
 
   --lef FILE         LEF 5.8 files: the technology first, then the cells
+  --tracks FILE      platform track grid, one LAYER X|Y OFFSET PITCH per line (microns)
   --netlist FILE     mapped, flat Verilog netlist
   --top NAME         module of the netlist to floorplan
   --site NAME        LEF SITE of the rows
@@ -68,6 +71,7 @@ enum Shape {
 struct Args {
     lefs: Vec<PathBuf>,
     netlist: PathBuf,
+    tracks: Option<PathBuf>,
     def_out: PathBuf,
     output: Option<PathBuf>,
     top: String,
@@ -81,9 +85,64 @@ fn dbu(scale: DbuScale, flag: &str, text: &str) -> Result<Dbu, cli::Failure> {
         .map_err(|error| cli::Failure::Stage(format!("{flag} {text}: {error}")))
 }
 
+/// Override the routing grid for floorplan generation with a platform's tracks.info.
+fn platform_tracks(library: &mut Technology, text: &str) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for (line, raw) in text.lines().enumerate() {
+        let mut fields = raw.split('#').next().unwrap_or_default().split_whitespace();
+        let Some(name) = fields.next() else { continue };
+        let error = |reason: &str| format!("tracks line {}: {reason}", line + 1);
+        let (Some(axis @ ("X" | "Y")), Some(offset), Some(pitch), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(error("expected LAYER X|Y OFFSET PITCH"));
+        };
+        if !seen.insert((name, axis)) {
+            return Err(error("duplicate layer and axis"));
+        }
+        let microns = |s| {
+            library
+                .scale
+                .parse_microns(s)
+                .map_err(|e| error(&format!("{e}")))
+        };
+        let (offset, pitch) = (microns(offset)?, microns(pitch)?);
+        if pitch <= 0 {
+            return Err(error("pitch must be positive"));
+        }
+        let Some(LayerKind::Routing(routing)) = library
+            .layers
+            .iter_mut()
+            .find(|l| l.name == name)
+            .map(|l| &mut l.kind)
+        else {
+            return Err(error(&format!("{name} is not a routing layer")));
+        };
+        let pair = |v| match v {
+            AxisValues::One(v) => (v, v),
+            AxisValues::Two(x, y) => (x, y),
+        };
+        let (px, py) = pair(routing.pitch);
+        let (ox, oy) = routing.offset.map(pair).unwrap_or((px / 2, py / 2));
+        let replace = |x, y, value| {
+            if axis == "X" {
+                AxisValues::Two(value, y)
+            } else {
+                AxisValues::Two(x, value)
+            }
+        };
+        routing.pitch = replace(px, py, pitch);
+        routing.offset = Some(replace(ox, oy, offset));
+    }
+    Ok(())
+}
+
 /// Reads the inputs, makes the floorplan and writes the DEF and the report.
 fn run(args: &Args) -> Result<(), cli::Failure> {
-    let library = cli::library(&args.lefs)?;
+    let mut library = cli::library(&args.lefs)?;
+    if let Some(path) = &args.tracks {
+        platform_tracks(&mut library, &cli::read(path)?).map_err(cli::Failure::Stage)?;
+    }
     let netlist = cli::read(&args.netlist)?;
     let scale = library.scale;
     let outline = match &args.shape {
@@ -126,6 +185,7 @@ fn run(args: &Args) -> Result<(), cli::Failure> {
 fn parse_args() -> Result<Args, String> {
     let mut lefs = Vec::new();
     let (mut netlist, mut def_out, mut output) = (None, None, None);
+    let mut tracks = None;
     let (mut top, mut site) = (None, None);
     let (mut die, mut core) = (None, None);
     let (mut utilization_pct, mut aspect_ratio, mut core_margin) = (None, None, None);
@@ -139,6 +199,7 @@ fn parse_args() -> Result<Args, String> {
         };
         match flag.as_str() {
             "--lef" => lefs.push(PathBuf::from(cli::value(&flag, &mut arguments)?)),
+            "--tracks" => tracks = Some(PathBuf::from(cli::value(&flag, &mut arguments)?)),
             "--netlist" => netlist = Some(PathBuf::from(cli::value(&flag, &mut arguments)?)),
             "--def-out" => def_out = Some(PathBuf::from(cli::value(&flag, &mut arguments)?)),
             "--output" => output = Some(PathBuf::from(cli::value(&flag, &mut arguments)?)),
@@ -182,6 +243,7 @@ fn parse_args() -> Result<Args, String> {
     )?;
     Ok(Args {
         lefs,
+        tracks,
         netlist,
         def_out,
         output,

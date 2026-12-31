@@ -70,10 +70,12 @@ class Publication(unittest.TestCase):
             submission.mkdir()
             report = {"verdict": verdict, "gates": []}
             (submission / "report.json").write_text(json.dumps(report))
-            vias = 2 if different and directory.name == "2" else 1
+            second = directory.name == "2"
+            (submission / "output.spef").write_bytes(b"changed" if second and different == "spef" else b"extracted")
+            vias = 2 if second and different == "route" else 1
             totals = {"unrouted": unrouted, "violations": violations, "vias": vias}
             (run / "route.json").write_text(json.dumps({"totals": totals}))
-            return run, ["route.json", "../submission/report.json"], steps
+            return run, ["route.json", "../submission/output.spef", "../submission/report.json"], steps
 
         verdict, different = "pass", False
         unrouted, violations = 0, 0
@@ -81,13 +83,19 @@ class Publication(unittest.TestCase):
         with patch.object(chain, "power_grid", return_value=grids) as grid:
             chain.run("counter", self.work, None, build=build)
             self.assertEqual(grid.call_args.args[-1], "route")
-        previous = published.read_bytes()
         verdict = "unverified"
         with self.assertRaisesRegex(SystemExit, "ariadne-check: unverified"):
             chain.run("counter", self.work, None, build=build)
-        verdict, different = "pass", True
-        with self.assertRaisesRegex(SystemExit, "different route.json"):
-            chain.run("counter", self.work, None, build=build)
+        chain.run("counter", self.work, None, build=build, allow_unverified=True)
+        self.assertEqual(json.loads(published.read_text())["check"]["verdict"], "unverified")
+        previous = published.read_bytes()
+        verdict = "fail"
+        with self.assertRaisesRegex(SystemExit, "ariadne-check: fail"):
+            chain.run("counter", self.work, None, build=build, allow_unverified=True)
+        verdict = "pass"
+        for different, filename in (("route", "route.json"), ("spef", "../submission/output.spef")):
+            with self.subTest(filename), self.assertRaisesRegex(SystemExit, f"different {filename}"):
+                chain.run("counter", self.work, None, build=build)
         different = False
         for unrouted, violations in ((1, 0), (0, 1)):
             with self.subTest(unrouted=unrouted, violations=violations):

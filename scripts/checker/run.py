@@ -33,7 +33,14 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 MANIFEST = json.loads((HERE / "manifest.json").read_text())
-TOOLS = MANIFEST["tools"]
+TOOLS = MANIFEST["tools"].copy()
+# A local installation of the pinned ORFS image can supply the same binary
+# and platform files on hosts without a Docker daemon.
+ORFS_ROOT = os.environ.get("ARIADNE_ORFS_ROOT")
+if ORFS_ROOT:
+    for key, value in TOOLS.items():
+        if value.startswith("/OpenROAD-flow-scripts/"):
+            TOOLS[key] = str(Path(ORFS_ROOT).resolve() / value.removeprefix("/OpenROAD-flow-scripts/"))
 THREADS = 2
 PLACE_AND_ROUTE = ["klt", "place-and-route", "--backend", "local", "--threads", str(THREADS), "--format", "json"]
 
@@ -62,6 +69,13 @@ def openroad_shim(work):
     """An `openroad` that runs the pinned image and, when OPENROAD_CHECKER_PEAK
     names a file, appends the container's cgroup peak memory to it. Timing a
     wrapper from outside would measure only the Docker client."""
+    shim = work / "bin" / "openroad"
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    partial = shim.with_name(f"openroad.{os.getpid()}")
+    if ORFS_ROOT:
+        partial.symlink_to(Path(TOOLS["openroad_binary"]).resolve(strict=True))
+        partial.replace(shim)
+        return
     mounts = [Path("/tmp")]
     pdk = pdk_root().resolve()
     if pdk.is_dir():
@@ -72,10 +86,7 @@ def openroad_shim(work):
     cache.mkdir(parents=True, exist_ok=True)
     mounts.append(cache)
     volumes = " ".join(f"-v '{m}:{m}'" for m in mounts)
-    shim = work / "bin" / "openroad"
-    shim.parent.mkdir(parents=True, exist_ok=True)
     # Replaced by rename, so that a run of the other design never sees half of it.
-    partial = shim.with_name(f"openroad.{os.getpid()}")
     partial.write_text(
         f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -113,7 +124,7 @@ def measured(name, command, cwd, work, allowed=(0,), *, extra_env=None):
     times = logs / f"{name}.time"
     with open(logs / f"{name}.out", "wb") as out, open(logs / f"{name}.err", "wb") as err:
         status = subprocess.run(
-            ["/usr/bin/time", "-f", "%e %M", "-o", str(times), *command],
+            ["time", "-f", "%e %M", "-o", str(times), *command],
             cwd=cwd,
             env=environment(work, peak) | (extra_env or {}),
             stdout=out,
@@ -152,7 +163,7 @@ def physical_liberty(lef, liberty):
     """A Liberty library of the LEF macros that have supply pins alone and that
     the PDK's Liberty leaves out (fillers and well taps), so that the checker
     can tell they hold no logic."""
-    described = set(re.findall(r'cell \("([^"]+)"\)', liberty))
+    described = set(re.findall(r'\bcell\s*\(\s*"?([^()"\s]+)"?\s*\)', liberty))
     cells = []
     for name, body in re.findall(r"^MACRO (\S+)\n(.*?)^END \1\s*$", lef, re.M | re.S):
         uses = [
@@ -320,9 +331,12 @@ def baseline(design, work):
     print(json.dumps(summary, indent=2))
 
 
-def verdict(name, directory, checker, work):
+def verdict(name, directory, checker, work, *, pdk=None):
     """Run the checker on `directory`, returning its measurement and report."""
-    step, out = measured(name, [str(checker), "request.json"], directory, work, allowed=(0, 1, 3))
+    step, out = measured(
+        name, [str(checker), "request.json"], directory, work, allowed=(0, 1, 3),
+        extra_env={"PDK": pdk} if pdk else None,
+    )
     return step, out
 
 
@@ -506,7 +520,8 @@ def engine_attempt(design, work, attempt, engine_binary, checker):
     return summary
 
 
-def checker_submission(run, submission, work, top, *, reference, routed, netlist, steps):
+def checker_submission(run, submission, work, top, *, reference, routed, netlist, steps,
+                       check_request=None, pdk=None, rules=None, output_dbu_um=None):
     """Assemble the checker inputs from an engine result. The reference DEF
     places the input ports, and the output netlist describes the final cells."""
     for name, source in (
@@ -524,13 +539,16 @@ def checker_submission(run, submission, work, top, *, reference, routed, netlist
     shutil.copyfile(routed, merge_dir / "routed.def")
     logs = run / "logs"
     merge = merge_dir / "merge.json"
+    check_request = check_request or request(top)
+    sta = check_request["metrics"]["sta"]
     merge.write_text(
         json.dumps(
             {
                 "schema": "klt.place-and-route.request/1",
                 "engine": "openroad",
                 "hdl_toplevel": top,
-                "pdk": {"cell_library": "sky130_fd_sc_hd", "corner": "tt_025C_1v80"},
+                "pdk": {key: sta[key] for key in ("cell_library", "corner")},
+                **({"output_dbu_um": output_dbu_um} if output_dbu_um else {}),
             }
         )
     )
@@ -538,7 +556,7 @@ def checker_submission(run, submission, work, top, *, reference, routed, netlist
         status = subprocess.run(
             ["klt", "place-and-route", "--format", "json", "merge.json", "--from-def", "routed.def"],
             cwd=merge_dir,
-            env=environment(work),
+            env=environment(work) | ({"PDK": pdk} if pdk else {}),
             stdout=out,
             stderr=err,
         ).returncode
@@ -554,12 +572,12 @@ def checker_submission(run, submission, work, top, *, reference, routed, netlist
             "OPENROAD_CHECKER_TECH_LEF": str(submission / "tech.lef"),
             "OPENROAD_CHECKER_CELL_LEF": str(submission / "cells.lef"),
             "OPENROAD_CHECKER_DEF": str(routed),
-            "OPENROAD_CHECKER_RULES": TOOLS["rcx_rules"],
+            "OPENROAD_CHECKER_RULES": str(rules or TOOLS["rcx_rules"]),
             "OPENROAD_CHECKER_OUT": str(run / "rcx.spef"),
         },
     )
     shutil.copyfile(run / "rcx.spef", submission / "output.spef")
-    (submission / "request.json").write_text(json.dumps(request(top), indent=2) + "\n")
+    (submission / "request.json").write_text(json.dumps(check_request, indent=2) + "\n")
     return repairs
 
 

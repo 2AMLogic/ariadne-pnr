@@ -2005,6 +2005,48 @@ fn via_access_requires_a_landing_pad_in_contact_with_the_pin() {
         .all(|s| s.points.len() == 1));
 }
 
+/// A large via pad and a port may overlap at their corners without
+/// providing a wire-width connection on that layer.
+#[test]
+fn a_via_attachment_requires_a_full_width_join_to_the_pin() {
+    let design = format!(
+        "{HEADER}{TRACKS}PINS 1 ; - p + NET n + LAYER M1 ( 200 240 ) ( 360 390 )
+         + PLACED ( 0 0 ) N ; END PINS NETS 1 ; - n ( PIN p ) ; END NETS END DESIGN"
+    );
+    let tech = TECH.replace("SPACING 0.14 ;", "SPACING 0.01 ;");
+    let inputs = derive_from(&design, &tech).unwrap();
+    let choices = &terminal(&inputs, "n", "PIN p").access;
+    let at_pad = |a: &Access| a.kind == AccessKind::Via && a.node == node(1, 140, 170);
+    let candidate = choices.iter().position(at_pad).unwrap();
+    // The pad spans (55,85) to (225,255). The 25 by 15 DBU overlap needs
+    // a landing that holds the full 140 DBU wire on both sides of the join.
+    assert!(choices[candidate].shapes.contains(&[140, 200, 680, 760]));
+    let selected = Move::Access(AccessId {
+        net: 0,
+        terminal: 0,
+        candidate,
+    });
+    let wires = flow::wiring(&inputs, &[vec![selected]]).unwrap();
+    let path = &wires[0][0].segments[0].points;
+    assert_eq!(
+        path.iter().map(|p| p.location).collect::<Vec<_>>(),
+        [(140, 170), (140, 310), (200, 310)]
+    );
+    // Metal in the added corner blocks this candidate, even though it
+    // leaves the original pad and pin unobstructed.
+    let blocked = design.replace(
+        "NETS 1 ;",
+        "BLOCKAGES 1 ; - LAYER M1 RECT ( 260 135 ) ( 270 145 ) ; END BLOCKAGES NETS 1 ;",
+    );
+    let blocked = derive_from(&blocked, &tech).unwrap();
+    assert!(!blocked
+        .nets
+        .iter()
+        .flat_map(|net| &net.terminals)
+        .flat_map(|pin| &pin.access)
+        .any(at_pad));
+}
+
 /// A pad reaches beyond its track stop. Keep its checked rectangle, but
 /// give an extractor a path endpoint on the pin even when no via is taken.
 #[test]

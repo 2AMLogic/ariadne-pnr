@@ -58,6 +58,12 @@ class EngineRun(unittest.TestCase):
         run.engine("counter", self.work, self.binary, None)
         return json.loads(self.result.read_text())
 
+    def test_physical_liberty_skips_cells_declared_with_bare_or_quoted_names(self):
+        lef = "".join(f"MACRO {cell}\n  PIN VDD\n    USE POWER ;\n  END VDD\nEND {cell}\n"
+                      for cell in ("bare", "quoted", "absent"))
+        physical = run.physical_liberty(lef, 'library(l) { cell(bare) {} cell ("quoted") {} }')
+        self.assertEqual(physical, 'library (physical_only) {\n  cell ("absent") { }\n}\n')
+
     def test_only_an_identified_stage_error_is_a_completed_stop(self):
         for stage in ("place", "route"):
             message = f"place_route: {stage}: work limit\n{stage} (Debug): WorkLimit"
