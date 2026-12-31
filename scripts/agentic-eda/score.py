@@ -360,16 +360,8 @@ def measure_image(args):
     os.remove(log)
 
 
-def score_openroad(layout, args, mounts, log_dir, variant):
+def score_openroad(layout, args, mounts, log_dir, variant, lefs, libs):
     """One OpenROAD session on the layout under one constraints file."""
-    lefs, libs, missing = collateral(
-        layout["node"], layout["masters"], design_dir(layout["node"], layout["design"])
-    )
-    if missing:
-        return unverified(
-            "the pinned platform cannot supply %s, and the library the layout "
-            "was built against is not released" % ", ".join(missing)
-        )
     # The headline file writes where earlier scores kept their reports; each
     # further constraints file gets a directory of its own.
     tag = "" if variant["label"] == variant["headline"] else "-" + variant["label"]
@@ -947,7 +939,7 @@ def recount(layout, args, mounts, log_dir, text):
     return guest + "/def-recounted.def", record
 
 
-def openroad_scores(layout, args, mounts, log_dir):
+def openroad_scores(layout, args, mounts, log_dir, lefs, libs, missing):
     """OpenROAD under each constraints file; the first is the headline.
 
     Each file gets its own session: reading a second constraints file into a
@@ -957,9 +949,6 @@ def openroad_scores(layout, args, mounts, log_dir):
     """
     # The models come first: without them no constraint can be applied, and
     # that is the reason to report.
-    _, _, missing = collateral(
-        layout["node"], layout["masters"], design_dir(layout["node"], layout["design"])
-    )
     if missing:
         return unverified(
             "the pinned platform cannot supply %s, and the library the layout "
@@ -991,12 +980,12 @@ def openroad_scores(layout, args, mounts, log_dir):
                 else recount.get("reason", "rescale_def.py wrote no copy"),
             )
         )
-    headline = score_openroad(layout, args, mounts, log_dir, files[0])
+    headline = score_openroad(layout, args, mounts, log_dir, files[0], lefs, libs)
     headline["clock"] = record
     if headline["status"] == "verified" and len(files) > 1:
         headline["variants"] = {}
         for variant in files[1:]:
-            extra = score_openroad(layout, args, mounts, log_dir, variant)
+            extra = score_openroad(layout, args, mounts, log_dir, variant, lefs, libs)
             if extra["status"] == "verified":
                 extra = {
                     "status": "verified",
@@ -1032,7 +1021,7 @@ def score(layout, args):
     os.rename(stats_path, stats_path + ".no-lef")
     layout["masters"] = load(stats_path + ".no-lef")["instances"]["by_master"]
     directory = design_dir(layout["node"], layout["design"])
-    lefs, _, missing = collateral(layout["node"], layout["masters"], directory)
+    lefs, libs, missing = collateral(layout["node"], layout["masters"], directory)
     # Every macro LEF the platform has goes to the area sum; the masters the
     # library lacks are then reported inside the result.
     macro_lefs = sorted(
@@ -1075,7 +1064,9 @@ def score(layout, args):
             )
             layout["def_scored_guest"] = scored
         tools = {
-            "openroad": openroad_scores(layout, args, mounts, log_dir),
+            "openroad": openroad_scores(
+                layout, args, mounts, log_dir, lefs, libs, missing
+            ),
             "klayout": (
                 unverified("not requested (--skip-klayout)")
                 if args.skip_klayout
