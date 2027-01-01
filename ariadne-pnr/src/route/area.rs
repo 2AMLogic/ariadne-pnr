@@ -401,12 +401,13 @@ pub(super) fn patches(
     };
     let (old_names, new_names) = (names(input), names(routed));
     let old: BTreeSet<(&str, usize, Rect)> = draw(input)?
+        .0
         .iter()
         // A pin's shape that only the route's pad repeats was not wiring.
         .filter(|m| m.wired)
         .map(|m| (old_names[m.net].as_str(), m.layer, m.rect))
         .collect();
-    let metal = draw(routed)?;
+    let (metal, other_widths) = draw(routed)?;
     let net_of: HashMap<&str, usize> = new_names
         .iter()
         .enumerate()
@@ -466,13 +467,16 @@ pub(super) fn patches(
     }
     let mut notch_budget = super::inputs::MAX_SHAPE_PROBES;
     let mut by_net: HashMap<usize, Vec<Metal>> = HashMap::new();
-    for &m in &metal {
-        index.push(Shape {
-            layer: m.layer,
-            rect: m.rect,
-            rule_width: m.rule_width,
-            net: Some(m.net),
-        });
+    for (at, &m) in metal.iter().enumerate() {
+        let others = other_widths.get(&at).into_iter().flatten().copied();
+        for rule_width in std::iter::once(m.rule_width).chain(others) {
+            index.push(Shape {
+                layer: m.layer,
+                rect: m.rect,
+                rule_width,
+                net: Some(m.net),
+            });
+        }
         by_net.entry(m.net).or_default().push(m);
     }
     let die = routed

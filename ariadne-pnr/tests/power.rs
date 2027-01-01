@@ -1012,6 +1012,111 @@ fn spacing_ranges_keep_rails_clear_of_foreign_wires() {
     }
 }
 
+/// The design with the metal of its pin `in_a` replaced by a polygon.
+fn polygon_pin(layer: &str, outline: &str, x: i64, y: i64) -> String {
+    replaced(
+        DESIGN,
+        "+ LAYER S1 ( -70 -70 ) ( 70 70 )
+      + PLACED ( 210 -1330 ) N ;",
+        &format!("+ POLYGON {layer} {outline} + PLACED ( {x} {y} ) N ;"),
+    )
+}
+
+#[test]
+fn a_polygon_pin_keeps_its_width_however_its_outline_is_split() {
+    let request = Request::parse_json(REQUEST).unwrap();
+    // The bottom S2 rail ends at y=140. A vertex on a straight side cuts the
+    // pin into slabs narrower than the pin.
+    let refused = |outline: &str, gap: i64| {
+        let pin = polygon_pin("S2", outline, 5000, 140 + gap);
+        match range_grid("S2", "0.30", &pin, &request) {
+            Ok(_) => false,
+            Err(PowerError::Obstructed { obstacle, .. }) => {
+                assert!(obstacle.contains("280 DBU") && obstacle.contains("n1"));
+                true
+            }
+            Err(other) => panic!("{other}"),
+        }
+    };
+    // 400 wide, inside the range. Its slabs are 200 high.
+    for outline in [
+        "( 0 0 ) ( 400 0 ) ( 400 400 ) ( 0 400 )",
+        "( 0 0 ) ( 400 0 ) ( 400 200 ) ( 400 400 ) ( 0 400 )",
+    ] {
+        for (gap, expected) in [(200, true), (279, true), (280, false)] {
+            assert_eq!(refused(outline, gap), expected, "{outline} at {gap}");
+        }
+    }
+    // 700 wide, above the range. Its slabs are 350 high, inside the range.
+    for outline in [
+        "( 0 0 ) ( 700 0 ) ( 700 700 ) ( 0 700 )",
+        "( 0 0 ) ( 700 0 ) ( 700 350 ) ( 700 700 ) ( 0 700 )",
+    ] {
+        assert!(!refused(outline, 200), "{outline}");
+    }
+}
+
+#[test]
+fn coincident_strokes_each_keep_their_width() {
+    let request = Request::parse_json(REQUEST).unwrap();
+    // Both draw the same 700 by 300 rectangle, whose lower edge is `gap`
+    // above the rail. Only the first is as wide as the range allows.
+    let refused = |strokes: &[i64], gap: i64| {
+        let low = 140 + gap;
+        let strokes: Vec<String> = strokes
+            .iter()
+            .map(|width| match width {
+                300 => format!("S2 300 ( 5000 {0} ) ( 5700 {0} )", low + 150),
+                _ => format!("S2 {width} ( 5350 {low} ) ( 5350 {} )", low + 300),
+            })
+            .collect();
+        let routed = replaced(
+            DESIGN,
+            "NETS 2 ;",
+            &format!(
+                "SPECIALNETS 1 ; - aux + ROUTED {} ; END SPECIALNETS NETS 2 ;",
+                strokes.join(" NEW ")
+            ),
+        );
+        match range_grid("S2", "0.30", &routed, &request) {
+            Ok(_) => false,
+            Err(PowerError::Obstructed { obstacle, .. }) => {
+                assert!(obstacle.contains("280 DBU") && obstacle.contains("aux"));
+                true
+            }
+            Err(other) => panic!("{other}"),
+        }
+    };
+    for strokes in [&[300][..], &[300, 700], &[700, 300], &[700, 300, 700]] {
+        for (gap, expected) in [(200, true), (279, true), (280, false)] {
+            assert_eq!(refused(strokes, gap), expected, "{strokes:?} at {gap}");
+        }
+    }
+    assert!(!refused(&[700], 200));
+}
+
+#[test]
+fn power_patches_clear_the_spacing_range_of_a_split_polygon_pin() {
+    let request = Request::parse_json(&stacked_request()).unwrap();
+    let gap = |outline: &str| {
+        let pin = polygon_pin("S1", outline, 1600, 4380);
+        let out = range_grid("S1", "0.30", &pin, &request).unwrap();
+        let patch = out.design.special_nets[0].routes[0]
+            .segments
+            .iter()
+            .find(|s| s.layer == "S1" && s.points.len() == 2)
+            .expect("S1 patch");
+        4380 - patch.points[1].location.1
+    };
+    let whole = gap("( 0 0 ) ( 1000 0 ) ( 1000 400 ) ( 0 400 )");
+    assert!(whole >= 280);
+    let split = gap("( 0 0 ) ( 1000 0 ) ( 1000 200 ) ( 1000 400 ) ( 0 400 )");
+    assert_eq!(split, whole);
+    // 700 wide in 350-high slabs leaves the patch where it was.
+    let wide = gap("( 0 0 ) ( 1000 0 ) ( 1000 350 ) ( 1000 700 ) ( 0 700 )");
+    assert_eq!(wide, 200);
+}
+
 #[test]
 fn power_patches_clear_the_spacing_range_of_nearby_metal() {
     let request = Request::parse_json(&stacked_request()).unwrap();

@@ -84,6 +84,8 @@
 //! nets, and the interior of cell `OBS` shapes. On routing layers the grid
 //! checks simple `SPACING d RANGE lo hi` rules against those shapes and layer
 //! blockages. Either width can trigger a rule, including both endpoints.
+//! A polygon has the width of its bounding box's shorter side, and a
+//! rectangle that wires or pins of several widths draw has each of them.
 //! The greatest applicable distance is sufficient on either axis.
 //!
 //! # Minimum area

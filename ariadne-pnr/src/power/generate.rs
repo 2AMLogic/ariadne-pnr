@@ -1201,14 +1201,18 @@ fn foreign(design: &Design, technology: &Technology, request: &Request) -> Resul
         unsupported(format!("cannot read the metal of {net}: {reason}"))
     })?;
     for shape in metal {
-        found.push(Foreign {
-            layer: layer_index(technology, shape.layer)?,
-            rect: shape.rect,
-            rule_width: shape.rule_width,
-            allowed: request.supplies.iter().position(|s| s.net == shape.net),
-            conducts: true,
-            name: format!("the metal of net {}", shape.net),
-        });
+        let layer = layer_index(technology, shape.layer)?;
+        let allowed = request.supplies.iter().position(|s| s.net == shape.net);
+        for rule_width in std::iter::once(shape.rule_width).chain(shape.other_widths) {
+            found.push(Foreign {
+                layer,
+                rect: shape.rect,
+                rule_width,
+                allowed,
+                conducts: true,
+                name: format!("the metal of net {}", shape.net),
+            });
+        }
     }
     Ok(found)
 }
