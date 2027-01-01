@@ -2398,6 +2398,59 @@ fn off_track_via_pads_close_or_clear_the_notch_between_their_pins() {
     }
 }
 
+#[test]
+fn a_notch_fill_never_touches_another_net_on_a_layer_with_only_ranges() {
+    // The pins are 150 apart where 280 is required. Neither the 150-wide
+    // fill, the 360-wide metal it joins nor the 200-wide stripe is in a
+    // range, so no spacing applies between them. Contact is still a short.
+    let tech = TECH.replacen(
+        "WIDTH 0.17 ; SPACING 0.17 ;",
+        "WIDTH 0.17 ; SPACING 0.10 RANGE 0.17 0.18 ; SPACING 0.28 RANGE 0.30 0.32 ;",
+        1,
+    );
+    assert_ne!(tech, TECH);
+    for (y, drawn) in [(1204, false), (1205, false), (1206, true)] {
+        let design = format!(
+            "{HEADER}TRACKS Y 20 DO 9 STEP 400 LAYER Li ;
+             TRACKS X 140 DO 7 STEP 440 LAYER M1 ;
+             TRACKS Y 340 DO 5 STEP 680 LAYER M2 ;
+             PINS 2 ;
+             - a + NET n + LAYER Li ( -150 -180 ) ( 150 180 ) + FIXED ( 635 1020 ) N ;
+             - b + NET n + LAYER Li ( -85 -85 ) ( 85 85 ) + FIXED ( 1020 1020 ) N ;
+             END PINS
+             BLOCKAGES 2 ;
+             - LAYER Li RECT ( 0 400 ) ( 3000 650 ) ;
+             - LAYER Li RECT ( 0 1390 ) ( 3000 1650 ) ;
+             END BLOCKAGES
+             SPECIALNETS 1 ;
+             - vdd + USE POWER + ROUTED Li 200 ( 800 {y} ) ( 830 {y} ) ;
+             END SPECIALNETS
+             NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN"
+        );
+        // The fill tops out at y=1105 and the stripe starts at y - 100.
+        let fill = "RECT ( 0 0 150 170 )";
+        match flow::route(
+            &def::parse(&design).unwrap(),
+            &library(&tech),
+            &flow::Options::default(),
+        ) {
+            Ok(out) => {
+                let text = def::write(&out.design).unwrap();
+                assert_eq!(text.contains(fill), drawn, "stripe at {y}: {text}");
+                let part = def_geometry(&tech, None, &out.design);
+                assert_eq!(
+                    part.status(),
+                    check::Status::Pass,
+                    "stripe at {y}: {:?}",
+                    part.findings
+                );
+            }
+            Err(flow::Error::Unrouted { .. }) => assert!(!drawn, "stripe at {y} is refused"),
+            Err(error) => panic!("stripe at {y}: {error}"),
+        }
+    }
+}
+
 /// How a pad or a pin is cut into rectangles does not change its metal, so
 /// it must not change the join.
 #[test]

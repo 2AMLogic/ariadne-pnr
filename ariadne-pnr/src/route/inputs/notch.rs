@@ -124,7 +124,9 @@ impl<Owner: Eq + Copy> Field<Owner> {
                 let joined =
                     rule.between_widths(component.width, self.components[self.group[j]].width);
                 let spacing = original.max(joined);
-                if dx >= spacing || dy >= spacing {
+                // A zero spacing still forbids contact between different nets.
+                let least = spacing.max(i128::from(net != other_net));
+                if dx >= least || dy >= least {
                     continue;
                 }
                 // An unchanged pair of original shapes was checked when the
@@ -303,5 +305,50 @@ mod tests {
         };
         assert!(!clear(&bounded, 899, 800));
         assert!(clear(&bounded, 900, 800));
+    }
+
+    #[test]
+    fn a_zero_spacing_still_forbids_contact_with_another_net() {
+        let shape = |net, rect| Shape {
+            layer: 1,
+            rect,
+            rule_width: rect_width(rect),
+            net: Some(net),
+        };
+        let fill = [40, 0, 300, 800];
+        let metal = [
+            shape(0, [0, 0, 40, 800]),
+            shape(0, fill),
+            shape(0, [300, 0, 340, 800]),
+        ];
+        // No width here is in the range, so it asks for no distance.
+        let rule = RoutingSpacing {
+            ranges: vec![crate::lef::SpacingRange {
+                distance: 280,
+                min_width: 300,
+                max_width: 320,
+            }],
+            ..RoutingSpacing::default()
+        };
+        // Against the right edge of the joined metal, then its corner.
+        for (x, y, clear) in [
+            (340, 0, false),
+            (340, 800, false),
+            (341, 0, true),
+            (341, 801, true),
+        ] {
+            assert_eq!(
+                area_patch_clear(
+                    &metal,
+                    0,
+                    &[(0, fill)],
+                    shape(1, [x, y, x + 800, y + 800]),
+                    &rule,
+                    &mut super::super::MAX_SHAPE_PROBES.clone(),
+                ),
+                clear,
+                "at ({x}, {y})"
+            );
+        }
     }
 }
