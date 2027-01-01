@@ -28,6 +28,8 @@ pub enum WriteError {
     },
     /// A pin `PORT` has no shape.
     EmptyPinPort,
+    /// A `DESIGNRULEWIDTH` of a pin shape or a blockage is negative.
+    NegativeRuleWidth,
     /// Explicit net order does not account for each regular and special record.
     InvalidNetOrder,
     /// A route has no wire, or a wire has no point.
@@ -70,6 +72,7 @@ impl fmt::Display for WriteError {
             }
             Self::InvalidNetOrder => f.write_str("net order does not match the net records"),
             Self::EmptyPinPort => f.write_str("a pin PORT needs at least one shape"),
+            Self::NegativeRuleWidth => f.write_str("DESIGNRULEWIDTH must not be negative"),
             Self::EmptyRoute => f.write_str("a route needs a wire and a wire needs a point"),
             Self::RegularNetWidth => f.write_str("a regular net wire has no width"),
             Self::EmptyBlockage => f.write_str("a blockage needs at least one shape"),

@@ -120,18 +120,19 @@ impl<Owner: Eq + Copy> Field<Owner> {
                 }
                 let (other_net, other) = self.metal[j];
                 let (dx, dy) = gap(&shape.rect, &other.rect);
-                let spacing =
-                    rule.for_width(component.width.max(self.components[self.group[j]].width));
-                if dx >= spacing || dy >= spacing {
+                let original = rule.between(&shape, &other);
+                let joined =
+                    rule.between_widths(component.width, self.components[self.group[j]].width);
+                let spacing = original.max(joined);
+                // A zero spacing still forbids contact between different nets.
+                let least = spacing.max(i128::from(net != other_net));
+                if dx >= least || dy >= least {
                     continue;
                 }
                 // An unchanged pair of original shapes was checked when the
                 // moves were selected. Only new metal or a higher tier can
                 // introduce a spacing violation.
-                if i < self.first_fill
-                    && j < self.first_fill
-                    && spacing == rule.between(&shape, &other)
-                {
+                if i < self.first_fill && j < self.first_fill && spacing == original {
                     continue;
                 }
                 if net != other_net || id != self.group[j] {
@@ -277,18 +278,77 @@ mod tests {
         let rule = RoutingSpacing {
             baseline: 320,
             increases: vec![(300, 560)],
+            ..RoutingSpacing::default()
         };
-        let clear = |x| {
+        let clear = |rule, x: i128, width: i128| {
             area_patch_clear(
                 &metal,
                 0,
                 &[(0, fill)],
-                shape(1, rect(x, x + 40)),
-                &rule,
+                shape(1, rect(x, x + width)),
+                rule,
                 &mut super::super::MAX_SHAPE_PROBES.clone(),
             )
         };
-        assert!(!clear(899));
-        assert!(clear(900));
+        assert!(!clear(&rule, 899, 40));
+        assert!(clear(&rule, 900, 40));
+        // Only the joined 170-DBU conductor matches. The later patch is
+        // wider than the upper bound, and each piece alone is narrower.
+        let bounded = RoutingSpacing {
+            baseline: 320,
+            ranges: vec![crate::lef::SpacingRange {
+                distance: 280,
+                min_width: 150,
+                max_width: 200,
+            }],
+            ..RoutingSpacing::default()
+        };
+        assert!(!clear(&bounded, 899, 800));
+        assert!(clear(&bounded, 900, 800));
+    }
+
+    #[test]
+    fn a_zero_spacing_still_forbids_contact_with_another_net() {
+        let shape = |net, rect| Shape {
+            layer: 1,
+            rect,
+            rule_width: rect_width(rect),
+            net: Some(net),
+        };
+        let fill = [40, 0, 300, 800];
+        let metal = [
+            shape(0, [0, 0, 40, 800]),
+            shape(0, fill),
+            shape(0, [300, 0, 340, 800]),
+        ];
+        // No width here is in the range, so it asks for no distance.
+        let rule = RoutingSpacing {
+            ranges: vec![crate::lef::SpacingRange {
+                distance: 280,
+                min_width: 300,
+                max_width: 320,
+            }],
+            ..RoutingSpacing::default()
+        };
+        // Against the right edge of the joined metal, then its corner.
+        for (x, y, clear) in [
+            (340, 0, false),
+            (340, 800, false),
+            (341, 0, true),
+            (341, 801, true),
+        ] {
+            assert_eq!(
+                area_patch_clear(
+                    &metal,
+                    0,
+                    &[(0, fill)],
+                    shape(1, [x, y, x + 800, y + 800]),
+                    &rule,
+                    &mut super::super::MAX_SHAPE_PROBES.clone(),
+                ),
+                clear,
+                "at ({x}, {y})"
+            );
+        }
     }
 }

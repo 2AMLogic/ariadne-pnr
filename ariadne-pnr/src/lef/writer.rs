@@ -8,6 +8,10 @@ use std::fmt;
 pub enum WriteError {
     InvalidName(String),
     InvalidLefScale(i64),
+    InvalidSpacingRange {
+        layer: String,
+        reason: &'static str,
+    },
     InvalidSpacingTable {
         layer: String,
         reason: &'static str,
@@ -53,7 +57,8 @@ impl fmt::Display for WriteError {
             Self::InvalidLefScale(scale) => {
                 write!(f, "{scale} is not a LEF 5.8 database conversion factor")
             }
-            Self::InvalidSpacingTable { layer, reason } => write!(f, "layer {layer}: {reason}"),
+            Self::InvalidSpacingRange { layer, reason }
+            | Self::InvalidSpacingTable { layer, reason } => write!(f, "layer {layer}: {reason}"),
             Self::DuplicateLayer(name) => write!(f, "duplicate LAYER {name}"),
             Self::DuplicateSite(name) => write!(f, "duplicate SITE {name}"),
             Self::DuplicateMacro(name) => write!(f, "duplicate MACRO {name}"),
@@ -271,6 +276,19 @@ fn routing(
     }
     for &spacing in &wire.spacing {
         lines.push(format!("  SPACING {} ;", scale.format_microns(spacing)?));
+    }
+    for rule in &wire.spacing_ranges {
+        rule.validate()
+            .map_err(|reason| WriteError::InvalidSpacingRange {
+                layer: name.to_owned(),
+                reason,
+            })?;
+        lines.push(format!(
+            "  SPACING {} RANGE {} {} ;",
+            scale.format_microns(rule.distance)?,
+            scale.format_microns(rule.min_width)?,
+            scale.format_microns(rule.max_width)?,
+        ));
     }
     if let Some(table) = &wire.spacing_table {
         table

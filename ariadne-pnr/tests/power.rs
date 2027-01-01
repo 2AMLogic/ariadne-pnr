@@ -933,6 +933,502 @@ fn layers_further_apart_are_joined_by_a_stack_of_vias() {
     assert_eq!(patched[..plain.len()], plain);
 }
 
+fn range_grid(
+    layer: &str,
+    min: &str,
+    input: &str,
+    request: &Request,
+) -> Result<Outcome, PowerError> {
+    let source = replaced(
+        TECH,
+        &format!("END {layer}\n"),
+        &format!("  SPACING 0.28 RANGE {min} 0.60 ;\nEND {layer}\n"),
+    );
+    let mut tech = lef::parse(&source).unwrap();
+    lef::load_cells(CELLS, &mut tech).unwrap();
+    generate(&design(input), &tech, request)
+}
+
+#[test]
+fn spacing_ranges_separate_opposite_straps() {
+    let mut request = Request::parse_json(REQUEST).unwrap();
+    // S3 straps are 300 wide. VPWR is centred at x=2100.
+    for gap in [200, 279, 280] {
+        request.straps[1].offset = 2400 + gap;
+        let out = range_grid("S3", "0.30", DESIGN, &request);
+        if gap < 280 {
+            assert!(
+                matches!(out, Err(PowerError::Obstructed { ref obstacle, .. })
+                if obstacle.contains("VGND") && obstacle.contains("280 DBU")),
+                "{out:?}"
+            );
+        } else {
+            out.unwrap();
+        }
+        range_grid("S3", "0.301", DESIGN, &request).unwrap();
+    }
+}
+
+#[test]
+fn spacing_ranges_keep_rails_clear_of_foreign_wires() {
+    let mut request = Request::parse_json(REQUEST).unwrap();
+    // A ten-DBU stroke still has its stated width of 300. Its lower edge
+    // is 200 DBU above the 280-wide rail, which does not trigger the rule.
+    let short = replaced(
+        DESIGN,
+        "NETS 2 ;",
+        "SPECIALNETS 1 ;
+        - aux + ROUTED S2 300 ( 5000 490 ) ( 5010 490 ) ;
+        END SPECIALNETS NETS 2 ;",
+    );
+    let out = range_grid("S2", "0.30", &short, &request);
+    assert!(
+        matches!(out, Err(PowerError::Obstructed { ref obstacle, .. })
+        if obstacle.contains("aux")),
+        "{out:?}"
+    );
+    range_grid("S2", "0.301", &short, &request).unwrap();
+
+    // The bottom S2 rail ends at y=150. A 140-wide signal runs above it.
+    request.rails.width = 300;
+    for gap in [200, 280] {
+        let y = 150 + gap + 70;
+        let routed = replaced(
+            DESIGN,
+            "- n2 ( u0 Y ) ( u1 A ) ;",
+            &format!("- n2 ( u0 Y ) ( u1 A ) + ROUTED S2 ( 5000 {y} ) ( 6000 {y} ) ;"),
+        );
+        let out = range_grid("S2", "0.30", &routed, &request);
+        if gap < 280 {
+            assert!(
+                matches!(out, Err(PowerError::Obstructed { ref wire, ref obstacle, .. })
+                if wire.contains("rail") && obstacle.contains("n2")),
+                "{out:?}"
+            );
+        } else {
+            out.unwrap();
+        }
+        range_grid("S2", "0.301", &routed, &request).unwrap();
+    }
+}
+
+/// The design with the metal of its pin `in_a` replaced by a polygon.
+fn polygon_pin(layer: &str, outline: &str, x: i64, y: i64) -> String {
+    shaped_pin(&format!("POLYGON {layer} {outline}"), x, y)
+}
+
+#[test]
+fn a_polygon_pin_keeps_its_width_however_its_outline_is_split() {
+    let request = Request::parse_json(REQUEST).unwrap();
+    // The bottom S2 rail ends at y=140. A vertex on a straight side cuts the
+    // pin into slabs narrower than the pin.
+    let refused = |outline: &str, gap: i64| {
+        let pin = polygon_pin("S2", outline, 5000, 140 + gap);
+        match range_grid("S2", "0.30", &pin, &request) {
+            Ok(_) => false,
+            Err(PowerError::Obstructed { obstacle, .. }) => {
+                assert!(obstacle.contains("280 DBU") && obstacle.contains("n1"));
+                true
+            }
+            Err(other) => panic!("{other}"),
+        }
+    };
+    // 400 wide, inside the range. Its slabs are 200 high.
+    for outline in [
+        "( 0 0 ) ( 400 0 ) ( 400 400 ) ( 0 400 )",
+        "( 0 0 ) ( 400 0 ) ( 400 200 ) ( 400 400 ) ( 0 400 )",
+    ] {
+        for (gap, expected) in [(200, true), (279, true), (280, false)] {
+            assert_eq!(refused(outline, gap), expected, "{outline} at {gap}");
+        }
+    }
+    // 700 wide, above the range. Its slabs are 350 high, inside the range.
+    for outline in [
+        "( 0 0 ) ( 700 0 ) ( 700 700 ) ( 0 700 )",
+        "( 0 0 ) ( 700 0 ) ( 700 350 ) ( 700 700 ) ( 0 700 )",
+    ] {
+        assert!(!refused(outline, 200), "{outline}");
+    }
+}
+
+#[test]
+fn coincident_strokes_each_keep_their_width() {
+    let request = Request::parse_json(REQUEST).unwrap();
+    // Both draw the same 700 by 300 rectangle, whose lower edge is `gap`
+    // above the rail. Only the first is as wide as the range allows.
+    let refused = |strokes: &[i64], gap: i64| {
+        let low = 140 + gap;
+        let strokes: Vec<String> = strokes
+            .iter()
+            .map(|width| match width {
+                300 => format!("S2 300 ( 5000 {0} ) ( 5700 {0} )", low + 150),
+                _ => format!("S2 {width} ( 5350 {low} ) ( 5350 {} )", low + 300),
+            })
+            .collect();
+        let routed = replaced(
+            DESIGN,
+            "NETS 2 ;",
+            &format!(
+                "SPECIALNETS 1 ; - aux + ROUTED {} ; END SPECIALNETS NETS 2 ;",
+                strokes.join(" NEW ")
+            ),
+        );
+        match range_grid("S2", "0.30", &routed, &request) {
+            Ok(_) => false,
+            Err(PowerError::Obstructed { obstacle, .. }) => {
+                assert!(obstacle.contains("280 DBU") && obstacle.contains("aux"));
+                true
+            }
+            Err(other) => panic!("{other}"),
+        }
+    };
+    for strokes in [&[300][..], &[300, 700], &[700, 300], &[700, 300, 700]] {
+        for (gap, expected) in [(200, true), (279, true), (280, false)] {
+            assert_eq!(refused(strokes, gap), expected, "{strokes:?} at {gap}");
+        }
+    }
+    assert!(!refused(&[700], 200));
+}
+
+#[test]
+fn power_patches_clear_the_spacing_range_of_a_split_polygon_pin() {
+    let request = Request::parse_json(&stacked_request()).unwrap();
+    let gap = |outline: &str| {
+        let pin = polygon_pin("S1", outline, 1600, 4380);
+        let out = range_grid("S1", "0.30", &pin, &request).unwrap();
+        let patch = out.design.special_nets[0].routes[0]
+            .segments
+            .iter()
+            .find(|s| s.layer == "S1" && s.points.len() == 2)
+            .expect("S1 patch");
+        4380 - patch.points[1].location.1
+    };
+    let whole = gap("( 0 0 ) ( 1000 0 ) ( 1000 400 ) ( 0 400 )");
+    assert!(whole >= 280);
+    let split = gap("( 0 0 ) ( 1000 0 ) ( 1000 200 ) ( 1000 400 ) ( 0 400 )");
+    assert_eq!(split, whole);
+    // 700 wide in 350-high slabs leaves the patch where it was.
+    let wide = gap("( 0 0 ) ( 1000 0 ) ( 1000 350 ) ( 1000 700 ) ( 0 700 )");
+    assert_eq!(wide, 200);
+}
+
+/// The design with the metal of its pin `in_a` replaced by `shape`.
+fn shaped_pin(shape: &str, x: i64, y: i64) -> String {
+    replaced(
+        DESIGN,
+        "+ LAYER S1 ( -70 -70 ) ( 70 70 )
+      + PLACED ( 210 -1330 ) N ;",
+        &format!("+ {shape} + PLACED ( {x} {y} ) N ;"),
+    )
+}
+
+/// The design with the layer blockage `shape` added.
+fn with_blockage(shape: &str) -> String {
+    replaced(
+        DESIGN,
+        "BLOCKAGES 1 ;",
+        &format!("BLOCKAGES 2 ;\n    - {shape} ;"),
+    )
+}
+
+#[test]
+fn a_declared_width_replaces_the_drawn_one_beside_rails() {
+    let request = Request::parse_json(REQUEST).unwrap();
+    // The top of the bottom S2 rail is at y=140. A blockage cuts off the
+    // right end of the rail, past its only strap. A pin refuses the run.
+    let keeps_whole_rail = |input: &str| match range_grid("S2", "0.30", input, &request) {
+        Ok(out) => out
+            .design
+            .special_nets
+            .iter()
+            .filter(|net| net.name == "VGND")
+            .flat_map(|net| &net.routes[0].segments)
+            .filter(|s| s.layer == "S2" && s.points.len() == 2)
+            .any(|s| {
+                let (from, to) = (s.points[0].location, s.points[1].location);
+                from.1 == 0 && to.0 == 8400
+            }),
+        Err(PowerError::Obstructed { obstacle, .. }) => {
+            assert!(
+                obstacle.contains("280 DBU") && obstacle.contains("n1"),
+                "{obstacle}:\n{input}"
+            );
+            false
+        }
+        Err(other) => panic!("{other}"),
+    };
+    // The drawn width, the declared one, and whether the range applies.
+    for (size, declared, in_range) in [
+        (140, None, false),
+        (140, Some(299), false),
+        (140, Some(300), true),
+        (140, Some(600), true),
+        (140, Some(601), false),
+        (400, None, true),
+        (400, Some(601), false),
+    ] {
+        let rule = declared.map_or(String::new(), |w| format!("DESIGNRULEWIDTH {w}"));
+        let plus = if declared.is_some() { "+" } else { "" };
+        for gap in [200, 279, 280] {
+            let low = 140 + gap;
+            let (right, top) = (8000 + size, low + size);
+            let middle = low + size / 2;
+            for input in [
+                shaped_pin(
+                    &format!("LAYER S2 {rule} ( 0 0 ) ( {size} {size} )"),
+                    8000,
+                    low,
+                ),
+                shaped_pin(
+                    &format!(
+                        "POLYGON S2 {rule} ( 0 0 ) ( {size} 0 ) ( {size} {} )
+                         ( {size} {size} ) ( 0 {size} )",
+                        size / 2
+                    ),
+                    8000,
+                    low,
+                ),
+                with_blockage(&format!(
+                    "LAYER S2 {plus} {rule} RECT ( 8000 {low} ) ( {right} {top} )"
+                )),
+                with_blockage(&format!(
+                    "LAYER S2 {plus} {rule} POLYGON ( 8000 {low} ) ( {right} {low} )
+                     ( {right} {middle} ) ( {right} {top} ) ( 8000 {top} )"
+                )),
+            ] {
+                assert_eq!(
+                    keeps_whole_rail(&input),
+                    !in_range || gap == 280,
+                    "{size} wide, {rule}, at {gap}:\n{input}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn power_patches_clear_the_spacing_range_of_a_declared_width() {
+    let request = Request::parse_json(&stacked_request()).unwrap();
+    // The centred patch reaches y=4180.
+    for (declared, in_range) in [(299, false), (300, true), (600, true), (601, false)] {
+        let rule = format!("DESIGNRULEWIDTH {declared}");
+        for input in [
+            shaped_pin(&format!("LAYER S1 {rule} ( 0 0 ) ( 1000 140 )"), 1600, 4380),
+            with_blockage(&format!(
+                "LAYER S1 + {rule} RECT ( 1600 4380 ) ( 2600 4520 )"
+            )),
+        ] {
+            let out = range_grid("S1", "0.30", &input, &request).unwrap();
+            let patch = out.design.special_nets[0].routes[0]
+                .segments
+                .iter()
+                .find(|s| s.layer == "S1" && s.points.len() == 2)
+                .expect("S1 patch");
+            let gap = 4380 - patch.points[1].location.1;
+            if in_range {
+                assert!(gap >= 280, "{declared}: {gap}");
+            } else {
+                assert_eq!(gap, 200, "{declared}");
+            }
+        }
+    }
+}
+
+#[test]
+fn power_patches_clear_the_spacing_range_of_nearby_metal() {
+    let request = Request::parse_json(&stacked_request()).unwrap();
+    // The centred patch reaches y=4180, above pads ending at 4085.
+    let gap = |width: i64, bottom: i64| {
+        let routed = replaced(DESIGN, "- n2 ( u0 Y ) ( u1 A ) ;",
+            &format!("- n2 ( u0 Y ) ( u1 A ) + ROUTED S1 ( 1600 {bottom} 0 ) RECT ( 0 0 1000 {width} ) ;"));
+        let out = range_grid("S1", "0.30", &routed, &request).unwrap();
+        let patch = out.design.special_nets[0].routes[0]
+            .segments
+            .iter()
+            .find(|s| s.layer == "S1" && s.points.len() == 2)
+            .expect("S1 patch");
+        bottom - patch.points[1].location.1
+    };
+    assert_eq!(gap(299, 4380), 200);
+    assert!(gap(300, 4380) >= 280);
+    assert_eq!(gap(600, 4460), 280);
+    assert_eq!(gap(601, 4380), 200);
+}
+
+/// The grid of `request` over `input`, with a one-site cell whose supply pins
+/// lie on `rail`, `height` apart, and `SPACING 0.28 RANGE 0.30 0.60` on
+/// `ranged`, if any.
+fn tiny_grid(
+    (rail, height): (&str, f64),
+    ranged: Option<&str>,
+    input: &str,
+    request: &Request,
+    existing: &[def::Pin],
+) -> Result<Outcome, PowerError> {
+    let edge = height - 0.07;
+    let mut source = replaced(
+        TECH,
+        "END LIBRARY",
+        &format!(
+            "SITE TinyRow CLASS CORE ; SIZE 0.42 BY {height:.2} ; END TinyRow
+             MACRO Tiny
+               CLASS CORE ; SIZE 0.42 BY {height:.2} ; SITE TinyRow ;
+               PIN VGND DIRECTION INOUT ; USE GROUND ;
+                 PORT LAYER {rail} ; RECT 0 0 0.42 0.07 ; END
+               END VGND
+               PIN VPWR DIRECTION INOUT ; USE POWER ;
+                 PORT LAYER {rail} ; RECT 0 {edge:.2} 0.42 {height:.2} ; END
+               END VPWR
+             END Tiny
+             END LIBRARY"
+        ),
+    );
+    if let Some(layer) = ranged {
+        source = replaced(
+            &source,
+            &format!("END {layer}\n"),
+            &format!("  SPACING 0.28 RANGE 0.30 0.60 ;\nEND {layer}\n"),
+        );
+    }
+    let tech = lef::parse(&source).unwrap();
+    let mut input = def::validate(input, &tech).unwrap();
+    input.pins.extend_from_slice(existing);
+    generate(&input, &tech, request)
+}
+
+/// The top-level pin of `net` in the output.
+fn port_of(out: &Outcome, net: &str) -> def::Pin {
+    let pin = out.design.pins.iter().find(|pin| pin.net == net);
+    pin.expect("the supply has a port").clone()
+}
+
+#[test]
+fn a_supply_port_keeps_the_spacing_range_of_its_own_width() {
+    let mut request = Request::parse_json(REQUEST).unwrap();
+    request.rails.width = 140;
+    for strap in &mut request.straps {
+        strap.width = 700;
+    }
+    request.straps[0].offset = 500;
+    let cell = ("S2", 0.3);
+    // The S3 straps are 700 wide and as long as the die is high, so a port
+    // over one has the height as its width, and the range holds up to 600.
+    for (height, in_range) in [(600, true), (601, false)] {
+        let input = format!(
+            "VERSION 5.8 ; DESIGN port ; UNITS DISTANCE MICRONS 1000 ;
+             DIEAREA ( 0 0 ) ( 2100 {height} ) ;
+             ROW R TinyRow 0 150 N DO 5 BY 1 STEP 420 0 ;
+             COMPONENTS 1 ; - U Tiny + PLACED ( 0 150 ) N ; END COMPONENTS
+             END DESIGN"
+        );
+        for gap in [200, 279, 280] {
+            request.straps[1].offset = 1200 + gap;
+            let free = tiny_grid(cell, None, &input, &request, &[]).unwrap();
+            let (vpwr, vgnd) = (port_of(&free, "VPWR"), port_of(&free, "VGND"));
+            // Generated ports, then one or both given in the input.
+            for existing in [
+                vec![],
+                vec![vgnd.clone()],
+                vec![vpwr.clone()],
+                vec![vpwr, vgnd],
+            ] {
+                let out = tiny_grid(cell, Some("S3"), &input, &request, &existing);
+                if in_range && gap < 280 {
+                    assert!(
+                        matches!(out, Err(PowerError::Obstructed { ref obstacle, .. })
+                        if obstacle.contains("280 DBU")),
+                        "{height} high at {gap}, {} given: {out:?}",
+                        existing.len()
+                    );
+                } else {
+                    let out = out.unwrap();
+                    assert_eq!(out.design.special_nets, free.design.special_nets);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_power_patch_keeps_the_spacing_range_of_a_supply_port() {
+    let request = Request::parse_json(
+        r#"{ "schema": "ariadne-pnr/power-request/1",
+          "supplies": [ { "net": "VPWR", "use": "POWER" },
+                        { "net": "VGND", "use": "GROUND" } ],
+          "rails": { "layer": "Lok", "width": 170 },
+          "straps": [
+            { "net": "VPWR", "layer": "S3", "width": 300, "pitch": 9000, "offset": 340 },
+            { "net": "VGND", "layer": "S1", "width": 140, "pitch": 9000, "offset": 10 },
+            { "net": "VGND", "layer": "S2", "width": 700, "pitch": 9000, "offset": 265 } ],
+          "vias": [ "Lok_Kontakt_S1", "S1_Cut1_S2", "S2_Cut2_S3" ] }"#,
+    )
+    .unwrap();
+    let cell = ("Lok", 1.0);
+    // The VGND port over the S2 strap is as wide as the die and ends at
+    // y=915. The VPWR stack has an S2 pad from y=1215, and the blockages
+    // beside it leave its patch only the y direction.
+    for (width, in_range) in [(600, true), (601, false)] {
+        let input = format!(
+            "VERSION 5.8 ; DESIGN port ; UNITS DISTANCE MICRONS 1000 ;
+             DIEAREA ( 0 0 ) ( {width} 1700 ) ;
+             ROW R TinyRow 90 300 N DO 1 BY 1 STEP 420 0 ;
+             COMPONENTS 1 ; - U Tiny + PLACED ( 90 300 ) N ; END COMPONENTS
+             BLOCKAGES 1 ;
+             - LAYER S2 RECT ( 310 1200 ) ( 330 1400 ) RECT ( 530 1200 ) ( 550 1400 ) ;
+             END BLOCKAGES
+             END DESIGN"
+        );
+        let free = tiny_grid(cell, None, &input, &request, &[]).unwrap();
+        for existing in [vec![], vec![port_of(&free, "VGND")]] {
+            let out = tiny_grid(cell, Some("S2"), &input, &request, &existing).unwrap();
+            let patch = out.design.special_nets[0].routes[0]
+                .segments
+                .iter()
+                .find(|s| s.layer == "S2" && s.points.len() == 2)
+                .expect("the S2 patch");
+            let (from, to) = (patch.points[0].location, patch.points[1].location);
+            assert_eq!(from.0, to.0, "the patch runs along y");
+            let gap = from.1.min(to.1) - 915;
+            assert_eq!(gap >= 280, in_range, "{width} wide: {gap}");
+        }
+    }
+}
+
+#[test]
+fn a_negative_declared_width_is_refused() {
+    let request = Request::parse_json(REQUEST).unwrap();
+    for text in [
+        shaped_pin("LAYER S2 DESIGNRULEWIDTH 1 ( 0 0 ) ( 400 400 )", 5000, 340),
+        with_blockage("LAYER S2 + DESIGNRULEWIDTH 1 RECT ( 5000 340 ) ( 5400 740 )"),
+    ] {
+        let error = def::parse(&text.replace("DESIGNRULEWIDTH 1", "DESIGNRULEWIDTH -1"))
+            .expect_err("the DEF does not read");
+        assert!(error.message.contains("DESIGNRULEWIDTH"), "{error}");
+        // A design built in memory has no reader to refuse it.
+        let mut design = design(&text);
+        for shape in design
+            .pins
+            .iter_mut()
+            .flat_map(|pin| &mut pin.ports)
+            .flat_map(|port| &mut port.shapes)
+        {
+            let (PinShape::Rect { rule, .. } | PinShape::Polygon { rule, .. }) = shape;
+            *rule = rule.map(|_| def::PinRule::DesignRuleWidth(-1));
+        }
+        for blockage in &mut design.blockages {
+            if let def::Blockage::Layer(blockage) = blockage {
+                blockage.rule = Some(def::PinRule::DesignRuleWidth(-1));
+            }
+        }
+        assert_eq!(def::write(&design), Err(def::WriteError::NegativeRuleWidth));
+        let error = generate(&design, &library(CELLS), &request).unwrap_err();
+        assert!(
+            matches!(&error, PowerError::Unsupported(why) if why.contains("DESIGNRULEWIDTH")),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn a_minimum_area_patch_keeps_clear_of_other_metal() {
     let stacked = stacked_request();

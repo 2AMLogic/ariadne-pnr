@@ -5,7 +5,8 @@
 //! Syntax”, sections “Units”, “Manufacturing Grid”, “Site”, “Layer (Routing)”,
 //! “Layer (Nonrouting)”, “Via”, “Via Rule Generate”, “Macro”, “Macro Pin”, “Obs”
 //! and “Layer Geometries”. Distances in this
-//! model are signed DBUs. Routing spacing supports plain SPACING records and a
+//! model are signed DBUs. Routing spacing supports bare `SPACING`, simple
+//! `SPACING ... RANGE` rules ([`SpacingRange`]) and a
 //! SPACINGTABLE of parallel run lengths ([`SpacingTable`]); cut spacing
 //! additionally supports CENTERTOCENTER and SAMENET. The other rules listed
 //! under “Statements outside the model” are read and counted, not kept. Any
@@ -31,7 +32,7 @@
 //! |---|---|
 //! | library | `BUSBITCHARS`, `DIVIDERCHAR`, `CLEARANCEMEASURE`, `NOWIREEXTENSIONATPIN`, `USEMINSPACING`, `PROPERTYDEFINITIONS`, `SPACING` |
 //! | `UNITS` | `TIME`, `CAPACITANCE`, `RESISTANCE`, `POWER`, `CURRENT`, `VOLTAGE`, `FREQUENCY` |
-//! | routing layer | `SPACING` with a qualifier, the `SPACINGTABLE` forms `INFLUENCE`, `TWOWIDTHS` and `ORTHOGONAL`, `MINWIDTH`, `MAXWIDTH`, `MINENCLOSEDAREA`, `MINIMUMCUT`, `HEIGHT`, `RESISTANCE`, `CAPACITANCE`, `EDGECAPACITANCE`, `MINIMUMDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP`, `FILLACTIVESPACING`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` |
+//! | routing layer | `SPACING` with qualifiers beyond a single `RANGE`, the `SPACINGTABLE` forms `INFLUENCE`, `TWOWIDTHS` and `ORTHOGONAL`, `MINWIDTH`, `MAXWIDTH`, `MINENCLOSEDAREA`, `MINIMUMCUT`, `HEIGHT`, `RESISTANCE`, `CAPACITANCE`, `EDGECAPACITANCE`, `MINIMUMDENSITY`, `MAXIMUMDENSITY`, `DENSITYCHECKWINDOW`, `DENSITYCHECKSTEP`, `FILLACTIVESPACING`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` |
 //! | cut layer | `SPACING` with a qualifier other than `CENTERTOCENTER` and `SAMENET`, `SPACINGTABLE`, `PREFERENCLOSURE`, `RESISTANCE`, `ACCURRENTDENSITY`, `DCCURRENTDENSITY`, `PROPERTY` |
 //! | masterslice layer, overlap layer, fixed via | `PROPERTY` |
 //! | macro `PIN` | `SHAPE {ABUTMENT | RING | FEEDTHRU}`; `NETEXPR "netExprPropName defaultNetName"` |
@@ -249,6 +250,8 @@ pub struct RoutingLayer {
     pub width: Dbu,
     pub offset: Option<AxisValues>,
     pub spacing: Vec<Dbu>,
+    /// Plain `SPACING distance RANGE minWidth maxWidth` rules in declaration order.
+    pub spacing_ranges: Vec<SpacingRange>,
     /// The `SPACINGTABLE` of parallel run lengths, when the layer declares
     /// one; the `INFLUENCE`, `TWOWIDTHS` and `ORTHOGONAL` tables are counted
     /// as omitted.
@@ -264,6 +267,26 @@ pub struct RoutingLayer {
     pub thickness: Option<Dbu>,
     /// The `ANTENNA` statements, in declaration order.
     pub antenna: Vec<AntennaRule>,
+}
+
+/// *LEF/DEF 5.8 Language Reference*, “Layer (Routing)”, “Using Spacing Rules”.
+/// Either shape's width can fall in the inclusive interval. All values are DBU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpacingRange {
+    pub distance: Dbu,
+    pub min_width: Dbu,
+    pub max_width: Dbu,
+}
+
+impl SpacingRange {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.distance < 0 || self.min_width < 0 || self.max_width < self.min_width {
+            return Err(
+                "SPACING RANGE needs a nonnegative distance and ordered nonnegative widths",
+            );
+        }
+        Ok(())
+    }
 }
 
 /// A routing layer's `SPACINGTABLE` of parallel run lengths (*LEF/DEF 5.8
@@ -314,8 +337,7 @@ impl SpacingTable {
     ///
     /// The `max_width` of a row is kept and written back but does not
     /// choose the row: a width above every row's `min_width` belongs to the
-    /// widest row, as a `SPACING ... RANGE` list applies its last rule to
-    /// the widest wire.
+    /// widest row.
     pub fn spacing(&self, width: Dbu) -> Option<Dbu> {
         let row = self
             .rows

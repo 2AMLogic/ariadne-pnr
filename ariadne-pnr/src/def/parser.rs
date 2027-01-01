@@ -724,7 +724,7 @@ impl<'a> Parser<'a> {
                     set_once(&mut rule, key, spacing)?;
                 }
                 "DESIGNRULEWIDTH" => {
-                    let width = PinRule::DesignRuleWidth(self.integer()?);
+                    let width = self.design_rule_width()?;
                     set_once(&mut rule, key, width)?;
                 }
                 "MASK" => {
@@ -996,6 +996,13 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn design_rule_width(&mut self) -> Result<PinRule> {
+        let token = self.tokens.next();
+        let rule = PinRule::DesignRuleWidth(integer(token)?);
+        rule.validate().map_err(|error| token.span.error(error))?;
+        Ok(rule)
+    }
+
     fn pin_shape(&mut self, keyword: Token<'_>) -> Result<PinShape> {
         let layer = self.identifier("a layer name")?.text;
         let key = self.tokens.peek();
@@ -1006,7 +1013,7 @@ impl<'a> Parser<'a> {
             }
             "DESIGNRULEWIDTH" => {
                 self.tokens.next();
-                Some(PinRule::DesignRuleWidth(self.integer()?))
+                Some(self.design_rule_width()?)
             }
             _ => None,
         };

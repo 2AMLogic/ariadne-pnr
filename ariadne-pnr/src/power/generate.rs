@@ -5,8 +5,8 @@ use super::{
 };
 use crate::check::area::{self, Island, Metal};
 use crate::check::wiring::{
-    grid_contact, lef_via_shapes, metal_contact, placement_metal, slabs, via_stack_components,
-    GridError, PinContact,
+    effective_width, grid_contact, lef_via_shapes, metal_contact, placement_metal, slabs,
+    via_stack_components, GridError, PinContact,
 };
 use crate::def::{
     self, Blockage, BlockagePurpose, Component, Connection, Design, Net, NetKind, Orientation, Pin,
@@ -15,7 +15,8 @@ use crate::def::{
 };
 use crate::geometry::{on_component, polygon_meets_span};
 use crate::lef::{Direction, LayerKind, Macro, MacroClass, PinUse, Shape, Technology, ViaRule};
-use crate::route::{patch_candidates, ShapeIndex, ShapeIndexEntry};
+use crate::route::inputs::RoutingSpacing;
+use crate::route::{gap, patch_candidates, rect_width, ShapeIndex, ShapeIndexEntry};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// `[x1, y1, x2, y2]` in twice the DEF database units.
@@ -37,11 +38,6 @@ fn conflict(message: impl Into<String>) -> PowerError {
 /// Positive area in common.
 fn overlaps(a: &Rect, b: &Rect) -> bool {
     a[0].max(b[0]) < a[2].min(b[2]) && a[1].max(b[1]) < a[3].min(b[3])
-}
-
-/// Any point in common.
-fn touches(a: &Rect, b: &Rect) -> bool {
-    a[0].max(b[0]) <= a[2].min(b[2]) && a[1].max(b[1]) <= a[3].min(b[3])
 }
 
 fn doubled([x0, y0, x1, y1]: [i64; 4]) -> Rect {
@@ -85,6 +81,16 @@ struct Wire {
 }
 
 impl Wire {
+    fn metal(&self) -> Metal {
+        Metal {
+            layer: self.layer,
+            net: self.supply,
+            rect: self.rect(),
+            rule_width: 2 * i128::from(self.width),
+            wired: true,
+        }
+    }
+
     /// The drawn metal, in doubled units.
     fn rect(&self) -> Rect {
         let at = 2 * i128::from(self.at);
@@ -134,7 +140,27 @@ struct Obstacle {
     /// `None` obstructs every layer.
     layer: Option<usize>,
     rect: Rect,
+    rule_width: i128,
+    spacing: i128,
     name: String,
+}
+
+impl Obstacle {
+    /// Layer blockages keep the greater of explicit and width-dependent
+    /// spacing. A macro footprint can still be abutted on every layer.
+    fn extent(&self, metal: &Metal, rules: &RoutingSpacing) -> Option<(Rect, i128)> {
+        let Some(layer) = self.layer else {
+            return Some((self.rect, 0));
+        };
+        if layer != metal.layer {
+            return None;
+        }
+        let grow = self
+            .spacing
+            .max(rules.between_widths(metal.rule_width, self.rule_width));
+        let [a, b, c, d] = self.rect;
+        Some(([a - grow, b - grow, c + grow, d + grow], grow))
+    }
 }
 
 fn layer_index(technology: &Technology, name: &str) -> Result<usize> {
@@ -727,14 +753,19 @@ fn obstacles(design: &Design, technology: &Technology) -> Result<Vec<Obstacle>> 
                 .into_iter()
                 .map(|(x, y)| (2 * i128::from(x), 2 * i128::from(y)))
                 .collect();
+            let Some(bounds) = bounding(points.iter().copied()) else {
+                continue;
+            };
             let parts = match shape {
                 ViaGeometry::Polygon(_) => slabs(&points),
                 ViaGeometry::Rect(_) => None,
             }
-            .unwrap_or_else(|| bounding(points).into_iter().collect());
-            found.extend(parts.into_iter().map(|[a, b, c, d]| Obstacle {
+            .unwrap_or_else(|| vec![bounds]);
+            found.extend(parts.into_iter().map(|rect| Obstacle {
                 layer: Some(layer),
-                rect: [a - grow, b - grow, c + grow, d + grow],
+                rect,
+                rule_width: effective_width(blockage.rule.as_ref(), rect_width(bounds)),
+                spacing: grow,
                 name: format!("blockage {index} on {}", blockage.layer),
             }));
         }
@@ -747,6 +778,8 @@ fn obstacles(design: &Design, technology: &Technology) -> Result<Vec<Obstacle>> 
             found.extend(footprint(technology, component)?.map(|rect| Obstacle {
                 layer: None,
                 rect,
+                rule_width: 0,
+                spacing: 0,
                 name: format!("macro {}", component.name),
             }));
         }
@@ -755,12 +788,14 @@ fn obstacles(design: &Design, technology: &Technology) -> Result<Vec<Obstacle>> 
 }
 
 /// The parts of `span` that are free of the obstacles of a rail.
-fn cut(wire: &Wire, obstacles: &[Obstacle]) -> Vec<(i64, i64)> {
-    let rect = wire.rect();
-    let mut blocked: Vec<(i128, i128)> = obstacles
+fn cut(wire: &Wire, field: &Field) -> Vec<(i64, i64)> {
+    let metal = wire.metal();
+    let mut blocked: Vec<(i128, i128)> = field
+        .obstacles
         .iter()
-        .filter(|o| o.layer.is_none_or(|layer| layer == wire.layer) && overlaps(&rect, &o.rect))
-        .map(|o| (o.rect[0].div_euclid(2), (o.rect[2] + 1).div_euclid(2)))
+        .filter_map(|o| o.extent(&metal, &field.rules[wire.layer]))
+        .filter(|(rect, _)| overlaps(&metal.rect, rect))
+        .map(|(rect, _)| (rect[0].div_euclid(2), (rect[2] + 1).div_euclid(2)))
         .collect();
     blocked.sort_unstable();
     let mut free = Vec::new();
@@ -790,7 +825,7 @@ fn rail_wires(
     bottom: usize,
     layer: usize,
     request: &Request,
-    obstacles: &[Obstacle],
+    field: &Field,
 ) -> Result<Vec<Wire>> {
     let rail = |at, supply, span, names: &str| Wire {
         supply,
@@ -808,7 +843,7 @@ fn rail_wires(
         let low = if row.flipped { 1 - bottom } else { bottom };
         for (y, supply) in [(row.y.0, low), (row.y.1, 1 - low)] {
             let wire = rail(y, supply, row.x, &row.name);
-            let spans = cut(&wire, obstacles);
+            let spans = cut(&wire, field);
             if spans.is_empty() {
                 return Err(PowerError::Obstructed {
                     net: request.supplies[supply].net.clone(),
@@ -1087,6 +1122,7 @@ fn check_arrays(placed: &[Placed], kinds: &[ViaKind], technology: &Technology) -
 struct Foreign {
     layer: usize,
     rect: Rect,
+    rule_width: i128,
     /// The supply whose metal may touch this.
     allowed: Option<usize>,
     /// Whether contact at an edge is a fault, rather than only overlap.
@@ -1119,14 +1155,18 @@ fn foreign(design: &Design, technology: &Technology, request: &Request) -> Resul
         let mut add = |layer: &str, shape: &Shape, allowed, conducts, name: &str| -> Result<()> {
             let layer = layer_index(technology, layer)?;
             let points: Vec<_> = shape.vertices().map(place).collect();
+            let Some(bounds) = bounding(points.iter().copied()) else {
+                return Ok(());
+            };
             let parts = match shape {
                 Shape::Polygon(_) => slabs(&points),
                 Shape::Rect(..) => None,
             }
-            .unwrap_or_else(|| bounding(points).into_iter().collect());
+            .unwrap_or_else(|| vec![bounds]);
             found.extend(parts.into_iter().map(|rect| Foreign {
                 layer,
                 rect,
+                rule_width: rect_width(bounds),
                 allowed,
                 conducts,
                 name: name.to_owned(),
@@ -1161,61 +1201,99 @@ fn foreign(design: &Design, technology: &Technology, request: &Request) -> Resul
         unsupported(format!("cannot read the metal of {net}: {reason}"))
     })?;
     for shape in metal {
-        found.push(Foreign {
-            layer: layer_index(technology, shape.layer)?,
-            rect: shape.rect,
-            allowed: request.supplies.iter().position(|s| s.net == shape.net),
-            conducts: true,
-            name: format!("the metal of net {}", shape.net),
-        });
+        let layer = layer_index(technology, shape.layer)?;
+        let allowed = request.supplies.iter().position(|s| s.net == shape.net);
+        for rule_width in std::iter::once(shape.rule_width).chain(shape.other_widths) {
+            found.push(Foreign {
+                layer,
+                rect: shape.rect,
+                rule_width,
+                allowed,
+                conducts: true,
+                name: format!("the metal of net {}", shape.net),
+            });
+        }
     }
     Ok(found)
 }
 
-/// The foreign metal by layer, for the clearance test of one rectangle.
-struct Nearby<'a> {
-    /// Per layer: the shapes by their lower edge, and the greatest height.
-    by_layer: HashMap<usize, (Vec<&'a Foreign>, i128)>,
+/// Clearance checks shared by the initial grid and its minimum-area patches.
+struct Field {
+    obstacles: Vec<Obstacle>,
+    rules: Vec<RoutingSpacing>,
+    /// Per layer: foreign shapes by their lower edge, and the greatest height.
+    by_layer: HashMap<usize, (Vec<Foreign>, i128)>,
 }
 
-impl<'a> Nearby<'a> {
-    fn new(foreign: &'a [Foreign]) -> Self {
-        let mut by_layer: HashMap<usize, (Vec<&Foreign>, i128)> = HashMap::new();
-        for shape in foreign {
-            let (list, tallest) = by_layer.entry(shape.layer).or_default();
-            list.push(shape);
-            *tallest = (*tallest).max(shape.rect[3] - shape.rect[1]);
+impl Field {
+    fn new(design: &Design, technology: &Technology) -> Result<Self> {
+        let mut rules = Vec::new();
+        for layer in &technology.layers {
+            rules.push(match &layer.kind {
+                LayerKind::Routing(routing) => {
+                    for rule in &routing.spacing_ranges {
+                        rule.validate()
+                            .map_err(|why| unsupported(format!("{}: {why}", layer.name)))?;
+                    }
+                    RoutingSpacing::ranges_only(routing)
+                }
+                _ => RoutingSpacing::default(),
+            });
         }
-        for (list, _) in by_layer.values_mut() {
+        Ok(Self {
+            obstacles: obstacles(design, technology)?,
+            rules,
+            by_layer: HashMap::new(),
+        })
+    }
+
+    fn index_foreign(&mut self, foreign: Vec<Foreign>) {
+        for shape in foreign {
+            let (list, tallest) = self.by_layer.entry(shape.layer).or_default();
+            *tallest = (*tallest).max(shape.rect[3] - shape.rect[1]);
+            list.push(shape);
+        }
+        for (list, _) in self.by_layer.values_mut() {
             list.sort_by_key(|shape| shape.rect[1]);
         }
-        Self { by_layer }
     }
 
-    /// The foreign metal that `rect` of `supply` may not meet as it does.
-    fn blocking(&self, layer: usize, rect: &Rect, supply: usize) -> Option<&'a Foreign> {
-        let (list, tallest) = self.by_layer.get(&layer)?;
-        let first = list.partition_point(|s| s.rect[1] < rect[1] - tallest);
+    /// A zero spacing still forbids contact between conductors on different nets.
+    fn violated_spacing(
+        &self,
+        metal: &Metal,
+        rect: &Rect,
+        width: i128,
+        conducts: bool,
+    ) -> Option<i128> {
+        let spacing = self.rules[metal.layer].between_widths(metal.rule_width, width);
+        let (dx, dy) = gap(&metal.rect, rect);
+        (dx.max(dy) < spacing.max(i128::from(conducts))).then_some(spacing)
+    }
+
+    /// The first obstruction and the clearance it requires in doubled DBU.
+    fn blocking(&self, metal: &Metal) -> Option<(&str, i128)> {
+        let rules = &self.rules[metal.layer];
+        for obstacle in &self.obstacles {
+            if let Some((_, spacing)) = obstacle
+                .extent(metal, rules)
+                .filter(|(r, _)| overlaps(&metal.rect, r))
+            {
+                return Some((&obstacle.name, spacing));
+            }
+        }
+        let (list, tallest) = self.by_layer.get(&metal.layer)?;
+        let reach = rules.radius();
+        let first = list.partition_point(|s| s.rect[1] < metal.rect[1] - tallest - reach);
         list[first..]
             .iter()
-            .take_while(|s| s.rect[1] <= rect[3])
-            .find(|other| {
-                other.allowed != Some(supply)
-                    && if other.conducts {
-                        touches(rect, &other.rect)
-                    } else {
-                        overlaps(rect, &other.rect)
-                    }
+            .take_while(|s| s.rect[1] <= metal.rect[3] + reach)
+            .filter(|other| other.allowed != Some(metal.net))
+            .find_map(|other| {
+                self.violated_spacing(metal, &other.rect, other.rule_width, other.conducts)
+                    .map(|spacing| (other.name.as_str(), spacing))
             })
-            .copied()
     }
-}
-
-/// The obstruction that supply metal at `rect` runs into.
-fn obstruction<'a>(obstacles: &'a [Obstacle], layer: usize, rect: &Rect) -> Option<&'a Obstacle> {
-    obstacles
-        .iter()
-        .find(|o| o.layer.is_none_or(|l| l == layer) && overlaps(rect, &o.rect))
 }
 
 /// The pads and cuts of a placed via, about its crossing.
@@ -1227,70 +1305,110 @@ fn pads<'a>(via: &Placed, kinds: &'a [ViaKind]) -> impl Iterator<Item = (usize, 
         .map(move |&(layer, [a, b, c, d])| (layer, [a + x, b + y, c + x, d + y]))
 }
 
-/// Every wire and via pad against the obstructions, the other metal and the
-/// other supply.
+/// Every wire, port and via pad against the obstructions, the other metal and
+/// the other supply. `ports` are the straps of [`port_straps`].
 fn check_clear(
     wires: &[Wire],
     placed: &[Placed],
     kinds: &[ViaKind],
-    obstacles: &[Obstacle],
-    foreign: &[Foreign],
+    ports: &[&Wire],
+    field: &Field,
     request: &Request,
-) -> Result<()> {
-    // (layer, rect, supply, wire or via)
-    let mut drawn: Vec<(usize, Rect, usize, String)> = wires
-        .iter()
-        .map(|w| (w.layer, w.rect(), w.supply, w.label.clone()))
-        .collect();
+) -> Result<Vec<Metal>> {
+    let mut drawn: Vec<_> = wires.iter().map(|w| (w.metal(), w.label.clone())).collect();
+    // A port is its strap's rectangle again, as wide as its shorter side. That
+    // is the strap's length where the strap is wider than it is long.
+    for strap in ports {
+        let metal = strap.metal();
+        let rule_width = rect_width(metal.rect);
+        if rule_width != metal.rule_width {
+            let port = Metal {
+                rule_width,
+                ..metal
+            };
+            drawn.push((port, format!("the port over {}", strap.label)));
+        }
+    }
     for via in placed {
         let kind = &kinds[via.kind];
         let label = format!("via {} at {} {}", kind.name, via.at.0, via.at.1);
-        drawn
-            .extend(pads(via, kinds).map(|(layer, rect)| (layer, rect, via.supply, label.clone())));
+        // Each part of a compound pad has the spacing width of the whole pad.
+        let (low, high) = kind.conductors;
+        let widths = [low, high].map(|layer| {
+            bounding(
+                kind.shapes
+                    .iter()
+                    .filter(|s| s.0 == layer)
+                    .flat_map(|&(_, [a, b, c, d])| [(a, b), (c, d)]),
+            )
+            .map_or(0, rect_width)
+        });
+        for (layer, rect) in pads(via, kinds) {
+            let rule_width = if layer == low {
+                widths[0]
+            } else if layer == high {
+                widths[1]
+            } else {
+                rect_width(rect)
+            };
+            let metal = Metal {
+                net: via.supply,
+                layer,
+                rect,
+                rule_width,
+                wired: true,
+            };
+            drawn.push((metal, label.clone()));
+        }
     }
-    drawn.sort_by_key(|d| (d.0, d.1[0]));
-    let nearby = Nearby::new(foreign);
-    for (index, (layer, rect, supply, label)) in drawn.iter().enumerate() {
-        let blocked = |obstacle: String| {
+    // Preserve drawing order for patch selection while sweeping by left edge.
+    let mut order: Vec<_> = drawn.iter().collect();
+    order.sort_by_key(|(m, _)| (m.layer, m.rect[0]));
+    for (index, &(metal, label)) in order.iter().enumerate() {
+        let blocked = |obstacle: String, spacing: i128| {
+            let obstacle = if spacing > 0 {
+                format!("the {} DBU keepout around {obstacle}", spacing / 2)
+            } else {
+                obstacle
+            };
             Err(PowerError::Obstructed {
-                net: request.supplies[*supply].net.clone(),
+                net: request.supplies[metal.net].net.clone(),
                 wire: label.clone(),
                 obstacle,
             })
         };
-        if let Some(obstacle) = obstruction(obstacles, *layer, rect) {
-            return blocked(obstacle.name.clone());
+        if let Some((obstacle, spacing)) = field.blocking(metal) {
+            return blocked(obstacle.to_owned(), spacing);
         }
-        if let Some(other) = nearby.blocking(*layer, rect, *supply) {
-            return blocked(other.name.clone());
-        }
-        for (other_layer, other, other_supply, other_label) in &drawn[index + 1..] {
-            if other_layer != layer || other[0] > rect[2] {
+        let reach = field.rules[metal.layer].radius();
+        for &(other, other_label) in &order[index + 1..] {
+            if other.layer != metal.layer || other.rect[0] > metal.rect[2] + reach {
                 break;
             }
-            if other_supply != supply && touches(rect, other) {
-                return blocked(format!(
-                    "{other_label} of net {}",
-                    request.supplies[*other_supply].net
-                ));
+            if other.net == metal.net {
+                continue;
+            }
+            if let Some(spacing) =
+                field.violated_spacing(metal, &other.rect, other.rule_width, true)
+            {
+                return blocked(
+                    format!("{other_label} of net {}", request.supplies[other.net].net),
+                    spacing,
+                );
             }
         }
     }
-    Ok(())
+    Ok(drawn.into_iter().map(|(metal, _)| metal).collect())
 }
 
 /// The wires that bring every piece of the grid's metal up to the minimum
 /// `AREA` of its layer. See the [module documentation](super), “Minimum area”.
-#[allow(clippy::too_many_arguments)]
 fn area_patches(
     technology: &Technology,
     request: &Request,
     die: Rect,
-    wires: &[Wire],
-    placed: &[Placed],
-    kinds: &[ViaKind],
-    obstacles: &[Obstacle],
-    foreign: &[Foreign],
+    metal: &[Metal],
+    field: &Field,
 ) -> Result<Vec<Wire>> {
     let minimum = |layer: usize| match &technology.layers[layer].kind {
         // The DEF and LEF units are the same.
@@ -1299,26 +1417,10 @@ fn area_patches(
             .map(|least| area::required(least, technology.scale, technology.scale)),
         _ => None,
     };
-    let metal: Vec<Metal> =
-        wires
-            .iter()
-            .map(|w| (w.supply, w.layer, w.rect()))
-            .chain(placed.iter().flat_map(|via| {
-                pads(via, kinds).map(move |(layer, rect)| (via.supply, layer, rect))
-            }))
-            .map(|(net, layer, rect)| Metal {
-                net,
-                layer,
-                rect,
-                rule_width: 0,
-                wired: true,
-            })
-            .collect();
-    let islands = area::small_islands(&metal, minimum);
+    let islands = area::small_islands(metal, minimum);
     if islands.is_empty() {
         return Ok(Vec::new());
     }
-    let nearby = Nearby::new(foreign);
     // The grid's own metal, to keep the supplies apart. Cells of several
     // wire widths, so a query meets few shapes.
     let step = islands
@@ -1330,14 +1432,14 @@ fn area_patches(
         .min()
         .unwrap_or(1);
     let mut index = ShapeIndex::new(step);
-    let entry = |net, layer, rect| ShapeIndexEntry {
-        layer,
-        rect,
-        rule_width: 0,
-        net: Some(net),
+    let entry = |m: &Metal| ShapeIndexEntry {
+        layer: m.layer,
+        rect: m.rect,
+        rule_width: m.rule_width,
+        net: Some(m.net),
     };
-    for m in &metal {
-        index.push(entry(m.net, m.layer, m.rect));
+    for m in metal {
+        index.push(entry(m));
     }
     let grid = technology
         .manufacturing_grid
@@ -1346,19 +1448,29 @@ fn area_patches(
     // A patch only adds metal, so one pass over the pieces suffices.
     for island in islands {
         let supply = island.net;
-        let legal = |patch: &Rect| {
-            patch[0] >= die[0]
-                && patch[1] >= die[1]
-                && patch[2] <= die[2]
-                && patch[3] <= die[3]
-                && obstruction(obstacles, island.layer, patch).is_none()
-                && nearby.blocking(island.layer, patch, supply).is_none()
-                && index.near(island.layer, *patch).into_iter().all(|i| {
+        let reach = field.rules[island.layer].radius();
+        let legal = |rect: Rect, rule_width| {
+            let patch = Metal {
+                net: supply,
+                layer: island.layer,
+                rect,
+                rule_width,
+                wired: true,
+            };
+            rect[0] >= die[0]
+                && rect[1] >= die[1]
+                && rect[2] <= die[2]
+                && rect[3] <= die[3]
+                && field.blocking(&patch).is_none()
+                && index.near(island.layer, rect, reach).into_iter().all(|i| {
                     let other = &index.shapes[i];
-                    other.net == Some(supply) || !touches(patch, &other.rect)
+                    other.net == Some(supply)
+                        || field
+                            .violated_spacing(&patch, &other.rect, other.rule_width, true)
+                            .is_none()
                 })
         };
-        let wire = patch_wire(technology, &island, &metal, grid, legal)?.ok_or_else(|| {
+        let wire = patch_wire(technology, &island, metal, grid, legal)?.ok_or_else(|| {
             let [x0, y0, x1, y1] = island.bbox;
             PowerError::MinimumArea {
                 net: request.supplies[supply].net.clone(),
@@ -1371,7 +1483,7 @@ fn area_patches(
                 ],
             }
         })?;
-        index.push(entry(supply, island.layer, wire.rect()));
+        index.push(entry(&wire.metal()));
         patches.push(wire);
         if patches.len() > MAX_WIRES {
             return Err(PowerError::InvalidDimension(format!(
@@ -1390,7 +1502,7 @@ fn patch_wire(
     island: &Island,
     metal: &[Metal],
     grid: i128,
-    legal: impl Fn(&Rect) -> bool,
+    legal: impl Fn(Rect, i128) -> bool,
 ) -> Result<Option<Wire>> {
     let layer = &technology.layers[island.layer];
     let LayerKind::Routing(routing) = &layer.kind else {
@@ -1409,7 +1521,8 @@ fn patch_wire(
             .filter(|&(across, _, patch)| {
                 // In doubled units: the wire's width is half a side.
                 let side = if preferred != across { 1 } else { 0 };
-                (patch[side + 2] - patch[side]) % (2 * even) == 0 && legal(&patch)
+                let width = patch[side + 2] - patch[side];
+                width % (2 * even) == 0 && legal(patch, width)
             })
             .min_by_key(|&(across, total, patch)| {
                 let (x, y) = centre(&patch);
@@ -1597,27 +1710,34 @@ fn records(design: &mut Design, technology: &Technology, request: &Request) -> R
     Ok(Records { supplies, merged })
 }
 
-/// Gives each supply without a top-level pin one, named after its net, over
-/// the whole of one of its straps: the uppermost layer, then the least
-/// coordinate. A supply without a strap gets none.
+/// The strap each supply without a top-level pin gets a port over: the
+/// uppermost layer, then the least coordinate. A supply without a strap gets
+/// none.
+fn port_straps<'a>(design: &Design, request: &Request, wires: &'a [Wire]) -> Vec<&'a Wire> {
+    let supplies = request.supplies.iter().enumerate();
+    supplies
+        .filter(|(_, supply)| design.pins.iter().all(|pin| pin.net != supply.net))
+        .filter_map(|(at, _)| {
+            wires
+                .iter()
+                .filter(|w| w.supply == at && w.strap)
+                .max_by_key(|w| (w.layer, std::cmp::Reverse(w.at)))
+        })
+        .collect()
+}
+
+/// Gives the supply of each of the [`port_straps`] a top-level pin, named
+/// after its net, over the whole strap.
 fn add_ports(
     design: &mut Design,
     records: &mut Records,
     technology: &Technology,
     request: &Request,
-    wires: &[Wire],
+    straps: &[&Wire],
 ) -> Result<()> {
-    for (at, supply) in request.supplies.iter().enumerate() {
-        if design.pins.iter().any(|pin| pin.net == supply.net) {
-            continue;
-        }
-        let Some(strap) = wires
-            .iter()
-            .filter(|w| w.supply == at && w.strap)
-            .max_by_key(|w| (w.layer, std::cmp::Reverse(w.at)))
-        else {
-            continue;
-        };
+    for strap in straps {
+        let at = strap.supply;
+        let supply = &request.supplies[at];
         if let Some(pin) = design.pins.iter().find(|pin| pin.name == supply.net) {
             return Err(conflict(format!(
                 "pin {} is on net {}, so supply net {} cannot have a port of its name",
@@ -1860,6 +1980,9 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
     if scale != technology.scale {
         return Err(unsupported("the DEF and LEF database units differ"));
     }
+    design
+        .validate_rule_widths()
+        .map_err(|error| unsupported(error.to_string()))?;
     let die = design
         .die_area
         .as_ref()
@@ -1878,15 +2001,16 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
     }))
     .expect("there is a row");
     let sources = via_sources(design, technology, request)?;
-    let obstacles = obstacles(design, technology)?;
+    let mut field = Field::new(design, technology)?;
     let bottom = bottom_supply(design, technology, request, &rows)?;
-    let mut wires = rail_wires(&rows, bottom, rail_layer, request, &obstacles)?;
+    let mut wires = rail_wires(&rows, bottom, rail_layer, request, &field)?;
     let rails = wires.len();
     for strap in &request.straps {
         strap_wires(technology, request, strap, extent, die, &mut wires)?;
     }
+    let ports = port_straps(design, request, &wires);
     // A cut strap is reported as such, ahead of what it leaves unconnected.
-    check_clear(&wires[rails..], &[], &[], &obstacles, &[], request)?;
+    check_clear(&wires[rails..], &[], &[], &ports, &field, request)?;
     // The crossings of a horizontal and a vertical wire of one supply, by
     // the distinct layers and widths.
     let forms = |horizontal| -> BTreeSet<(usize, usize, i64)> {
@@ -1908,19 +2032,10 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
         .collect();
     let vias = Vias::new(&sources, &crossings, design, technology)?;
     let placed = connect(&wires, &vias, request, technology)?;
-    let foreign = foreign(design, technology, request)?;
-    check_clear(&wires, &placed, &vias.kinds, &obstacles, &foreign, request)?;
-    let patches = area_patches(
-        technology,
-        request,
-        die,
-        &wires,
-        &placed,
-        &vias.kinds,
-        &obstacles,
-        &foreign,
-    )?;
-    add_ports(&mut output, &mut records, technology, request, &wires)?;
+    field.index_foreign(foreign(design, technology, request)?);
+    let metal = check_clear(&wires, &placed, &vias.kinds, &ports, &field, request)?;
+    let patches = area_patches(technology, request, die, &metal, &field)?;
+    add_ports(&mut output, &mut records, technology, request, &ports)?;
 
     let mut report = Report {
         design: design.name.clone(),

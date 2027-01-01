@@ -19,7 +19,7 @@ pub(crate) use area::{
 
 /// The gap between two `[x0, y0, x1, y1]` rectangles on each axis: negative
 /// when they overlap on it, zero when they touch.
-fn gap(a: &[i128; 4], b: &[i128; 4]) -> (i128, i128) {
+pub(crate) fn gap(a: &[i128; 4], b: &[i128; 4]) -> (i128, i128) {
     (
         a[0].max(b[0]) - a[2].min(b[2]),
         a[1].max(b[1]) - a[3].min(b[3]),
@@ -27,6 +27,6 @@ fn gap(a: &[i128; 4], b: &[i128; 4]) -> (i128, i128) {
 }
 
 /// The shorter side of an `[x0, y0, x1, y1]` rectangle.
-fn rect_width([x0, y0, x1, y1]: [i128; 4]) -> i128 {
+pub(crate) fn rect_width([x0, y0, x1, y1]: [i128; 4]) -> i128 {
     (x1 - x0).min(y1 - y0)
 }

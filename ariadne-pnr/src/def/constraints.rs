@@ -497,6 +497,6 @@ impl LayerBlockage {
                 super::validate_polygon(points)?;
             }
         }
-        Ok(())
+        self.rule.as_ref().map_or(Ok(()), PinRule::validate)
     }
 }

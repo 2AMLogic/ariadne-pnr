@@ -125,8 +125,8 @@ pub(crate) struct Metal {
     pub net: usize,
     pub layer: usize,
     pub rect: Rect,
-    /// The width spacing rules take it to have: its short side, or that of
-    /// the whole via pad it is part of.
+    /// Spacing uses the wire's declared width, the whole via pad's width
+    /// or the shorter side of a standalone rectangle.
     pub rule_width: i128,
     /// Whether DEF wiring draws it, and not a pin alone.
     pub wired: bool,

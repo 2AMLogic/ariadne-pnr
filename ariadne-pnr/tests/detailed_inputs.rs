@@ -996,6 +996,93 @@ fn a_wide_power_stripe_blocks_a_signal_wire_at_its_table_spacing() {
 }
 
 #[test]
+fn spacing_ranges_test_both_widths_and_allow_a_signal_to_detour() {
+    let tech = TECH.replace(
+        "SPACING 0.14 ;",
+        "SPACING 0.14 ; SPACING 0.28 RANGE 0.30 0.60 ;",
+    );
+    let signal = wire(1, 420, 850, 420, 1020);
+    // The signal's right edge is x=490. Odd stripes leave an extra half DBU.
+    let design = |width: i64, gap: i64| {
+        let x = 490 + gap + (width + 1) / 2;
+        format!(
+            "{HEADER}{TRACKS}
+            SPECIALNETS 1 ; - vdd + USE POWER + ROUTED M1 {width} ( {x} 850 ) ( {x} 2000 ) ;
+            END SPECIALNETS
+            PINS 2 ;
+            - a + NET n + LAYER Li ( -85 -85 ) ( 85 85 ) + PLACED ( 420 170 ) N ;
+            - b + NET n + LAYER Li ( -85 -85 ) ( 85 85 ) + PLACED ( 420 3230 ) N ;
+            END PINS
+            NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN"
+        )
+    };
+    let beside = |width, gap, tech: &str| derive_from(&design(width, gap), tech).unwrap();
+    for width in [300, 600] {
+        assert!(blocked(&beside(width, 279, &tech), signal));
+        assert!(!blocked(&beside(width, 280, &tech), signal));
+    }
+    for width in [299, 601] {
+        assert!(!blocked(&beside(width, 200, &tech), signal));
+        assert!(blocked(&beside(width, 139, &tech), signal));
+    }
+    for (rules, detour) in [(TECH, false), (tech.as_str(), true)] {
+        let inputs = beside(500, 200, rules);
+        assert_eq!(blocked(&inputs, signal), detour);
+        let routed = inputs
+            .route(&Options {
+                expansion: 1200,
+                ..Options::default()
+            })
+            .unwrap();
+        assert!(routed.success, "{:?}", routed.findings);
+        let route = &routed.routes[0];
+        assert_eq!(route.contains(&signal), !detour, "{route:?}");
+        assert_eq!(
+            route.contains(&wire(1, 140, 850, 140, 1020)),
+            detour,
+            "{route:?}"
+        );
+        let geometry = physical_connectivity(
+            rules,
+            &design(500, 200),
+            &["Li", "M1", "M2"],
+            &inputs,
+            &routed.routes,
+        );
+        assert_eq!(
+            geometry.status(),
+            check::Status::Pass,
+            "{:?}",
+            geometry.findings
+        );
+    }
+}
+
+#[test]
+fn a_range_alone_can_supply_the_nominal_wire_spacing() {
+    let design = format!(
+        "{HEADER}{TRACKS}SPECIALNETS 1 ;
+        - vdd + USE POWER + ROUTED M1 700 ( 1040 850 ) ( 1040 2000 ) ;
+        END SPECIALNETS END DESIGN"
+    );
+    let tech = TECH.replace("SPACING 0.14 ;", "SPACING 0.28 RANGE 0.14 0.14 ;");
+    let inputs = derive_from(&design, &tech).unwrap();
+    assert!(inputs.layers[1].tracks.contains(&420));
+    assert!(blocked(&inputs, wire(1, 420, 850, 420, 1020)));
+    assert!(findings(&inputs, Status::Unverified, "spacing_unverified").is_empty());
+    assert!(findings(&inputs, Status::Unverified, "spacing_rules_unmodelled").is_empty());
+    let qualified = tech.replace(
+        "END M1",
+        "SPACING 0.31 RANGE 0.14 0.3 USELENGTHTHRESHOLD ; END M1",
+    );
+    let inputs = derive_from(&design, &qualified).unwrap();
+    assert_eq!(
+        findings(&inputs, Status::Unverified, "spacing_rules_unmodelled"),
+        ["SPACING on routing layers"]
+    );
+}
+
+#[test]
 fn a_wide_via_pad_uses_its_spacing_row_against_a_wire_move() {
     let tech = TECH.replace(
         "WIDTH 0.14 ; SPACING 0.14 ;",
@@ -2072,6 +2159,296 @@ fn route_def(design: &str, tech: &str) -> String {
     )
     .expect("the design routes");
     def::write(&routed.design).expect("the DEF writes")
+}
+
+/// Re-read the written DEF and measure each signal feature against the
+/// stripe. Return (width, gap) in doubled DBU, or no metal on refusal.
+fn access_gaps(tech: &str, pins: &str, layer: &str, stripe: &str) -> Vec<(i128, i128)> {
+    let design = format!(
+        "{HEADER}{TRACKS}SPECIALNETS 1 ; - vdd + USE POWER + ROUTED {layer} {stripe} ;
+         END SPECIALNETS PINS 2 ; {pins} END PINS
+         NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN"
+    );
+    let out = match flow::route(
+        &def::parse(&design).unwrap(),
+        &library(tech),
+        &flow::Options::default(),
+    ) {
+        Ok(out) => out,
+        Err(flow::Error::Unrouted { .. }) => return Vec::new(),
+        Err(error) => panic!("{error}"),
+    };
+    let reread = derive_from(&def::write(&out.design).unwrap(), tech).unwrap();
+    let metal = reread
+        .obstacles
+        .iter()
+        .filter(|o| o.source == Source::Wiring && o.layer == layer);
+    let stripe = metal.clone().find(|o| o.net.is_none()).unwrap().rect;
+    metal
+        .filter(|o| o.net.as_deref() == Some("n"))
+        .map(|o| {
+            let gap = |i: usize| (stripe[i] - o.rect[i + 2]).max(o.rect[i] - stripe[i + 2]);
+            (o.rule_width, gap(0).max(gap(1)))
+        })
+        .collect()
+}
+
+#[test]
+fn pin_access_checks_the_entire_landing_at_its_own_width() {
+    let tech = TECH.replace("END Li", "SPACING 0.28 RANGE 0.30 0.60 ; END Li");
+    // The landing starts at y=765. Its two strips outside pin a are only
+    // 130 DBU across, but the RECT written at (700, 850) is 300 square.
+    for (x, gap) in [(830, 200), (830, 279), (830, 280), (829, 200)] {
+        let pins = format!(
+            "- a + NET n + LAYER Li ( -85 -85 ) ( 85 85 ) + PLACED ( {x} 980 ) N ;
+             - b + NET n + LAYER Li ( -85 -85 ) ( 85 85 ) + PLACED ( 420 850 ) N ;"
+        );
+        // Probe below the new metal and diagonally across the corner
+        // shared with the old pin. The two strips both miss that corner.
+        for (left, y) in [(100, 765 - gap - 85), (x + 85 + gap, 1065 + gap + 85)] {
+            let stripe = format!("170 ( {left} {y} ) ( 1600 {y} )");
+            let metal = access_gaps(&tech, &pins, "Li", &stripe);
+            assert!(
+                metal
+                    .iter()
+                    .all(|&(w, g)| !(2 * 300..=2 * 600).contains(&w) || g >= 2 * 280),
+                "{stripe}: {metal:?}"
+            );
+            if gap == 280 || x == 829 {
+                let width = 170 + (x - 700);
+                assert!(metal.contains(&(2 * width, 2 * gap)), "{metal:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_landing_clipped_against_an_equally_wide_pin_keeps_its_width() {
+    let tech = TECH.replace("END Li", "SPACING 0.28 RANGE 0.30 0.60 ; END Li");
+    // Enlarge pin a away from the landing. They now require the same
+    // clearance, so only the two 130-wide strips need checking.
+    for gap in [279, 280] {
+        let y = 765 - gap - 85;
+        let design = format!(
+            "{HEADER}{TRACKS}SPECIALNETS 1 ;
+             - vdd + USE POWER + ROUTED Li 170 ( 800 {y} ) ( 1600 {y} ) ; END SPECIALNETS
+             PINS 2 ;
+             - a + NET n + LAYER Li ( -85 -85 ) ( 215 215 ) + PLACED ( 830 980 ) N ;
+             - b + NET n + LAYER Li ( -85 -85 ) ( 85 85 ) + PLACED ( 420 850 ) N ;
+             END PINS NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN"
+        );
+        let inputs = derive_from(&design, &tech).unwrap();
+        let candidate = terminal(&inputs, "n", "PIN a")
+            .access
+            .iter()
+            .position(|a| a.kind == AccessKind::Pin && a.node == node(0, 700, 850));
+        assert_eq!(candidate.is_some(), gap == 280);
+        if let Some(candidate) = candidate {
+            // The wire ends 195 left of the landing and 325 left of the pin.
+            let other = wire(0, 140, 510, 420, 510);
+            assert!(!blocked(&inputs, other));
+            let landing = Move::Access(AccessId {
+                net: 0,
+                terminal: 0,
+                candidate,
+            });
+            assert!(inputs.conflicts.contains(&[other, landing]));
+        }
+    }
+}
+
+const VIA_PINS: &str = "- a + NET n + LAYER M1 ( -80 -80 ) ( 80 80 ) + PLACED ( 800 950 ) N ;
+                       - b + NET n + LAYER Li ( -85 -85 ) ( 85 85 ) + PLACED ( 700 850 ) N ;";
+
+#[test]
+fn via_access_checks_the_bridge_and_the_path_at_their_own_widths() {
+    // The 230-wide bridge and the first 140-wide stroke start at x=630.
+    // The 170-wide pad reaches x=615. Their combined width of 245 is
+    // neither a patch width nor a stroke width.
+    for width in [230, 140, 245] {
+        let tech = TECH.replace(
+            "END M1",
+            &format!("SPACING 0.28 RANGE 0.{width} 0.{width} ; END M1"),
+        );
+        for gap in [200, 279, 280] {
+            let x = 630 - gap - 80;
+            let stripe = format!("160 ( {x} 400 ) ( {x} 1600 )");
+            let metal = access_gaps(&tech, VIA_PINS, "M1", &stripe);
+            assert!(
+                metal.iter().all(|&(w, g)| w != 2 * width || g >= 2 * 280),
+                "{width} at {gap}: {metal:?}"
+            );
+            if gap == 280 || width == 245 {
+                for w in [230, 140] {
+                    assert!(
+                        metal.contains(&(2 * w, 2 * gap)),
+                        "{width} at {gap}: {metal:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn via_access_conflicts_use_the_pad_bridge_and_path_widths_separately() {
+    let design = format!(
+        "{HEADER}{TRACKS}PINS 2 ; {VIA_PINS} END PINS
+         NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN"
+    );
+    let design = def::parse(&design).unwrap();
+    // Use a neighbour outside the window. The via ends at x=225, 405
+    // from the bridge and path. The wire ends at x=210, 405 from the pad.
+    for (width, other, gap) in [
+        (230, via(0, 140, 850), 405),
+        (140, via(0, 140, 850), 405),
+        (170, wire(1, 140, 850, 140, 1020), 405),
+        (245, via(0, 140, 850), 390),
+    ] {
+        for distance in [gap, gap + 1] {
+            let tech = library(&TECH.replace(
+                "END M1",
+                &format!("SPACING 0.{distance} RANGE 0.{width} 0.{width} ; END M1"),
+            ));
+            let guided = flow::guided_inputs(&design, &tech, &flow::Options::default()).unwrap();
+            // The whole graph lists conflicts. The guided graph derives them on demand.
+            for inputs in [derive(&design, &tech).unwrap(), guided.inputs] {
+                let candidate = terminal(&inputs, "n", "PIN a")
+                    .access
+                    .iter()
+                    .position(|a| a.kind == AccessKind::Via && a.node == node(1, 700, 850))
+                    .unwrap();
+                let landing = Move::Access(AccessId {
+                    net: 0,
+                    terminal: 0,
+                    candidate,
+                });
+                let graph = inputs.graph().unwrap();
+                let conflicts = graph.conflicts_of(graph.move_index(landing).unwrap());
+                assert_eq!(
+                    conflicts.contains(&graph.move_index(other).unwrap()),
+                    width != 245 && distance > gap,
+                    "width {width}, clearance {distance}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn off_track_via_pads_close_or_clear_the_notch_between_their_pins() {
+    // Both pins are 174 DBU across and take off-track vias alone, whose
+    // 170-wide `Li` pads lie inside them. Only the pads match the range.
+    for (width, gap, start, step) in [
+        (170, 200, 330, 370),
+        (170, 279, 251, 449),
+        (170, 280, 250, 450),
+        (171, 200, 330, 370),
+        (171, 279, 251, 449),
+        (171, 280, 250, 450),
+    ] {
+        let tech = TECH.replace(
+            "END Li",
+            &format!("SPACING 0.28 RANGE 0.{width} 0.{width} ; END Li"),
+        );
+        let design = format!(
+            "{HEADER}TRACKS Y 20 DO 9 STEP 400 LAYER Li ;
+             TRACKS X {start} DO 6 STEP {step} LAYER M1 ;
+             TRACKS Y 340 DO 5 STEP 680 LAYER M2 ;
+             PINS 2 ;
+             - a + NET n + LAYER Li ( -89 -87 ) ( 85 87 ) + FIXED ( 700 1020 ) N ;
+             - b + NET n + LAYER Li ( -85 -87 ) ( 89 87 ) + FIXED ( {} 1020 ) N ;
+             END PINS
+             BLOCKAGES 2 ;
+             - LAYER Li RECT ( 0 400 ) ( 3000 650 ) ;
+             - LAYER Li RECT ( 0 1390 ) ( 3000 1650 ) ;
+             END BLOCKAGES
+             NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN",
+            700 + 85 + gap + 85
+        );
+        let inputs = derive_from(&design, &tech).unwrap();
+        for pin in ["PIN a", "PIN b"] {
+            let access = &terminal(&inputs, "n", pin).access;
+            assert!(!access.is_empty());
+            assert!(access
+                .iter()
+                .all(|a| matches!(a.kind, AccessKind::Offset { .. })));
+        }
+        // Re-read the written DEF. Its `Li` wiring beside the pins is the two
+        // pads, and whatever closes the notch from x=785. The net may also
+        // cross on a track above.
+        let reread = derive_from(&route_def(&design, &tech), &tech).unwrap();
+        let wiring: Vec<_> = reread
+            .obstacles
+            .iter()
+            .filter(|o| o.source == Source::Wiring && o.layer == "Li")
+            .map(|o| o.rect)
+            .filter(|r| r[1] < 2 * 1107 && r[3] > 2 * 933)
+            .collect();
+        let (left, right) = (2 * 785, 2 * (785 + gap));
+        for pad in [[2 * 615, left], [right, right + 2 * 170]] {
+            assert!(wiring.iter().any(|r| [r[0], r[2]] == pad), "{wiring:?}");
+        }
+        let closed = wiring.iter().any(|r| r[0] <= left && r[2] >= right);
+        assert_eq!(
+            closed,
+            width == 170 && gap < 280,
+            "width {width}, gap {gap}: {wiring:?}"
+        );
+    }
+}
+
+#[test]
+fn a_notch_fill_never_touches_another_net_on_a_layer_with_only_ranges() {
+    // The pins are 150 apart where 280 is required. Neither the 150-wide
+    // fill, the 360-wide metal it joins nor the 200-wide stripe is in a
+    // range, so no spacing applies between them. Contact is still a short.
+    let tech = TECH.replacen(
+        "WIDTH 0.17 ; SPACING 0.17 ;",
+        "WIDTH 0.17 ; SPACING 0.10 RANGE 0.17 0.18 ; SPACING 0.28 RANGE 0.30 0.32 ;",
+        1,
+    );
+    assert_ne!(tech, TECH);
+    for (y, drawn) in [(1204, false), (1205, false), (1206, true)] {
+        let design = format!(
+            "{HEADER}TRACKS Y 20 DO 9 STEP 400 LAYER Li ;
+             TRACKS X 140 DO 7 STEP 440 LAYER M1 ;
+             TRACKS Y 340 DO 5 STEP 680 LAYER M2 ;
+             PINS 2 ;
+             - a + NET n + LAYER Li ( -150 -180 ) ( 150 180 ) + FIXED ( 635 1020 ) N ;
+             - b + NET n + LAYER Li ( -85 -85 ) ( 85 85 ) + FIXED ( 1020 1020 ) N ;
+             END PINS
+             BLOCKAGES 2 ;
+             - LAYER Li RECT ( 0 400 ) ( 3000 650 ) ;
+             - LAYER Li RECT ( 0 1390 ) ( 3000 1650 ) ;
+             END BLOCKAGES
+             SPECIALNETS 1 ;
+             - vdd + USE POWER + ROUTED Li 200 ( 800 {y} ) ( 830 {y} ) ;
+             END SPECIALNETS
+             NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN"
+        );
+        // The fill tops out at y=1105 and the stripe starts at y - 100.
+        let fill = "RECT ( 0 0 150 170 )";
+        match flow::route(
+            &def::parse(&design).unwrap(),
+            &library(&tech),
+            &flow::Options::default(),
+        ) {
+            Ok(out) => {
+                let text = def::write(&out.design).unwrap();
+                assert_eq!(text.contains(fill), drawn, "stripe at {y}: {text}");
+                let part = def_geometry(&tech, None, &out.design);
+                assert_eq!(
+                    part.status(),
+                    check::Status::Pass,
+                    "stripe at {y}: {:?}",
+                    part.findings
+                );
+            }
+            Err(flow::Error::Unrouted { .. }) => assert!(!drawn, "stripe at {y} is refused"),
+            Err(error) => panic!("stripe at {y}: {error}"),
+        }
+    }
 }
 
 /// How a pad or a pin is cut into rectangles does not change its metal, so

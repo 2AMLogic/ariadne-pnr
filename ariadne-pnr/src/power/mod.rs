@@ -81,7 +81,14 @@
 //! and every row edge must retain a rail. Each surviving piece must reach
 //! its net. A strap or via that meets an obstruction is an error. Generated
 //! metal must also keep clear of the other supply, routes and pins of other
-//! nets, and the interior of cell `OBS` shapes.
+//! nets, and the interior of cell `OBS` shapes. On routing layers the grid
+//! checks simple `SPACING d RANGE lo hi` rules against those shapes and layer
+//! blockages. Either width can trigger a rule, including both endpoints.
+//! A polygon has the width of its bounding box's shorter side, and a
+//! rectangle that wires or pins of several widths draw has each of them. The
+//! `DESIGNRULEWIDTH` of a blockage or a top-level pin shape replaces its width.
+//! A generated supply port is checked at its own width as well as its strap's.
+//! The greatest applicable distance is sufficient on either axis.
 //!
 //! # Minimum area
 //!

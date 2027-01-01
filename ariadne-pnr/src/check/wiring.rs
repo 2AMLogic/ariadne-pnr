@@ -27,11 +27,12 @@
 use super::layout::{joined, microns, set_aside, Stack};
 use super::{area, Finding, Part, Status};
 use crate::def::{
-    Design, Net, NetKind, PhysicalNet, Pin as DefPin, PinName, PinShape, RouteSegment, Taper,
-    ViaDefinition, ViaGeometry, ViaReference,
+    Design, Net, NetKind, PhysicalNet, Pin as DefPin, PinName, PinRule, PinShape, RouteSegment,
+    Taper, ViaDefinition, ViaGeometry, ViaReference,
 };
 use crate::geometry::{on_component, stroke_metal, DbuScale};
 use crate::lef::{LayerKind, Macro, PinUse, Shape, Technology};
+use crate::route::rect_width;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The most cuts one generated via is drawn with.
@@ -97,6 +98,27 @@ pub(crate) fn slabs(points: &[(i128, i128)]) -> Option<Vec<Rect>> {
     Some(found)
 }
 
+/// The [`slabs`] of a polygon and the one width spacing rules give them all,
+/// the shorter side of the polygon's bounding box.
+fn wide_slabs(points: &[(i128, i128)]) -> Option<(Vec<Rect>, i128)> {
+    let parts = slabs(points)?;
+    let width = if parts.is_empty() {
+        0
+    } else {
+        rect_width(bound(&parts))
+    };
+    Some((parts, width))
+}
+
+/// The width spacing rules take from a pin or blockage shape `drawn` wide, in
+/// twice the DEF units: its `DESIGNRULEWIDTH` where it declares one.
+pub(crate) fn effective_width(rule: Option<&PinRule>, drawn: i128) -> i128 {
+    match rule {
+        Some(PinRule::DesignRuleWidth(width)) => 2 * i128::from(*width),
+        Some(PinRule::Spacing(_)) | None => drawn,
+    }
+}
+
 /// Disjoint sets of nodes, such as terminals and shapes. The representative
 /// of a set is its smallest node.
 #[derive(Clone, Default)]
@@ -131,6 +153,9 @@ struct Drawn {
     net: usize,
     layer: usize,
     rect: Rect,
+    /// The width spacing rules take from the feature that drew it first. Any
+    /// others are in [`Builder::other_widths`].
+    rule_width: i128,
     node: usize,
 }
 
@@ -257,6 +282,7 @@ pub(crate) fn via_stack_components<'a>(
         shapes.extend(via.iter().map(|&(layer, rect)| Drawn {
             layer,
             rect,
+            rule_width: rect_width(rect),
             node: sets.add(),
             net: 0,
         }));
@@ -280,8 +306,10 @@ struct Builder<'a> {
     limit: usize,
     /// Whether the default extension of regular wire ends is left out.
     bare_ends: bool,
-    /// The width of the whole pad a via's node is part of.
-    pad_widths: HashMap<usize, i128>,
+    /// Further distinct widths of a shape that features of several widths
+    /// draw, by its index in `shapes`. The widest does not stand for the
+    /// rest: a `SPACING RANGE` can hold a narrower one alone.
+    other_widths: OtherWidths,
     /// Abstract pins with no shapes contribute no placement metal.
     allow_abstract_pins: bool,
     layers: HashMap<&'a str, usize>,
@@ -291,6 +319,7 @@ struct Builder<'a> {
     vias: HashMap<&'a str, Result<ViaShapes, Unbuilt>>,
     sets: Sets,
     shapes: Vec<Drawn>,
+    /// The index in `shapes` of each net's rectangle on a layer.
     seen: HashMap<(usize, usize, Rect), usize>,
     /// The node of every shape drawn, including one that was drawn before.
     log: Vec<usize>,
@@ -310,7 +339,7 @@ impl<'a> Builder<'a> {
             stack,
             limit,
             bare_ends,
-            pad_widths: HashMap::new(),
+            other_widths: HashMap::new(),
             allow_abstract_pins: false,
             layers: technology
                 .layers
@@ -365,38 +394,49 @@ impl<'a> Builder<'a> {
     }
 
     /// The node of a shape of `net`, the same one for the same shape again.
-    fn draw(&mut self, net: usize, layer: usize, rect: Rect) -> usize {
-        if let Some(&node) = self.seen.get(&(net, layer, rect)) {
-            self.log.push(node);
-            return node;
+    /// `rule_width` is the width of the feature it is part of, and each
+    /// distinct one is kept.
+    fn draw(&mut self, net: usize, layer: usize, rect: Rect, rule_width: i128) -> usize {
+        if let Some(&at) = self.seen.get(&(net, layer, rect)) {
+            let known = &self.shapes[at];
+            self.log.push(known.node);
+            if known.rule_width != rule_width {
+                let others = self.other_widths.entry(at).or_default();
+                if !others.contains(&rule_width) {
+                    others.push(rule_width);
+                }
+            }
+            return known.node;
         }
         let node = self.sets.add();
-        self.seen.insert((net, layer, rect), node);
+        self.seen.insert((net, layer, rect), self.shapes.len());
         self.log.push(node);
         self.shapes.push(Drawn {
             net,
             layer,
             rect,
+            rule_width,
             node,
         });
         node
     }
 
-    /// One terminal of `net`, its shapes joined by the pin.
+    /// One terminal of `net`, its shapes joined by the pin. Each is a layer,
+    /// a rectangle and the width of the shape it is part of.
     fn terminal(
         &mut self,
         at: usize,
         net: &mut Judged<'a>,
         pin: PinName<'a>,
         port: usize,
-        drawn: &[(usize, Rect)],
+        drawn: &[(usize, Rect, i128)],
     ) {
         let node = self.sets.add();
         let mut well_only = true;
         let mut shapes = Vec::with_capacity(drawn.len());
-        for (layer, rect) in drawn {
-            well_only &= self.technology.layers[*layer].kind == LayerKind::Masterslice;
-            let shape = self.draw(at, *layer, *rect);
+        for &(layer, rect, rule_width) in drawn {
+            well_only &= self.technology.layers[layer].kind == LayerKind::Masterslice;
+            let shape = self.draw(at, layer, rect, rule_width);
             self.sets.join(node, shape);
             shapes.push(shape);
         }
@@ -488,7 +528,8 @@ impl<'a> Builder<'a> {
                 for shape in &geometry.shapes {
                     match shape {
                         Shape::Rect(a, b) => {
-                            drawn.push((layer, rect(place(*a)?, place(*b)?)));
+                            let rect = rect(place(*a)?, place(*b)?);
+                            drawn.push((layer, rect, rect_width(rect)));
                         }
                         Shape::Polygon(points) => {
                             let points = points
@@ -496,18 +537,18 @@ impl<'a> Builder<'a> {
                                 .copied()
                                 .map(place)
                                 .collect::<Result<Vec<_>, _>>()?;
-                            let parts = slabs(&points).ok_or_else(|| {
+                            let (parts, width) = wide_slabs(&points).ok_or_else(|| {
                                 (
                                     "shape_unsupported",
                                     format!("a polygon of {component}/{pin} is not rectilinear"),
                                 )
                             })?;
-                            drawn.extend(parts.into_iter().map(|part| (layer, part)));
+                            drawn.extend(parts.into_iter().map(|part| (layer, part, width)));
                         }
                     }
                 }
             }
-            drawn.retain(|(_, rect)| has_area(rect));
+            drawn.retain(|(_, rect, _)| has_area(rect));
             if !drawn.is_empty() {
                 drawn_ports += 1;
                 self.terminal(
@@ -562,24 +603,34 @@ impl<'a> Builder<'a> {
             let mut drawn = Vec::new();
             for shape in &port.shapes {
                 match shape {
-                    PinShape::Rect { layer, corners, .. } => drawn.push((
-                        self.layer(layer)?,
-                        rect(place(corners[0]), place(corners[1])),
-                    )),
-                    PinShape::Polygon { layer, points, .. } => {
+                    PinShape::Rect {
+                        layer,
+                        corners,
+                        rule,
+                    } => {
+                        let rect = rect(place(corners[0]), place(corners[1]));
+                        let width = effective_width(rule.as_ref(), rect_width(rect));
+                        drawn.push((self.layer(layer)?, rect, width));
+                    }
+                    PinShape::Polygon {
+                        layer,
+                        points,
+                        rule,
+                    } => {
                         let layer = self.layer(layer)?;
                         let points: Vec<_> = points.iter().map(|p| place(*p)).collect();
-                        let parts = slabs(&points).ok_or_else(|| {
+                        let (parts, width) = wide_slabs(&points).ok_or_else(|| {
                             (
                                 "shape_unsupported",
                                 format!("a polygon of {label} is not rectilinear"),
                             )
                         })?;
-                        drawn.extend(parts.into_iter().map(|part| (layer, part)));
+                        let width = effective_width(rule.as_ref(), width);
+                        drawn.extend(parts.into_iter().map(|part| (layer, part, width)));
                     }
                 }
             }
-            drawn.retain(|(_, rect)| has_area(rect));
+            drawn.retain(|(_, rect, _)| has_area(rect));
             if !drawn.is_empty() {
                 drawn_ports += 1;
                 self.terminal(at, net, PinName::Top(name), port_index, &drawn);
@@ -770,17 +821,14 @@ impl<'a> Builder<'a> {
                 (x + at_point.0, y + at_point.1)
             };
             let placed = rect(turn(shape[0], shape[1]), turn(shape[2], shape[3]));
+            let rule_width = rect_width(*bounds.get(&layer).unwrap_or(&placed));
             drawn.push(Drawn {
                 net: at,
                 layer,
                 rect: placed,
-                node: self.draw(at, layer, placed),
+                rule_width,
+                node: self.draw(at, layer, placed, rule_width),
             });
-            if let (Some(b), Some(shape)) = (bounds.get(&layer), drawn.last()) {
-                let width = (b[2] - b[0]).min(b[3] - b[1]);
-                let known = self.pad_widths.entry(shape.node).or_insert(width);
-                *known = (*known).max(width);
-            }
         }
         join_via_cuts(&mut self.sets, &drawn, self.technology);
         Ok(conductors
@@ -889,7 +937,8 @@ impl<'a> Builder<'a> {
                     &mut incoming,
                 );
                 for wire in metal.rects.into_iter().flatten().filter(has_area) {
-                    self.draw(at, layer, wire);
+                    // A stroke can be shorter than the wire is wide.
+                    self.draw(at, layer, wire, 2 * half);
                 }
                 unsupported = unsupported.or(metal.unsupported);
             }
@@ -903,7 +952,7 @@ impl<'a> Builder<'a> {
                     (here.0 + 2 * i128::from(*x2), here.1 + 2 * i128::from(*y2)),
                 );
                 if has_area(&patch) {
-                    self.draw(at, layer, patch);
+                    self.draw(at, layer, patch, rect_width(patch));
                 }
             }
             previous = Some(point);
@@ -938,6 +987,9 @@ pub(crate) struct PlacementMetal<'a> {
     pub net: &'a str,
     pub layer: &'a str,
     pub rect: Rect,
+    pub rule_width: i128,
+    /// Further widths spacing rules take, when several features draw it.
+    pub other_widths: Vec<i128>,
 }
 
 /// Draws the existing metal using the same rules as the DEF geometry check.
@@ -981,13 +1033,17 @@ pub(crate) fn placement_metal<'a>(
             ));
         }
     }
+    let mut other_widths = builder.other_widths;
     Ok(builder
         .shapes
         .into_iter()
-        .map(|shape| PlacementMetal {
+        .enumerate()
+        .map(|(at, shape)| PlacementMetal {
             net: nets[shape.net].name,
             layer: technology.layers[shape.layer].name.as_str(),
             rect: shape.rect,
+            rule_width: shape.rule_width,
+            other_widths: other_widths.remove(&at).unwrap_or_default(),
         })
         .collect())
 }
@@ -1175,11 +1231,7 @@ struct Drawing<'a> {
 }
 
 /// The shapes as [`area::Metal`], told apart by whether wiring draws them.
-fn as_metal(
-    shapes: &[Drawn],
-    nets: &[Judged<'_>],
-    pad_widths: &HashMap<usize, i128>,
-) -> Vec<area::Metal> {
+fn as_metal(shapes: &[Drawn], nets: &[Judged<'_>]) -> Vec<area::Metal> {
     let routed: HashSet<usize> = nets.iter().flat_map(|net| &net.routed).copied().collect();
     shapes
         .iter()
@@ -1188,13 +1240,14 @@ fn as_metal(
             layer: shape.layer,
             rect: shape.rect,
             wired: routed.contains(&shape.node),
-            rule_width: pad_widths.get(&shape.node).copied().unwrap_or(0).max({
-                let [x0, y0, x1, y1] = shape.rect;
-                (x1 - x0).min(y1 - y0)
-            }),
+            rule_width: shape.rule_width,
         })
         .collect()
 }
+
+/// Further widths spacing rules take for metal that features of several
+/// widths draw, by the index of that metal.
+type OtherWidths = HashMap<usize, Vec<i128>>;
 
 /// The metal of the nets of `design` as `def_geometry` draws it: wiring, via
 /// pads and patches, and the pins each net connects. The nets are indices into
@@ -1202,14 +1255,11 @@ fn as_metal(
 pub(crate) fn drawn_metal(
     design: &Design,
     technology: &Technology,
-) -> Result<Vec<area::Metal>, (String, String)> {
+) -> Result<(Vec<area::Metal>, OtherWidths), (String, String)> {
     let drawn = draw_metal(design, technology, None, 1, false, false)
         .map_err(|(net, (_, reason))| (net.to_owned(), reason))?;
-    Ok(as_metal(
-        &drawn.builder.shapes,
-        &drawn.nets,
-        &drawn.builder.pad_widths,
-    ))
+    let metal = as_metal(&drawn.builder.shapes, &drawn.nets);
+    Ok((metal, drawn.builder.other_widths))
 }
 
 /// One net as the antenna check sees it: its metal as `def_geometry` draws
@@ -1448,10 +1498,7 @@ fn draw<'a>(
     let MetalDrawing { builder, nets } =
         draw_metal(design, technology, stack, limit, bare_ends, false).map_err(|(_, why)| why)?;
     let Builder {
-        mut sets,
-        shapes,
-        pad_widths,
-        ..
+        mut sets, shapes, ..
     } = builder;
     let mut shorts = vec![BTreeMap::new(); nets.len()];
     contacts(&shapes, |a, b, rect| {
@@ -1465,7 +1512,7 @@ fn draw<'a>(
             }
         }
     });
-    let metal = as_metal(&shapes, &nets, &pad_widths);
+    let metal = as_metal(&shapes, &nets);
     Ok(Drawing {
         nets,
         sets,

@@ -745,8 +745,10 @@ pins whose contact was not verified, such as those of unplaced cells.
 
 A grid that would be cut by a blockage or a macro, that leaves a rail or strap
 unconnected, or that misses a placed supply pin is a named error and no DEF is
-written. The rules, including how existing supply records are handled and what
-is not checked (DRC spacing, voltage drop, electromigration, well ties, feeding
+written. The grid checks routing-layer `SPACING d RANGE lo hi` rules for
+rails, straps, via pads and minimum-area patches. The rules, including how
+existing supply records are handled and what is not checked (other routing
+spacing, voltage drop, electromigration, well ties, feeding
 a macro whose pins no rail abuts), are in the `ariadne_pnr::power` module
 documentation.
 
