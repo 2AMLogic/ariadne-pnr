@@ -123,3 +123,6 @@ __pycache__/
 
 # Repo Skills Codex-side machine-local install metadata (never committed)
 .agents/skills/repo/.install-local.json
+
+# Operator's one-shot session handoff
+/.claude/handoff.md

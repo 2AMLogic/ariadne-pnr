@@ -1,0 +1,18 @@
+# Keep the local-only note reader until the installed Repo Skills release
+# checks the Git index and opens both path components without following links.
+.claude/skills/repo/hooks/session-start-handoff.sh
+# Keep the shared destination check and the reader's Python 3 preflight until
+# upstream verifies both before followups and reset.
+.claude/commands/repo/handoff.md
+.claude/skills/repo/references/handoff-runtimes.md
+.agents/skills/repo-handoff/SKILL.md
+.agents/skills/repo/references/handoff-runtimes.md
+# Keep the separate tooling checkout (no issue-worktree helper), its branch and
+# clean-tree checks, the stop on a failed fetch and the retry after a skipped
+# preview until upstream's landing-checkout selection does all of these.
+.claude/skills/repo/references/update-tools-update.md
+.agents/skills/repo/references/update-tools-update.md
+.claude/skills/repo/references/update-tools-landing.md
+.agents/skills/repo/references/update-tools-landing.md
+.claude/commands/repo/update-tools.md
+.agents/skills/repo-update-tools/SKILL.md
