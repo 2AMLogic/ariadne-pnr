@@ -1117,14 +1117,8 @@ impl Inputs {
                 );
             }
             Move::Via { via, x, y } => {
-                let via_layers = [self.vias[via].bottom, self.vias[via].top];
-                for (layer, pads) in via_layers.into_iter().zip(&self.contacts.via_pads[via]) {
-                    let (x, y) = doubled((x, y));
-                    let width = pad_width(pads);
-                    metal.extend(pads.iter().map(|&[x0, y0, x1, y1]| {
-                        LayerRect::new(layer, [x + x0, y + y0, x + x1, y + y1]).with_width(width)
-                    }));
-                }
+                metal.extend(self.pad_metal(via, 0, (x, y)));
+                metal.extend(self.pad_metal(via, 1, (x, y)));
             }
             Move::Access(id) => {
                 let access = self.access(id).ok_or(DetailedError::NoSuchMove(m))?;
@@ -1134,9 +1128,31 @@ impl Inputs {
                     self.contacts.widths[layer],
                     self.pad_path(id),
                 ));
+                // The via reference also draws its pad on the pin's layer,
+                // whose width can trigger a rule that the pin's does not.
+                if let AccessKind::Offset { via, x, y } = access.kind {
+                    metal.extend(self.pad_metal(via, 0, (x, y)));
+                }
             }
         }
         Ok(())
+    }
+
+    /// The pads of via definition `via` placed at `at`, on its bottom layer
+    /// (`side` 0) or its top one (1), each with the width of the whole pad.
+    fn pad_metal(
+        &self,
+        via: usize,
+        side: usize,
+        at: (i64, i64),
+    ) -> impl Iterator<Item = LayerRect> + '_ {
+        let layer = [self.vias[via].bottom, self.vias[via].top][side];
+        let pads = &self.contacts.via_pads[via][side];
+        let width = pad_width(pads);
+        let (x, y) = doubled(at);
+        pads.iter().map(move |&[x0, y0, x1, y1]| {
+            LayerRect::new(layer, [x + x0, y + y0, x + x1, y + y1]).with_width(width)
+        })
     }
 
     /// Find the gaps in this iteration's selected geometry, then check the

@@ -27,8 +27,8 @@
 use super::layout::{joined, microns, set_aside, Stack};
 use super::{area, Finding, Part, Status};
 use crate::def::{
-    Design, Net, NetKind, PhysicalNet, Pin as DefPin, PinName, PinShape, RouteSegment, Taper,
-    ViaDefinition, ViaGeometry, ViaReference,
+    Design, Net, NetKind, PhysicalNet, Pin as DefPin, PinName, PinRule, PinShape, RouteSegment,
+    Taper, ViaDefinition, ViaGeometry, ViaReference,
 };
 use crate::geometry::{on_component, stroke_metal, DbuScale};
 use crate::lef::{LayerKind, Macro, PinUse, Shape, Technology};
@@ -108,6 +108,15 @@ fn wide_slabs(points: &[(i128, i128)]) -> Option<(Vec<Rect>, i128)> {
         rect_width(bound(&parts))
     };
     Some((parts, width))
+}
+
+/// The width spacing rules take from a pin or blockage shape `drawn` wide, in
+/// twice the DEF units: its `DESIGNRULEWIDTH` where it declares one.
+pub(crate) fn effective_width(rule: Option<&PinRule>, drawn: i128) -> i128 {
+    match rule {
+        Some(PinRule::DesignRuleWidth(width)) => 2 * i128::from(*width),
+        Some(PinRule::Spacing(_)) | None => drawn,
+    }
 }
 
 /// Disjoint sets of nodes, such as terminals and shapes. The representative
@@ -594,11 +603,20 @@ impl<'a> Builder<'a> {
             let mut drawn = Vec::new();
             for shape in &port.shapes {
                 match shape {
-                    PinShape::Rect { layer, corners, .. } => {
+                    PinShape::Rect {
+                        layer,
+                        corners,
+                        rule,
+                    } => {
                         let rect = rect(place(corners[0]), place(corners[1]));
-                        drawn.push((self.layer(layer)?, rect, rect_width(rect)));
+                        let width = effective_width(rule.as_ref(), rect_width(rect));
+                        drawn.push((self.layer(layer)?, rect, width));
                     }
-                    PinShape::Polygon { layer, points, .. } => {
+                    PinShape::Polygon {
+                        layer,
+                        points,
+                        rule,
+                    } => {
                         let layer = self.layer(layer)?;
                         let points: Vec<_> = points.iter().map(|p| place(*p)).collect();
                         let (parts, width) = wide_slabs(&points).ok_or_else(|| {
@@ -607,6 +625,7 @@ impl<'a> Builder<'a> {
                                 format!("a polygon of {label} is not rectilinear"),
                             )
                         })?;
+                        let width = effective_width(rule.as_ref(), width);
                         drawn.extend(parts.into_iter().map(|part| (layer, part, width)));
                     }
                 }

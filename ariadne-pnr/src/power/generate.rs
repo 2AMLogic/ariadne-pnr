@@ -5,8 +5,8 @@ use super::{
 };
 use crate::check::area::{self, Island, Metal};
 use crate::check::wiring::{
-    grid_contact, lef_via_shapes, metal_contact, placement_metal, slabs, via_stack_components,
-    GridError, PinContact,
+    effective_width, grid_contact, lef_via_shapes, metal_contact, placement_metal, slabs,
+    via_stack_components, GridError, PinContact,
 };
 use crate::def::{
     self, Blockage, BlockagePurpose, Component, Connection, Design, Net, NetKind, Orientation, Pin,
@@ -764,7 +764,7 @@ fn obstacles(design: &Design, technology: &Technology) -> Result<Vec<Obstacle>> 
             found.extend(parts.into_iter().map(|rect| Obstacle {
                 layer: Some(layer),
                 rect,
-                rule_width: rect_width(bounds),
+                rule_width: effective_width(blockage.rule.as_ref(), rect_width(bounds)),
                 spacing: grow,
                 name: format!("blockage {index} on {}", blockage.layer),
             }));

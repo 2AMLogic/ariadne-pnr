@@ -2335,6 +2335,69 @@ fn via_access_conflicts_use_the_pad_bridge_and_path_widths_separately() {
     }
 }
 
+#[test]
+fn off_track_via_pads_close_or_clear_the_notch_between_their_pins() {
+    // Both pins are 174 DBU across and take off-track vias alone, whose
+    // 170-wide `Li` pads lie inside them. Only the pads match the range.
+    for (width, gap, start, step) in [
+        (170, 200, 330, 370),
+        (170, 279, 251, 449),
+        (170, 280, 250, 450),
+        (171, 200, 330, 370),
+        (171, 279, 251, 449),
+        (171, 280, 250, 450),
+    ] {
+        let tech = TECH.replace(
+            "END Li",
+            &format!("SPACING 0.28 RANGE 0.{width} 0.{width} ; END Li"),
+        );
+        let design = format!(
+            "{HEADER}TRACKS Y 20 DO 9 STEP 400 LAYER Li ;
+             TRACKS X {start} DO 6 STEP {step} LAYER M1 ;
+             TRACKS Y 340 DO 5 STEP 680 LAYER M2 ;
+             PINS 2 ;
+             - a + NET n + LAYER Li ( -89 -87 ) ( 85 87 ) + FIXED ( 700 1020 ) N ;
+             - b + NET n + LAYER Li ( -85 -87 ) ( 89 87 ) + FIXED ( {} 1020 ) N ;
+             END PINS
+             BLOCKAGES 2 ;
+             - LAYER Li RECT ( 0 400 ) ( 3000 650 ) ;
+             - LAYER Li RECT ( 0 1390 ) ( 3000 1650 ) ;
+             END BLOCKAGES
+             NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN",
+            700 + 85 + gap + 85
+        );
+        let inputs = derive_from(&design, &tech).unwrap();
+        for pin in ["PIN a", "PIN b"] {
+            let access = &terminal(&inputs, "n", pin).access;
+            assert!(!access.is_empty());
+            assert!(access
+                .iter()
+                .all(|a| matches!(a.kind, AccessKind::Offset { .. })));
+        }
+        // Re-read the written DEF. Its `Li` wiring beside the pins is the two
+        // pads, and whatever closes the notch from x=785. The net may also
+        // cross on a track above.
+        let reread = derive_from(&route_def(&design, &tech), &tech).unwrap();
+        let wiring: Vec<_> = reread
+            .obstacles
+            .iter()
+            .filter(|o| o.source == Source::Wiring && o.layer == "Li")
+            .map(|o| o.rect)
+            .filter(|r| r[1] < 2 * 1107 && r[3] > 2 * 933)
+            .collect();
+        let (left, right) = (2 * 785, 2 * (785 + gap));
+        for pad in [[2 * 615, left], [right, right + 2 * 170]] {
+            assert!(wiring.iter().any(|r| [r[0], r[2]] == pad), "{wiring:?}");
+        }
+        let closed = wiring.iter().any(|r| r[0] <= left && r[2] >= right);
+        assert_eq!(
+            closed,
+            width == 170 && gap < 280,
+            "width {width}, gap {gap}: {wiring:?}"
+        );
+    }
+}
+
 /// How a pad or a pin is cut into rectangles does not change its metal, so
 /// it must not change the join.
 #[test]

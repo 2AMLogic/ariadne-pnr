@@ -1014,12 +1014,7 @@ fn spacing_ranges_keep_rails_clear_of_foreign_wires() {
 
 /// The design with the metal of its pin `in_a` replaced by a polygon.
 fn polygon_pin(layer: &str, outline: &str, x: i64, y: i64) -> String {
-    replaced(
-        DESIGN,
-        "+ LAYER S1 ( -70 -70 ) ( 70 70 )
-      + PLACED ( 210 -1330 ) N ;",
-        &format!("+ POLYGON {layer} {outline} + PLACED ( {x} {y} ) N ;"),
-    )
+    shaped_pin(&format!("POLYGON {layer} {outline}"), x, y)
 }
 
 #[test]
@@ -1115,6 +1110,128 @@ fn power_patches_clear_the_spacing_range_of_a_split_polygon_pin() {
     // 700 wide in 350-high slabs leaves the patch where it was.
     let wide = gap("( 0 0 ) ( 1000 0 ) ( 1000 350 ) ( 1000 700 ) ( 0 700 )");
     assert_eq!(wide, 200);
+}
+
+/// The design with the metal of its pin `in_a` replaced by `shape`.
+fn shaped_pin(shape: &str, x: i64, y: i64) -> String {
+    replaced(
+        DESIGN,
+        "+ LAYER S1 ( -70 -70 ) ( 70 70 )
+      + PLACED ( 210 -1330 ) N ;",
+        &format!("+ {shape} + PLACED ( {x} {y} ) N ;"),
+    )
+}
+
+/// The design with the layer blockage `shape` added.
+fn with_blockage(shape: &str) -> String {
+    replaced(
+        DESIGN,
+        "BLOCKAGES 1 ;",
+        &format!("BLOCKAGES 2 ;\n    - {shape} ;"),
+    )
+}
+
+#[test]
+fn a_declared_width_replaces_the_drawn_one_beside_rails() {
+    let request = Request::parse_json(REQUEST).unwrap();
+    // The top of the bottom S2 rail is at y=140. A blockage cuts off the
+    // right end of the rail, past its only strap. A pin refuses the run.
+    let keeps_whole_rail = |input: &str| match range_grid("S2", "0.30", input, &request) {
+        Ok(out) => out
+            .design
+            .special_nets
+            .iter()
+            .filter(|net| net.name == "VGND")
+            .flat_map(|net| &net.routes[0].segments)
+            .filter(|s| s.layer == "S2" && s.points.len() == 2)
+            .any(|s| {
+                let (from, to) = (s.points[0].location, s.points[1].location);
+                from.1 == 0 && to.0 == 8400
+            }),
+        Err(PowerError::Obstructed { obstacle, .. }) => {
+            assert!(
+                obstacle.contains("280 DBU") && obstacle.contains("n1"),
+                "{obstacle}:\n{input}"
+            );
+            false
+        }
+        Err(other) => panic!("{other}"),
+    };
+    // The drawn width, the declared one, and whether the range applies.
+    for (size, declared, in_range) in [
+        (140, None, false),
+        (140, Some(299), false),
+        (140, Some(300), true),
+        (140, Some(600), true),
+        (140, Some(601), false),
+        (400, None, true),
+        (400, Some(601), false),
+    ] {
+        let rule = declared.map_or(String::new(), |w| format!("DESIGNRULEWIDTH {w}"));
+        let plus = if declared.is_some() { "+" } else { "" };
+        for gap in [200, 279, 280] {
+            let low = 140 + gap;
+            let (right, top) = (8000 + size, low + size);
+            let middle = low + size / 2;
+            for input in [
+                shaped_pin(
+                    &format!("LAYER S2 {rule} ( 0 0 ) ( {size} {size} )"),
+                    8000,
+                    low,
+                ),
+                shaped_pin(
+                    &format!(
+                        "POLYGON S2 {rule} ( 0 0 ) ( {size} 0 ) ( {size} {} )
+                         ( {size} {size} ) ( 0 {size} )",
+                        size / 2
+                    ),
+                    8000,
+                    low,
+                ),
+                with_blockage(&format!(
+                    "LAYER S2 {plus} {rule} RECT ( 8000 {low} ) ( {right} {top} )"
+                )),
+                with_blockage(&format!(
+                    "LAYER S2 {plus} {rule} POLYGON ( 8000 {low} ) ( {right} {low} )
+                     ( {right} {middle} ) ( {right} {top} ) ( 8000 {top} )"
+                )),
+            ] {
+                assert_eq!(
+                    keeps_whole_rail(&input),
+                    !in_range || gap == 280,
+                    "{size} wide, {rule}, at {gap}:\n{input}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn power_patches_clear_the_spacing_range_of_a_declared_width() {
+    let request = Request::parse_json(&stacked_request()).unwrap();
+    // The centred patch reaches y=4180.
+    for (declared, in_range) in [(299, false), (300, true), (600, true), (601, false)] {
+        let rule = format!("DESIGNRULEWIDTH {declared}");
+        for input in [
+            shaped_pin(&format!("LAYER S1 {rule} ( 0 0 ) ( 1000 140 )"), 1600, 4380),
+            with_blockage(&format!(
+                "LAYER S1 + {rule} RECT ( 1600 4380 ) ( 2600 4520 )"
+            )),
+        ] {
+            let out = range_grid("S1", "0.30", &input, &request).unwrap();
+            let patch = out.design.special_nets[0].routes[0]
+                .segments
+                .iter()
+                .find(|s| s.layer == "S1" && s.points.len() == 2)
+                .expect("S1 patch");
+            let gap = 4380 - patch.points[1].location.1;
+            if in_range {
+                assert!(gap >= 280, "{declared}: {gap}");
+            } else {
+                assert_eq!(gap, 200, "{declared}");
+            }
+        }
+    }
 }
 
 #[test]
