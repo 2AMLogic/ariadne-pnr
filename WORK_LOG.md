@@ -14,6 +14,36 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 - **PR #352**: fix: size placed pins to the routing layer minimum area
 - **Issue #351** (closed): ariadne-place-pins: size each pin shape to its layer's minimum AREA
+- **PR #378**: Share the routed DEF extraction recipe with the SERV trial judge
+- **PR #376**: refactor: consolidate generated DEF via rectangle arithmetic
+- **PR #375**: test: inline the single-use Json::at_opt lookup into Json::at
+- **PR #368**: test: share the DEF object builders between the CTS and repair fixtures
+- **PR #374**: refactor(route): share signed rectangle gaps and widths
+- **PR #373**: Share the legalization JSON writer for CTS and repair
+- **PR #372**: Share the duplicate-field guard between LEF and DEF parsers
+- **PR #370**: refactor(place): reuse Rect::shared_area for PARTIAL occupancy
+- **PR #366**: refactor(score): resolve OpenROAD libraries once per layout
+- **PR #369**: refactor: centralize measured OpenROAD calls in the checker
+- **PR #367**: refactor(check): share disjoint-set bookkeeping for metal connectivity
+- **PR #363**: fix: enforce the trial credit cap before forwarding completions
+- **PR #361**: Tighten cut-turn accounting and pin the SERV trial papers
+- **PR #359**: Route and verify the GF180MCU counter
+- **PR #358**: docs: update the roadmap with verified counter flows
+- **PR #353**: feat: route and verify the powered SKY130 counter
+- **Issue #362** (closed): Reuse the routed DEF OpenRCX recipe in the SERV trial judge
+- **Issue #327** (closed): Consolidate generated DEF via rectangle arithmetic
+- **Issue #347** (closed): Inline the single-use Json::at_opt lookup in the flow tests
+- **Issue #341** (closed): Share the DEF object builders between the CTS and repair test fixtures
+- **Issue #360** (closed): Share signed rectangle gaps and widths between routing inputs and minimum-area patches
+- **Issue #313** (closed): Write the shared legalization object once for CTS and repair
+- **Issue #336** (closed): Share the duplicate-field guard between LEF and DEF readers
+- **Issue #344** (closed): Reuse rectangle overlap for PARTIAL placement occupancy
+- **Issue #364** (closed): Resolve OpenROAD scoring libraries once per layout
+- **Issue #365** (closed): Share the measured OpenROAD invocation across checker experiments
+- **Issue #338** (closed): Share disjoint-set bookkeeping for metal connectivity
+- **Issue #357** (closed): Route the GF180MCU counter and verify it with ariadne-check
+- **Issue #356** (closed): Bring ROADMAP.md and the README status line up to date with the engine on main
+- **Issue #350** (closed): Run the whole engine chain, power grid and fill included, through ariadne-route on the SKY130 counter and get an ariadne-check pass
 
 ### 2026-12-30
 
@@ -21,6 +51,7 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **PR #348**: Select clock buffers that fit between fixed obstacles
 - **Issue #342** (closed): Run and verify the full pre-route command chain on the GF180MCU counter against OpenROAD and klt equiv
 - **Issue #346** (closed): ariadne-cts: leave out buffers wider than every free run
+- **Issue #193** (closed): Add timing-driven placement net weighting and gate buffering/sizing from chronos timing JSON
 
 ### 2026-12-29
 
