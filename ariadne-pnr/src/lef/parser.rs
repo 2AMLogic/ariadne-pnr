@@ -236,6 +236,43 @@ impl<'a> Parser<'a> {
         ahead.peek().text == ";"
     }
 
+    /// Look through the bounds before scaling anything. Further qualifiers
+    /// put the entire rule in the omitted grammar, even for off-grid values.
+    fn plain_spacing_range(&self) -> bool {
+        let mut ahead = self.tokens.clone();
+        ahead.next();
+        if !ahead.eat("RANGE") {
+            return false;
+        }
+        ahead.next();
+        ahead.next();
+        ahead.peek().text == ";"
+    }
+
+    fn spacing_range(&mut self) -> Result<SpacingRange> {
+        let start = self.tokens.peek().span;
+        let distance = self.distance()?;
+        self.tokens.expect("RANGE")?;
+        let low = self.tokens.peek().span;
+        let min_width = self.distance()?;
+        let high = self.tokens.peek().span;
+        let max_width = self.distance()?;
+        let rule = SpacingRange {
+            distance,
+            min_width,
+            max_width,
+        };
+        let span = if distance < 0 {
+            start
+        } else if min_width < 0 {
+            low
+        } else {
+            high
+        };
+        rule.validate().map_err(|reason| span.error(reason))?;
+        Ok(rule)
+    }
+
     /// An `ARRAYSPACING` statement after its keyword, up to its terminator.
     fn array_spacing(&mut self) -> Result<ArraySpacing> {
         let long_array = self.tokens.eat("LONGARRAY");
@@ -774,6 +811,7 @@ impl<'a> Parser<'a> {
     fn routing(&mut self) -> Result<RoutingLayer> {
         let (mut direction, mut pitch, mut width, mut offset) = (None, None, None, None);
         let (mut spacing, mut spacing_table) = (Vec::new(), None);
+        let mut spacing_ranges = Vec::new();
         let (mut min_area, mut thickness) = (None, None);
         let mut antenna = Vec::new();
         loop {
@@ -785,6 +823,7 @@ impl<'a> Parser<'a> {
                     width: required(width, "WIDTH", key)?,
                     offset,
                     spacing,
+                    spacing_ranges,
                     spacing_table,
                     min_area,
                     thickness,
@@ -810,6 +849,9 @@ impl<'a> Parser<'a> {
                 "AREA" => set_once(&mut min_area, key, self.area()?)?,
                 "THICKNESS" => set_once(&mut thickness, key, self.distance()?)?,
                 "SPACING" if self.modelled_spacing(&[]) => spacing.push(self.distance()?),
+                "SPACING" if self.plain_spacing_range() => {
+                    spacing_ranges.push(self.spacing_range()?)
+                }
                 "SPACINGTABLE" if self.tokens.peek().is_keyword("PARALLELRUNLENGTH") => {
                     let table = self.spacing_table()?;
                     table.validate().map_err(|reason| key.span.error(reason))?;

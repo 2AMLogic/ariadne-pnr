@@ -2437,6 +2437,41 @@ fn a_piece_no_patch_can_bring_up_to_the_minimum_is_an_error_naming_it() {
 }
 
 #[test]
+fn a_minimum_area_patch_moves_to_clear_a_stripe_in_the_spacing_range() {
+    let tech = library_with_tech(&TECH.replace(
+        "SPACING 0.07 ;\nEND S1",
+        "SPACING 0.14 ; SPACING 0.28 RANGE 0.30 0.60 ;\nEND S1",
+    ));
+    // The via pads start at y=1175. The preferred patch extends down to
+    // y=990, leaving 200 DBU to a stripe ending at y=790.
+    let gap = |width: i64, top: i64| {
+        let y = top - width / 2;
+        let input = STACK.replace(
+            "END DESIGN",
+            &format!(
+                "SPECIALNETS 1 ; - vdd + USE POWER + ROUTED S1 {width} ( 500 {y} ) ( 1600 {y} ) ;
+             END SPECIALNETS END DESIGN"
+            ),
+        );
+        let out = flow::route(&design(&input), &tech, &Options::default()).unwrap();
+        out.design.nets[0]
+            .routes
+            .iter()
+            .flat_map(|r| &r.segments)
+            .filter(|s| s.layer == "S1")
+            .flat_map(|s| &s.points)
+            .flat_map(|p| p.patches.iter().map(|r| p.location.1 + r[1]))
+            .min()
+            .expect("S1 patch")
+            - top
+    };
+    assert_eq!(gap(298, 790), 200);
+    assert!(gap(300, 790) >= 280);
+    assert_eq!(gap(300, 710), 280);
+    assert_eq!(gap(602, 790), 200);
+}
+
+#[test]
 fn a_patch_keeps_the_spacing_of_a_via_pad_drawn_as_two_rectangles() {
     let spaced = TECH.replace("AREA 0.06 ;", "AREA 0.065 ;").replace(
         "SPACING 0.07 ;\nEND S1",

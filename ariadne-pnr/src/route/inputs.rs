@@ -25,8 +25,9 @@
 //! # Tracks
 //!
 //! The graph holds the `TYPE ROUTING` layers whose `DIRECTION` is
-//! `HORIZONTAL` or `VERTICAL` and that declare plain `SPACING` or a
-//! `SPACINGTABLE PARALLELRUNLENGTH`, in declaration order. Diagonal layers
+//! `HORIZONTAL` or `VERTICAL` and that declare bare `SPACING`, a simple
+//! `RANGE` covering `WIDTH` or a `SPACINGTABLE PARALLELRUNLENGTH`, in
+//! declaration order. Diagonal layers
 //! and layers with no supported spacing are left out and reported. Each kept
 //! layer needs a positive `WIDTH`. Negative routing or cut spacing is invalid.
 //! These layer errors return [`Error::Grid`].
@@ -77,8 +78,9 @@
 //! is the one its `+ ROUTED` segment states, its rule states, else the
 //! layer's. Two shapes on one routing layer are too close when the gap
 //! between them is less than the required spacing on both axes. The router
-//! takes the largest plain spacing and table entry applicable up to the wider
-//! shape's width, over all parallel run lengths. Polygons and compound via
+//! takes the largest of the bare spacings, table entries applicable up to
+//! the wider shape's width over all run lengths, and `RANGE` spacings whose
+//! inclusive bounds contain either width. Polygons and compound via
 //! pads use their bounding box's shorter side as a conservative width.
 //! Exactly the required positive clearance is legal. Contact between different
 //! nets is a short. Same-net metal can join. After the search, [`Inputs::route`] reports
@@ -479,7 +481,7 @@ pub struct Obstacle {
     pub layer: String,
     /// The shape, in twice the DEF database units.
     pub rect: [i128; 4],
-    /// Width used for table spacing, in doubled DBU. A short wire or one
+    /// Width used for spacing rules, in doubled DBU. A short wire or one
     /// slab of a polygon can be smaller than the feature that drew it.
     pub rule_width: i128,
     pub source: Source,
@@ -1843,52 +1845,96 @@ impl CutSpacing {
     }
 }
 
-/// Routing clearance in doubled DBU. The baseline covers the plain rules
-/// and the first table row. Each threshold raises it for wider metal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Routing clearance in doubled DBU. Table thresholds raise the baseline
+/// for all wider metal. A RANGE applies only between its two bounds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RoutingSpacing {
     baseline: i128,
     increases: Vec<(i128, i128)>,
+    ranges: Vec<lef::SpacingRange>,
 }
 
 impl RoutingSpacing {
+    /// The power stage checks width ranges independently of table and bare rules.
+    pub(crate) fn ranges_only(layer: &lef::RoutingLayer) -> Self {
+        Self {
+            ranges: layer.spacing_ranges.clone(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn from_layer(layer: &lef::RoutingLayer) -> Option<Self> {
         let mut rows = layer.spacing_table.iter().flat_map(|table| &table.rows);
         let largest = |row: &lef::SpacingRow| row.spacings.iter().copied().max();
         let first = rows.next().and_then(largest);
-        let baseline = 2 * i128::from(layer.spacing.iter().copied().max().max(first)?);
+        let baseline = layer.spacing.iter().copied().max().max(first);
+        if baseline.is_none()
+            && !layer
+                .spacing_ranges
+                .iter()
+                .any(|r| (r.min_width..=r.max_width).contains(&layer.width))
+        {
+            return None;
+        }
+        let baseline = 2 * i128::from(baseline.unwrap_or(0));
         let mut rule = Self {
             baseline,
-            increases: Vec::new(),
+            ..Self::ranges_only(layer)
         };
+        // Only earlier table rows and bare rules can subsume a later row.
+        let mut previous = baseline;
         for row in rows {
             let distance = 2 * i128::from(largest(row).expect("validated spacing table"));
-            if distance > rule.radius() {
+            if distance > previous {
                 rule.increases
                     .push((2 * i128::from(row.min_width), distance));
+                previous = distance;
             }
         }
         Some(rule)
     }
 
-    fn radius(&self) -> i128 {
-        self.increases
+    /// Search far enough even when the largest spacing has an upper width bound.
+    pub(crate) fn radius(&self) -> i128 {
+        let widest = self
+            .increases
             .last()
-            .map_or(self.baseline, |&(_, distance)| distance)
+            .map_or(self.baseline, |&(_, distance)| distance);
+        self.ranges
+            .iter()
+            .fold(widest, |s, r| s.max(2 * i128::from(r.distance)))
+    }
+
+    pub(super) fn width_dependent(&self) -> bool {
+        self.radius() > self.baseline
     }
 
     fn between(&self, a: &LayerRect, b: &LayerRect) -> i128 {
-        self.for_width(a.rule_width.max(b.rule_width))
+        self.between_widths(a.rule_width, b.rule_width)
     }
 
     /// The clearance, in doubled DBU, beside metal of doubled `width`.
     pub(crate) fn for_width(&self, width: i128) -> i128 {
+        self.between_widths(width, width)
+    }
+
+    /// Only the table is monotone. A width above a range's upper bound
+    /// must not hide a match on the other side of the gap.
+    pub(crate) fn between_widths(&self, a: i128, b: i128) -> i128 {
+        let width = a.max(b);
         let end = self
             .increases
             .partition_point(|&(threshold, _)| threshold <= width);
-        self.increases[..end]
+        let spacing = self.increases[..end]
             .last()
-            .map_or(self.baseline, |&(_, distance)| distance)
+            .map_or(self.baseline, |&(_, distance)| distance);
+        self.ranges
+            .iter()
+            .filter(|r| {
+                let range = 2 * i128::from(r.min_width)..=2 * i128::from(r.max_width);
+                range.contains(&a) || range.contains(&b)
+            })
+            .fold(spacing, |s, r| s.max(2 * i128::from(r.distance)))
     }
 }
 
@@ -2432,9 +2478,14 @@ fn prepare<'a>(
                 Err("SPACING must be nonnegative")
             }
             LayerKind::Routing(r) => r
-                .spacing_table
-                .as_ref()
-                .map_or(Ok(()), lef::SpacingTable::validate),
+                .spacing_ranges
+                .iter()
+                .try_for_each(lef::SpacingRange::validate)
+                .and_then(|()| {
+                    r.spacing_table
+                        .as_ref()
+                        .map_or(Ok(()), lef::SpacingTable::validate)
+                }),
             _ => Ok(()),
         };
         result.map_err(|reason| Error::Grid {
@@ -2537,9 +2588,8 @@ fn layer_info(tech: &Technology, findings: &mut Findings) -> Vec<Info> {
                         code: "spacing_unverified",
                         subject: layer.name.clone(),
                         message: format!(
-                            "layer {} declares no plain SPACING and no SPACINGTABLE of parallel \
-                             run lengths the reader keeps, so nothing on it can be checked; \
-                             it is left out of the graph",
+                            "layer {} has no bare SPACING, RANGE covering WIDTH or \
+                             SPACINGTABLE PARALLELRUNLENGTH and is left out of the graph",
                             layer.name
                         ),
                     });
@@ -6087,7 +6137,7 @@ mod tests {
             width: 4,
             spacing: RoutingSpacing {
                 baseline: 4,
-                increases: Vec::new(),
+                ..RoutingSpacing::default()
             },
         }];
         let shapes = [0, 10, 20].map(|y| vec![LayerRect::new(0, [0, y - 4, 20, y + 4])]);
@@ -6157,7 +6207,7 @@ mod tests {
             width: 4,
             spacing: RoutingSpacing {
                 baseline: 4,
-                increases: Vec::new(),
+                ..RoutingSpacing::default()
             },
         }];
         (Graph::new(&layers, &[], &[], &[]).unwrap(), info)
@@ -6216,7 +6266,7 @@ mod notch_tests {
             "M1".into(),
             RoutingSpacing {
                 baseline: 40,
-                increases: vec![],
+                ..RoutingSpacing::default()
             },
         )];
         let gaps = |guide| {

@@ -22,7 +22,7 @@
 //!
 //! A slot exists when the rectangle lies inside the die and
 //!
-//! - clears, by the layer's `SPACING` or `SPACINGTABLE` for the wider shape,
+//! - clears, by the layer's `SPACING` or `SPACINGTABLE` for the two shapes,
 //!   all metal of the layer the design already holds: macro pins and `OBS`
 //!   of placed components, placed pins, routing blockages, and regular and
 //!   special wiring with its vias. The largest `+ SPACING` or
@@ -590,9 +590,13 @@ impl Extra {
             Source::Wiring => (self.wire_spacing, 0),
             Source::Observation => (0, 0),
         };
-        rules
-            .for_width(width.max(metal.rule_width).max(wide))
-            .max(spacing)
+        let clearance = rules.between_widths(width, metal.rule_width);
+        let clearance = if wide > 0 {
+            clearance.max(rules.for_width(wide))
+        } else {
+            clearance
+        };
+        clearance.max(spacing)
     }
 }
 

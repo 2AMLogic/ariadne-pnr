@@ -300,8 +300,7 @@ static STATEMENTS: &[Statement] = &[
     statement(IN_UNITS, "CURRENT", &[Word("MILLIAMPS"), Number]),
     statement(IN_UNITS, "VOLTAGE", &[Word("VOLTS"), Number]),
     statement(IN_UNITS, "FREQUENCY", &[Word("MEGAHERTZ"), Number]),
-    // The reader keeps `SPACING minSpacing ;` and sends the qualified forms
-    // here.
+    // The reader keeps bare SPACING and a single unqualified RANGE.
     statement(
         IN_ROUTING,
         "SPACING",
@@ -312,11 +311,11 @@ static STATEMENTS: &[Statement] = &[
                     Word("RANGE"),
                     Number,
                     Number,
-                    Maybe(&[Either(&[
+                    Either(&[
                         &[Word("USELENGTHTHRESHOLD")],
                         &[Word("INFLUENCE"), Number, Maybe(RANGE)],
                         RANGE,
-                    ])]),
+                    ]),
                 ],
                 &[Word("LENGTHTHRESHOLD"), Number, Maybe(RANGE)],
                 &[

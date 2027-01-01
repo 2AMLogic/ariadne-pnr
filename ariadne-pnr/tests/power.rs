@@ -933,6 +933,106 @@ fn layers_further_apart_are_joined_by_a_stack_of_vias() {
     assert_eq!(patched[..plain.len()], plain);
 }
 
+fn range_grid(
+    layer: &str,
+    min: &str,
+    input: &str,
+    request: &Request,
+) -> Result<Outcome, PowerError> {
+    let source = replaced(
+        TECH,
+        &format!("END {layer}\n"),
+        &format!("  SPACING 0.28 RANGE {min} 0.60 ;\nEND {layer}\n"),
+    );
+    let mut tech = lef::parse(&source).unwrap();
+    lef::load_cells(CELLS, &mut tech).unwrap();
+    generate(&design(input), &tech, request)
+}
+
+#[test]
+fn spacing_ranges_separate_opposite_straps() {
+    let mut request = Request::parse_json(REQUEST).unwrap();
+    // S3 straps are 300 wide. VPWR is centred at x=2100.
+    for gap in [200, 279, 280] {
+        request.straps[1].offset = 2400 + gap;
+        let out = range_grid("S3", "0.30", DESIGN, &request);
+        if gap < 280 {
+            assert!(
+                matches!(out, Err(PowerError::Obstructed { ref obstacle, .. })
+                if obstacle.contains("VGND") && obstacle.contains("280 DBU")),
+                "{out:?}"
+            );
+        } else {
+            out.unwrap();
+        }
+        range_grid("S3", "0.301", DESIGN, &request).unwrap();
+    }
+}
+
+#[test]
+fn spacing_ranges_keep_rails_clear_of_foreign_wires() {
+    let mut request = Request::parse_json(REQUEST).unwrap();
+    // A ten-DBU stroke still has its stated width of 300. Its lower edge
+    // is 200 DBU above the 280-wide rail, which does not trigger the rule.
+    let short = replaced(
+        DESIGN,
+        "NETS 2 ;",
+        "SPECIALNETS 1 ;
+        - aux + ROUTED S2 300 ( 5000 490 ) ( 5010 490 ) ;
+        END SPECIALNETS NETS 2 ;",
+    );
+    let out = range_grid("S2", "0.30", &short, &request);
+    assert!(
+        matches!(out, Err(PowerError::Obstructed { ref obstacle, .. })
+        if obstacle.contains("aux")),
+        "{out:?}"
+    );
+    range_grid("S2", "0.301", &short, &request).unwrap();
+
+    // The bottom S2 rail ends at y=150. A 140-wide signal runs above it.
+    request.rails.width = 300;
+    for gap in [200, 280] {
+        let y = 150 + gap + 70;
+        let routed = replaced(
+            DESIGN,
+            "- n2 ( u0 Y ) ( u1 A ) ;",
+            &format!("- n2 ( u0 Y ) ( u1 A ) + ROUTED S2 ( 5000 {y} ) ( 6000 {y} ) ;"),
+        );
+        let out = range_grid("S2", "0.30", &routed, &request);
+        if gap < 280 {
+            assert!(
+                matches!(out, Err(PowerError::Obstructed { ref wire, ref obstacle, .. })
+                if wire.contains("rail") && obstacle.contains("n2")),
+                "{out:?}"
+            );
+        } else {
+            out.unwrap();
+        }
+        range_grid("S2", "0.301", &routed, &request).unwrap();
+    }
+}
+
+#[test]
+fn power_patches_clear_the_spacing_range_of_nearby_metal() {
+    let request = Request::parse_json(&stacked_request()).unwrap();
+    // The centred patch reaches y=4180, above pads ending at 4085.
+    let gap = |width: i64, bottom: i64| {
+        let routed = replaced(DESIGN, "- n2 ( u0 Y ) ( u1 A ) ;",
+            &format!("- n2 ( u0 Y ) ( u1 A ) + ROUTED S1 ( 1600 {bottom} 0 ) RECT ( 0 0 1000 {width} ) ;"));
+        let out = range_grid("S1", "0.30", &routed, &request).unwrap();
+        let patch = out.design.special_nets[0].routes[0]
+            .segments
+            .iter()
+            .find(|s| s.layer == "S1" && s.points.len() == 2)
+            .expect("S1 patch");
+        bottom - patch.points[1].location.1
+    };
+    assert_eq!(gap(299, 4380), 200);
+    assert!(gap(300, 4380) >= 280);
+    assert_eq!(gap(600, 4460), 280);
+    assert_eq!(gap(601, 4380), 200);
+}
+
 #[test]
 fn a_minimum_area_patch_keeps_clear_of_other_metal() {
     let stacked = stacked_request();

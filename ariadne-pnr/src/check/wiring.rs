@@ -134,6 +134,16 @@ struct Drawn {
     node: usize,
 }
 
+impl Drawn {
+    fn rule_width(&self, widths: &HashMap<usize, i128>) -> i128 {
+        let [x0, y0, x1, y1] = self.rect;
+        widths
+            .get(&self.node)
+            .copied()
+            .unwrap_or_else(|| (x1 - x0).min(y1 - y0))
+    }
+}
+
 struct Terminal<'a> {
     pin: PinName<'a>,
     port: usize,
@@ -280,8 +290,8 @@ struct Builder<'a> {
     limit: usize,
     /// Whether the default extension of regular wire ends is left out.
     bare_ends: bool,
-    /// The width of the whole pad a via's node is part of.
-    pad_widths: HashMap<usize, i128>,
+    /// Whole via pad widths and declared widths of short wire segments.
+    rule_widths: HashMap<usize, i128>,
     /// Abstract pins with no shapes contribute no placement metal.
     allow_abstract_pins: bool,
     layers: HashMap<&'a str, usize>,
@@ -310,7 +320,7 @@ impl<'a> Builder<'a> {
             stack,
             limit,
             bare_ends,
-            pad_widths: HashMap::new(),
+            rule_widths: HashMap::new(),
             allow_abstract_pins: false,
             layers: technology
                 .layers
@@ -778,7 +788,7 @@ impl<'a> Builder<'a> {
             });
             if let (Some(b), Some(shape)) = (bounds.get(&layer), drawn.last()) {
                 let width = (b[2] - b[0]).min(b[3] - b[1]);
-                let known = self.pad_widths.entry(shape.node).or_insert(width);
+                let known = self.rule_widths.entry(shape.node).or_insert(width);
                 *known = (*known).max(width);
             }
         }
@@ -889,7 +899,11 @@ impl<'a> Builder<'a> {
                     &mut incoming,
                 );
                 for wire in metal.rects.into_iter().flatten().filter(has_area) {
-                    self.draw(at, layer, wire);
+                    let node = self.draw(at, layer, wire);
+                    if (wire[2] - wire[0]).min(wire[3] - wire[1]) < 2 * half {
+                        let known = self.rule_widths.entry(node).or_default();
+                        *known = (*known).max(2 * half);
+                    }
                 }
                 unsupported = unsupported.or(metal.unsupported);
             }
@@ -938,6 +952,7 @@ pub(crate) struct PlacementMetal<'a> {
     pub net: &'a str,
     pub layer: &'a str,
     pub rect: Rect,
+    pub rule_width: i128,
 }
 
 /// Draws the existing metal using the same rules as the DEF geometry check.
@@ -988,6 +1003,7 @@ pub(crate) fn placement_metal<'a>(
             net: nets[shape.net].name,
             layer: technology.layers[shape.layer].name.as_str(),
             rect: shape.rect,
+            rule_width: shape.rule_width(&builder.rule_widths),
         })
         .collect())
 }
@@ -1178,7 +1194,7 @@ struct Drawing<'a> {
 fn as_metal(
     shapes: &[Drawn],
     nets: &[Judged<'_>],
-    pad_widths: &HashMap<usize, i128>,
+    rule_widths: &HashMap<usize, i128>,
 ) -> Vec<area::Metal> {
     let routed: HashSet<usize> = nets.iter().flat_map(|net| &net.routed).copied().collect();
     shapes
@@ -1188,10 +1204,7 @@ fn as_metal(
             layer: shape.layer,
             rect: shape.rect,
             wired: routed.contains(&shape.node),
-            rule_width: pad_widths.get(&shape.node).copied().unwrap_or(0).max({
-                let [x0, y0, x1, y1] = shape.rect;
-                (x1 - x0).min(y1 - y0)
-            }),
+            rule_width: shape.rule_width(rule_widths),
         })
         .collect()
 }
@@ -1208,7 +1221,7 @@ pub(crate) fn drawn_metal(
     Ok(as_metal(
         &drawn.builder.shapes,
         &drawn.nets,
-        &drawn.builder.pad_widths,
+        &drawn.builder.rule_widths,
     ))
 }
 
@@ -1450,7 +1463,7 @@ fn draw<'a>(
     let Builder {
         mut sets,
         shapes,
-        pad_widths,
+        rule_widths,
         ..
     } = builder;
     let mut shorts = vec![BTreeMap::new(); nets.len()];
@@ -1465,7 +1478,7 @@ fn draw<'a>(
             }
         }
     });
-    let metal = as_metal(&shapes, &nets, &pad_widths);
+    let metal = as_metal(&shapes, &nets, &rule_widths);
     Ok(Drawing {
         nets,
         sets,

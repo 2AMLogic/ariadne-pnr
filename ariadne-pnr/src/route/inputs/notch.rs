@@ -120,18 +120,17 @@ impl<Owner: Eq + Copy> Field<Owner> {
                 }
                 let (other_net, other) = self.metal[j];
                 let (dx, dy) = gap(&shape.rect, &other.rect);
-                let spacing =
-                    rule.for_width(component.width.max(self.components[self.group[j]].width));
+                let original = rule.between(&shape, &other);
+                let joined =
+                    rule.between_widths(component.width, self.components[self.group[j]].width);
+                let spacing = original.max(joined);
                 if dx >= spacing || dy >= spacing {
                     continue;
                 }
                 // An unchanged pair of original shapes was checked when the
                 // moves were selected. Only new metal or a higher tier can
                 // introduce a spacing violation.
-                if i < self.first_fill
-                    && j < self.first_fill
-                    && spacing == rule.between(&shape, &other)
-                {
+                if i < self.first_fill && j < self.first_fill && spacing == original {
                     continue;
                 }
                 if net != other_net || id != self.group[j] {
@@ -277,18 +276,32 @@ mod tests {
         let rule = RoutingSpacing {
             baseline: 320,
             increases: vec![(300, 560)],
+            ..RoutingSpacing::default()
         };
-        let clear = |x| {
+        let clear = |rule, x: i128, width: i128| {
             area_patch_clear(
                 &metal,
                 0,
                 &[(0, fill)],
-                shape(1, rect(x, x + 40)),
-                &rule,
+                shape(1, rect(x, x + width)),
+                rule,
                 &mut super::super::MAX_SHAPE_PROBES.clone(),
             )
         };
-        assert!(!clear(899));
-        assert!(clear(900));
+        assert!(!clear(&rule, 899, 40));
+        assert!(clear(&rule, 900, 40));
+        // Only the joined 170-DBU conductor matches. The later patch is
+        // wider than the upper bound, and each piece alone is narrower.
+        let bounded = RoutingSpacing {
+            baseline: 320,
+            ranges: vec![crate::lef::SpacingRange {
+                distance: 280,
+                min_width: 150,
+                max_width: 200,
+            }],
+            ..RoutingSpacing::default()
+        };
+        assert!(!clear(&bounded, 899, 800));
+        assert!(clear(&bounded, 900, 800));
     }
 }

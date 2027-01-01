@@ -996,6 +996,93 @@ fn a_wide_power_stripe_blocks_a_signal_wire_at_its_table_spacing() {
 }
 
 #[test]
+fn spacing_ranges_test_both_widths_and_allow_a_signal_to_detour() {
+    let tech = TECH.replace(
+        "SPACING 0.14 ;",
+        "SPACING 0.14 ; SPACING 0.28 RANGE 0.30 0.60 ;",
+    );
+    let signal = wire(1, 420, 850, 420, 1020);
+    // The signal's right edge is x=490. Odd stripes leave an extra half DBU.
+    let design = |width: i64, gap: i64| {
+        let x = 490 + gap + (width + 1) / 2;
+        format!(
+            "{HEADER}{TRACKS}
+            SPECIALNETS 1 ; - vdd + USE POWER + ROUTED M1 {width} ( {x} 850 ) ( {x} 2000 ) ;
+            END SPECIALNETS
+            PINS 2 ;
+            - a + NET n + LAYER Li ( -85 -85 ) ( 85 85 ) + PLACED ( 420 170 ) N ;
+            - b + NET n + LAYER Li ( -85 -85 ) ( 85 85 ) + PLACED ( 420 3230 ) N ;
+            END PINS
+            NETS 1 ; - n ( PIN a ) ( PIN b ) ; END NETS END DESIGN"
+        )
+    };
+    let beside = |width, gap, tech: &str| derive_from(&design(width, gap), tech).unwrap();
+    for width in [300, 600] {
+        assert!(blocked(&beside(width, 279, &tech), signal));
+        assert!(!blocked(&beside(width, 280, &tech), signal));
+    }
+    for width in [299, 601] {
+        assert!(!blocked(&beside(width, 200, &tech), signal));
+        assert!(blocked(&beside(width, 139, &tech), signal));
+    }
+    for (rules, detour) in [(TECH, false), (tech.as_str(), true)] {
+        let inputs = beside(500, 200, rules);
+        assert_eq!(blocked(&inputs, signal), detour);
+        let routed = inputs
+            .route(&Options {
+                expansion: 1200,
+                ..Options::default()
+            })
+            .unwrap();
+        assert!(routed.success, "{:?}", routed.findings);
+        let route = &routed.routes[0];
+        assert_eq!(route.contains(&signal), !detour, "{route:?}");
+        assert_eq!(
+            route.contains(&wire(1, 140, 850, 140, 1020)),
+            detour,
+            "{route:?}"
+        );
+        let geometry = physical_connectivity(
+            rules,
+            &design(500, 200),
+            &["Li", "M1", "M2"],
+            &inputs,
+            &routed.routes,
+        );
+        assert_eq!(
+            geometry.status(),
+            check::Status::Pass,
+            "{:?}",
+            geometry.findings
+        );
+    }
+}
+
+#[test]
+fn a_range_alone_can_supply_the_nominal_wire_spacing() {
+    let design = format!(
+        "{HEADER}{TRACKS}SPECIALNETS 1 ;
+        - vdd + USE POWER + ROUTED M1 700 ( 1040 850 ) ( 1040 2000 ) ;
+        END SPECIALNETS END DESIGN"
+    );
+    let tech = TECH.replace("SPACING 0.14 ;", "SPACING 0.28 RANGE 0.14 0.14 ;");
+    let inputs = derive_from(&design, &tech).unwrap();
+    assert!(inputs.layers[1].tracks.contains(&420));
+    assert!(blocked(&inputs, wire(1, 420, 850, 420, 1020)));
+    assert!(findings(&inputs, Status::Unverified, "spacing_unverified").is_empty());
+    assert!(findings(&inputs, Status::Unverified, "spacing_rules_unmodelled").is_empty());
+    let qualified = tech.replace(
+        "END M1",
+        "SPACING 0.31 RANGE 0.14 0.3 USELENGTHTHRESHOLD ; END M1",
+    );
+    let inputs = derive_from(&design, &qualified).unwrap();
+    assert_eq!(
+        findings(&inputs, Status::Unverified, "spacing_rules_unmodelled"),
+        ["SPACING on routing layers"]
+    );
+}
+
+#[test]
 fn a_wide_via_pad_uses_its_spacing_row_against_a_wire_move() {
     let tech = TECH.replace(
         "WIDTH 0.14 ; SPACING 0.14 ;",

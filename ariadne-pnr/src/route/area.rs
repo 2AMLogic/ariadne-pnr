@@ -107,8 +107,27 @@ impl Index {
         self.shapes.push(shape);
     }
 
-    /// The shapes of `layer` that may meet `query`, each once.
-    pub(crate) fn near(&self, layer: usize, query: Rect) -> BTreeSet<usize> {
+    /// The shapes of `layer` within `reach` of the query, possibly with extras.
+    pub(crate) fn near(
+        &self,
+        layer: usize,
+        [x0, y0, x1, y1]: Rect,
+        reach: i128,
+    ) -> BTreeSet<usize> {
+        let query = [x0 - reach, y0 - reach, x1 + reach, y1 + reach];
+        let ([a, b, c, d], count) = self.span(query);
+        // A large spacing can make walking even the empty cells prohibitive.
+        if count > MAX_CELLS.max(self.cells.len() as i128) {
+            return self
+                .shapes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let (dx, dy) = gap(&s.rect, &query);
+                    (s.layer == layer && dx <= 0 && dy <= 0).then_some(i)
+                })
+                .collect();
+        }
         let mut found: BTreeSet<usize> = self
             .large
             .get(&layer)
@@ -116,7 +135,6 @@ impl Index {
             .flatten()
             .copied()
             .collect();
-        let ([a, b, c, d], _) = self.span(query);
         for x in a..=c {
             for y in b..=d {
                 found.extend(self.cells.get(&(layer, x, y)).into_iter().flatten());
@@ -159,21 +177,18 @@ impl Field<'_> {
         if guided != Some(true) {
             return false;
         }
-        let reach = rules.spacing.for_width(i128::MAX);
         let [x0, y0, x1, y1] = patch;
-        let near = self
-            .index
-            .near(layer, [x0 - reach, y0 - reach, x1 + reach, y1 + reach]);
-        // The merged metal is as wide as the widest part of it.
-        let width = near
+        let near = self.index.near(layer, patch, rules.spacing.radius());
+        // Each overlapping part can trigger a range, even if another is wider.
+        let spacing = near
             .iter()
             .map(|&i| &self.index.shapes[i])
             .filter(|shape| {
                 let (dx, dy) = gap(&shape.rect, &patch);
                 shape.net == Some(net) && dx < 0 && dy < 0
             })
-            .map(|shape| shape.rule_width)
-            .fold(rect_width(patch), i128::max);
+            .map(|shape| rules.spacing.for_width(shape.rule_width))
+            .fold(rules.spacing.for_width(rect_width(patch)), i128::max);
         let own: Vec<Rect> = near
             .iter()
             .map(|&i| &self.index.shapes[i])
@@ -183,7 +198,7 @@ impl Field<'_> {
             .collect();
         near.iter().all(|&i| {
             let other = &self.index.shapes[i];
-            let clearance = rules.spacing.for_width(width.max(other.rule_width));
+            let clearance = spacing.max(rules.spacing.for_width(other.rule_width));
             let (dx, dy) = gap(&patch, &other.rect);
             if dx >= clearance.max(1) || dy >= clearance.max(1) {
                 return true;
@@ -443,7 +458,7 @@ pub(super) fn patches(
         let layer = layer_of[inputs.layer_name(fill.layer)];
         if rules
             .get(&layer)
-            .is_some_and(|r| r.spacing.for_width(0) < r.spacing.for_width(i128::MAX))
+            .is_some_and(|r| r.spacing.width_dependent())
         {
             let net = net_of[inputs.nets[fill.net].name.as_str()];
             notches.entry(layer).or_default().push((net, fill.rect));
@@ -641,6 +656,58 @@ pub(super) fn patches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_patch_queries_the_full_spacing_radius_and_checks_both_widths() {
+        let tech = crate::lef::parse(
+            "UNITS DATABASE MICRONS 1000 ; END UNITS
+             LAYER M1 TYPE ROUTING ; DIRECTION HORIZONTAL ; PITCH 1 ; WIDTH 0.14 ;
+             SPACING 0.14 ; SPACING 0.28 RANGE 0.30 0.60 ;
+             SPACING 0.32 RANGE 0.45 0.55 ;
+             SPACINGTABLE PARALLELRUNLENGTH 0 WIDTH 0 0.10 WIDTH 0.7 0.21 ;
+             END M1 END LIBRARY",
+        )
+        .unwrap();
+        let LayerKind::Routing(layer) = &tech.layers[0].kind else {
+            panic!()
+        };
+        let rules = Rules {
+            spacing: RoutingSpacing::from_layer(layer).unwrap(),
+            width: 140,
+            horizontal: true,
+        };
+        let guides = HashMap::from([(0, vec![[0, 0, 5000, 5000]])]);
+        let legal = |width: i128, other: i128, gap: i128| {
+            // In doubled DBU, x=2400 lies in the next cell beyond the bare
+            // spacing radius of the patch ending at x=2000.
+            let mut index = Index::new(400);
+            index.push(Shape {
+                layer: 0,
+                net: Some(1),
+                rect: [2000 + 2 * gap, 0, 4000 + 2 * gap, 2 * other],
+                rule_width: 2 * other,
+            });
+            let field = Field {
+                index,
+                die: None,
+                grid: 1,
+                guides: &guides,
+            };
+            field.legal(0, 0, &rules, [0, 0, 2000, 2 * width])
+        };
+        for (a, b) in [(300, 601), (601, 300)] {
+            assert!(!legal(a, b, 200));
+            assert!(!legal(a, b, 279));
+            assert!(legal(a, b, 280));
+        }
+        assert!(legal(299, 601, 200));
+        assert!(legal(140, 299, 200));
+        assert!(legal(140, 601, 200));
+        assert!(!legal(500, 601, 319));
+        assert!(legal(500, 601, 320));
+        assert!(!legal(299, 700, 209));
+        assert!(legal(299, 700, 210));
+    }
 
     #[test]
     fn a_patch_keeps_clear_of_other_metal_and_leaves_no_gap_beside_its_own() {

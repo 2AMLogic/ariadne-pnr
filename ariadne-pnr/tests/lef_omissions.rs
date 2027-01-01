@@ -159,7 +159,6 @@ const PIN_STATEMENTS: &[&str] = &[
 const ROUTING_STATEMENTS: &[&str] = &[
     "SPACINGTABLE INFLUENCE WIDTH 2 WITHIN 0.4 SPACING 0.4 WIDTH 4 WITHIN 0.8 SPACING 0.8 ;",
     "SPACINGTABLE TWOWIDTHS WIDTH 0 0.2 0.3 WIDTH 1 PRL 0.5 0.3 0.4 ;",
-    "SPACING 0.3 RANGE 1 10 ;",
     "SPACING 0.3 RANGE 1 10 USELENGTHTHRESHOLD ;",
     "SPACING 0.3 RANGE 1 10 INFLUENCE 0.5 ;",
     "SPACING 0.3 RANGE 1 10 INFLUENCE 0.5 RANGE 0.2 0.4 ;",
@@ -352,7 +351,7 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
         (RoutingLayer, "MINWIDTH", 1, "MINWIDTH 0.0601"),
         (RoutingLayer, "MAXWIDTH", 1, "MAXWIDTH 4.2001"),
         (RoutingLayer, "SPACINGTABLE", 2, "SPACINGTABLE INFLUENCE"),
-        (RoutingLayer, "SPACING", 9, "SPACING 0.09 ENDOFLINE"),
+        (RoutingLayer, "SPACING", 8, "SPACING 0.09 ENDOFLINE"),
         (RoutingLayer, "MINENCLOSEDAREA", 2, "MINENCLOSEDAREA 0.031"),
         (RoutingLayer, "MINIMUMCUT", 2, "MINIMUMCUT 2 WIDTH 0.6"),
         (RoutingLayer, "HEIGHT", 1, "HEIGHT 0.654321"),
@@ -393,7 +392,7 @@ fn every_omitted_kind_is_recorded_once_with_its_count_and_first_span() {
     let expected: Vec<Omission> = expected.iter().map(|&kind| omission(RULES, kind)).collect();
     let tech = lef::parse(RULES).unwrap();
     assert_eq!(tech.omitted.kinds(), expected);
-    assert_eq!(tech.omitted.statements(), 62);
+    assert_eq!(tech.omitted.statements(), 61);
     assert_eq!(
         tech.omitted.statements(),
         expected.iter().map(|kind| kind.count).sum::<usize>()
@@ -418,6 +417,21 @@ fn modelled_fields_keep_their_values_beside_omitted_statements() {
     };
     assert_eq!(wire.width, 160);
     assert_eq!(wire.spacing, [180]);
+    assert_eq!(
+        wire.spacing_ranges,
+        [
+            lef::SpacingRange {
+                distance: 221,
+                min_width: 3000,
+                max_width: 80000
+            },
+            lef::SpacingRange {
+                distance: 230,
+                min_width: 80001,
+                max_width: 80001
+            },
+        ]
+    );
     let LayerKind::Cut(cut) = &subset.layers[3].kind else {
         panic!("expected Plug_12")
     };
@@ -429,6 +443,33 @@ fn modelled_fields_keep_their_values_beside_omitted_statements() {
     assert_eq!(subset.via_rules[0].cut.resistance, Some(Ohms(6.75)));
     let text = lef::write(&subset).unwrap();
     assert_eq!(lef::parse(&text).unwrap(), subset);
+}
+
+#[test]
+fn plain_spacing_ranges_require_three_exact_nonnegative_operands_in_order() {
+    for (rule, token) in [
+        ("-0.28 RANGE 0.3 0.6", "-0.28"),
+        ("0.28 RANGE -0.3 0.6", "-0.3"),
+        ("0.28 RANGE 0.3 -0.6", "-0.6"),
+        ("0.28 RANGE 0.6 0.3", "0.3"),
+        ("0.1101 RANGE 0.3 0.6", "0.1101"),
+        ("0.28 RANGE 0.3001 0.6", "0.3001"),
+        ("0.28 RANGE 0.3 0.6001", "0.6001"),
+        ("RANGE 0.3 0.6", "RANGE"),
+        ("0.28 RANGE", "; WIDTH 0.2"),
+        ("0.28 RANGE 0.3", "; WIDTH 0.2"),
+    ] {
+        assert_error_at(&library(RoutingLayer, &format!("SPACING {rule} ;")), token);
+    }
+    let mut tech = lef::parse(&library(RoutingLayer, "spacing 0.28 range 0.3 0.6 ;")).unwrap();
+    let LayerKind::Routing(wire) = &mut tech.layers[2].kind else {
+        panic!()
+    };
+    wire.spacing_ranges[0].max_width = 299;
+    assert!(matches!(
+        lef::write(&tech),
+        Err(WriteError::InvalidSpacingRange { .. })
+    ));
 }
 
 #[test]
