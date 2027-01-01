@@ -219,6 +219,12 @@ fn malformed_sections_are_diagnosed_at_their_token() {
         "needs a RECT",
     );
     assert_diagnostic(
+        "BLOCKAGES 1 ; - LAYER S1 + DESIGNRULEWIDTH ",
+        "-1",
+        " RECT ( 0 0 ) ( 1 1 ) ; END BLOCKAGES",
+        "DESIGNRULEWIDTH must not be negative",
+    );
+    assert_diagnostic(
         "BLOCKAGES 1 ; - LAYER S1 ",
         ";",
         " END BLOCKAGES",

@@ -921,6 +921,10 @@ fn malformed_pin_and_connection_records_locate_the_offending_token_or_eof() {
             "+ LAYER m SPACING 5 ",
         ),
         (
+            format!("{HEADER}PINS 1 ; - p + NET n + LAYER m DESIGNRULEWIDTH -1 ( 0 0 ) ( 1 1 ) ; END PINS END DESIGN"),
+            "+ LAYER m DESIGNRULEWIDTH ",
+        ),
+        (
             format!("{HEADER}PINS 1 ; - p + NET n + LAYER m ( 0 0 ) ; END PINS END DESIGN"),
             "+ LAYER m ( 0 0 ) ",
         ),

@@ -2,7 +2,7 @@
 //! Clearance and optimality are checked here from the written geometry, not
 //! from the stage's own slot list.
 
-use ariadne_pnr::def::{self, Design, PinShape, Placement};
+use ariadne_pnr::def::{self, Blockage, Design, PinRule, PinShape, Placement};
 use ariadne_pnr::lef::{self, Technology};
 use ariadne_pnr::metrics::pin_bounds;
 use ariadne_pnr::place::pins::{place_pins, PinPlaceError, PinPlaceOptions, PlacedPins};
@@ -262,43 +262,93 @@ fn two_layers_of_one_direction_and_blockage_rules_are_honoured() {
 }
 
 #[test]
-fn a_wider_design_rule_width_cannot_cancel_a_spacing_range() {
+fn spacing_ranges_take_the_declared_width_of_each_shape() {
     let tech =
         lef::parse(&read(TECH).replace("END Up", "SPACING 0.28 RANGE 0.30 0.60 ; END Up")).unwrap();
-    // The bottom slot ends at y=100. A distant shape on Up has a declared
-    // width above the window, so its clearance cannot stand for both.
-    for (width, gap, legal) in [
-        (300, 200, false),
-        (600, 279, false),
-        (300, 280, true),
-        (700, 200, true),
+    // The bottom slot ends at y=100, and is itself too narrow for the range.
+    // The near shape is `drawn` square and declares `near`. A distant one
+    // declares `far`, which must neither hide the near width nor add to it.
+    for (drawn, near, far, gap, legal) in [
+        (100, 300, 700, 200, false),
+        (100, 600, 700, 279, false),
+        (100, 300, 700, 280, true),
+        (100, 700, 700, 200, true),
+        (100, 299, 300, 200, true),
+        (400, 601, 700, 200, true),
+        (400, 299, 700, 200, true),
+        (400, 600, 700, 279, false),
+        (400, 600, 700, 280, true),
+        (601, 601, 700, 200, true),
     ] {
-        let y = 100 + gap;
-        let top = y + 100;
-        let blocked = four_slots(&format!(
-            "BLOCKAGES 2 ;
-             - LAYER Up + DESIGNRULEWIDTH {width} RECT ( 150 {y} ) ( 250 {top} ) ;
-             - LAYER Up + DESIGNRULEWIDTH 700 RECT ( 2000 2000 ) ( 2100 2100 ) ;
-             END BLOCKAGES"
-        ));
-        let mut pinned = four_slots("");
-        pinned.pins.extend(open_die(&format!(
-            "PINS 2 ;
-             - far + NET far + LAYER Up DESIGNRULEWIDTH 700 ( 0 0 ) ( 100 100 ) + FIXED ( 2000 2000 ) N ;
-             - near + NET near + LAYER Up DESIGNRULEWIDTH {width} ( 0 0 ) ( 100 100 ) + FIXED ( 150 {y} ) N ;
-             END PINS "
-        )).pins);
-        for design in [blocked, pinned] {
+        let (y, half) = (100 + gap, drawn / 2);
+        let (right, middle, top) = (150 + drawn, y + half, y + drawn);
+        // The same outline as a rectangle and split in two by a vertex.
+        let blocked = [
+            format!("RECT ( 150 {y} ) ( {right} {top} )"),
+            format!(
+                "POLYGON ( 150 {y} ) ( {right} {y} ) ( {right} {middle} ) ( {right} {top} )
+                 ( 150 {top} )"
+            ),
+        ]
+        .map(|shape| {
+            four_slots(&format!(
+                "BLOCKAGES 2 ;
+                 - LAYER Up + DESIGNRULEWIDTH {near} {shape} ;
+                 - LAYER Up + DESIGNRULEWIDTH {far} RECT ( 2000 2000 ) ( 2100 2100 ) ;
+                 END BLOCKAGES"
+            ))
+        });
+        let pinned = [
+            format!("LAYER Up DESIGNRULEWIDTH {near} ( 0 0 ) ( {drawn} {drawn} )"),
+            format!(
+                "POLYGON Up DESIGNRULEWIDTH {near} ( 0 0 ) ( {drawn} 0 ) ( {drawn} {half} )
+                 ( {drawn} {drawn} ) ( 0 {drawn} )"
+            ),
+        ]
+        .map(|shape| {
+            let mut design = four_slots("");
+            design.pins.extend(
+                open_die(&format!(
+                    "PINS 2 ;
+                     - far + NET far + LAYER Up DESIGNRULEWIDTH {far} ( 0 0 ) ( 100 100 )
+                       + FIXED ( 2000 2000 ) N ;
+                     - near + NET near + {shape} + FIXED ( 150 {y} ) N ;
+                     END PINS "
+                ))
+                .pins,
+            );
+            design
+        });
+        for design in blocked.into_iter().chain(pinned) {
+            let case = format!("{drawn} wide declared {near}, and {far}, at {gap}");
             match place_pins(&design, &tech, &options()) {
-                Ok(_) => assert!(legal, "width {width} at gap {gap}"),
+                Ok(_) => assert!(legal, "{case}"),
                 Err(PinPlaceError::TooFewSlots {
                     needed: 4,
                     available: 3,
-                }) => assert!(!legal),
-                Err(error) => panic!("{error}"),
+                }) => assert!(!legal, "{case}"),
+                Err(error) => panic!("{case}: {error}"),
             }
         }
     }
+}
+
+#[test]
+fn a_negative_declared_width_is_refused() {
+    let mut design = four_slots(
+        "BLOCKAGES 1 ;
+         - LAYER Up + DESIGNRULEWIDTH 400 RECT ( 150 300 ) ( 550 700 ) ;
+         END BLOCKAGES",
+    );
+    let Blockage::Layer(blockage) = &mut design.blockages[0] else {
+        panic!("a layer blockage");
+    };
+    blockage.rule = Some(PinRule::DesignRuleWidth(-1));
+    let error = run(&design).unwrap_err();
+    assert!(
+        matches!(&error, PinPlaceError::Undrawn(why) if why.contains("DESIGNRULEWIDTH")),
+        "{error}"
+    );
 }
 
 /// Twice the centre of every slot of an empty 4000 die with tracks at

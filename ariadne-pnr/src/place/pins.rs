@@ -25,9 +25,10 @@
 //! - clears, by the layer's `SPACING` or `SPACINGTABLE` for the two shapes,
 //!   all metal of the layer the design already holds: macro pins and `OBS`
 //!   of placed components, placed pins, routing blockages, and regular and
-//!   special wiring with its vias. Each `+ SPACING` or `+ DESIGNRULEWIDTH`
-//!   contributes a clearance. The largest clearance for blockages, pins
-//!   and nondefault wiring applies to all metal of that kind on the layer;
+//!   special wiring with its vias. A `+ DESIGNRULEWIDTH` replaces the drawn
+//!   width of its own shape. The largest `+ SPACING` of the blockages, of the
+//!   pins and of nondefault wiring applies to all metal of that kind on the
+//!   layer;
 //! - overlaps no hard placement blockage (one without `SOFT` or `PARTIAL`);
 //! - clears the slots kept before it. Slots are kept in track order along
 //!   each layer and edge, which keeps as many as fit.
@@ -522,7 +523,7 @@ fn too_close(a: Box4, b: Box4, spacing: i128) -> bool {
     (dx <= 0 && dy <= 0) || (dx < spacing && dy < spacing)
 }
 
-/// The extra spacing rules of one layer, in doubled DBU.
+/// The explicit spacings of one layer, in doubled DBU.
 #[derive(Default)]
 struct Extra {
     blockage_spacing: i128,
@@ -531,13 +532,13 @@ struct Extra {
 }
 
 impl Extra {
-    fn of(design: &Design, layer: &str, rules: &RoutingSpacing) -> Self {
+    fn of(design: &Design, layer: &str) -> Self {
         let mut extra = Self::default();
         let double = |value: Dbu| 2 * i128::from(value);
-        // A narrower DESIGNRULEWIDTH may require more space than a wider one.
         let clearance = |rule: &PinRule| match rule {
             PinRule::Spacing(value) => double(*value),
-            PinRule::DesignRuleWidth(value) => rules.for_width(double(*value)),
+            // The shape's own `rule_width` has it.
+            PinRule::DesignRuleWidth(_) => 0,
         };
         for blockage in &design.blockages {
             if let Blockage::Layer(blockage) = blockage {
@@ -558,13 +559,8 @@ impl Extra {
             .flat_map(|pin| &pin.ports)
             .flat_map(|port| &port.shapes)
         {
-            let (PinShape::Rect {
-                layer: on, rule, ..
-            }
-            | PinShape::Polygon {
-                layer: on, rule, ..
-            }) = shape;
-            if let Some(rule) = rule.as_ref().filter(|_| on == layer) {
+            let (PinShape::Rect { layer: on, .. } | PinShape::Polygon { layer: on, .. }) = shape;
+            if let Some(rule) = shape.rule().filter(|_| on == layer) {
                 extra.pin_spacing = extra.pin_spacing.max(clearance(rule));
             }
         }
@@ -600,6 +596,9 @@ fn slots(
     die: Box4,
     layers: &[(usize, bool)],
 ) -> Result<Vec<Slot>, PinPlaceError> {
+    design
+        .validate_rule_widths()
+        .map_err(|error| PinPlaceError::Undrawn(error.to_string()))?;
     let (metal, undrawn) =
         inputs::placed_metal(design, technology).map_err(PinPlaceError::Obstacles)?;
     if let Some(finding) = undrawn {
@@ -634,7 +633,7 @@ fn slots(
                 unreachable!("checked to be routing");
             };
             let rules = RoutingSpacing::from_layer(routing).expect("checked to have spacing");
-            let extra = Extra::of(design, &layer.name, &rules);
+            let extra = Extra::of(design, &layer.name);
             let width = up(i128::from(routing.width));
             let area = i128::from(routing.min_area.unwrap_or(0));
             let min_depth = width.max(up((area + width - 1) / width));

@@ -87,6 +87,7 @@
 //! A polygon has the width of its bounding box's shorter side, and a
 //! rectangle that wires or pins of several widths draw has each of them. The
 //! `DESIGNRULEWIDTH` of a blockage or a top-level pin shape replaces its width.
+//! A generated supply port is checked at its own width as well as its strap's.
 //! The greatest applicable distance is sufficient on either axis.
 //!
 //! # Minimum area

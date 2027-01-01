@@ -1305,16 +1305,30 @@ fn pads<'a>(via: &Placed, kinds: &'a [ViaKind]) -> impl Iterator<Item = (usize, 
         .map(move |&(layer, [a, b, c, d])| (layer, [a + x, b + y, c + x, d + y]))
 }
 
-/// Every wire and via pad against the obstructions, the other metal and the
-/// other supply.
+/// Every wire, port and via pad against the obstructions, the other metal and
+/// the other supply. `ports` are the straps of [`port_straps`].
 fn check_clear(
     wires: &[Wire],
     placed: &[Placed],
     kinds: &[ViaKind],
+    ports: &[&Wire],
     field: &Field,
     request: &Request,
 ) -> Result<Vec<Metal>> {
     let mut drawn: Vec<_> = wires.iter().map(|w| (w.metal(), w.label.clone())).collect();
+    // A port is its strap's rectangle again, as wide as its shorter side. That
+    // is the strap's length where the strap is wider than it is long.
+    for strap in ports {
+        let metal = strap.metal();
+        let rule_width = rect_width(metal.rect);
+        if rule_width != metal.rule_width {
+            let port = Metal {
+                rule_width,
+                ..metal
+            };
+            drawn.push((port, format!("the port over {}", strap.label)));
+        }
+    }
     for via in placed {
         let kind = &kinds[via.kind];
         let label = format!("via {} at {} {}", kind.name, via.at.0, via.at.1);
@@ -1696,27 +1710,34 @@ fn records(design: &mut Design, technology: &Technology, request: &Request) -> R
     Ok(Records { supplies, merged })
 }
 
-/// Gives each supply without a top-level pin one, named after its net, over
-/// the whole of one of its straps: the uppermost layer, then the least
-/// coordinate. A supply without a strap gets none.
+/// The strap each supply without a top-level pin gets a port over: the
+/// uppermost layer, then the least coordinate. A supply without a strap gets
+/// none.
+fn port_straps<'a>(design: &Design, request: &Request, wires: &'a [Wire]) -> Vec<&'a Wire> {
+    let supplies = request.supplies.iter().enumerate();
+    supplies
+        .filter(|(_, supply)| design.pins.iter().all(|pin| pin.net != supply.net))
+        .filter_map(|(at, _)| {
+            wires
+                .iter()
+                .filter(|w| w.supply == at && w.strap)
+                .max_by_key(|w| (w.layer, std::cmp::Reverse(w.at)))
+        })
+        .collect()
+}
+
+/// Gives the supply of each of the [`port_straps`] a top-level pin, named
+/// after its net, over the whole strap.
 fn add_ports(
     design: &mut Design,
     records: &mut Records,
     technology: &Technology,
     request: &Request,
-    wires: &[Wire],
+    straps: &[&Wire],
 ) -> Result<()> {
-    for (at, supply) in request.supplies.iter().enumerate() {
-        if design.pins.iter().any(|pin| pin.net == supply.net) {
-            continue;
-        }
-        let Some(strap) = wires
-            .iter()
-            .filter(|w| w.supply == at && w.strap)
-            .max_by_key(|w| (w.layer, std::cmp::Reverse(w.at)))
-        else {
-            continue;
-        };
+    for strap in straps {
+        let at = strap.supply;
+        let supply = &request.supplies[at];
         if let Some(pin) = design.pins.iter().find(|pin| pin.name == supply.net) {
             return Err(conflict(format!(
                 "pin {} is on net {}, so supply net {} cannot have a port of its name",
@@ -1959,6 +1980,9 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
     if scale != technology.scale {
         return Err(unsupported("the DEF and LEF database units differ"));
     }
+    design
+        .validate_rule_widths()
+        .map_err(|error| unsupported(error.to_string()))?;
     let die = design
         .die_area
         .as_ref()
@@ -1984,8 +2008,9 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
     for strap in &request.straps {
         strap_wires(technology, request, strap, extent, die, &mut wires)?;
     }
+    let ports = port_straps(design, request, &wires);
     // A cut strap is reported as such, ahead of what it leaves unconnected.
-    check_clear(&wires[rails..], &[], &[], &field, request)?;
+    check_clear(&wires[rails..], &[], &[], &ports, &field, request)?;
     // The crossings of a horizontal and a vertical wire of one supply, by
     // the distinct layers and widths.
     let forms = |horizontal| -> BTreeSet<(usize, usize, i64)> {
@@ -2008,9 +2033,9 @@ pub fn generate(design: &Design, technology: &Technology, request: &Request) -> 
     let vias = Vias::new(&sources, &crossings, design, technology)?;
     let placed = connect(&wires, &vias, request, technology)?;
     field.index_foreign(foreign(design, technology, request)?);
-    let metal = check_clear(&wires, &placed, &vias.kinds, &field, request)?;
+    let metal = check_clear(&wires, &placed, &vias.kinds, &ports, &field, request)?;
     let patches = area_patches(technology, request, die, &metal, &field)?;
-    add_ports(&mut output, &mut records, technology, request, &wires)?;
+    add_ports(&mut output, &mut records, technology, request, &ports)?;
 
     let mut report = Report {
         design: design.name.clone(),

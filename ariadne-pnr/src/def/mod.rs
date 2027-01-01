@@ -121,6 +121,21 @@ pub(crate) const DEF_CONVERSION_FACTORS: [i64; 10] =
     [100, 200, 400, 800, 1000, 2000, 4000, 8000, 10000, 20000];
 
 impl Design {
+    /// Checks each `DESIGNRULEWIDTH`, for a stage that spaces metal by it.
+    pub(crate) fn validate_rule_widths(&self) -> Result<(), WriteError> {
+        let blockages = self.blockages.iter().filter_map(|blockage| match blockage {
+            Blockage::Layer(blockage) => blockage.rule.as_ref(),
+            Blockage::Placement(_) => None,
+        });
+        self.pins
+            .iter()
+            .flat_map(|pin| &pin.ports)
+            .flat_map(|port| &port.shapes)
+            .filter_map(PinShape::rule)
+            .chain(blockages)
+            .try_for_each(PinRule::validate)
+    }
+
     /// Whether any record carries a coordinate, which needs UNITS.
     fn has_coordinates(&self) -> bool {
         self.die_area.is_some()
@@ -393,7 +408,13 @@ impl PinShape {
         if let Self::Polygon { points, .. } = self {
             validate_polygon(points)?;
         }
-        Ok(())
+        self.rule().map_or(Ok(()), PinRule::validate)
+    }
+
+    pub(crate) fn rule(&self) -> Option<&PinRule> {
+        match self {
+            Self::Rect { rule, .. } | Self::Polygon { rule, .. } => rule.as_ref(),
+        }
     }
 }
 
@@ -416,6 +437,16 @@ pub enum PinRule {
     Spacing(Dbu),
     /// `DESIGNRULEWIDTH effectiveWidth`.
     DesignRuleWidth(Dbu),
+}
+
+impl PinRule {
+    /// A negative width would match no spacing rule and hide the drawn one.
+    pub(crate) fn validate(&self) -> Result<(), WriteError> {
+        match self {
+            Self::DesignRuleWidth(width) if *width < 0 => Err(WriteError::NegativeRuleWidth),
+            Self::DesignRuleWidth(_) | Self::Spacing(_) => Ok(()),
+        }
+    }
 }
 
 /// One endpoint of a net.

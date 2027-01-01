@@ -283,6 +283,7 @@ use super::detailed::{
     Layer, Move, Neighbours, Net, Node, Options, Routing, Via, MAX_CANDIDATES, MAX_FACTOR,
 };
 use super::{gap, rect_width};
+use crate::check::wiring::effective_width;
 use crate::def::{
     self, Axis, Blockage, BlockagePurpose, Component, Design, Net as DefNet, PhysicalNet, PinName,
     PinRule, PinShape, Position, RoutePoint, RouteSegment, Taper, ViaDefinition, ViaGeometry,
@@ -2346,6 +2347,9 @@ struct Derive<'a> {
     existing_vias: Vec<ExistingVia<'a>>,
     shapes: Vec<Shape2<'a>>,
     obstacle_limit: usize,
+    /// Whether a `DESIGNRULEWIDTH` replaces the drawn width of its shape.
+    /// Routing reports that rule as not enforced instead.
+    declared_widths: bool,
     die: Option<Rect>,
     findings: Findings,
     via_definition_budget: usize,
@@ -2476,6 +2480,7 @@ pub(crate) struct PlacedMetal {
 /// The metal a placed design already holds, as [`derive`] draws its
 /// obstacles: macro pins and `OBS` of placed components, placed top-level
 /// pins, routing blockages, and regular and special wiring with its vias.
+/// A shape's `DESIGNRULEWIDTH` replaces its drawn width, unlike in [`derive`].
 /// The second value is the first finding that says some of that metal could
 /// not be drawn.
 pub(crate) fn placed_metal(
@@ -2483,6 +2488,7 @@ pub(crate) fn placed_metal(
     technology: &Technology,
 ) -> Result<(Vec<PlacedMetal>, Option<Finding>), Error> {
     let mut derive = prepare(design, technology, MAX_OBSTACLE_SHAPES)?;
+    derive.declared_widths = true;
     derive.via_defs()?;
     derive.pins()?;
     derive.blockages()?;
@@ -2588,6 +2594,7 @@ fn prepare<'a>(
         existing_vias: Vec::new(),
         shapes: Vec::new(),
         obstacle_limit,
+        declared_widths: false,
         die: None,
         findings,
         via_definition_budget: MAX_VIA_DEFINITION_SHAPES,
@@ -3100,19 +3107,35 @@ impl<'a> Derive<'a> {
         shapes: &[PinShape],
         place: impl Fn((i128, i128)) -> (i128, i128),
     ) -> Result<Geometry, Error> {
-        let entries: Vec<LayerGeometry> = shapes
-            .iter()
-            .map(|shape| LayerGeometry {
-                layer: match shape {
-                    PinShape::Rect { layer, .. } | PinShape::Polygon { layer, .. } => layer.clone(),
-                },
-                shapes: vec![match shape {
-                    PinShape::Rect { corners, .. } => Shape::Rect(corners[0], corners[1]),
-                    PinShape::Polygon { points, .. } => Shape::Polygon(points.clone()),
-                }],
-            })
-            .collect();
-        self.macro_geometry(label, &entries, place)
+        let mut out = Geometry::default();
+        for shape in shapes {
+            let (layer, drawn) = match shape {
+                PinShape::Rect { layer, corners, .. } => {
+                    (layer, Shape::Rect(corners[0], corners[1]))
+                }
+                PinShape::Polygon { layer, points, .. } => (layer, Shape::Polygon(points.clone())),
+            };
+            let entry = LayerGeometry {
+                layer: layer.clone(),
+                shapes: vec![drawn],
+            };
+            let mut parts = self.macro_geometry(label, &[entry], &place)?;
+            self.declare_width(shape.rule(), &mut parts.exact);
+            self.declare_width(shape.rule(), &mut parts.boxed);
+            out.exact.extend(parts.exact);
+            out.boxed.extend(parts.boxed);
+            self.check_obstacle_room(out.exact.len() + out.boxed.len())?;
+        }
+        Ok(out)
+    }
+
+    /// Gives the parts of one pin or blockage shape the width it declares.
+    fn declare_width(&self, rule: Option<&PinRule>, parts: &mut [LayerRect]) {
+        if self.declared_widths {
+            for part in parts {
+                part.rule_width = effective_width(rule, part.rule_width);
+            }
+        }
     }
 
     /// The pin-side stub regions and upper-layer off-track via exits, in
@@ -4493,22 +4516,21 @@ impl<'a> Derive<'a> {
             for shape in &layer.shapes {
                 match shape {
                     ViaGeometry::Rect([a, b]) => {
-                        self.push(
-                            LayerRect::new(at, rect(doubled(*a), doubled(*b))),
-                            Source::Blockage,
-                            None,
-                        )?;
+                        let mut part = [LayerRect::new(at, rect(doubled(*a), doubled(*b)))];
+                        self.declare_width(layer.rule.as_ref(), &mut part);
+                        self.push(part[0], Source::Blockage, None)?;
                     }
                     ViaGeometry::Polygon(points) => {
                         let points: Vec<_> = points.iter().map(|p| doubled(*p)).collect();
                         let room = self.obstacle_limit - self.shapes.len();
-                        let (parts, _) = self.polygon_shapes(
+                        let (mut parts, _) = self.polygon_shapes(
                             &layer.layer,
                             at,
                             &points,
                             room,
                             "obstacle shapes",
                         )?;
+                        self.declare_width(layer.rule.as_ref(), &mut parts);
                         for part in parts {
                             self.push(part, Source::Blockage, None)?;
                         }
