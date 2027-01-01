@@ -261,6 +261,46 @@ fn two_layers_of_one_direction_and_blockage_rules_are_honoured() {
     }
 }
 
+#[test]
+fn a_wider_design_rule_width_cannot_cancel_a_spacing_range() {
+    let tech =
+        lef::parse(&read(TECH).replace("END Up", "SPACING 0.28 RANGE 0.30 0.60 ; END Up")).unwrap();
+    // The bottom slot ends at y=100. A distant shape on Up has a declared
+    // width above the window, so its clearance cannot stand for both.
+    for (width, gap, legal) in [
+        (300, 200, false),
+        (600, 279, false),
+        (300, 280, true),
+        (700, 200, true),
+    ] {
+        let y = 100 + gap;
+        let top = y + 100;
+        let blocked = four_slots(&format!(
+            "BLOCKAGES 2 ;
+             - LAYER Up + DESIGNRULEWIDTH {width} RECT ( 150 {y} ) ( 250 {top} ) ;
+             - LAYER Up + DESIGNRULEWIDTH 700 RECT ( 2000 2000 ) ( 2100 2100 ) ;
+             END BLOCKAGES"
+        ));
+        let mut pinned = four_slots("");
+        pinned.pins.extend(open_die(&format!(
+            "PINS 2 ;
+             - far + NET far + LAYER Up DESIGNRULEWIDTH 700 ( 0 0 ) ( 100 100 ) + FIXED ( 2000 2000 ) N ;
+             - near + NET near + LAYER Up DESIGNRULEWIDTH {width} ( 0 0 ) ( 100 100 ) + FIXED ( 150 {y} ) N ;
+             END PINS "
+        )).pins);
+        for design in [blocked, pinned] {
+            match place_pins(&design, &tech, &options()) {
+                Ok(_) => assert!(legal, "width {width} at gap {gap}"),
+                Err(PinPlaceError::TooFewSlots {
+                    needed: 4,
+                    available: 3,
+                }) => assert!(!legal),
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
+
 /// Twice the centre of every slot of an empty 4000 die with tracks at
 /// `200 + 400 i`.
 fn empty_die_slots() -> Vec<(i128, i128)> {

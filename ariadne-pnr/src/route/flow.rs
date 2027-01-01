@@ -1134,8 +1134,8 @@ fn access_wiring(
         let stroke = &fills[0];
         fills = if end == [x, y] { &fills[..1] } else { &[] };
         extension = dbu(2 * i128::from(x.min(vx)) - stroke[0])?;
-    } else if let Some(contact) = inputs.pad_path(id) {
-        path = contact;
+    } else {
+        path.extend_from_slice(inputs.pad_path(id));
     }
     if end != [x, y] {
         path.push(end);

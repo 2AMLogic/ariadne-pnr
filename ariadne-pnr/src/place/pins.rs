@@ -25,10 +25,9 @@
 //! - clears, by the layer's `SPACING` or `SPACINGTABLE` for the two shapes,
 //!   all metal of the layer the design already holds: macro pins and `OBS`
 //!   of placed components, placed pins, routing blockages, and regular and
-//!   special wiring with its vias. The largest `+ SPACING` or
-//!   `+ DESIGNRULEWIDTH` of a blockage or placed pin shape, and the largest
-//!   nondefault-rule spacing, apply to all blockages, pins and wiring of the
-//!   layer respectively;
+//!   special wiring with its vias. Each `+ SPACING` or `+ DESIGNRULEWIDTH`
+//!   contributes a clearance. The largest clearance for blockages, pins
+//!   and nondefault wiring applies to all metal of that kind on the layer;
 //! - overlaps no hard placement blockage (one without `SOFT` or `PARTIAL`);
 //! - clears the slots kept before it. Slots are kept in track order along
 //!   each layer and edge, which keeps as many as fit.
@@ -527,19 +526,18 @@ fn too_close(a: Box4, b: Box4, spacing: i128) -> bool {
 #[derive(Default)]
 struct Extra {
     blockage_spacing: i128,
-    blockage_width: i128,
     pin_spacing: i128,
-    pin_width: i128,
     wire_spacing: i128,
 }
 
 impl Extra {
-    fn of(design: &Design, layer: &str) -> Self {
+    fn of(design: &Design, layer: &str, rules: &RoutingSpacing) -> Self {
         let mut extra = Self::default();
         let double = |value: Dbu| 2 * i128::from(value);
-        let take = |rule: &PinRule, spacing: &mut i128, width: &mut i128| match rule {
-            PinRule::Spacing(value) => *spacing = (*spacing).max(double(*value)),
-            PinRule::DesignRuleWidth(value) => *width = (*width).max(double(*value)),
+        // A narrower DESIGNRULEWIDTH may require more space than a wider one.
+        let clearance = |rule: &PinRule| match rule {
+            PinRule::Spacing(value) => double(*value),
+            PinRule::DesignRuleWidth(value) => rules.for_width(double(*value)),
         };
         for blockage in &design.blockages {
             if let Blockage::Layer(blockage) = blockage {
@@ -549,7 +547,7 @@ impl Extra {
                 );
                 if let Some(rule) = &blockage.rule {
                     if blockage.layer == layer && !geometric {
-                        take(rule, &mut extra.blockage_spacing, &mut extra.blockage_width);
+                        extra.blockage_spacing = extra.blockage_spacing.max(clearance(rule));
                     }
                 }
             }
@@ -567,7 +565,7 @@ impl Extra {
                 layer: on, rule, ..
             }) = shape;
             if let Some(rule) = rule.as_ref().filter(|_| on == layer) {
-                take(rule, &mut extra.pin_spacing, &mut extra.pin_width);
+                extra.pin_spacing = extra.pin_spacing.max(clearance(rule));
             }
         }
         extra.wire_spacing = design
@@ -584,19 +582,13 @@ impl Extra {
 
     /// The clearance a pin of doubled width `width` needs from `metal`.
     fn clearance(&self, rules: &RoutingSpacing, width: i128, metal: &PlacedMetal) -> i128 {
-        let (spacing, wide) = match metal.source {
-            Source::Blockage => (self.blockage_spacing, self.blockage_width),
-            Source::Pin => (self.pin_spacing, self.pin_width),
-            Source::Wiring => (self.wire_spacing, 0),
-            Source::Observation => (0, 0),
+        let spacing = match metal.source {
+            Source::Blockage => self.blockage_spacing,
+            Source::Pin => self.pin_spacing,
+            Source::Wiring => self.wire_spacing,
+            Source::Observation => 0,
         };
-        let clearance = rules.between_widths(width, metal.rule_width);
-        let clearance = if wide > 0 {
-            clearance.max(rules.for_width(wide))
-        } else {
-            clearance
-        };
-        clearance.max(spacing)
+        rules.between_widths(width, metal.rule_width).max(spacing)
     }
 }
 
@@ -642,7 +634,7 @@ fn slots(
                 unreachable!("checked to be routing");
             };
             let rules = RoutingSpacing::from_layer(routing).expect("checked to have spacing");
-            let extra = Extra::of(design, &layer.name);
+            let extra = Extra::of(design, &layer.name, &rules);
             let width = up(i128::from(routing.width));
             let area = i128::from(routing.min_area.unwrap_or(0));
             let min_depth = width.max(up((area + width - 1) / width));

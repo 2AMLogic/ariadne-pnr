@@ -220,6 +220,9 @@
 //! A partially aligned stub or jog has a widened landing on the pin side
 //! of its stroke. Every new rectangle of the landing or corner must clear
 //! obstacles and other nets, and its metal participates in move conflicts.
+//! Each landing rectangle keeps its own width. If it raises the clearance,
+//! that applies even where the landing covers existing pin metal. A
+//! centerline inside a landing is checked at the wire width too.
 //! Only the length of the stroke is charged. A terminal with no
 //! candidate is [`Status::Inaccessible`] and its net is not routed. At most
 //! [`MAX_CANDIDATES`] candidates are kept, the cheapest first; the rest are
@@ -546,20 +549,91 @@ impl Access {
         }
     }
 
-    fn layer_rects(&self, layer: usize, wire_width: i64) -> impl Iterator<Item = LayerRect> + '_ {
-        let wire = 2 * i128::from(wire_width);
-        // A split pad keeps the width of the whole pad.
-        let (first, rest) = match self.kind {
-            AccessKind::Via => {
-                let pad = pad_width(&self.shapes);
-                (pad, pad)
+    /// Points from a pad's crossing to a pin for readers that follow DEF
+    /// centerlines. Every stroke must fit in the selected metal.
+    fn pad_path(&self, grid: &Grid, port: &[Shape2<'_>]) -> Option<Vec<[i64; 2]>> {
+        if !matches!(self.kind, AccessKind::Pin | AccessKind::Via) {
+            return None;
+        }
+        let center = [2 * i128::from(self.node.x), 2 * i128::from(self.node.y)];
+        let half = i128::from(grid.width);
+        let pins = port
+            .iter()
+            .filter(|shape| shape.geometry.layer == grid.tech)
+            .map(|shape| &shape.geometry.rect);
+        if pins
+            .clone()
+            .any(|pin| contains_point(pin, (center[0], center[1])))
+        {
+            return None;
+        }
+        for pin in pins.clone() {
+            // Project the crossing to the nearest point on this pin. A straight
+            // centerline reaches it if the crossing is aligned on either axis.
+            let end = [
+                center[0].clamp(pin[0], pin[2]),
+                center[1].clamp(pin[1], pin[3]),
+            ];
+            if end.iter().any(|v| v % 2 != 0) {
+                continue;
             }
-            AccessKind::Offset { .. } => (wire, pad_width(self.shapes.get(1..).unwrap_or(&[]))),
-            _ => (wire, wire),
+            let Some(cross) = (0..2).find(|&axis| end[axis] == center[axis]) else {
+                continue;
+            };
+            let mut path = rect((center[0], center[1]), (end[0], end[1]));
+            path[cross] -= half;
+            path[cross + 2] += half;
+            if self.shapes.iter().any(|pad| {
+                contains_point(pad, (path[0], path[1])) && contains_point(pad, (path[2], path[3]))
+            }) {
+                return Some(vec![[
+                    i64::try_from(end[0] / 2).ok()?,
+                    i64::try_from(end[1] / 2).ok()?,
+                ]]);
+            }
+        }
+        for pin in pins {
+            for pad in &self.shapes {
+                if let Some(points) = bent_pad_path(pin, pad, center, half) {
+                    return Some(points);
+                }
+            }
+        }
+        None
+    }
+
+    /// What DEF draws on the node layer. Pin and via landings are separate
+    /// RECTs. A via reference draws its compound pad at the whole pad width.
+    /// A centerline inside a landing still contributes the wire width.
+    fn layer_rects<'a>(
+        &'a self,
+        layer: usize,
+        wire_width: i64,
+        path: &'a [[i64; 2]],
+    ) -> impl Iterator<Item = LayerRect> + 'a {
+        let half = i128::from(wire_width);
+        let (first, rest) = match self.kind {
+            AccessKind::Pin | AccessKind::Via => (0, 0),
+            AccessKind::Track | AccessKind::Jog => (2 * half, 0),
+            AccessKind::Offset { .. } => (
+                2 * half,
+                pad_width(self.shapes.get(1..).unwrap_or_default()),
+            ),
         };
-        self.shapes.iter().enumerate().map(move |(i, &r)| {
+        let shapes = self.shapes.iter().enumerate().map(move |(i, &r)| {
             LayerRect::new(layer, r).with_width(if i == 0 { first } else { rest })
-        })
+        });
+        let mut from = doubled((self.node.x, self.node.y));
+        let strokes = path.iter().map(move |&[x, y]| {
+            let to = doubled((x, y));
+            let mut stroke = rect(from, to);
+            let cross = usize::from(from.1 == to.1);
+            stroke[cross] -= half;
+            stroke[cross + 2] += half;
+            from = to;
+            LayerRect::new(layer, stroke).with_width(2 * half)
+        });
+        shapes.chain(strokes)
     }
 }
 
@@ -674,8 +748,8 @@ pub struct Inputs {
     pub layers: Vec<Layer>,
     pub vias: Vec<Via>,
     contacts: ContactGeometry,
-    /// Ranges in `obstacles` of the original pin metal, indexed by net and terminal.
-    port_shapes: Vec<Vec<Range<usize>>>,
+    /// The centerlines of pin and via attachments that need them.
+    pad_paths: BTreeMap<AccessId, Vec<[i64; 2]>>,
     /// LEF layer names and width-dependent clearance, in graph order.
     routing_spacing: Vec<(String, RoutingSpacing)>,
     /// The moves no net may use, in graph order.
@@ -731,59 +805,9 @@ impl Inputs {
             .get(id.candidate)
     }
 
-    /// Points from a pad's crossing to a pin for readers that follow DEF
-    /// centerlines. Every stroke must fit in the selected metal.
-    pub(super) fn pad_path(&self, id: AccessId) -> Option<Vec<[i64; 2]>> {
-        let access = self.access(id)?;
-        let layer = access.node.layer;
-        let center = [2 * i128::from(access.node.x), 2 * i128::from(access.node.y)];
-        let half = i128::from(self.contacts.widths[layer]);
-        let port = self.port_shapes.get(id.net)?.get(id.terminal)?.clone();
-        let pins = self
-            .obstacles
-            .get(port)?
-            .iter()
-            .filter(|shape| shape.layer == self.layer_name(layer))
-            .map(|shape| &shape.rect);
-        if pins
-            .clone()
-            .any(|pin| contains_point(pin, (center[0], center[1])))
-        {
-            return None;
-        }
-        for pin in pins.clone() {
-            // Project the crossing to the nearest point on this pin. A straight
-            // centerline reaches it if the crossing is aligned on either axis.
-            let end = [
-                center[0].clamp(pin[0], pin[2]),
-                center[1].clamp(pin[1], pin[3]),
-            ];
-            if end.iter().any(|v| v % 2 != 0) {
-                continue;
-            }
-            let Some(cross) = (0..2).find(|&axis| end[axis] == center[axis]) else {
-                continue;
-            };
-            let mut path = rect((center[0], center[1]), (end[0], end[1]));
-            path[cross] -= half;
-            path[cross + 2] += half;
-            if access.shapes.iter().any(|pad| {
-                contains_point(pad, (path[0], path[1])) && contains_point(pad, (path[2], path[3]))
-            }) {
-                return Some(vec![[
-                    i64::try_from(end[0] / 2).ok()?,
-                    i64::try_from(end[1] / 2).ok()?,
-                ]]);
-            }
-        }
-        for pin in pins {
-            for pad in &access.shapes {
-                if let Some(points) = bent_pad_path(pin, pad, center, half) {
-                    return Some(points);
-                }
-            }
-        }
-        None
+    /// The flush centerline checked with the landing, excluding the node itself.
+    pub(super) fn pad_path(&self, id: AccessId) -> &[[i64; 2]] {
+        self.pad_paths.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// The kernel graph. Net, terminal and candidate indices refer to
@@ -834,7 +858,7 @@ impl Inputs {
                     let access = self
                         .access(id)
                         .ok_or(DetailedError::NoSuchMove(Move::Access(id)))?;
-                    shapes.extend(self.drawing.access(access));
+                    shapes.extend(self.drawing.access(access, self.pad_path(id)));
                 }
                 _ => shapes.extend(self.drawing.drawn(id)),
             }
@@ -1104,9 +1128,12 @@ impl Inputs {
             }
             Move::Access(id) => {
                 let access = self.access(id).ok_or(DetailedError::NoSuchMove(m))?;
-                metal.extend(
-                    access.layer_rects(access.node.layer, self.contacts.widths[access.node.layer]),
-                );
+                let layer = access.node.layer;
+                metal.extend(access.layer_rects(
+                    layer,
+                    self.contacts.widths[layer],
+                    self.pad_path(id),
+                ));
             }
         }
         Ok(())
@@ -1242,9 +1269,9 @@ impl Drawing {
         }
     }
 
-    fn access(&self, access: &Access) -> MoveShapes {
+    fn access(&self, access: &Access, path: &[[i64; 2]]) -> MoveShapes {
         let (layer, _, width) = self.layers[access.node.layer];
-        let mut shapes: MoveShapes = access.layer_rects(layer, width).collect();
+        let mut shapes: MoveShapes = access.layer_rects(layer, width, path).collect();
         if let AccessKind::Offset { via, x, y } = access.kind {
             // The pads on the node's layer are among `access.shapes`.
             let (x, y) = doubled((x, y));
@@ -3307,13 +3334,20 @@ impl<'a> Derive<'a> {
             .collect();
         let landings = landings(&nets, &layers, &contacts.via_pads).map_err(Error::Kernel)?;
         drop(graph);
+        let mut pad_paths = BTreeMap::new();
         for landing in &landings {
             let AccessId {
                 net,
                 terminal,
                 candidate,
             } = landing.id;
-            move_shapes.push(drawing.access(&nets[net].terminals[terminal].access[candidate]));
+            let access = &nets[net].terminals[terminal].access[candidate];
+            let port = &self.shapes[port_shapes[net][terminal].clone()];
+            let path = access.pad_path(&grids[access.node.layer], port);
+            move_shapes.push(drawing.access(access, path.as_deref().unwrap_or_default()));
+            if let Some(path) = path {
+                pad_paths.insert(landing.id, path);
+            }
         }
         let mut graph =
             Graph::with_access(&layers, &vias, &blocked, &[], landings, &reserved, &holds)
@@ -3355,7 +3389,7 @@ impl<'a> Derive<'a> {
             layers,
             vias,
             contacts,
-            port_shapes,
+            pad_paths,
             drawing,
             routing_spacing: grids
                 .iter()
@@ -5006,13 +5040,15 @@ impl<'a> Derive<'a> {
         ctx: &Ctx,
         net: &str,
         routing: usize,
-        rect: &Rect,
+        pin: &LayerRect,
         pins: &[Rect],
+        port: &[Shape2<'_>],
         out: &mut Vec<Access>,
         opened: &mut BTreeSet<usize>,
         remaining: &mut usize,
     ) -> Result<(), Error> {
         let grid = &ctx.grids[routing];
+        let rect = &pin.rect;
         let half = i128::from(grid.width);
         let tech = grid.tech;
         let horizontal = grid.direction == Direction::Horizontal;
@@ -5050,12 +5086,20 @@ impl<'a> Derive<'a> {
                         if (from, to) == (a, b) || (from, to) == (b, a))
             })
         };
-        let crosses = |r| {
-            self.shape_blocked(
-                ctx.bins,
-                &LayerRect::new(tech, r).with_width(2 * half),
-                Some(net),
-            )
+        let blocked = |shape: LayerRect| self.shape_blocked(ctx.bins, &shape, Some(net));
+        let crosses = |r| blocked(LayerRect::new(tech, r).with_width(2 * half));
+        let Info::Routing { spacing, .. } = &self.info[tech] else {
+            unreachable!("access is on a routing grid")
+        };
+        let pin_clearance = spacing.for_width(pin.rule_width);
+        let blocked_fill = |shape: LayerRect| {
+            // A stricter rule can reach another net at the shared corner.
+            // Otherwise only the metal beyond the pin needs clearance.
+            if spacing.for_width(shape.rule_width) > pin_clearance {
+                blocked(shape)
+            } else {
+                added_metal(shape, rect).any(blocked)
+            }
         };
         let stops = &ctx.graph.layers()[routing].stops;
         // Wires that share an edge with the pin may make contact at the stop.
@@ -5077,22 +5121,34 @@ impl<'a> Derive<'a> {
             for &stop in candidates {
                 let node = node(track, stop);
                 let center = doubled((node.x, node.y));
-                if let Some(contact) = pin_contact(rect, center, half).and_then(|contact| {
-                    if let Some(bridge) = pin_bridge(rect, center, half) {
-                        added_metal(bridge, rect)
-                            .all(|r| !crosses(r))
-                            .then_some(bridge)
-                    } else {
-                        (!crosses(contact)).then_some(contact)
-                    }
-                }) {
-                    charge_access(remaining, 1)?;
-                    out.push(Access {
+                let mut land = |kind, shapes, bridge: bool| -> Result<bool, Error> {
+                    let access = Access {
                         node,
                         cost: 0,
-                        kind: AccessKind::Pin,
-                        shapes: vec![contact],
-                    });
+                        kind,
+                        shapes,
+                    };
+                    let path = access.pad_path(grid, port).unwrap_or_default();
+                    if access.layer_rects(tech, grid.width, &path).any(|shape| {
+                        if bridge {
+                            blocked_fill(shape)
+                        } else {
+                            blocked(shape)
+                        }
+                    }) {
+                        return Ok(false);
+                    }
+                    charge_access(remaining, access.shapes.len() + path.len())?;
+                    out.push(access);
+                    Ok(true)
+                };
+                if let Some(contact) = pin_contact(rect, center, half) {
+                    let bridge = pin_bridge(rect, center, half);
+                    land(
+                        AccessKind::Pin,
+                        vec![bridge.unwrap_or(contact)],
+                        bridge.is_some(),
+                    )?;
                 }
                 for m in ctx.exits_at(node).filter(|&m| {
                     self.via_clears_access(ctx, net, m, tech, std::slice::from_ref(rect))
@@ -5101,40 +5157,22 @@ impl<'a> Derive<'a> {
                     let mut shapes = maximal_rects(&pads);
                     // A corner can conduct while leaving a neck narrower than
                     // the pin or pad. Land a full wire width on both sides.
-                    if !pins.iter().any(|pin| {
+                    let needs_bridge = !pins.iter().any(|pin| {
                         shapes
                             .iter()
                             .any(|pad| full_width_contact(pin, pad, 2 * half))
-                    }) {
+                    });
+                    if needs_bridge {
                         let Some(bridge) =
                             pins.iter().find_map(|pin| pin_bridge(pin, center, half))
                         else {
                             continue;
                         };
                         shapes.push(whole_units(bridge));
-                        let width = pad_width(&shapes);
-                        if shapes
-                            .iter()
-                            .flat_map(|&pad| added_metal(pad, rect))
-                            .any(|r| {
-                                self.shape_blocked(
-                                    ctx.bins,
-                                    &LayerRect::new(tech, r).with_width(width),
-                                    Some(net),
-                                )
-                            })
-                        {
-                            continue;
-                        }
                     }
-                    charge_access(remaining, shapes.len())?;
-                    opened.insert(m);
-                    out.push(Access {
-                        node,
-                        cost: 0,
-                        kind: AccessKind::Via,
-                        shapes,
-                    });
+                    if land(AccessKind::Via, shapes, needs_bridge)? {
+                        opened.insert(m);
+                    }
                 }
             }
         }
@@ -5147,7 +5185,7 @@ impl<'a> Derive<'a> {
             let across = [2 * i128::from(track) - half, 2 * i128::from(track) + half];
             for (edge, stops, reverse) in sides {
                 let landing = access_landing(rect, &wire(across, [edge, edge]), along, edge);
-                if landing.is_some_and(|fill| added_metal(fill, rect).any(crosses)) {
+                if landing.is_some_and(|fill| blocked_fill(LayerRect::new(tech, fill))) {
                     continue;
                 }
                 // How far the stub is known to be clear, the last node passed,
@@ -5212,7 +5250,7 @@ impl<'a> Derive<'a> {
                 let cap = wire([t - half, t + half], [s - half, s + half]);
                 let landing = access_landing(rect, &stroke, across, edge);
                 if [stroke, cap].into_iter().any(crosses)
-                    || landing.is_some_and(|fill| added_metal(fill, rect).any(crosses))
+                    || landing.is_some_and(|fill| blocked_fill(LayerRect::new(tech, fill)))
                 {
                     continue;
                 }
@@ -5265,8 +5303,9 @@ impl<'a> Derive<'a> {
                     ctx,
                     net,
                     routing,
-                    &shape.rect,
+                    shape,
                     &pins,
+                    &self.shapes[shapes.clone()],
                     &mut access,
                     opened,
                     remaining,
@@ -5621,8 +5660,9 @@ impl<'a> Derive<'a> {
     }
 }
 
-/// Only the metal outside the existing pin needs new obstacle clearance.
-fn added_metal([x0, y0, x1, y1]: Rect, pin: &Rect) -> impl Iterator<Item = Rect> {
+/// Clip a feature to new metal without changing its spacing width.
+fn added_metal(shape: LayerRect, pin: &Rect) -> impl Iterator<Item = LayerRect> {
+    let [x0, y0, x1, y1] = shape.rect;
     let [px0, py0, px1, py1] = *pin;
     [
         [x0, y0, x1.min(px0), y1],
@@ -5632,6 +5672,7 @@ fn added_metal([x0, y0, x1, y1]: Rect, pin: &Rect) -> impl Iterator<Item = Rect>
     ]
     .into_iter()
     .filter(has_area)
+    .map(move |rect| LayerRect { rect, ..shape })
 }
 
 /// Reach a diagonally offset pin with two flush strokes inside the same
