@@ -708,7 +708,8 @@ def supervise(work, args):
 
 def table(work, args):
     """The ledger as Markdown: one row per submission, then how the run ended."""
-    rows = [r for r in read_ledger(work) if r.get("record") == "submission"]
+    ledger = read_ledger(work)
+    rows = [r for r in ledger if r.get("record") == "submission"]
     print("| id | received, UTC | s | verdict | level | request | " + " | ".join(GATES) + " | area, um^2 | wirelength, um |")
     print("|---|---|---|---|---|---|" + "---|" * len(GATES) + "---|---|")
     for r in rows[-args.limit:]:
@@ -722,7 +723,7 @@ def table(work, args):
               f"| {r.get('request', '-')} | " + " | ".join(cells) + " | " + " | ".join(values) + " |")
     if len(rows) > args.limit:
         print(f"\n{len(rows) - args.limit} earlier submissions are in `ledger.jsonl`.")
-    for r in read_ledger(work):
+    for r in ledger:
         if r.get("record") == "done":
             named = f"named {r['id']}" if r["id"] else "gave no valid submission ID"
             missing = "" if r.get("judged", True) else " The run is incomplete."

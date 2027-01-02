@@ -1,6 +1,8 @@
 import argparse
+import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -191,6 +193,39 @@ class Table(unittest.TestCase):
             ).stdout
         self.assertIn("| 0001 | 19:00:00 | 12.5 | fail | L3 | def_only | P | P | P | P | F | P | U | 8524.4256 | - |", table)
         self.assertIn("`DONE` named 0001 at 2026-12-25T19:01:00Z.", table)
+
+    def test_rows_and_done_share_one_ledger_read(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            submission = {
+                "record": "submission", "renamed_at": "2026-12-25T19:00:00Z", "seconds": 1, "verdict": "fail",
+            }
+            trial.append(work, {**submission, "id": "s1"})
+            read_ledger = trial.read_ledger
+
+            def read_then_finish(work):
+                records = read_ledger(work)
+                if len(records) == 1:
+                    trial.append(work, {**submission, "id": "s2"})
+                    trial.append(work, {"record": "done", "id": "s2", "judged": True, "at": "2026-12-25T19:01:00Z"})
+                return records
+
+            def render():
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    trial.table(work, argparse.Namespace(limit=200))
+                return output.getvalue()
+
+            with mock.patch.object(trial, "read_ledger", side_effect=read_then_finish) as read:
+                first = render()
+            self.assertIn("| s1 |", first)
+            self.assertNotIn("| s2 |", first)
+            self.assertNotIn("`DONE`", first)
+            read.assert_called_once_with(work)
+
+            second = render()
+            self.assertIn("| s1 |", second)
+            self.assertIn("| s2 |", second)
+            self.assertIn("`DONE` named s2", second)
 
 
 class CheckInputs(unittest.TestCase):
