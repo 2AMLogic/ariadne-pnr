@@ -50,6 +50,21 @@ pub enum Misfit {
     Orientation,
 }
 
+impl Misfit {
+    /// The reason as [`FillError`] and [`TapError`](super::TapError) word it.
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::NoSize => "it declares no SIZE",
+            Self::NoSite => "it names no SITE of the library",
+            Self::NoRowOfSite => "no row uses its site",
+            Self::Height => "it is not one site high",
+            Self::Width => "it is not a whole number of sites wide",
+            Self::TooWide => "it is too many sites wide",
+            Self::Orientation => "no row takes an orientation it allows",
+        }
+    }
+}
+
 /// Why [`fill`] added nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FillError {
@@ -106,15 +121,7 @@ impl fmt::Display for FillError {
                 write!(f, "filler macro {model} has the signal pin {pin}")
             }
             Self::DoesNotFit { model, misfit } => {
-                let reason = match misfit {
-                    Misfit::NoSize => "it declares no SIZE",
-                    Misfit::NoSite => "it names no SITE of the library",
-                    Misfit::NoRowOfSite => "no row uses its site",
-                    Misfit::Height => "it is not one site high",
-                    Misfit::Width => "it is not a whole number of sites wide",
-                    Misfit::TooWide => "it is too many sites wide",
-                    Misfit::Orientation => "no row takes an orientation it allows",
-                };
+                let reason = misfit.reason();
                 write!(f, "filler macro {model} does not fit the rows: {reason}")
             }
             Self::IllegalPlacement {
