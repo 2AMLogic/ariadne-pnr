@@ -264,7 +264,8 @@ class Model(unittest.TestCase):
         self.assertAlmostEqual(entry["max_load_ff"], 50.0)
 
     def test_line_through_the_transition_table_at_10_90(self):
-        pair, _ = cts.slew_model(LIBERTY, "buf", slew=0.2)
+        entry, _ = cts.buffer_model(LIBERTY, "buf", slew=0.2)
+        pair, _ = cts.slew_model(LIBERTY, entry, slew=0.2)
         # The 20-80 % table rises 2 ns/pF from about zero; 10-90 % is 4/3 of it.
         loads, transitions = [0.01, 0.05, 0.1], [0.02, 0.10, 0.20]
         intercept, slope = cts.fit(list(zip(loads, transitions)))

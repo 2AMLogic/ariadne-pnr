@@ -108,6 +108,17 @@ def fit(points):
     return mean_y - slope * mean_x, slope
 
 
+def fit_to_limit(loads, values, limit):
+    """The least-squares line through `values` at the table's loads below
+    `limit` and at it: intercept, slope, the number of points and the largest
+    residual."""
+    points = [(x, y) for x, y in zip(loads, values) if x < limit]
+    points.append((limit, interpolate(loads, values, limit)))
+    intercept, slope = fit(points)
+    residual = max(abs(intercept + slope * x - y) for x, y in points)
+    return intercept, slope, len(points), residual
+
+
 def load_at_transition(loads, transitions, slew):
     """The load at which the output transition equals `slew`."""
     for i in range(len(loads) - 1):
@@ -143,9 +154,7 @@ def buffer_model(liberty, cell, matched=False, slew=SLEW_NS):
         loads, transitions = at_slew(table(timing, "rise_transition"), slew)
         limit = min(limit, load_at_transition(loads, transitions, slew))
     delay_loads, delays = at_slew(table(timing, "cell_rise"), slew)
-    points = [(x, y) for x, y in zip(delay_loads, delays) if x < limit]
-    points.append((limit, interpolate(delay_loads, delays, limit)))
-    intercept, slope = fit(points)
+    intercept, slope, points, residual = fit_to_limit(delay_loads, delays, limit)
     # Liberty units are ns and pF, so a slope in ns/pF is in kohm.
     entry = {
         "cell": cell,
@@ -156,8 +165,7 @@ def buffer_model(liberty, cell, matched=False, slew=SLEW_NS):
         "intrinsic_delay_fs": intercept * 1e6,
         "max_load_ff": limit * 1000,
     }
-    residual = max(abs(intercept + slope * x - y) for x, y in points)
-    return entry, {"cell": cell, "points": len(points), "largest_residual_ps": residual * 1000}
+    return entry, {"cell": cell, "points": points, "largest_residual_ps": residual * 1000}
 
 
 def to_10_90(liberty):
@@ -170,24 +178,22 @@ def to_10_90(liberty):
     return derate * 80.0 / (upper - lower)
 
 
-def slew_model(liberty, cell, slew=SLEW_NS):
+def slew_model(liberty, entry, slew=SLEW_NS):
     """The engine's linear model of a buffer's rising output transition, from
     10 % to 90 %: a least-squares line through `rise_transition` at the loads
-    below `max_capacitance` and at it. A negative intercept, which the request
-    refuses, is raised to zero. Returns the request's pair and the figures
-    behind it."""
-    entry, _ = buffer_model(liberty, cell, slew=slew)
+    below the load limit and at it. `entry` is the buffer's request entry from
+    `buffer_model`, which names the cell, its output pin and the limit. A
+    negative intercept, which the request refuses, is raised to zero. Returns
+    the request's pair and the figures behind it."""
+    cell = entry["cell"]
     output = pin_group(cell_group(liberty, cell), entry["output"])
     limit = entry["max_load_ff"] / 1000
     loads, transitions = at_slew(table(group(output, r"\btiming\s*\(\)"), "rise_transition"), slew)
-    points = [(x, y) for x, y in zip(loads, transitions) if x < limit]
-    points.append((limit, interpolate(loads, transitions, limit)))
-    intercept, slope = fit(points)
+    intercept, slope, points, residual = fit_to_limit(loads, transitions, limit)
     scale = to_10_90(liberty)
     # ns to ps; a slope in ns/pF is one in ps/fF.
     pair = {"intrinsic_slew_ps": max(intercept, 0.0) * scale * 1000, "slew_ps_per_ff": slope * scale}
-    residual = max(abs(intercept + slope * x - y) for x, y in points)
-    return pair, {"cell": cell, "points": len(points), "largest_residual_ps": residual * scale * 1000}
+    return pair, {"cell": cell, "points": points, "largest_residual_ps": residual * scale * 1000}
 
 
 def resistance_unit(liberty):
@@ -566,7 +572,7 @@ def run(design, work, cts):
 
     # The same request with a transition limit: identical inputs otherwise.
     # The timer drives the clock port ideally, so the source's model is zero.
-    pairs = [slew_model(liberty, cell) for cell in BUFFERS]
+    pairs = [slew_model(liberty, entry) for entry in request["buffers"]]
     bounded = request | {
         "buffers": [entry | pair for entry, (pair, _) in zip(request["buffers"], pairs)],
         "max_transition_ps": SLEW_TARGET_PS,
