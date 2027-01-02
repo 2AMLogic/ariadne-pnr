@@ -169,7 +169,7 @@ impl Items<super::Diagnostic> {
 }
 
 /// `total`, `returned` and `omitted`, the counts of a list.
-fn counts<T>(w: &mut Writer<'_>, items: &Items<T>) {
+pub(super) fn counts<T>(w: &mut Writer<'_>, items: &Items<T>) {
     w.key("total");
     w.usize(items.total());
     w.key("returned");

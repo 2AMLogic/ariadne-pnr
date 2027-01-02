@@ -1,6 +1,7 @@
 """Route and check the committed counter on the pinned GF180MCU library."""
 
 import argparse
+import functools
 import json
 import os
 import shutil
@@ -10,12 +11,14 @@ from pathlib import Path
 
 import chain
 import cts
+import hold
 import place
 import run as driver
 from run import HERE, MANIFEST, fetch, openroad_shim, pdk_root, pinned
 
 REPO = HERE.parent.parent
 SETTINGS = "chain-gf180mcuD.json"
+HOLD_SETTINGS = "hold-gf180mcuD.json"
 
 
 def logged(command, log, *, cwd, env=None):
@@ -38,9 +41,15 @@ def install(run):
     fetch("counter", run)
 
 
-def build(design, work, directory, binaries):
+def hold_settings(design):
+    """The `hold` settings, timed under the constraints of the checker."""
+    settings = json.loads((HERE / "designs" / design / HOLD_SETTINGS).read_text())
+    return {"hold": settings | {"constraints": driver.request(design)["metrics"]["sta"]}}
+
+
+def build(design, work, directory, binaries, extra_settings=None):
     """One run of the chain into `directory`, as `chain.chain` is for SKY130."""
-    settings = json.loads((HERE / "designs" / design / SETTINGS).read_text())
+    settings = json.loads((HERE / "designs" / design / SETTINGS).read_text()) | (extra_settings or {})
     run = directory / "build"
     install(run)
     openroad_shim(work)
@@ -68,6 +77,13 @@ def build(design, work, directory, binaries):
     logged(["yosys", "-p", synthesis], run / "synth.log", cwd=run, env=os.environ | {"TMPDIR": "."})
     run, made, steps = chain.stages(run, work, binaries, settings["floorplan"], settings, {})
     check_design(run, directory / "submission", work, binaries, top, settings["checker"], made, steps)
+    if "hold" in settings:
+        routed = hold.measure(
+            "time-route", run, work, chain.LEF, chain.def_name("route"), settings["hold"]["constraints"], steps,
+            spef=directory / "submission" / "output.spef",
+        )
+        hold.write(run / "hold-routed.json", hold.summary(routed))
+        made.append("hold-routed.json")
     return run, made, steps
 
 
@@ -129,7 +145,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True, help="directory for every output")
     parser.add_argument("--bin", type=Path, required=True, help="the directory of the ariadne release binaries")
+    parser.add_argument("--hold-repair", action="store_true",
+                        help=f"insert delay cells where the placed design fails hold, with {HOLD_SETTINGS}")
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    chain.run("counter", work, args.bin.resolve(), build=build, settings_name=SETTINGS, allow_unverified=True)
+    extra = hold_settings("counter") if args.hold_repair else {}
+    chain.run(
+        "counter", work, args.bin.resolve(), build=functools.partial(build, extra_settings=extra),
+        settings_name=SETTINGS, extra_settings=extra, allow_unverified=True,
+    )

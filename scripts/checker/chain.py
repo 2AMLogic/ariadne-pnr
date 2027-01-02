@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 import cts
+import hold
 import place
 import run as driver
 
@@ -23,13 +24,26 @@ LEF = place.LEF
 # Power binds the pins of all instances, including CTS buffers and fillers.
 PRE_ROUTE = ("floorplan", "pins", "tap", "place", "cts", "fill", "power")
 STAGES = (*PRE_ROUTE, "route")
-PLACED = STAGES[STAGES.index("place"):]
+# The stage a design with `hold` settings runs between CTS and fill. It shares
+# the number of the CTS stage, so that the other names stay as they are.
+HOLD = "hold"
+PLACED = (*STAGES[STAGES.index("place"):], HOLD)
 # The LEF statement of the cell LEF that OpenROAD warns about on every read.
 LEF_WARNING = "[WARNING ODB-0220]"
 
 
 def def_name(stage):
-    return f"{STAGES.index(stage) + 1}-{stage}.def"
+    return f"{STAGES.index('cts' if stage == HOLD else stage) + 1}-{stage}.def"
+
+
+def sequence(settings):
+    """The stages that a design with these settings runs, in order."""
+    ran = []
+    for stage in STAGES if "route" in settings else PRE_ROUTE:
+        ran.append(stage)
+        if stage == "cts" and "hold" in settings:
+            ran.append(HOLD)
+    return tuple(ran)
 
 
 def chain(design, work, directory, binaries):
@@ -131,8 +145,14 @@ def stages(run, work, binaries, floorplan, settings, steps):
     made.append("cts-request.json")
     stage("cts", "ariadne-cts", "--request", "cts-request.json", source="place")
 
+    filled = "cts"
+    if "hold" in settings:
+        repair_hold(run, work, top, liberty, settings, steps, stage)
+        made.extend(["hold-request.json", "hold-timing.json", "hold-placed.json"])
+        filled = HOLD
+
     fillers = [part for macro in settings["fillers"] for part in ("--filler", macro)]
-    stage("fill", "ariadne-fill", *fillers, source="cts")
+    stage("fill", "ariadne-fill", *fillers, source=filled)
     (run / "power-request.json").write_text(json.dumps(settings["power"], indent=2) + "\n")
     made.append("power-request.json")
     stage("power", "ariadne-power", "--request", "power-request.json", source="fill")
@@ -154,6 +174,29 @@ def stages(run, work, binaries, floorplan, settings, steps):
     )  # fmt: skip
     made.extend(["final.v", "verilog.json"])
     return run, made, steps
+
+
+def repair_hold(run, work, top, liberty, settings, steps, stage):
+    """`ariadne-repair` on the hold slacks that OpenSTA gives the placement
+    after CTS. `hold-placed.json` keeps the slacks before and after."""
+    spec = settings["hold"]
+    wires = {
+        "rc": driver.TOOLS[settings["cts"]["layer_rc"]],
+        "rc_environment": spec["layer_rc_environment"],
+    }
+
+    def time(name, source):
+        return hold.measure(name, run, work, LEF, def_name(source), spec["constraints"], steps, **wires)
+
+    before = time("time-cts", "cts")
+    hold.write(run / "hold-timing.json", hold.evidence(top, before))
+    hold.write(run / "hold-request.json", hold.request(liberty, spec))
+    stage(
+        HOLD, "ariadne-repair", "--hold-request", "hold-request.json",
+        "--hold-timing", "hold-timing.json", source="cts",
+    )  # fmt: skip
+    after = time("time-hold", HOLD)
+    hold.write(run / "hold-placed.json", {"before": hold.summary(before), "after": hold.summary(after)})
 
 
 def openroad(name, script, run, work, stage, extra=None):
@@ -255,16 +298,18 @@ def verification_failures(summary):
     return failed
 
 
-def run(design, work, binaries, *, build=None, settings_name="chain.json", allow_unverified=False):
+def run(design, work, binaries, *, build=None, settings_name="chain.json", extra_settings=None,
+        allow_unverified=False):
     """One attempt in a fresh directory. Publishes `<work>/<design>/chain.json`
     once every stage reads in OpenROAD, `check_placement` passes every placed DEF,
     `check_power_grid` passes both supplies on the final DEF, the netlists are
     equivalent, the routed checker verdict is accepted and the two runs agree.
-    `build` runs the chain once, with the settings of `settings_name`."""
+    `build` runs the chain once, with the settings of `settings_name` and
+    `extra_settings`."""
     build = build or chain
     if not (HERE / "designs" / design / settings_name).exists():
         sys.exit(f"no chain settings for {design}")
-    settings = json.loads((HERE / "designs" / design / settings_name).read_text())
+    settings = json.loads((HERE / "designs" / design / settings_name).read_text()) | (extra_settings or {})
     runs = work / design / "chain-runs"
     runs.mkdir(parents=True, exist_ok=True)
     attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=runs))
@@ -286,16 +331,22 @@ def run(design, work, binaries, *, build=None, settings_name="chain.json", allow
         },
         "netlist_sha256": driver.sha256(first / "netlist.v"),
     }
-    sequence = STAGES if "route" in settings else PRE_ROUTE
     floorplan = settings.get("floorplan") or json.loads((HERE / "designs" / design / "floorplan.json").read_text())
     top = floorplan["hdl_toplevel"]
-    summary.update(verify_def(first, work, sequence, settings, top, steps))
+    summary.update(verify_def(first, work, sequence(settings), settings, top, steps))
     if "route" in settings:
         summary["repeat_verification"] = verify_def(second, work, ["route"], settings, top, repeat)
         routing = json.loads((first / "route.json").read_text())
         report = json.loads((first.parent / "submission" / "report.json").read_text())
         summary["routing"] = routing["totals"]
-        summary["check"] = {"verdict": report["verdict"], "gates": driver.statuses(report)}
+        summary["check"] = {
+            "verdict": report["verdict"],
+            "gates": driver.statuses(report),
+            "metrics": {metric["name"]: metric.get("value") for metric in report.get("metrics", [])},
+        }
+        if "hold" in settings:
+            summary["hold"] = json.loads((first / "hold-placed.json").read_text())
+            summary["hold"]["routed"] = json.loads((first / "hold-routed.json").read_text())
     summary["repeat"] = {
         "files": made, "identical": True, "sha256": {name: driver.sha256(first / name) for name in made},
     }
