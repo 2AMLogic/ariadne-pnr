@@ -50,10 +50,10 @@ class Publication(unittest.TestCase):
         self.enterContext(patch.object(chain.place, "version", return_value="stub"))
 
     @staticmethod
-    def chain(design, work, directory, binaries):
+    def chain(design, work, directory, binaries, settings):
         (directory / "logs").mkdir(parents=True)
         (directory / "netlist.v").write_text("")
-        for stage in chain.STAGES:
+        for stage in (*chain.STAGES, chain.HOLD):
             (directory / chain.def_name(stage)).write_text("COMPONENTS 0 ;\n")
         return directory, [], {}
 
@@ -91,8 +91,8 @@ class Publication(unittest.TestCase):
     def test_routed_chain_compares_the_reports_and_requires_a_checker_pass(self):
         published = self.work / "counter" / "chain.json"
 
-        def build(design, work, directory, binaries):
-            run, _, steps = self.chain(design, work, directory / "build", binaries)
+        def build(design, work, directory, binaries, settings):
+            run, _, steps = self.chain(design, work, directory / "build", binaries, settings)
             submission = directory / "submission"
             submission.mkdir()
             report = {"verdict": verdict, "gates": []}
@@ -129,6 +129,47 @@ class Publication(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "unjoined terminals or violations"):
                     chain.run("counter", self.work, None, build=build)
         self.assertEqual(published.read_bytes(), previous)
+
+    def test_both_builds_and_the_verification_use_settings_read_once(self):
+        hold = {"cells": ["override"]}
+        supplies = [{"net": "VDD_TEST"}, {"net": "VSS_TEST"}]
+        embedded = {"hdl_toplevel": "embedded_top"}
+        separate = {"hdl_toplevel": "separate_top"}
+        base = {"power": {"supplies": supplies}, "hold": {"cells": ["file"]}}
+        for name, own, extra, expected in (
+            ("separate floorplan", base, None, base | {"floorplan": separate}),
+            ("embedded floorplan and hold override", base | {"floorplan": embedded}, {"hold": hold},
+             base | {"floorplan": embedded, "hold": hold}),
+        ):
+            with self.subTest(name):
+                here = self.work / name
+                design = here / "designs" / "toy"
+                design.mkdir(parents=True)
+                (design / "settings.json").write_text(json.dumps(own))
+                (design / "floorplan.json").write_text(json.dumps(separate))
+                received = []
+
+                def build(design_name, work, directory, binaries, settings):
+                    received.append((directory, json.loads(json.dumps(settings))))
+                    # Edits after the attempt starts must not reach the second build or the verification.
+                    for path in design.iterdir():
+                        path.write_text("{}")
+                    return self.chain(design_name, work, directory, binaries, settings)
+
+                with (
+                    patch.object(chain, "HERE", here),
+                    patch.object(chain, "power_grid", return_value={}) as grid,
+                    patch.object(chain, "equivalence", return_value=({}, {"status": "equivalent"})) as equivalence,
+                ):
+                    chain.run("toy", here, None, build=build, settings_name="settings.json", extra_settings=extra)
+                self.assertEqual([settings for _, settings in received], [expected, expected])
+                first, second = (directory for directory, _ in received)
+                self.assertNotEqual(first, second)
+                self.assertEqual(grid.call_args.args[4], ["VDD_TEST", "VSS_TEST"])
+                self.assertEqual(equivalence.call_args.args[2], expected["floorplan"]["hdl_toplevel"])
+                published = json.loads((here / "toy" / "chain.json").read_text())
+                self.assertEqual(tuple(published["stages"]), chain.sequence(expected))
+                self.assertIn(chain.HOLD, published["stages"])
 
     def test_a_failed_power_grid_prevents_publication(self):
         verdicts = {"supplies": {"VPWR": "passed", "VGND": "failed: PSM-0069"}}

@@ -46,20 +46,18 @@ def sequence(settings):
     return tuple(ran)
 
 
-def chain(design, work, directory, binaries):
-    """One run of the SKY130 chain into `directory`. Returns the build
-    directory, the files that two runs must agree on and the wall time of each
-    step."""
+def chain(design, work, directory, binaries, settings):
+    """One run of the SKY130 chain into `directory` with the resolved
+    `settings` of the attempt. Returns the build directory, the files that two
+    runs must agree on and the wall time of each step."""
     run, submission = driver.prepare(design, work, directory)
     steps = {}
     driver.synthesize(run, submission, work, steps)
     for name in (*LEF, "cells.lib"):
         shutil.copyfile(submission / name, run / name)
-    floorplan = json.loads((HERE / "designs" / design / "floorplan.json").read_text())
-    settings = json.loads((HERE / "designs" / design / "chain.json").read_text())
-    run, made, steps = stages(run, work, binaries, floorplan, settings, steps)
+    run, made, steps = stages(run, work, binaries, settings, steps)
     if "route" in settings:
-        top = floorplan["hdl_toplevel"]
+        top = settings["floorplan"]["hdl_toplevel"]
         check_routed(run, submission, work, binaries, top, made, steps)
     return run, made, steps
 
@@ -86,9 +84,10 @@ def check_routed(run, submission, work, binaries, top, made, steps, *, pdk=None,
         made.append(f"../submission/{name}")
 
 
-def stages(run, work, binaries, floorplan, settings, steps):
+def stages(run, work, binaries, settings, steps):
     """The engine's commands on the `netlist.v`, LEF pair and `cells.lib` of
-    the directory `run`. Every PDK choice is in `floorplan` and `settings`."""
+    the directory `run`. Every PDK choice is in `settings`."""
+    floorplan = settings["floorplan"]
     shutil.copyfile(HERE / "cts-rc.tcl", run / "cts-rc.tcl")
     top = floorplan["hdl_toplevel"]
     lef = place.lef_arguments(LEF)
@@ -298,23 +297,34 @@ def verification_failures(summary):
     return failed
 
 
+def resolve(design, settings_name, extra_settings=None):
+    """The settings of one attempt: those of `settings_name` with
+    `extra_settings` over them. `floorplan` comes from the design's
+    `floorplan.json` unless the settings embed one."""
+    directory = HERE / "designs" / design
+    if not (directory / settings_name).exists():
+        sys.exit(f"no chain settings for {design}")
+    settings = json.loads((directory / settings_name).read_text()) | (extra_settings or {})
+    if "floorplan" not in settings:
+        settings["floorplan"] = json.loads((directory / "floorplan.json").read_text())
+    return settings
+
+
 def run(design, work, binaries, *, build=None, settings_name="chain.json", extra_settings=None,
         allow_unverified=False):
     """One attempt in a fresh directory. Publishes `<work>/<design>/chain.json`
     once every stage reads in OpenROAD, `check_placement` passes every placed DEF,
     `check_power_grid` passes both supplies on the final DEF, the netlists are
     equivalent, the routed checker verdict is accepted and the two runs agree.
-    `build` runs the chain once, with the settings of `settings_name` and
-    `extra_settings`."""
+    `build` runs the chain once. Both runs and the verification take the
+    settings that `resolve` reads here."""
     build = build or chain
-    if not (HERE / "designs" / design / settings_name).exists():
-        sys.exit(f"no chain settings for {design}")
-    settings = json.loads((HERE / "designs" / design / settings_name).read_text()) | (extra_settings or {})
+    settings = resolve(design, settings_name, extra_settings)
     runs = work / design / "chain-runs"
     runs.mkdir(parents=True, exist_ok=True)
     attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=runs))
-    first, made, steps = build(design, work, attempt / "1", binaries)
-    second, repeated_files, repeat = build(design, work, attempt / "2", binaries)
+    first, made, steps = build(design, work, attempt / "1", binaries, settings)
+    second, repeated_files, repeat = build(design, work, attempt / "2", binaries, settings)
     if made != repeated_files:
         sys.exit(f"two runs listed different artifacts; see {attempt}")
     different = [name for name in made if (first / name).read_bytes() != (second / name).read_bytes()]
@@ -331,8 +341,7 @@ def run(design, work, binaries, *, build=None, settings_name="chain.json", extra
         },
         "netlist_sha256": driver.sha256(first / "netlist.v"),
     }
-    floorplan = settings.get("floorplan") or json.loads((HERE / "designs" / design / "floorplan.json").read_text())
-    top = floorplan["hdl_toplevel"]
+    top = settings["floorplan"]["hdl_toplevel"]
     summary.update(verify_def(first, work, sequence(settings), settings, top, steps))
     if "route" in settings:
         summary["repeat_verification"] = verify_def(second, work, ["route"], settings, top, repeat)
