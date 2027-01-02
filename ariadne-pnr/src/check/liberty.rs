@@ -86,21 +86,21 @@ pub(crate) fn bus_ranges(source: &str) -> Result<Vec<BusRange>, String> {
         if !name.eq_ignore_ascii_case("library") {
             continue;
         }
-        let shared = types(&body)?;
-        let mut library = Reader::new(&body);
+        let shared = types(body)?;
+        let mut library = Reader::new(body);
         while !library.done() {
             let (name, cell, body) = library.group()?;
             if !name.eq_ignore_ascii_case("cell") {
                 continue;
             }
-            let own = types(&body)?;
-            let mut groups = Reader::new(&body);
+            let own = types(body)?;
+            let mut groups = Reader::new(body);
             while !groups.done() {
                 let (name, pin, body) = groups.group()?;
                 if !name.eq_ignore_ascii_case("bus") {
                     continue;
                 }
-                let Some(bus_type) = attribute(&body, "bus_type")? else {
+                let Some(bus_type) = attribute(body, "bus_type")? else {
                     continue;
                 };
                 if let Some(&Some((from, to))) =
@@ -132,10 +132,10 @@ fn types(body: &[Token]) -> Result<Types, String> {
             continue;
         }
         let index = |key: &str| -> Result<Option<u32>, String> {
-            Ok(attribute(&body, key)?.and_then(|value| value.parse().ok()))
+            Ok(attribute(body, key)?.and_then(|value| value.parse().ok()))
         };
         let range = index("bit_from")?.zip(index("bit_to")?);
-        let downto = attribute(&body, "downto")?.map(|value| value.eq_ignore_ascii_case("true"));
+        let downto = attribute(body, "downto")?.map(|value| value.eq_ignore_ascii_case("true"));
         // Yosys reads a type as ascending only from `downto : false`, so an
         // ascending range that does not say it is not established.
         let range = range.filter(|&(from, to)| from == to || downto.unwrap_or(true) == (from > to));
@@ -168,7 +168,7 @@ pub(crate) fn parse(source: &str) -> Result<Library, String> {
     while !reader.done() {
         let (name, _, body) = reader.group()?;
         if name.eq_ignore_ascii_case("library") {
-            cells.extend(read_library(&body)?);
+            cells.extend(read_library(body)?);
         }
     }
     Ok(Library { cells })
@@ -181,7 +181,7 @@ fn read_library(body: &[Token]) -> Result<Vec<Cell>, String> {
     while !reader.done() {
         let (name, argument, body) = reader.group()?;
         if name.eq_ignore_ascii_case("cell") {
-            cells.push(read_cell(argument.trim(), &body)?);
+            cells.push(read_cell(argument.trim(), body)?);
         }
     }
     Ok(cells)
@@ -199,7 +199,7 @@ fn read_cell(name: &str, body: &[Token]) -> Result<Cell, String> {
         {
             // A pin whose direction does not parse is kept with an empty
             // one, so that it never makes its cell look physical-only.
-            let direction = attribute(&body, "direction")?.unwrap_or_default();
+            let direction = attribute(body, "direction")?.unwrap_or_default();
             pins.push((argument.trim().to_owned(), direction));
         } else if let Some(kind) = STATE_KINDS
             .iter()
@@ -208,7 +208,7 @@ fn read_cell(name: &str, body: &[Token]) -> Result<Cell, String> {
         {
             state = Some(State {
                 kind,
-                attributes: attributes(&body)?,
+                attributes: attributes(body)?,
                 width: width(kind, &argument),
             });
         }
@@ -262,11 +262,11 @@ fn attributes(body: &[Token]) -> Result<BTreeMap<String, String>, String> {
     Ok(map)
 }
 
-enum Statement {
+enum Statement<'a> {
     /// An attribute and its value: everything between `:` and `;`.
     Attribute(String),
     /// The tokens between a group's braces.
-    Group(Vec<Token>),
+    Group(&'a [Token]),
 }
 
 struct Reader<'a> {
@@ -306,18 +306,18 @@ impl<'a> Reader<'a> {
 
     /// A group statement: its name, its `(...)` argument and its body. An
     /// attribute has an empty body.
-    fn group(&mut self) -> Result<(String, String, Vec<Token>), String> {
+    fn group(&mut self) -> Result<(String, String, &'a [Token]), String> {
         let (name, argument, statement) = self.statement()?;
         let body = match statement {
             Statement::Group(body) => body,
-            Statement::Attribute(_) => Vec::new(),
+            Statement::Attribute(_) => &[],
         };
         Ok((name, argument, body))
     }
 
     /// `name`, its `(...)` argument and then the attribute value or the
     /// group body that follows it.
-    fn statement(&mut self) -> Result<(String, String, Statement), String> {
+    fn statement(&mut self) -> Result<(String, String, Statement<'a>), String> {
         let mut argument = String::new();
         let head = match self.next()? {
             Token::Punct(c) => return Err(format!("expected a statement name, found {c}")),
@@ -350,7 +350,7 @@ impl<'a> Reader<'a> {
                     _ => {}
                 }
             }
-            Statement::Group(self.tokens[start..self.pos - 1].to_vec())
+            Statement::Group(&self.tokens[start..self.pos - 1])
         } else {
             self.eat(';');
             Statement::Attribute(String::new())
@@ -499,6 +499,35 @@ mod tests {
             [("Y".to_owned(), String::new())]
         );
         assert!(!library.get("A").unwrap().physical_only());
+    }
+
+    #[test]
+    fn borrows_group_bodies_from_the_token_list() {
+        let tokens = lex("a (x) { b () { s : \"} {\"; /* } */ } c () { } } // }\n\
+             d : 1;\n\
+             e () { f () { }")
+        .unwrap();
+        let mut reader = Reader::new(&tokens);
+        let (name, argument, outer) = reader.group().unwrap();
+        assert_eq!((name.as_str(), argument.as_str()), ("a", "x"));
+        assert!(std::ptr::eq(outer, &tokens[5..19]));
+        let mut inner = Reader::new(outer);
+        let (name, _, body) = inner.group().unwrap();
+        assert_eq!(name, "b");
+        assert!(std::ptr::eq(body, &tokens[9..13]));
+        assert_eq!(attribute(body, "s").unwrap().as_deref(), Some("} {"));
+        let (name, _, body) = inner.group().unwrap();
+        assert_eq!(name, "c");
+        assert!(body.is_empty());
+        assert!(inner.done());
+        let (name, _, body) = reader.group().unwrap();
+        assert_eq!(name, "d");
+        assert!(body.is_empty());
+        assert_eq!(
+            reader.group().unwrap_err(),
+            "unexpected end of the library",
+            "a group that never closes has no body"
+        );
     }
 
     #[test]
