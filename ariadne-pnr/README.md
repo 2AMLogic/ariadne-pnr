@@ -450,6 +450,36 @@ parasitics are artificial, so this is no accuracy claim for any process.
 cargo test -p ariadne-pnr --test repair_slew --test repair_slew_sta -- --nocapture
 ```
 
+### Hold repair
+
+`ariadne_pnr::repair::hold::repair_hold` inserts non-inverting delay cells in
+front of the data endpoints whose hold slack is below a margin. It is a pass of
+its own, with its own documents: a request with the margins and the delay cells,
+each with the least and the most delay it adds, and the worst hold and setup
+slack of the timing endpoints from an STA run. A chain of up to
+`max_cells_per_endpoint` equal cells goes between the net and the endpoint pin,
+so the other loads of the net keep their direct connection and the endpoint's
+own setup slack bounds the paths it delays. The least delay must bring the hold
+slack to its margin and the most delay must leave the setup margin; an endpoint
+without such a chain, or without a setup slack, keeps its connections.
+
+No existing component moves. The legalizer places the new cells on free sites
+with the rest of the design held, and `legalize::verify` checks the result. The
+report, `ariadne-pnr/hold-repair/1`, lists each inserted instance with its cell,
+nets and endpoint, each edited endpoint with its slacks and target in ps, and
+each skipped one with its reason. The slacks after the edit are estimates from
+the request's delays: time the edited design again to settle them. The module
+documentation gives the schemas and the skip reasons.
+
+`tests/repair_hold.rs` runs `ariadne-repair` on a three-register design and
+times its DEF before and after with a delay walk of its own. The
+[GF180MCU counter](../docs/counter-gf180mcu.md#hold-repair) is the measured run
+with OpenSTA.
+
+```
+cargo test -p ariadne-pnr --test repair_hold
+```
+
 ### Clock-tree buffering
 
 `ariadne_pnr::cts::buffer::insert` buffers the clock net of a placed DEF
@@ -946,6 +976,19 @@ cargo run -p ariadne-pnr --bin ariadne-repair -- \
     --def tests/fixtures/flow/design.def \
     --request tests/fixtures/flow/repair.json --guidance tests/fixtures/flow/guidance.json \
     --def-out repaired.def --output repair.json
+```
+
+**Hold repair.** With `--hold-request` and `--hold-timing` in place of
+`--request` and `--guidance`, `ariadne-repair` runs the
+[hold pass](#hold-repair) alone. The documents are
+`ariadne-pnr/hold-repair-request/1` and `ariadne-pnr/hold-timing/1`. When no
+endpoint is edited, `--def-out` is a byte-for-byte copy of `--def`. Run it before
+routing and before filler cells take the free sites.
+
+```
+ariadne-repair --lef tech.lef --lef cells.lef --def cts.def \
+    --hold-request hold-request.json --hold-timing hold-timing.json \
+    --def-out hold.def --output hold.json
 ```
 
 **Clock-tree buffering.** The request is an `ariadne-pnr/cts-request/1`

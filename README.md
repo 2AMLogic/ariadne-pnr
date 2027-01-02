@@ -33,7 +33,8 @@ DEF, measured by `ariadne-metrics`.
 
 The floorplanner packs hard macros and fences soft modules. Post-placement
 electrical repair can upsize gates or insert repeaters, then legalizes and
-verifies the edited placement. Clock-tree synthesis builds a zero-skew tree
+verifies the edited placement. A separate hold pass inserts delay cells in
+front of endpoints that fail hold. Clock-tree synthesis builds a zero-skew tree
 under the Elmore delay model, inserts clock buffers into it bottom-up
 against load limits, legalizes them and splits the clock net in the DEF.
 The routing library provides global and detailed routing kernels, derives
