@@ -47,6 +47,11 @@ class Counter(unittest.TestCase):
         request = json.loads((gf.HERE / "designs/counter" / gf.DENSITY_FILL).read_text())
         layers = {entry["layer"]: entry for entry in request["layers"]}
         drawn = json.loads((gf.HERE / "designs/counter" / gf.SETTINGS).read_text())["checker"]["layer_map"]
+        poly2 = [30, 0]
+
+        def near(entry):
+            return {tuple(item["gds"]): item["spacing_nm"] for item in entry["keepouts"]}
+
         for i in range(1, 6):
             metal = layers.pop(f"Metal{i}")
             layer = drawn[f"Metal{i}"]
@@ -56,6 +61,11 @@ class Counter(unittest.TestCase):
             self.assertGreaterEqual(metal["spacing_nm"], 980)
             self.assertGreaterEqual(metal["circuit_spacing_nm"], 2000)
             self.assertGreater(metal["target_pct"], 30)
+            # DM.4 to DM.7. The layer before Metal1 is Poly2.
+            around = [drawn[f"Metal{i - 1}"] if i > 1 else poly2]
+            around += [drawn[f"Metal{i + 1}"]] if i < 5 else []
+            for pair in around:
+                self.assertGreaterEqual(near(metal).get(tuple(pair), 0), 1000, (i, pair))
         poly = layers.pop("Poly2")
         self.assertFalse(layers)
         active = poly["support"]
@@ -67,6 +77,9 @@ class Counter(unittest.TestCase):
         self.assertGreaterEqual(poly["circuit_spacing_nm"], 5000)
         self.assertGreaterEqual(active["circuit_spacing_nm"], 3500)
         self.assertGreater(poly["target_pct"], 14)
+        # DPF.12 and DPF.13.
+        for name in ("Metal1", "Metal2"):
+            self.assertGreaterEqual(near(poly).get(tuple(drawn[name]), 0), 2000, name)
         self.assertLessEqual(active["max_pct"], 70)
 
 

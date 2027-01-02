@@ -14,8 +14,8 @@ pub struct Report {
     pub input_sha256: String,
     pub output_sha256: String,
     /// `[x0, y0, x1, y1]` of everything under the structure, in microns.
-    pub extent_before_um: [f64; 4],
-    pub extent_after_um: [f64; 4],
+    /// Fill does not change it.
+    pub extent_um: [f64; 4],
     /// In the order of the request.
     pub layers: Vec<LayerReport>,
 }
@@ -108,10 +108,8 @@ impl Report {
         w.string(&self.input_sha256);
         w.key("output_gdsii_sha256");
         w.string(&self.output_sha256);
-        w.key("extent_before_um");
-        w.float_array(self.extent_before_um);
-        w.key("extent_after_um");
-        w.float_array(self.extent_after_um);
+        w.key("extent_um");
+        w.float_array(self.extent_um);
         w.key("layers");
         w.begin_array();
         for layer in &self.layers {

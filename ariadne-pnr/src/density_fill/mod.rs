@@ -9,15 +9,14 @@
 //!
 //! The density of a layer is the area its drawn and fill shapes cover, over
 //! the area of the layout's extent, the bounding box of everything under
-//! the top structure. A point under several shapes counts once. The target
-//! is measured against the box of the extent and the die, and the upper
-//! bound against the extent before fill, so that a die that the layout does
-//! not reach across cannot make either wrong.
+//! the top structure. A point under several shapes counts once. Fill stays
+//! inside that extent, so no layer's fill changes what another is measured
+//! over. A layout whose extent is uncertain or has no area is refused.
 //!
 //! # Legal places
 //!
-//! A rectangle lies inside the DEF `DIEAREA` on the manufacturing grid. It
-//! keeps the requested spacing from
+//! A rectangle lies inside the DEF `DIEAREA` and the layout's extent, on the
+//! manufacturing grid. It keeps the requested spacing from
 //!
 //! * the drawn shapes of its layer, whether wiring, supply or cell geometry,
 //! * the fill already in the layout and the fill added,
@@ -36,7 +35,7 @@
 //!
 //! # Placement
 //!
-//! Rows rise from the bottom of the die. Each starts at the lowest height
+//! Rows rise from the bottom of that area. Each starts at the lowest height
 //! where an obstacle or a placed rectangle stops blocking, and takes every
 //! rectangle that fits from left to right. When more places are legal than
 //! the target needs, an even choice along that order is used. The result is
@@ -104,7 +103,7 @@ pub struct LayerFill {
     pub width_nm: i64,
     pub height_nm: i64,
     /// Where the first rectangle goes in an empty die, from the lower left
-    /// corner its edge spacing allows.
+    /// corner its edge spacing and the extent allow.
     pub offset_nm: (i64, i64),
     pub target_pct: f64,
     pub support: Option<Support>,
@@ -128,7 +127,7 @@ impl LayerFill {
 /// Why a layout was not filled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FillError {
-    /// The request does not read.
+    /// The request does not read, or holds a value out of range.
     Request(String),
     /// The GDSII stream does not read, or has no exact area.
     Layout(String),
@@ -139,7 +138,7 @@ pub enum FillError {
 impl fmt::Display for FillError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Request(message) => write!(f, "the request does not read: {message}"),
+            Self::Request(message) => write!(f, "the request is refused: {message}"),
             Self::Layout(message) => write!(f, "the layout is refused: {message}"),
             Self::Design(message) => write!(f, "the design is refused: {message}"),
         }
@@ -162,7 +161,9 @@ struct Part<'a> {
     inset: f64,
     size: (f64, f64),
     obstacles: Obstacles,
+    /// The areas covered before fill and of the whole extent.
     before: f64,
+    extent: f64,
 }
 
 /// The layout and design every layer is filled against.
@@ -171,20 +172,29 @@ struct Context<'a> {
     library: &'a Technology,
     polygons: BTreeMap<Pair, Vec<Vec<(i64, i64)>>>,
     die: Vec<(f64, f64)>,
-    /// GDSII database units per DEF database unit.
-    def_scale: f64,
-    /// GDSII database units per nanometre.
-    per_nm: f64,
+    extent: [f64; 4],
+    /// GDSII database units per micron.
+    dbu: i64,
+    /// DEF database units per micron.
+    def_dbu: i64,
 }
 
-/// Adds the fill of `request` to `gdsii`, the full layout of `design`. See
-/// the [module documentation](self).
+/// `value` in units of `to` per micron, from units of `from` per micron. A
+/// whole result is exact, because both steps round to the nearest number.
+fn rescale(value: i64, from: i64, to: i64) -> f64 {
+    value as f64 * to as f64 / from as f64
+}
+
+/// Adds the fill of `request` to `gdsii`, the full layout of `design`. A
+/// request that [`Request::validate`] refuses is an error here too. See the
+/// [module documentation](self).
 pub fn fill(
     design: &Design,
     library: &Technology,
     gdsii: &[u8],
     request: &Request,
 ) -> Result<Filled, FillError> {
+    request.validate()?;
     let refuse = |message: &str| FillError::Design(message.to_owned());
     let mut wanted = BTreeSet::new();
     for shapes in request.layers.iter().flat_map(LayerFill::parts) {
@@ -194,22 +204,24 @@ pub fn fill(
     }
     let layout = Layout::read(gdsii, &design.name, &wanted)?;
     layout.check(&wanted)?;
+    let extent = layout.extent()?.map(|v| v as f64);
     let scale = design.scale.ok_or(refuse("it has no UNITS"))?;
     let corners = &design
         .die_area
         .as_ref()
         .ok_or(refuse("it has no DIEAREA"))?
         .points;
-    let def_scale = layout.dbu_per_micron as f64 / scale.dbu_per_micron() as f64;
-    let scaled = |(x, y): (i64, i64)| (x as f64 * def_scale, y as f64 * def_scale);
+    let dbu = layout.dbu_per_micron;
+    let def_dbu = scale.dbu_per_micron();
+    let scaled = |(x, y)| (rescale(x, def_dbu, dbu), rescale(y, def_dbu, dbu));
     let die = match corners[..] {
         [a, b] => vec![scaled(a), scaled((b.0, a.1)), scaled(b), scaled((a.0, b.1))],
         _ => corners.iter().copied().map(scaled).collect(),
     };
-    if request.grid_nm * layout.dbu_per_micron % 1000 != 0 {
+    if request.grid_nm * dbu % 1000 != 0 {
         return Err(FillError::Layout(format!(
-            "its database unit, 1/{} um, does not divide the {} nm grid",
-            layout.dbu_per_micron, request.grid_nm
+            "its database unit, 1/{dbu} um, does not divide the {} nm grid",
+            request.grid_nm
         )));
     }
     let context = Context {
@@ -217,64 +229,37 @@ pub fn fill(
         library,
         polygons: layout.flatten()?,
         die,
-        def_scale,
-        per_nm: layout.dbu_per_micron as f64 / 1000.0,
+        extent,
+        dbu,
+        def_dbu,
     };
     let (_, bounds) = outside(&context.die);
     if bounds.iter().any(|v| v.abs() > f64::from(i32::MAX)) {
         return Err(refuse("its DIEAREA is beyond GDSII's 32-bit coordinates"));
     }
-    let extent = layout.extent.map(|b| b.map(|v| v as f64));
-    let widest = extent.map_or(bounds, |e| join(e, bounds));
-    let extent = extent.unwrap_or(bounds);
-
-    let (mut elements, mut final_extent) = (Vec::new(), extent);
-    let mut results = Vec::new();
-    let grid = request.grid_nm as f64 * context.per_nm;
+    let mut elements = Vec::new();
+    let mut layers = Vec::new();
     for layer in &request.layers {
-        let result = context.layer(layer, grid, size(extent), size(widest))?;
-        for &at in &result.places {
-            for part in &result.parts {
-                let rect = part.rect(at);
-                boundary(&mut elements, part.shapes.fill, rect);
-                final_extent = join(final_extent, rect);
+        let chosen = context.layer(layer, request.grid_nm)?;
+        for &at in &chosen.places {
+            for part in &chosen.parts {
+                boundary(&mut elements, part.shapes.fill, part.rect(at));
             }
         }
-        results.push(result);
+        layers.push(chosen.report(layer, (dbu as f64).powi(2)));
     }
     let gdsii_out = layout.with_elements(&elements);
     let report = Report {
         top: design.name.clone(),
         input_sha256: crate::check::sha256::hex(gdsii),
         output_sha256: crate::check::sha256::hex(&gdsii_out),
-        extent_before_um: extent.map(|v| v / layout.dbu_per_micron as f64),
-        extent_after_um: final_extent.map(|v| v / layout.dbu_per_micron as f64),
-        layers: results
-            .iter()
-            .zip(&request.layers)
-            .map(|(result, layer)| {
-                let unit = (layout.dbu_per_micron as f64).powi(2);
-                result.report(layer, [size(extent), size(final_extent)], unit)
-            })
-            .collect(),
+        extent_um: extent.map(|v| v / dbu as f64),
+        layers,
     };
     Ok(Filled {
         gdsii: gdsii_out,
         report,
     })
-}
-
-fn join(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    [
-        a[0].min(b[0]),
-        a[1].min(b[1]),
-        a[2].max(b[2]),
-        a[3].max(b[3]),
-    ]
-}
-
-fn size(b: [f64; 4]) -> f64 {
-    (b[2] - b[0]) * (b[3] - b[1])
 }
 
 /// One GDSII `BOUNDARY` of a rectangle on whole database units.
@@ -303,28 +288,43 @@ impl Part<'_> {
         [x, y, x + self.size.0, y + self.size.1]
     }
 
-    fn area(&self) -> f64 {
-        self.size.0 * self.size.1
+    fn area(&self, added: usize) -> f64 {
+        self.before + added as f64 * (self.size.0 * self.size.1)
     }
 
-    fn coverage(&self, added: usize, extent: f64, unit: f64) -> Coverage {
-        let area = self.before + added as f64 * self.area();
+    /// The density with `added` rectangles, in percent. The fill is planned
+    /// with the same number that is reported, so a limit met exactly is met.
+    fn density(&self, added: usize) -> f64 {
+        self.area(added) * 100.0 / self.extent
+    }
+
+    fn coverage(&self, added: usize, unit: f64) -> Coverage {
         Coverage {
-            area_um2: area / unit,
-            density_pct: area * 100.0 / extent,
+            area_um2: self.area(added) / unit,
+            density_pct: self.density(added),
         }
     }
 }
 
+/// The least count up to `most` that `below` is false for. It must be true
+/// up to some count and false from there on.
+fn first_not(most: usize, below: impl Fn(usize) -> bool) -> usize {
+    let (mut low, mut high) = (0, most);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if below(middle) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
 impl Chosen<'_> {
-    fn report(&self, layer: &LayerFill, [before, after]: [f64; 2], unit: f64) -> LayerReport {
+    fn report(&self, layer: &LayerFill, unit: f64) -> LayerReport {
         let count = self.places.len();
-        let measured = |part: &Part| {
-            (
-                part.coverage(0, before, unit),
-                part.coverage(count, after, unit),
-            )
-        };
+        let measured = |part: &Part| (part.coverage(0, unit), part.coverage(count, unit));
         let (start, end) = measured(&self.parts[0]);
         let outcome = if end.density_pct < layer.target_pct {
             Outcome::Shortfall
@@ -360,8 +360,13 @@ impl Chosen<'_> {
 }
 
 impl Context<'_> {
+    /// A length in GDSII database units, which divide the request's grid.
     fn nm(&self, length: i64) -> f64 {
-        length as f64 * self.per_nm
+        (length * self.dbu / 1000) as f64
+    }
+
+    fn def_length(&self, length: i64) -> f64 {
+        rescale(length, self.def_dbu, self.dbu)
     }
 
     fn trapezoids(&self, pairs: impl IntoIterator<Item = Pair>) -> Vec<Trapezoid> {
@@ -402,7 +407,7 @@ impl Context<'_> {
                 continue;
             }
             let own = match blockage.rule {
-                Some(PinRule::Spacing(own)) => own as f64 * self.def_scale,
+                Some(PinRule::Spacing(own)) => self.def_length(own),
                 _ => 0.0,
             };
             let mut parts = Vec::new();
@@ -413,7 +418,7 @@ impl Context<'_> {
                 };
                 let points: Vec<_> = corners
                     .iter()
-                    .map(|p| (p.0 as f64 * self.def_scale, p.1 as f64 * self.def_scale))
+                    .map(|p| (self.def_length(p.0), self.def_length(p.1)))
                     .collect();
                 decompose(&points, &mut parts);
             }
@@ -427,8 +432,8 @@ impl Context<'_> {
         let refuse =
             |name: &str, what: &str| Err(FillError::Design(format!("component {name} {what}")));
         let macros = self.library.macro_index();
-        let scale = self.per_nm * 1000.0 / self.library.scale.dbu_per_micron() as f64;
-        let scaled = |(x, y): (i64, i64)| (x as f64 * scale, y as f64 * scale);
+        let lef_dbu = self.library.scale.dbu_per_micron();
+        let scaled = |(x, y)| (rescale(x, lef_dbu, self.dbu), rescale(y, lef_dbu, self.dbu));
         let mut out = Vec::new();
         for component in &self.design.components {
             let Some(position) = component.placement.position() else {
@@ -452,8 +457,8 @@ impl Context<'_> {
                         let point = scaled((p.0 + model.origin.0, p.1 + model.origin.1));
                         let (x, y) = position.orientation.place(scaled(size), point);
                         (
-                            x + position.location.0 as f64 * self.def_scale,
-                            y + position.location.1 as f64 * self.def_scale,
+                            x + self.def_length(position.location.0),
+                            y + self.def_length(position.location.1),
                         )
                     })
                     .collect();
@@ -463,15 +468,10 @@ impl Context<'_> {
         Ok(out)
     }
 
-    /// Chooses the places of one layer. `least` and `most` are the areas the
-    /// upper bound and the target are measured against.
-    fn layer<'r>(
-        &self,
-        layer: &'r LayerFill,
-        grid: f64,
-        least: f64,
-        most: f64,
-    ) -> Result<Chosen<'r>, FillError> {
+    /// Chooses the places of one layer.
+    fn layer<'r>(&self, layer: &'r LayerFill, grid_nm: i64) -> Result<Chosen<'r>, FillError> {
+        let grid = self.nm(grid_nm);
+        let extent = self.extent;
         let mut parts = Vec::new();
         let mut heights = BTreeSet::new();
         let insets = std::iter::once(0).chain(layer.support.iter().map(|s| s.inset_nm));
@@ -498,15 +498,10 @@ impl Context<'_> {
                 size,
                 obstacles,
                 before,
+                extent: (extent[2] - extent[0]) * (extent[3] - extent[1]),
             });
         }
-        let needed = (layer.target_pct / 100.0 * most - parts[0].before) / parts[0].area();
-        let needed = if needed > 0.0 {
-            needed.ceil() as usize
-        } else {
-            0
-        };
-        if needed == 0 {
+        if parts[0].density(0) >= layer.target_pct {
             return Ok(Chosen {
                 parts,
                 places: Vec::new(),
@@ -515,16 +510,20 @@ impl Context<'_> {
             });
         }
 
-        // The corners a rectangle may have inside the box of the die.
+        // The corners a rectangle may have inside the extent and the box of
+        // the die.
         let (_, die) = outside(&self.die);
         let edge = |part: &Part| self.nm(part.shapes.edge_spacing_nm) - part.inset;
         let edge = parts.iter().map(edge).fold(0.0, f64::max);
         let (width, height) = parts[0].size;
         let low = (
-            step(die[0] + edge + self.nm(layer.offset_nm.0)),
-            step(die[1] + edge + self.nm(layer.offset_nm.1)),
+            step((die[0] + edge).max(extent[0]) + self.nm(layer.offset_nm.0)),
+            step((die[1] + edge).max(extent[1]) + self.nm(layer.offset_nm.1)),
         );
-        let high = (die[2] - edge - width, die[3] - edge - height);
+        let high = (
+            (die[2] - edge).min(extent[2]) - width,
+            (die[3] - edge).min(extent[3]) - height,
+        );
         let advance = parts
             .iter()
             .map(|part| part.size.0 + self.nm(part.shapes.spacing_nm))
@@ -572,18 +571,16 @@ impl Context<'_> {
             }
         }
 
-        let room = |part: &Part| {
-            let room = (part.shapes.max_pct / 100.0 * least - part.before) / part.area();
-            room.max(0.0).floor() as usize
-        };
         let legal = places.len();
-        let (mut count, mut limit) = (needed.min(legal), Limit::Space);
+        let needed = first_not(legal, |n| parts[0].density(n) < layer.target_pct);
+        let (mut count, mut limit) = (needed, Limit::Space);
         for (part, reason) in parts
             .iter()
             .zip([Limit::MaxDensity, Limit::SupportMaxDensity])
         {
-            if room(part) < count {
-                (count, limit) = (room(part), reason);
+            let room = first_not(legal, |n| part.density(n + 1) <= part.shapes.max_pct);
+            if room < count {
+                (count, limit) = (room, reason);
             }
         }
         // An even choice of `count` of the legal places.

@@ -2,7 +2,7 @@
 //! structure, its extent, and where a shape can be added to it.
 //!
 //! The stream is untrusted. Every record is bounds-checked, and the
-//! flattened shape count is limited.
+//! flattened shape count is limited before any shape is copied.
 use super::FillError;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -10,10 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub type Pair = (i16, i16);
 
 /// The most polygons and placements one flattened layout may have.
-const MAX_FLATTENED: usize = 20_000_000;
-
-/// The deepest hierarchy read.
-const MAX_DEPTH: usize = 1000;
+const MAX_FLATTENED: u64 = 20_000_000;
 
 type Point = (i64, i64);
 /// `[x0, y0, x1, y1]`.
@@ -73,12 +70,39 @@ struct Reference {
     steps: (Point, Point),
 }
 
+/// The box of some shapes.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Extent {
+    /// Of the shapes whose outline is exact.
+    exact: Option<Bounds>,
+    /// Of every shape, with those whose outline depends on the reader at
+    /// the farthest any reader draws them.
+    reach: Option<Bounds>,
+}
+
+impl Extent {
+    fn grow(&mut self, points: impl IntoIterator<Item = Point>) {
+        for point in points {
+            grow(&mut self.exact, [point]);
+            grow(&mut self.reach, [point]);
+        }
+    }
+}
+
+/// What a structure holds with everything it places.
+#[derive(Clone, Copy)]
+struct Measure {
+    extent: Extent,
+    /// Its placements, itself included, and its wanted polygons.
+    flattened: u64,
+}
+
 #[derive(Default)]
 struct Structure {
     shapes: BTreeMap<Pair, Vec<Vec<Point>>>,
     /// Drawn on a pair that [`Layout::flatten`] cannot give exactly.
     unsupported: BTreeMap<Pair, &'static str>,
-    bounds: Option<Bounds>,
+    extent: Extent,
     references: Vec<Reference>,
     /// The offset of its `ENDSTR` record.
     end: usize,
@@ -91,8 +115,7 @@ pub(super) struct Layout<'a> {
     pub dbu_per_micron: i64,
     structures: HashMap<String, Structure>,
     top: String,
-    /// The bounding box of everything under the top structure.
-    pub extent: Option<Bounds>,
+    measure: Measure,
 }
 
 struct Records<'a> {
@@ -327,6 +350,24 @@ fn path(element: &Element) -> Result<Vec<[i64; 4]>, &'static str> {
     Ok(out)
 }
 
+/// How far from its points any reader may draw a path. A bend is taken at
+/// its full miter, and an end at the corner of a square cap.
+fn path_reach(element: &Element) -> i64 {
+    let half = element.width as f64 / 2.0;
+    let cap = element.extensions.0.max(element.extensions.1) as f64;
+    let mut points = element.points.clone();
+    points.dedup();
+    let bends = points.windows(3).map(|p| {
+        let side = |to: Point| ((to.0 - p[1].0) as f64, (to.1 - p[1].1) as f64);
+        let (a, b) = (side(p[0]), side(p[2]));
+        let cosine = (a.0 * b.0 + a.1 * b.1) / (a.0.hypot(a.1) * b.0.hypot(b.1));
+        half / ((1.0 - cosine) / 2.0).max(0.0).sqrt()
+    });
+    let reach = bends.fold(half.hypot(cap.max(half)), f64::max);
+    // A path that turns back has no finite miter.
+    reach.ceil().min(f64::from(i32::MAX)) as i64 + 1
+}
+
 fn grow(bounds: &mut Option<Bounds>, points: impl IntoIterator<Item = Point>) {
     for (x, y) in points {
         let b = bounds.get_or_insert([x, y, x, y]);
@@ -335,54 +376,73 @@ fn grow(bounds: &mut Option<Bounds>, points: impl IntoIterator<Item = Point>) {
 }
 
 impl Structure {
+    /// Measures it with what `inner` gives for the structures it places.
+    fn measure(&self, inner: impl Fn(&str) -> Measure) -> Measure {
+        let polygons = self.shapes.values().map(Vec::len).sum::<usize>();
+        let mut whole = Measure {
+            extent: self.extent,
+            flattened: 1 + polygons as u64,
+        };
+        for reference in &self.references {
+            let inner = inner(&reference.target);
+            let (columns, rows) = reference.counts;
+            let placed = ((columns * rows) as u64).saturating_mul(inner.flattened);
+            whole.flattened = whole.flattened.saturating_add(placed);
+            for (i, j) in [
+                (0, 0),
+                (columns - 1, 0),
+                (0, rows - 1),
+                (columns - 1, rows - 1),
+            ] {
+                let transform = reference.placed(i, j);
+                for (bounds, inner) in [
+                    (&mut whole.extent.exact, inner.extent.exact),
+                    (&mut whole.extent.reach, inner.extent.reach),
+                ] {
+                    if let Some([x0, y0, x1, y1]) = inner {
+                        grow(bounds, [(x0, y0), (x1, y1)].map(|p| transform.apply(p)));
+                    }
+                }
+            }
+        }
+        whole
+    }
+
     fn draw(&mut self, kind: u8, element: Element, wanted: &BTreeSet<Pair>) {
         let pair = (element.layer, element.datatype);
         match kind {
             0x08 | 0x2D => {
-                grow(&mut self.bounds, element.points.iter().copied());
+                self.extent.grow(element.points.iter().copied());
                 if wanted.contains(&pair) {
                     self.shapes.entry(pair).or_default().push(element.points);
                 }
             }
             0x09 => match path(&element) {
-                Ok(_) if element.width == 0 => grow(&mut self.bounds, element.points),
-                Ok(rects) => {
-                    let odd = rects.iter().flatten().any(|edge| edge % 2 != 0);
-                    for [x0, y0, x1, y1] in rects {
-                        let (low, high) = (
-                            (x0.div_euclid(2), y0.div_euclid(2)),
-                            ((x1 + 1).div_euclid(2), (y1 + 1).div_euclid(2)),
-                        );
-                        grow(&mut self.bounds, [low, high]);
+                Ok(_) if element.width == 0 => self.extent.grow(element.points),
+                Ok(rects) if rects.iter().flatten().all(|edge| edge % 2 == 0) => {
+                    for rect in rects {
+                        let [x0, y0, x1, y1] = rect.map(|edge| edge / 2);
+                        self.extent.grow([(x0, y0), (x1, y1)]);
                         if wanted.contains(&pair) {
-                            self.shapes.entry(pair).or_default().push(vec![
-                                low,
-                                (high.0, low.1),
-                                high,
-                                (low.0, high.1),
-                            ]);
+                            let corners = vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+                            self.shapes.entry(pair).or_default().push(corners);
                         }
                     }
-                    if odd {
-                        self.unsupported
-                            .entry(pair)
-                            .or_insert("a path of odd width");
-                    }
                 }
-                Err(reason) => {
-                    let reach =
-                        element.width + element.extensions.0.max(element.extensions.1).max(0);
+                inexact => {
+                    let reason = inexact.err().unwrap_or("a path of odd width");
+                    let reach = path_reach(&element);
                     for (x, y) in &element.points {
-                        grow(
-                            &mut self.bounds,
-                            [(x - reach, y - reach), (x + reach, y + reach)],
-                        );
+                        let corners = [(x - reach, y - reach), (x + reach, y + reach)];
+                        grow(&mut self.extent.reach, corners);
                     }
                     self.unsupported.entry(pair).or_insert(reason);
                 }
             },
-            // TEXT and NODE have points but no metal.
-            _ => grow(&mut self.bounds, element.points),
+            // Not every reader keeps a NODE.
+            0x15 => grow(&mut self.extent.reach, element.points),
+            // TEXT has a point but no metal.
+            _ => self.extent.grow(element.points),
         }
     }
 }
@@ -451,68 +511,83 @@ impl<'a> Layout<'a> {
             dbu_per_micron,
             structures,
             top: top.to_owned(),
-            extent: None,
+            measure: Measure {
+                extent: Extent::default(),
+                flattened: 0,
+            },
         };
-        layout.extent = layout.bounds(top, 0, &mut HashMap::new())?;
+        layout.measure = layout.measured()?;
         Ok(layout)
     }
 
-    /// The bounding box of structure `name`. `known` holds those found, and
-    /// `None` for one whose box is being found.
-    fn bounds<'s>(
-        &'s self,
-        name: &'s str,
-        depth: usize,
-        known: &mut HashMap<&'s str, Option<Option<Bounds>>>,
-    ) -> Result<Option<Bounds>, FillError> {
-        match known.get(name) {
-            Some(Some(bounds)) => return Ok(*bounds),
-            Some(None) => return refuse(format!("the structure {name} places itself")),
-            None => {}
+    /// The bounding box of everything under the top structure. Refuses a
+    /// box without area, over which no density is defined, and one that a
+    /// shape without an exact outline may pass.
+    pub fn extent(&self) -> Result<Bounds, FillError> {
+        let Extent { exact, reach } = self.measure.extent;
+        if exact != reach {
+            return refuse(
+                "its extent is not certain, because a NODE or a path with round ends, \
+                 diagonal segments or an odd width may reach past every other shape",
+            );
         }
-        let Some(structure) = self.structures.get(name) else {
-            return refuse(format!("the stream places {name} and does not define it"));
-        };
-        if depth > MAX_DEPTH {
-            return refuse(format!(
-                "the structure {name} is nested over {MAX_DEPTH} deep"
-            ));
+        match exact {
+            Some(b) if b[0] < b[2] && b[1] < b[3] => Ok(b),
+            _ => refuse("its extent has no area, so it has no density"),
         }
-        known.insert(name, None);
-        let mut bounds = structure.bounds;
-        for reference in &structure.references {
-            if let Some([x0, y0, x1, y1]) = self.bounds(&reference.target, depth + 1, known)? {
-                let (columns, rows) = reference.counts;
-                for (i, j) in [
-                    (0, 0),
-                    (columns - 1, 0),
-                    (0, rows - 1),
-                    (columns - 1, rows - 1),
-                ] {
-                    let placed = reference.placed(i, j);
-                    grow(&mut bounds, [(x0, y0), (x1, y1)].map(|p| placed.apply(p)));
+    }
+
+    /// Measures the top structure, and every structure under it first.
+    fn measured(&self) -> Result<Measure, FillError> {
+        // `None` stands for a structure that is on the stack.
+        let mut known = HashMap::<&str, Option<Measure>>::from([(self.top.as_str(), None)]);
+        // Each with the number of its references that were followed.
+        let mut stack = vec![(self.top.as_str(), 0)];
+        loop {
+            let (name, followed) = stack.last_mut().expect("the top returns when it ends");
+            let structure = &self.structures[*name];
+            if let Some(reference) = structure.references.get(*followed) {
+                *followed += 1;
+                let target = reference.target.as_str();
+                match known.get(target) {
+                    Some(Some(_)) => {}
+                    Some(None) => {
+                        return refuse(format!("the structure {target} places itself"));
+                    }
+                    None if self.structures.contains_key(target) => {
+                        known.insert(target, None);
+                        stack.push((target, 0));
+                    }
+                    None => {
+                        return refuse(format!(
+                            "the stream places {target} and does not define it"
+                        ));
+                    }
                 }
+                continue;
+            }
+            let measure = structure.measure(|name| known[name].expect("measured before"));
+            known.insert(*name, Some(measure));
+            stack.pop();
+            if stack.is_empty() {
+                return Ok(measure);
             }
         }
-        known.insert(name, Some(bounds));
-        Ok(bounds)
     }
 
     /// The polygons of every wanted pair under the top structure.
     pub fn flatten(&self) -> Result<BTreeMap<Pair, Vec<Vec<Point>>>, FillError> {
+        if self.measure.flattened > MAX_FLATTENED {
+            return refuse(format!(
+                "the layout flattens to over {MAX_FLATTENED} shapes"
+            ));
+        }
         let mut out = BTreeMap::<Pair, Vec<Vec<Point>>>::new();
         let mut pending = vec![(self.top.as_str(), Transform::IDENTITY)];
-        let mut count = 0usize;
         while let Some((name, transform)) = pending.pop() {
             let structure = &self.structures[name];
-            count += 1 + structure.shapes.values().map(Vec::len).sum::<usize>();
             for reference in &structure.references {
                 let (columns, rows) = reference.counts;
-                if count + pending.len() + (columns * rows) as usize > MAX_FLATTENED {
-                    return refuse(format!(
-                        "the layout flattens to over {MAX_FLATTENED} shapes"
-                    ));
-                }
                 for i in 0..columns {
                     for j in 0..rows {
                         pending.push((&reference.target, transform.after(reference.placed(i, j))));

@@ -24,7 +24,7 @@ SKY130 and GF180MCU.
 | Design and inputs | Recorded result |
 |---|---|
 | 8-bit counter on installed SKY130 | All 64 signal nets routed after CTS, fill and power. Two runs from synthesis produced identical routed DEF, GDS, SPEF and checker reports. All eight gates passed. [Run and reproduction command](docs/sky130-block.md#powered-and-routed-counter-350) |
-| 8-bit counter on installed GF180MCU | All 62 signal nets routed. Two builds produced 28 identical artifacts, including routed DEF, GDS, SPEF and checker reports. All eight gates passed. The separate native DRC deck reported nine findings. Opt-in hold repair moved routed hold WNS from -0.229 to 0.303 ns with all gates passing. Opt-in density fill clears three of the nine. [Run and reproduction command](docs/counter-gf180mcu.md) |
+| 8-bit counter on installed GF180MCU | All 62 signal nets routed. Two builds produced 28 identical artifacts, including routed DEF, GDS, SPEF and checker reports. All eight gates passed. The separate native DRC deck reported nine findings. Opt-in hold repair moved routed hold WNS from -0.229 to 0.303 ns with all gates passing. Opt-in density fill raises the metal densities but clears none of the nine within the manual's clearances. [Run and reproduction command](docs/counter-gf180mcu.md) |
 | SERV and PicoRV32 on SKY130 | SERV reached a powered DEF with placement, supply and equivalence checks. PicoRV32 has a placement comparison against OpenROAD. [SERV run](docs/pre-route-serv-sky130.md) · [PicoRV32 run](docs/placement-picorv32-sky130.md) |
 
 Of the four synthetic fixture sets, SKY130-like and SG13G2-like are OpenROAD

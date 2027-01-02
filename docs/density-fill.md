@@ -25,7 +25,8 @@ when an output cannot be written.
 The request is an `ariadne-pnr/density-fill-request/1` JSON document. Lengths
 are whole **nanometres** and multiples of `grid_nm`. Densities are **percent**
 of the layout extent. A GDSII pair is `[layer, datatype]`. Unknown and missing
-keys are errors. Only `support` may be left out.
+keys are errors. Only `support` may be left out. A `density_fill::Request`
+built in Rust passes the same checks when `fill` takes it.
 
 | Key | Meaning |
 | --- | --- |
@@ -40,7 +41,7 @@ Each entry of `layers` has these keys. `support` takes the ones marked S.
 | `drawn` | S | The pairs that hold circuit shapes |
 | `fill` | S | The pair that takes the fill. Shapes already on it count as fill |
 | `width_nm`, `height_nm` | | The size of every rectangle |
-| `offset_nm` | | `[x, y]` of the first rectangle from the lower left of the die |
+| `offset_nm` | | `[x, y]` of the first rectangle from the lower left of the area open to fill |
 | `spacing_nm` | S | Least distance from fill to fill |
 | `circuit_spacing_nm` | S | Least distance from fill to `drawn` |
 | `obstruction_spacing_nm` | S | Least distance from fill to LEF `OBS` and DEF `BLOCKAGES`. A blockage's own greater `SPACING` wins. `SLOTS` blockages do not count |
@@ -55,12 +56,14 @@ Each entry of `layers` has these keys. `support` takes the ones marked S.
 
 The density of a layer is the area that `drawn` and `fill` cover together,
 with overlaps counted once, over the bounding box of the whole layout. This is
-how the GF180MCU deck measures it. Placement is greedy from the bottom of the
-die. If more places are legal than the target needs, the command spreads its
+how the GF180MCU deck measures it. Fill stays inside both the die and that
+box, so it never changes the area it is measured over. A layout that covers
+only part of its die is filled only there. Placement is greedy from the bottom
+of that area. If more places are legal than the target needs, the command spreads its
 choice evenly over them.
 
 The `ariadne-pnr/density-fill/1` report gives the SHA-256 of both streams, the
-extent before and after, and for each layer:
+layout's extent as `extent_um`, and for each layer:
 
 | Field | Meaning |
 | --- | --- |
@@ -77,9 +80,15 @@ extent before and after, and for each layer:
 none exists. [`density_bound.py`](../scripts/checker/density_bound.py)
 computes an independent upper bound for that question.
 
-The command refuses layouts it cannot measure exactly. These are placements
-that are magnified or not at a multiple of 90°, hierarchies over 1000 deep, and, on a
-pair the request names, paths with round ends, diagonal segments or an odd width.
+The command refuses layouts it cannot measure exactly:
+
+- A placement that is magnified or not at a multiple of 90°.
+- A path with round ends, diagonal segments or an odd width on a pair the
+  request names. On any other pair such a path, or a `NODE`, is refused only
+  where it may reach past every other shape, because readers would then
+  disagree about the extent.
+- An extent without area, such as an empty top structure or a lone label.
+- More than 20,000,000 placements and selected shapes once flattened.
 
 ## GF180MCU settings
 
@@ -104,6 +113,7 @@ fills Metal1–5 and Poly2 for the `gf180mcuD` stack. Two sources set its limits
 | Rectangle | 2.0 × 2.0 µm (`DM.1`, manual only) | 5.6 × 5.6 µm (`DPF.1`, size in manual only) | 5.0 × 5.0 µm (`DCF.1c`, manual only), 0.3 µm inside the poly (`DPF.1`) |
 | Fill to fill | 0.98 µm (`DM.2b`) | 1.1 µm (`DPF.2b`) | 1.9 µm (`DCF.2b`) |
 | Fill to circuit | 2.0 µm (`DM.3`) | 5 µm to Poly2 (`DPF.5`), 3.2 µm to COMP (`DPF.4`) | 3.5 µm to COMP (`DCF.4`), 1.5 µm to Poly2 (`DCF.5`) |
+| Circuit layers above and below | 1 µm, no overlap (`DM.4`–`DM.7`, manual only). The layer below Metal1 is Poly2 | 2 µm to Metal1 and Metal2 (`DPF.12`, `DPF.13`, manual only) | none |
 | Nwell, LVPWELL, Dualgate | none | 1 µm (`DPF.6a`, `c`, `d`) | 1.3 µm (`DCF.6a`, `c`, `d`) |
 | DNWELL | none | 2 µm (`DPF.6b`) | 4 µm (`DCF.6b`) |
 | RES_MK, NDMY | none | 19.7, 29.7 µm (`DPF.8`, `DPF.11`) | 3.5, 3.5 µm (`DCF.8a`, `DCF.11a`) |
@@ -113,6 +123,10 @@ fills Metal1–5 and Poly2 for the `gf180mcuD` stack. Two sources set its limits
 | Pad | none | 6.7 µm (`DPF.9`) | 7 µm (`DCF.9`, a guideline) |
 | Least density, whole layout | 30% (`M1.4`–`M5.4`, `MT.3`) | 14% (`PL.8`) | 25% (`DCF.1b`) |
 | Greatest density | none published | none published | 70% (`DCF.1d`) |
+
+The pinned deck has its checks for `DM.4`–`DM.7`, `DPF.12` and `DPF.13`
+commented out, so a clean native run does not show that fill obeys them. The
+request applies them as `keepouts` on the neighbouring drawn pairs.
 
 The deck maps Metal5 to top metal in the five-metal stack, so Metal5 answers
 both `M5.4` and `MT.3`. The manual asks for metal coverage **above** 30%. The
@@ -133,11 +147,6 @@ These values are not PDK limits. Change them freely.
 
 ### Rules this fill does not apply
 
-- **`DM.4`–`DM.7`**: the manual keeps dummy metal 1 µm from the circuit metal
-  of the layers above and below, and bars overlap. `DPF.12` and `DPF.13` keep
-  dummy Poly2 2 µm from Metal1 and Metal2. The pinned deck has these checks
-  commented out, and the request leaves them out too. To apply them, add the
-  neighbouring drawn pairs to `keepouts`. Less fill will then fit.
 - **Drawing pitch and stagger** (`DM.2a`, `DM.10`, `DCF.2a`, `DCF.3`, `DPF.2a`,
   `DPF.3`): the manual's array pitch is wider than its DRC spacing. This fill
   uses the DRC spacing and no stagger. The deck checks neither.
@@ -158,5 +167,6 @@ cargo test -p ariadne-pnr --test density_fill
 ```
 
 The tests read the emitted GDSII with a reader of their own, count covered
-100 nm cells and measure distances between rectangles. The
+100 nm cells and measure distances between rectangles. One test runs the
+GF180MCU request and measures its fill against the layers above and below. The
 [GF180MCU counter](counter-gf180mcu.md#density-fill) is the measured run.

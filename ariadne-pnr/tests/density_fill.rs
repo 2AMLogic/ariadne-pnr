@@ -65,17 +65,30 @@ fn design(corners: &[(i64, i64)], sections: &str) -> Design {
 /// A GDSII writer for the inputs.
 struct Gds(Vec<u8>);
 
+/// An eight-byte GDSII real. `value` must be positive.
+fn real(mut value: f64) -> [u8; 8] {
+    let mut exponent = 64;
+    while value < 1.0 / 16.0 {
+        value *= 16.0;
+        exponent -= 1;
+    }
+    let mut bytes = ((value * 2f64.powi(56)) as u64).to_be_bytes();
+    bytes[0] = exponent;
+    bytes
+}
+
 impl Gds {
     fn new() -> Self {
+        Self::with_units(1000)
+    }
+
+    fn with_units(per_micron: i32) -> Self {
         let mut gds = Self(Vec::new());
         gds.record(0x00, 0x02, &600i16.to_be_bytes());
         gds.record(0x01, 0x02, &[0; 24]);
         gds.record(0x02, 0x06, b"lib\0");
-        // 0.001 user units and 1e-9 metres per database unit.
-        let units = [
-            0x3E, 0x41, 0x89, 0x37, 0x4B, 0xC6, 0xA7, 0xF0, 0x39, 0x44, 0xB8, 0x2F, 0xA0, 0x9B,
-            0x5A, 0x54,
-        ];
+        let unit = 1.0 / f64::from(per_micron);
+        let units = [real(unit), real(unit * 1e-6)].concat();
         gds.record(0x03, 0x05, &units);
         gds
     }
@@ -132,6 +145,23 @@ impl Gds {
         self.shorts(0x0E, &[pair.1]);
         self.shorts(0x21, &[kind]);
         self.record(0x0F, 0x03, &width.to_be_bytes());
+        self.xy(points);
+        self.record(0x11, 0x00, &[]);
+    }
+
+    fn text(&mut self, at: (i64, i64)) {
+        self.record(0x0C, 0x00, &[]);
+        self.shorts(0x0D, &[7]);
+        self.shorts(0x16, &[0]);
+        self.xy(&[at]);
+        self.name(0x19, "label");
+        self.record(0x11, 0x00, &[]);
+    }
+
+    fn node(&mut self, points: &[(i64, i64)]) {
+        self.record(0x15, 0x00, &[]);
+        self.shorts(0x0D, &[7]);
+        self.shorts(0x2A, &[0]);
         self.xy(points);
         self.record(0x11, 0x00, &[]);
     }
@@ -661,37 +691,138 @@ fn a_slanted_polygon_has_its_exact_area_and_keeps_its_spacing() {
 }
 
 #[test]
-fn a_layout_smaller_than_the_die_is_measured_over_its_final_extent() {
-    let gds = Gds::new()
-        .cell("chip", |gds| {
-            gds.rect((34, 0), [20_000, 20_000, 30_000, 30_000])
-        })
-        .end();
-    let request = request(&[metal("Metal1", 34, 30.0, r#""max_pct":100"#)]);
+fn fill_stays_inside_a_layout_smaller_than_the_die() {
+    // Two metals, of which one meets its target and the other does not.
+    let outline = [20_000, 10_000, 50_000, 40_000];
+    let wide = [20_000, 10_000, 50_000, 22_000];
+    let gds = layout(outline, |gds| gds.rect((34, 0), wide));
+    let request = request(&[
+        metal("Metal1", 34, 30.0, r#""max_pct":60"#),
+        metal("Metal2", 36, 30.0, r#""max_pct":30.5"#),
+    ]);
     let (filled, rects) = run(&design(&CORNERS, ""), &gds, &request);
-    assert_eq!(filled.report.extent_before_um, [20.0, 20.0, 30.0, 30.0]);
-    assert_eq!(filled.report.layers[0].before.density_pct, 100.0);
-    let all: Vec<Rect> = rects
-        .iter()
-        .map(|(_, r)| *r)
-        .chain([[20_000, 20_000, 30_000, 30_000]])
-        .collect();
-    let extent = all.iter().fold(all[0], |e, r| {
-        [
-            e[0].min(r[0]),
-            e[1].min(r[1]),
-            e[2].max(r[2]),
-            e[3].max(r[3]),
-        ]
+    assert_eq!(filled.report.extent_um, [20.0, 10.0, 50.0, 40.0]);
+    let [first, second] = &filled.report.layers[..] else {
+        panic!("two layers");
+    };
+    assert_eq!(counts(first), (0, 0, Outcome::AlreadyMet, None));
+    assert_eq!(first.after.density_pct, 40.0);
+    assert_eq!(second.outcome, Outcome::Reached);
+    let own = only(&rects, (36, 4));
+    assert_eq!(own.len(), rects.len());
+    assert!(own.iter().all(|r| r[0] >= outline[0]
+        && r[1] >= outline[1]
+        && r[2] <= outline[2]
+        && r[3] <= outline[3]));
+    close(second.after.density_pct, counted(outline, &own));
+    assert!((30.0..=30.5).contains(&second.after.density_pct));
+}
+
+#[test]
+fn a_layer_that_passes_over_its_own_extent_is_left_alone() {
+    let gds = layout([0, 0, 10_000, 10_000], |gds| {
+        gds.rect((34, 0), [0, 0, 10_000, 4000])
     });
+    let die = design(&[(0, 0), (20, 20)], "");
+    let (filled, rects) = run(
+        &die,
+        &gds,
+        &request(&[metal("Metal1", 34, 30.0, r#""max_pct":60"#)]),
+    );
+    assert!(rects.is_empty());
+    assert_eq!(filled.gdsii, gds);
+    let report = &filled.report.layers[0];
+    assert_eq!(counts(report), (0, 0, Outcome::AlreadyMet, None));
+    assert_eq!(report.after.density_pct, 40.0);
+}
+
+#[test]
+fn a_target_equal_to_the_upper_bound_is_reached_exactly() {
+    // 29 squares of 4 um2 on 400 um2. 29 / 100 * 400 is below 116 in `f64`.
+    let gds = layout([0, 0, 20_000, 20_000], |_| {});
+    let (filled, rects) = run(
+        &design(&[(0, 0), (20, 20)], ""),
+        &gds,
+        &request(&[metal("Metal1", 34, 29.0, r#""max_pct":29"#)]),
+    );
+    assert_eq!(rects.len(), 29);
+    let report = &filled.report.layers[0];
+    assert_eq!(counts(report), (29, 36, Outcome::Reached, None));
+    assert_eq!(report.after.density_pct, 29.0);
+}
+
+#[test]
+fn a_database_unit_that_is_not_a_whole_nanometre_keeps_sizes_and_grid() {
+    // 1,440 nm is 2,016 units and the 5 nm grid is 7.
+    let side = 60 * 1400;
+    let gds = Gds::with_units(1400)
+        .cell("chip", |gds| gds.rect((0, 0), [0, 0, side, side]))
+        .end();
+    let layer = metal("Metal1", 34, 30.0, r#""max_pct":60"#)
+        .replace("_nm\":2000,\n", "_nm\":1440,\n")
+        .replace(r#""width_nm":2000"#, r#""width_nm":1440"#)
+        .replace(r#""edge_spacing_nm":500"#, r#""edge_spacing_nm":0"#);
+    let text = document(&[layer]).replace(r#""grid_nm":100"#, r#""grid_nm":5"#);
+    let request = Request::parse_json(&text).unwrap();
     assert_eq!(
-        filled.report.extent_after_um,
-        extent.map(|v| v as f64 / 1000.0)
+        (request.layers[0].width_nm, request.layers[0].height_nm),
+        (1440, 1440)
     );
+    let (filled, rects) = run(&design(&CORNERS, ""), &gds, &request);
+    assert!(rects.len() > 100);
+    for (_, rect) in &rects {
+        assert_eq!((rect[2] - rect[0], rect[3] - rect[1]), (2016, 2016));
+        assert!(rect.iter().all(|v| v % 7 == 0), "{rect:?}");
+    }
+    let report = &filled.report.layers[0];
+    assert_eq!(report.outcome, Outcome::Reached);
     close(
-        filled.report.layers[0].after.density_pct,
-        counted(extent, &all),
+        report.after.density_pct,
+        100.0 * (rects.len() * 2016 * 2016) as f64 / (side * side) as f64,
     );
+}
+
+/// The request of the GF180MCU counter on wires that cross on every layer.
+#[test]
+fn the_gf180mcu_request_keeps_fill_clear_of_the_layers_above_and_below() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../scripts/checker/designs/counter/density-fill-gf180mcuD.json");
+    let request = Request::parse_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let side = 120_000;
+    let circuit = [
+        (30, [30_000, 40_000, 30_400, 60_000]),
+        (34, [0, 20_000, side, 20_600]),
+        (36, [60_000, 0, 60_400, side]),
+        (42, [0, 70_000, side, 70_400]),
+        (46, [90_000, 0, 91_600, side]),
+        (81, [0, 100_000, side, 101_600]),
+    ];
+    let gds = layout([0, 0, side, side], |gds| {
+        circuit
+            .iter()
+            .for_each(|(layer, rect)| gds.rect((*layer, 0), *rect))
+    });
+    let (filled, rects) = run(&design(&[(0, 0), (120, 120)], ""), &gds, &request);
+    // DM.4 to DM.7, and DPF.12 and DPF.13.
+    for (layer, near, spacing) in [
+        (34, &[30, 36][..], 1000.0),
+        (36, &[34, 42], 1000.0),
+        (42, &[36, 46], 1000.0),
+        (46, &[42, 81], 1000.0),
+        (81, &[46], 1000.0),
+        (30, &[34, 36], 2000.0),
+    ] {
+        let own = only(&rects, (layer, 4));
+        assert!(!own.is_empty());
+        for (_, wire) in circuit.iter().filter(|(other, _)| near.contains(other)) {
+            assert_clear(&own, &[*wire], spacing);
+        }
+    }
+    assert!(filled
+        .report
+        .layers
+        .iter()
+        .all(|layer| layer.outcome == Outcome::Reached));
 }
 
 #[test]
@@ -728,26 +859,73 @@ fn a_layout_that_cannot_be_measured_is_refused() {
         &chip(|gds| gds.place("chip", false, DEGREES_0, Some([3, 1]), &[(0, 0)])),
         "no usable origin",
     );
-    // A chain of structures, each placing the one defined before it.
-    let deep = (0..1100).fold(Gds::new().cell("s0", |_| {}), |gds, i| {
+    // A long chain of structures, each placing the one defined before it.
+    let leaf = |gds: &mut Gds| gds.rect((34, 0), DIE);
+    let deep = (0..20_000).fold(Gds::new().cell("s0", leaf), |gds, i| {
         let (name, inner) = (format!("s{}", i + 1), format!("s{i}"));
         gds.cell(&name, |gds| {
             gds.place(&inner, false, DEGREES_0, None, &[(0, 0)])
         })
     });
     let deep = deep.cell("chip", |gds| {
-        gds.place("s1100", false, DEGREES_0, None, &[(0, 0)])
+        gds.place("s20000", false, DEGREES_0, None, &[(0, 0)])
     });
-    refused(&deep.end(), "nested over 1000 deep");
+    let deep = fill(&whole, &library(), &deep.end(), &request).unwrap();
+    assert_eq!(deep.report.layers[0].before.density_pct, 100.0);
     let far = design(&[(0, 0), (3_000_000, 60)], "");
     let gds = layout(DIE, |_| {});
     assert!(matches!(
         fill(&far, &library(), &gds, &request),
         Err(FillError::Design(_))
     ));
-    // The same path on a layer that nothing measures is only an extent.
-    let other = chip(|gds| gds.path((7, 0), 1, 400, &[(0, 0), (9000, 0)]));
-    assert!(fill(&whole, &library(), &other, &request).is_ok());
+    // A layout without an area has no density.
+    refused(&chip(|_| {}), "no area");
+    refused(&chip(|gds| gds.text((0, 0))), "no area");
+    refused(&chip(|gds| gds.rect((0, 0), [0, 0, 9000, 0])), "no area");
+    // Shapes that readers draw differently may not decide the extent, on
+    // any layer or in any cell. Inside it they change nothing.
+    let round = |y| move |gds: &mut Gds| gds.path((7, 0), 1, 2000, &[(2000, y), (9000, y)]);
+    let bent = |gds: &mut Gds| {
+        gds.path((7, 0), 0, 400, &[(1000, 1000), (9000, 1000), (1000, 1500)]);
+    };
+    type Draw<'a> = &'a dyn Fn(&mut Gds);
+    let inexact: [(Draw, bool); 7] = [
+        (&round(500), false),
+        (&round(20_000), true),
+        (&bent, false),
+        (
+            &|gds| gds.path((7, 0), 0, 401, &[(2000, 30_000), (9000, 30_000)]),
+            true,
+        ),
+        (&|gds| gds.path((7, 0), 0, 401, &[(0, 0), (9000, 0)]), false),
+        (&|gds| gds.node(&[(0, 0), (60_001, 0)]), false),
+        (&|gds| gds.node(&[(0, 0), (60_000, 0)]), true),
+    ];
+    for (index, (draw, inside)) in inexact.into_iter().enumerate() {
+        let gds = Gds::new()
+            .cell("leaf", |gds| draw(gds))
+            .cell("chip", |gds| {
+                gds.rect((0, 0), DIE);
+                gds.place("leaf", false, DEGREES_0, None, &[(0, 0)]);
+            })
+            .end();
+        if inside {
+            assert!(fill(&whole, &library(), &gds, &request).is_ok(), "{index}");
+        } else {
+            refused(&gds, "extent is not certain");
+        }
+    }
+    // 40,000 placements of a cell of 1,000 shapes that places nothing.
+    let many = Gds::new()
+        .cell("leaf", |gds| {
+            (0..1000).for_each(|_| gds.rect((34, 0), [0, 0, 100, 100]))
+        })
+        .cell("chip", |gds| {
+            let corners = [(0, 0), (40_000, 0), (0, 40_000)];
+            gds.place("leaf", false, DEGREES_0, Some([200, 200]), &corners);
+        })
+        .end();
+    refused(&many, "flattens to over 20000000 shapes");
     let gds = layout(DIE, |gds| gds.rect((34, 0), [0, 0, 1000, 1000]));
     for end in 0..gds.len() {
         assert!(matches!(
@@ -808,6 +986,58 @@ fn a_request_that_does_not_read_is_refused() {
         let changed = good.replacen(from, to, 1);
         assert_ne!(changed, good, "{from}");
         match Request::parse_json(&changed) {
+            Err(FillError::Request(message)) => assert!(message.contains(words), "{message}"),
+            other => panic!("{words}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn fill_refuses_a_request_built_in_code_that_the_reader_would() {
+    let good = request(&[
+        metal("Metal1", 34, 30.0, r#""max_pct":60"#),
+        POLY.to_owned(),
+    ]);
+    let whole = design(&CORNERS, "");
+    let gds = layout(DIE, |_| {});
+    assert!(good.validate().is_ok());
+    type Change = fn(&mut Request);
+    let changes: [(Change, &str); 15] = [
+        (|r| r.layers.push(r.layers[0].clone()), "two entries fill"),
+        (|r| r.layers.clear(), "1 to 64 entries"),
+        (|r| r.grid_nm = 0, "grid_nm must be"),
+        (|r| r.layers[0].shapes.spacing_nm = 0, "spacing_nm must be"),
+        (
+            |r| r.layers[0].shapes.circuit_spacing_nm = -100,
+            "circuit_spacing_nm must be",
+        ),
+        (
+            |r| r.layers[0].shapes.edge_spacing_nm = -100,
+            "edge_spacing_nm must be",
+        ),
+        (
+            |r| r.layers[0].shapes.keepouts[0].spacing_nm = 50,
+            "keepout's spacing_nm must be",
+        ),
+        (|r| r.layers[0].width_nm = i64::MAX, "width_nm must be"),
+        (|r| r.layers[0].height_nm = 0, "height_nm must be"),
+        (|r| r.layers[0].offset_nm.1 = -100, "offset_nm must be"),
+        (|r| r.layers[0].target_pct = f64::NAN, "target_pct must be"),
+        (|r| r.layers[0].shapes.max_pct = f64::NAN, "max_pct must be"),
+        (|r| r.layers[0].shapes.fill = (34, 256), "layer 34/256"),
+        (
+            |r| r.layers[1].support.as_mut().unwrap().inset_nm = 2800,
+            "leaves no rectangle",
+        ),
+        (
+            |r| r.layers[1].support.as_mut().unwrap().shapes.spacing_nm = 0,
+            "the support: spacing_nm must be",
+        ),
+    ];
+    for (change, words) in changes {
+        let mut request = good.clone();
+        change(&mut request);
+        match fill(&whole, &library(), &gds, &request) {
             Err(FillError::Request(message)) => assert!(message.contains(words), "{message}"),
             other => panic!("{words}: {other:?}"),
         }

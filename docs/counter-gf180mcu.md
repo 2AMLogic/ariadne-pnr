@@ -8,8 +8,9 @@ run failed hold by 0.229 ns. With [hold repair](#hold-repair), eight delay
 cells bring the routed hold slack to 0.303 ns, all eight gates pass and setup
 still holds. A separate run of the installed PDK's native DRC deck reported
 nine findings on the full layout without the repair. Opt-in
-[density fill](#density-fill) clears three of them and adds none. Everything
-below describes the run without repair or fill unless it says otherwise.
+[density fill](#density-fill) raises the metal densities but clears none of
+them, and it adds none. Everything below describes the run without repair or
+fill unless it says otherwise.
 
 ## Reproduce
 
@@ -150,8 +151,9 @@ The checker's curated deck used KLayout module 0.30.14 and deck
 
 Eight of the nine native findings are density rules. With `--density-fill` the
 runner adds dummy Metal1–5 and Poly2 to the merged GDS before the checker reads
-it. Fill clears `M4.4`, `M5.4` and `MT.3`. `M1.4`, `M2.4`, `M3.4`, `PL.8` and
-`DCF.1b` remain. The [density fill page](density-fill.md) describes the command
+it. **All eight density findings remain.** The manual's clearances to circuit
+shapes on the same and the neighbouring layers leave too little room on this
+small block. The [density fill page](density-fill.md) describes the command
 and separates PDK rules from this request's own settings.
 
 ```sh
@@ -172,21 +174,21 @@ comparison.
 
 ### Density by layer
 
-Percent of the 65.735 µm square layout, from `build/density-fill.json`. The
-deck's log printed the same filled densities, and these values for COMP.
+Percent of the 65.735 µm square layout, from `build/density-fill.json`. KLayout
+region areas of the unfilled and filled GDS give the same densities.
 
 | Layer | Rule | Before | After | Required | Rectangles | Most possible |
 |---|---|---|---|---|---|---|
-| Metal1 | `M1.4` | 21.522 | 27.724 | 30 | 67 | 28.835 |
-| Metal2 | `M2.4` | 8.146 | 17.218 | 30 | 98 | 21.476 |
-| Metal3 | `M3.4` | 5.362 | 23.691 | 30 | 198 | 29.986 |
-| Metal4 | `M4.4` | 11.377 | **30.539** | 30 | 207 | 37.944 |
-| Metal5 | `M5.4`, `MT.3` | 9.736 | **30.564** | 30 | 225 | 42.968 |
-| Poly2 | `PL.8` | 10.126 | 13.029 | 14 | 4 | 13.029 |
-| COMP | `DCF.1b` | 10.455 | 12.769 | 25 | 4, under the Poly2 | 16.241 |
+| Metal1 | `M1.4` | 21.522 | 25.132 | 30 | 39 | 25.872 |
+| Metal2 | `M2.4` | 8.146 | 11.571 | 30 | 37 | 12.497 |
+| Metal3 | `M3.4` | 5.362 | 15.174 | 30 | 106 | 18.322 |
+| Metal4 | `M4.4` | 11.377 | 23.226 | 30 | 128 | 27.484 |
+| Metal5 | `M5.4`, `MT.3` | 9.736 | 25.936 | 30 | 175 | 30.749 |
+| Poly2 | `PL.8` | 10.126 | 10.126 | 14 | 0 | 10.126 |
+| COMP | `DCF.1b` | 10.455 | 10.455 | 25 | 0 | 16.241 |
 
 “Most possible” is an upper bound for rectangles of the manual's size at the
-deck's spacings to fill and circuit. It comes from
+request's spacings to fill, circuit and keep-outs. It comes from
 [`density_bound.py`](../scripts/checker/density_bound.py), which shares no code
 with the fill command:
 
@@ -200,23 +202,29 @@ uv run --no-project --with klayout==0.30.14 --with scipy==1.18.1 \
 
 | Rule | Unfilled | Filled | Why it remains |
 |---|---|---|---|
-| `M4.4`, `M5.4`, `MT.3` | 1 each | 0 | Cleared |
-| `M1.4` | 1 | 1 | Cell metal and rails leave too few 2 µm squares 2 µm from the circuit (`DM.1`, `DM.3`). No placement passes 28.84% |
-| `M2.4` | 1 | 1 | The same rules around the signal wires. No placement passes 21.48% |
-| `M3.4` | 1 | 1 | The same. The bound is 29.99%, just under the rule |
-| `PL.8` | 1 | 1 | Dummy Poly2 stays 5 µm from Poly2 (`DPF.5`) and 1 µm from the wells and Dualgate (`DPF.6a`, `c`, `d`), which cover the rows. The four squares placed are the most that fit |
-| `DCF.1b` | 1 | 1 | COMP is added only under Poly2. 5 µm squares of dummy COMP alone could not pass 16.25% either |
+| `M1.4` | 1 | 1 | Cell metal and rails leave too few 2 µm squares 2 µm from the circuit (`DM.1`, `DM.3`) and 1 µm from Poly2 and Metal2 (`DM.4`–`DM.7`). No placement passes 25.872% |
+| `M2.4` | 1 | 1 | The same rules around the signal wires and the metal above and below. No placement passes 12.497% |
+| `M3.4` | 1 | 1 | The same. No placement passes 18.322% |
+| `M4.4` | 1 | 1 | The same. No placement passes 27.484% |
+| `M5.4`, `MT.3` | 1 each | 1 each | The same around the Metal4 wires and the straps. The bound of 30.749% is above the rule, so a denser placement is not ruled out. This greedy one finds no more room |
+| `PL.8` | 1 | 1 | Dummy Poly2 stays 5 µm from Poly2 (`DPF.5`), 1 µm from the wells and Dualgate (`DPF.6a`, `c`, `d`) and 2 µm from Metal1 and Metal2 (`DPF.12`, `DPF.13`). No square fits |
+| `DCF.1b` | 1 | 1 | COMP is added only under Poly2, so none is. 5 µm squares of dummy COMP alone could not pass 16.25% either |
 | `DBU` | 1 | 1 | Not a density rule. The output keeps the 0.0005 µm grid of the DEF, and fill does not change it |
 | All others | 0 | 0 | No spacing, width, off-grid or dummy-layer finding |
 
-On this block, the three metal rules and `PL.8` need more open area, from a
-larger die or a looser route, or fill shapes other than the manual's squares.
+The native deck does not check `DM.4`–`DM.7`, `DPF.12` or `DPF.13`. A separate
+KLayout measurement of the filled GDS found no fill nearer to a neighbouring
+circuit layer than those rules allow, and no overlap. Without these clearances
+Metal4 and Metal5 pass 30%, but on fill that the manual forbids.
+
+On this block the density rules need more open area, from a larger die or a
+looser route, or fill shapes other than the manual's squares.
 
 ### Checker, timing and repeatability
 
 All eight gates pass on the filled GDS. The curated deck again checked 82 rules
-with zero violations, and lists 14 layers without rules where the unfilled
-layout has 7. The other seven are the fill layers.
+with zero violations, and lists 12 layers without rules where the unfilled
+layout has 7. The other five are the metal fill layers.
 
 The DEF and the SPEF are byte-identical with and without fill, so all nine
 metrics are too: setup WNS/TNS 16.6127/0 ns and hold WNS/TNS
@@ -224,16 +232,16 @@ metrics are too: setup WNS/TNS 16.6127/0 ns and hold WNS/TNS
 on timing.** OpenRCX extracts from the DEF, which has no fill in it.
 
 Both runs wrote the same 31 artifacts. A KLayout comparison found that the
-filled GDS differs from the merged one only by added shapes on the seven fill
-layers.
+filled GDS differs from the merged one only by added shapes on the five metal
+fill layers.
 
 | Artifact | SHA-256 |
 |---|---|
-| `build/density-fill-request.json` | `47e5dcd186f828bd4cf1bc03cbf55979aaba1bef396406bef7c2d18bfd925eec` |
+| `build/density-fill-request.json` | `d09f12c8efb8e5da4a8a1830edd691189be889b37047004040537f12448f0177` |
 | `build/unfilled.gds`, and `submission/output.gds` without fill | `658a53b4ad4f1ad2343716d2f6f55c8e548d9c852759ea4e65905cb8b1108380` |
-| `build/density-fill.json` | `29190fe1c3a080ee6304dac2e1dd17e394014c5ed9ccce949bcaa7fd03b7ccb7` |
-| `submission/output.gds` | `df2b514456b2e5f2e17e6ed09cef17806c1cf3f6d28834d34ac96a82c3c202d2` |
-| `submission/report.json` | `e3fc095603f3be1deb3ae6687dd1069d0eb98a4ecc4f297c4420849b3d05abd5` |
+| `build/density-fill.json` | `99825343551bd741e3ff344db08106d7b4bd9fef8e5f443176bc56901603ee12` |
+| `submission/output.gds` | `d0a7c9ade2af4bff006822bd9943ce0d91ce1a8d2ada3dcd1fef4c0f41a34f05` |
+| `submission/report.json` | `aecabd56ca595b7d97d830de611a9a627daf0dda87b55beebcd1efc7ab24e91f` |
 
 The other artifacts have the digests of the [unfilled run](#compared-outputs).
 
@@ -241,18 +249,16 @@ The other artifacts have the digests of the [unfilled run](#compared-outputs).
 
 `--density-fill --hold-repair` fills the repaired layout. All eight gates pass,
 the metrics are those of [hold repair](#hold-repair) alone, and both runs wrote
-the same 37 artifacts. The native findings are the same six: `M1.4`, `M2.4`,
-`M3.4`, `PL.8`, `DCF.1b` and `DBU`. Metal4 misses this request's 30.5% target
-but clears the 30% rule.
+the same 37 artifacts. The native findings are the same nine.
 
 | Layer | Before | After |
 |---|---|---|
-| Metal1 | 22.485 | 28.779 |
-| Metal2 | 8.577 | 17.371 |
-| Metal3 | 6.533 | 24.306 |
-| Metal4 | 11.003 | 30.350 |
-| Metal5 | 9.736 | 30.564 |
-| Poly2 | 11.315 | 13.492 |
+| Metal1 | 22.485 | 26.095 |
+| Metal2 | 8.577 | 12.095 |
+| Metal3 | 6.533 | 16.531 |
+| Metal4 | 11.003 | 23.037 |
+| Metal5 | 9.736 | 26.213 |
+| Poly2 | 11.315 | 11.315 |
 
 The upper bounds above were computed for the layout without hold repair only.
 
