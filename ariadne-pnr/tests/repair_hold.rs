@@ -433,6 +433,41 @@ fn evidence(entries: &[(&str, f64)]) -> HoldTiming {
     }
 }
 
+#[test]
+fn skipped_endpoints_are_bounded_separately_from_the_timing_evidence() {
+    let mut timing = evidence(&[]);
+    timing.endpoints_omitted = 7;
+    timing.endpoints = (0..259)
+        .rev()
+        .map(|i| EndpointTiming {
+            endpoint: format!("missing{i:03}/D"),
+            startpoint: None,
+            hold_slack_ps: -22.0,
+            setup_slack_ps: Some(123.0),
+        })
+        .collect();
+    let options = options_of(vec![delay("RDLY_1", 60.0, 100.0)]);
+    let report = repaired(&pipeline(), &timing, &options).report;
+
+    // Equal slacks are ordered by endpoint name before the list is bounded.
+    let items = (0..256)
+        .map(|i| format!(r#"{{"endpoint":"missing{i:03}/D","startpoint":null,"net":null,"hold_slack_ps":-22,"setup_slack_ps":123,"target_hold_slack_ps":0,"reason":"unknown_pin","message":"no connection of a regular net has this spelling"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(
+        report.to_json(),
+        [
+            r#"{"schema":"ariadne-pnr/hold-repair/1","design":"pipeline","hold_margin_ps":0,"setup_margin_ps":0,"max_cells_per_endpoint":4,"#,
+            r#""evidence":{"endpoints":259,"failing":259,"omitted":7},"#,
+            r#""edits":{"total":0,"returned":0,"omitted":0,"items":[]},"#,
+            r#""endpoints":{"total":0,"returned":0,"omitted":0,"items":[]},"#,
+            r#""skipped":{"total":259,"returned":256,"omitted":3,"items":["#,
+            &items,
+            r#"]},"unusable_cells":[],"legalization":null}"#,
+        ].concat()
+    );
+}
+
 /// The reason each endpoint is skipped for, in the order of the report.
 fn reasons(result: &HoldRepaired) -> Vec<(&str, SkipReason)> {
     let skipped = &result.report.skipped.kept;

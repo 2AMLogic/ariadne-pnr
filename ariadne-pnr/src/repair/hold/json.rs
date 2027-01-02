@@ -8,8 +8,6 @@ use crate::check::json::{self, Value};
 use crate::cts::request::{number, object};
 use crate::metrics::json::Writer;
 use crate::place::guidance::MAX_BYTES;
-use crate::repair::report::counts;
-use crate::repair::Items;
 
 /// Reads a document of at most [`MAX_BYTES`] bytes that declares `schema`.
 fn document(text: &str, role: &str, schema: &str, keys: &[&str]) -> Result<Value, String> {
@@ -139,22 +137,6 @@ impl HoldTiming {
     }
 }
 
-/// Writes a bounded list under `key`, each item an object that `write` fills.
-fn list<T>(w: &mut Writer<'_>, key: &str, items: &Items<T>, write: impl Fn(&mut Writer<'_>, &T)) {
-    w.key(key);
-    w.begin_object();
-    counts(w, items);
-    w.key("items");
-    w.begin_array();
-    for item in &items.kept {
-        w.begin_object();
-        write(w, item);
-        w.end_object();
-    }
-    w.end_array();
-    w.end_object();
-}
-
 fn string(w: &mut Writer<'_>, key: &str, value: &str) {
     w.key(key);
     w.string(value);
@@ -200,7 +182,8 @@ impl HoldReport {
         integer(w, "failing", self.failing);
         integer(w, "omitted", self.endpoints_omitted);
         w.end_object();
-        list(w, "edits", &self.edits, |w, edit| {
+        w.key("edits");
+        w.bounded_list(&self.edits.kept, self.edits.omitted, |w, edit| {
             string(w, "component", &edit.component);
             string(w, "cell", &edit.cell);
             string(w, "from_net", &edit.from_net);
@@ -208,7 +191,8 @@ impl HoldReport {
             string(w, "endpoint", &edit.endpoint);
         });
         let target = self.hold_margin_ps;
-        list(w, "endpoints", &self.edited, |w, edited| {
+        w.key("endpoints");
+        w.bounded_list(&self.edited.kept, self.edited.omitted, |w, edited| {
             endpoint(w, &edited.timing, Some(&edited.net), target);
             string(w, "cell", &edited.cell);
             integer(w, "cells", edited.cells);
@@ -230,7 +214,8 @@ impl HoldReport {
                     .map(|slack| slack - edited.max_delay_ps),
             );
         });
-        list(w, "skipped", &self.skipped, |w, skipped| {
+        w.key("skipped");
+        w.bounded_list(&self.skipped.kept, self.skipped.omitted, |w, skipped| {
             endpoint(w, &skipped.timing, skipped.net.as_deref(), target);
             string(w, "reason", skipped.reason.as_str());
             string(w, "message", &skipped.message);

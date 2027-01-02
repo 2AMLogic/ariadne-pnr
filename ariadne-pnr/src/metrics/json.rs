@@ -132,6 +132,27 @@ impl<'a> Writer<'a> {
         self.usize(total - returned);
     }
 
+    /// Writes a bounded list in the order kept. Each item is an object
+    /// whose fields are written by `fields`.
+    pub(crate) fn bounded_list<T>(
+        &mut self,
+        kept: &[T],
+        omitted: usize,
+        fields: impl Fn(&mut Self, &T),
+    ) {
+        self.begin_object();
+        self.bounded_counts(kept.len() + omitted, kept.len());
+        self.key("items");
+        self.begin_array();
+        for item in kept {
+            self.begin_object();
+            fields(self, item);
+            self.end_object();
+        }
+        self.end_array();
+        self.end_object();
+    }
+
     pub fn half(&mut self, value: super::HalfDbu) {
         self.separate();
         self.out.push_str(&value.to_string());
