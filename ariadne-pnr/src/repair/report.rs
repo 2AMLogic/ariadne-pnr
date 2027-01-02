@@ -10,63 +10,48 @@ impl Standing {
 
 impl Items<Edit> {
     fn write(&self, w: &mut Writer<'_>) {
-        w.begin_object();
-        counts(w, self);
-        w.key("items");
-        w.begin_array();
-        for edit in &self.kept {
-            w.begin_object();
-            match edit {
-                Edit::Upsizing {
-                    component,
-                    from_cell,
-                    to_cell,
-                    net,
-                } => {
-                    w.key("kind");
-                    w.string("upsizing");
-                    w.key("component");
-                    w.string(component);
-                    w.key("from_cell");
-                    w.string(from_cell);
-                    w.key("to_cell");
-                    w.string(to_cell);
-                    w.key("net");
-                    w.string(net);
-                }
-                Edit::Repeater {
-                    component,
-                    cell,
-                    from_net,
-                    net,
-                } => {
-                    w.key("kind");
-                    w.string("repeater");
-                    w.key("component");
-                    w.string(component);
-                    w.key("cell");
-                    w.string(cell);
-                    w.key("from_net");
-                    w.string(from_net);
-                    w.key("net");
-                    w.string(net);
-                }
+        w.bounded_list(&self.kept, self.omitted, |w, edit| match edit {
+            Edit::Upsizing {
+                component,
+                from_cell,
+                to_cell,
+                net,
+            } => {
+                w.key("kind");
+                w.string("upsizing");
+                w.key("component");
+                w.string(component);
+                w.key("from_cell");
+                w.string(from_cell);
+                w.key("to_cell");
+                w.string(to_cell);
+                w.key("net");
+                w.string(net);
             }
-            w.end_object();
-        }
-        w.end_array();
-        w.end_object();
+            Edit::Repeater {
+                component,
+                cell,
+                from_net,
+                net,
+            } => {
+                w.key("kind");
+                w.string("repeater");
+                w.key("component");
+                w.string(component);
+                w.key("cell");
+                w.string(cell);
+                w.key("from_net");
+                w.string(from_net);
+                w.key("net");
+                w.string(net);
+            }
+        });
     }
 }
 
 impl Items<NetReport> {
     fn write(&self, w: &mut Writer<'_>) {
-        w.begin_object();
-        counts(w, self);
-        w.key("items");
-        w.begin_array();
-        for net in &self.kept {
-            w.begin_object();
+        w.bounded_list(&self.kept, self.omitted, |w, net| {
             w.key("net");
             w.string(&net.name);
             w.key("origin");
@@ -117,21 +102,13 @@ impl Items<NetReport> {
             w.key("status");
             net.slew.write(w);
             w.end_object();
-            w.end_object();
-        }
-        w.end_array();
-        w.end_object();
+        });
     }
 }
 
 impl Items<ViolationReport> {
     fn write(&self, w: &mut Writer<'_>) {
-        w.begin_object();
-        counts(w, self);
-        w.key("items");
-        w.begin_array();
-        for violation in &self.kept {
-            w.begin_object();
+        w.bounded_list(&self.kept, self.omitted, |w, violation| {
             w.key("pin");
             w.string(&violation.pin);
             w.key("kind");
@@ -140,42 +117,21 @@ impl Items<ViolationReport> {
             w.optional_string(violation.net.as_deref());
             w.key("status");
             w.string(violation.outcome.as_str());
-            w.end_object();
-        }
-        w.end_array();
-        w.end_object();
+        });
     }
 }
 
 impl Items<super::Diagnostic> {
     fn write(&self, w: &mut Writer<'_>) {
-        w.begin_object();
-        counts(w, self);
-        w.key("items");
-        w.begin_array();
-        for diagnostic in &self.kept {
-            w.begin_object();
+        w.bounded_list(&self.kept, self.omitted, |w, diagnostic| {
             w.key("code");
             w.string(diagnostic.code.as_str());
             w.key("subject");
             w.string(&diagnostic.subject);
             w.key("message");
             w.string(&diagnostic.message);
-            w.end_object();
-        }
-        w.end_array();
-        w.end_object();
+        });
     }
-}
-
-/// `total`, `returned` and `omitted`, the counts of a list.
-pub(super) fn counts<T>(w: &mut Writer<'_>, items: &Items<T>) {
-    w.key("total");
-    w.usize(items.total());
-    w.key("returned");
-    w.usize(items.kept.len());
-    w.key("omitted");
-    w.usize(items.omitted);
 }
 
 impl Report {

@@ -1,5 +1,5 @@
 //! The report as JSON, under the schema of the module's documentation.
-use super::buffer::{Items, Report, Status, SCHEMA};
+use super::buffer::{Report, Status, SCHEMA};
 use crate::metrics::json::Writer;
 
 fn status(w: &mut Writer<'_>, status: Status) {
@@ -12,16 +12,6 @@ fn point(w: &mut Writer<'_>, (x, y): (f64, f64)) {
     w.float(x);
     w.float(y);
     w.end_array();
-}
-
-/// `total`, `returned` and `omitted`, the counts of a list.
-fn counts<T>(w: &mut Writer<'_>, items: &Items<T>) {
-    w.key("total");
-    w.usize(items.total());
-    w.key("returned");
-    w.usize(items.kept.len());
-    w.key("omitted");
-    w.usize(items.omitted);
 }
 
 impl Report {
@@ -146,12 +136,7 @@ impl Report {
         w.end_object();
 
         w.key("stages");
-        w.begin_object();
-        counts(&mut w, &self.stages);
-        w.key("items");
-        w.begin_array();
-        for stage in &self.stages.kept {
-            w.begin_object();
+        w.bounded_list(&self.stages.kept, self.stages.omitted, |w, stage| {
             w.key("net");
             w.string(&stage.net);
             w.key("driver");
@@ -167,25 +152,17 @@ impl Report {
             w.key("limit_ff");
             w.optional_float(stage.limit_ff);
             w.key("status");
-            status(&mut w, stage.status);
+            status(w, stage.status);
             w.key("sinks");
             w.usize(stage.sinks);
             w.key("buffers");
             w.usize(stage.buffers);
             w.key("wire_dbu");
             w.float(stage.wire_dbu);
-            w.end_object();
-        }
-        w.end_array();
-        w.end_object();
+        });
 
         w.key("buffers");
-        w.begin_object();
-        counts(&mut w, &self.buffers);
-        w.key("items");
-        w.begin_array();
-        for buffer in &self.buffers.kept {
-            w.begin_object();
+        w.bounded_list(&self.buffers.kept, self.buffers.omitted, |w, buffer| {
             w.key("component");
             w.string(&buffer.component);
             w.key("cell");
@@ -205,7 +182,7 @@ impl Report {
             w.key("orientation");
             w.string(buffer.orientation.keyword());
             w.key("target");
-            point(&mut w, buffer.target);
+            point(w, buffer.target);
             w.key("displacement_dbu");
             w.float(buffer.displacement);
             w.key("load_ff");
@@ -213,21 +190,13 @@ impl Report {
             w.key("limit_ff");
             w.float(buffer.limit_ff);
             w.key("status");
-            status(&mut w, buffer.status);
+            status(w, buffer.status);
             w.key("delay_fs");
             w.float(buffer.delay_fs);
-            w.end_object();
-        }
-        w.end_array();
-        w.end_object();
+        });
 
         w.key("sinks");
-        w.begin_object();
-        counts(&mut w, &self.sinks);
-        w.key("items");
-        w.begin_array();
-        for sink in &self.sinks.kept {
-            w.begin_object();
+        w.bounded_list(&self.sinks.kept, self.sinks.omitted, |w, sink| {
             w.key("pin");
             w.string(&sink.pin);
             w.key("net");
@@ -241,24 +210,16 @@ impl Report {
             w.end_object();
             w.key("buffers");
             w.usize(sink.buffers);
-            w.end_object();
-        }
-        w.end_array();
-        w.end_object();
+        });
 
         w.key("wire");
-        w.begin_object();
-        counts(&mut w, &self.wire);
-        w.key("items");
-        w.begin_array();
-        for edge in &self.wire.kept {
-            w.begin_object();
+        w.bounded_list(&self.wire.kept, self.wire.omitted, |w, edge| {
             w.key("parent");
             w.usize(edge.parent);
             w.key("from");
-            point(&mut w, edge.from);
+            point(w, edge.from);
             w.key("to");
-            point(&mut w, edge.to);
+            point(w, edge.to);
             w.key("pin");
             w.optional_string(edge.pin.as_deref());
             w.key("net");
@@ -267,10 +228,7 @@ impl Report {
             w.float(edge.wire_dbu);
             w.key("detour_dbu");
             w.float(edge.detour_dbu);
-            w.end_object();
-        }
-        w.end_array();
-        w.end_object();
+        });
 
         w.key("legalization");
         self.legalization.write_json(&mut w);
