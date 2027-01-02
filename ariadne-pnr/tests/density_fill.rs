@@ -866,6 +866,41 @@ fn space_that_a_slanted_side_uncovers_between_rows_is_filled() {
 }
 
 #[test]
+fn the_gf180mcu_request_keeps_metal_and_poly_away_from_the_guard_ring() {
+    // GR.2 applies to the combined drawn and dummy layers.
+    let ring = [
+        [1000, 1000, 119_000, 17_000],
+        [1000, 103_000, 119_000, 119_000],
+        [1000, 17_000, 17_000, 103_000],
+        [103_000, 17_000, 119_000, 103_000],
+    ];
+    let gds = layout([0, 0, 120_000, 120_000], |gds| {
+        for side in ring {
+            gds.rect((167, 5), side);
+        }
+    });
+    let (_, rects) = run(&design(&[(0, 0), (120, 120)], ""), &gds, &gf180mcu());
+    for layer in [34, 36, 42, 46, 81, 30] {
+        let own = only(&rects, (layer, 4));
+        assert!(!own.is_empty());
+        assert_clear(&own, &ring, 10_000.0);
+    }
+}
+
+#[test]
+fn the_gf180mcu_request_keeps_metal1_and_metal2_off_plfuse() {
+    // EF.18 and EF.19 use PLFUSE (125/5), distinct from POLYFUSE (220/0).
+    let fuse = [13_000, 13_000, 14_260, 13_180];
+    let gds = layout(DIE, |gds| gds.rect((125, 5), fuse));
+    let (_, rects) = run(&design(&CORNERS, ""), &gds, &gf180mcu());
+    for layer in [34, 36] {
+        let own = only(&rects, (layer, 4));
+        assert!(!own.is_empty());
+        assert_clear(&own, &[fuse], 5.0);
+    }
+}
+
+#[test]
 fn the_gf180mcu_request_keeps_fill_clear_of_blockage_markers() {
     let marker = [0, 0, 30_000, 60_000];
     for (index, (_, layer)) in METALS.iter().enumerate() {

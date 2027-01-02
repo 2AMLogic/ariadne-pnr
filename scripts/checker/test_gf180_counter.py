@@ -66,6 +66,10 @@ class Counter(unittest.TestCase):
             around += [drawn[f"Metal{i + 1}"]] if i < 5 else []
             for pair in around:
                 self.assertGreaterEqual(near(metal).get(tuple(pair), 0), 1000, (i, pair))
+            # GR.2 applies to every metal. EF.18 and EF.19 cover Metal1 and Metal2.
+            self.assertEqual(near(metal)[167, 5], 10000)
+            if i <= 2:
+                self.assertEqual(near(metal)[125, 5], request["grid_nm"])
         poly = layers.pop("Poly2")
         self.assertFalse(layers)
         active = poly["support"]
@@ -77,6 +81,7 @@ class Counter(unittest.TestCase):
         self.assertGreaterEqual(poly["circuit_spacing_nm"], 5000)
         self.assertGreaterEqual(active["circuit_spacing_nm"], 3500)
         self.assertGreater(poly["target_pct"], 14)
+        self.assertEqual(near(poly)[167, 5], 10000)  # GR.2
         # DPF.12 and DPF.13.
         for name in ("Metal1", "Metal2"):
             self.assertGreaterEqual(near(poly).get(tuple(drawn[name]), 0), 2000, name)

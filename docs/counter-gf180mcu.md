@@ -235,9 +235,14 @@ Both runs wrote the same 31 artifacts. A KLayout comparison found that the
 filled GDS differs from the merged one only by added shapes on the five metal
 fill layers.
 
+The counter contains neither GUARD_RING_MK (167/5) nor PLFUSE (125/5).
+Repeating the flow with rustc 1.99.0 and the keep-outs for these markers
+changed only the request digest. The filled GDS and density report also
+matched their earlier versions with hold repair enabled.
+
 | Artifact | SHA-256 |
 |---|---|
-| `build/density-fill-request.json` | `8b085a44713b481f2ebb39aae4cf2a05590e77b7144a98e3584f8f5013d7fba5` |
+| `build/density-fill-request.json` | `4d3cae60e15bf6ff9b6998cda884b6095b27fdedfc33d19033250eb954cb8853` |
 | `build/unfilled.gds`, and `submission/output.gds` without fill | `658a53b4ad4f1ad2343716d2f6f55c8e548d9c852759ea4e65905cb8b1108380` |
 | `build/density-fill.json` | `99825343551bd741e3ff344db08106d7b4bd9fef8e5f443176bc56901603ee12` |
 | `submission/output.gds` | `d0a7c9ade2af4bff006822bd9943ce0d91ce1a8d2ada3dcd1fef4c0f41a34f05` |

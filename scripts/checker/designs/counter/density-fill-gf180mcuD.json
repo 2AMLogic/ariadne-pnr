@@ -15,6 +15,8 @@
       "edge_spacing_nm": 490,
       "keepouts": [
         { "gds": [34, 5], "spacing_nm": 2000 },
+        { "gds": [167, 5], "spacing_nm": 10000 },
+        { "gds": [125, 5], "spacing_nm": 5 },
         { "gds": [30, 0], "spacing_nm": 1000 },
         { "gds": [36, 0], "spacing_nm": 1000 },
         { "gds": [75, 0], "spacing_nm": 6000 },
@@ -40,6 +42,8 @@
       "edge_spacing_nm": 490,
       "keepouts": [
         { "gds": [36, 5], "spacing_nm": 2000 },
+        { "gds": [167, 5], "spacing_nm": 10000 },
+        { "gds": [125, 5], "spacing_nm": 5 },
         { "gds": [34, 0], "spacing_nm": 1000 },
         { "gds": [42, 0], "spacing_nm": 1000 },
         { "gds": [75, 0], "spacing_nm": 6000 },
@@ -65,6 +69,7 @@
       "edge_spacing_nm": 490,
       "keepouts": [
         { "gds": [42, 5], "spacing_nm": 2000 },
+        { "gds": [167, 5], "spacing_nm": 10000 },
         { "gds": [36, 0], "spacing_nm": 1000 },
         { "gds": [46, 0], "spacing_nm": 1000 },
         { "gds": [75, 0], "spacing_nm": 6000 },
@@ -90,6 +95,7 @@
       "edge_spacing_nm": 490,
       "keepouts": [
         { "gds": [46, 5], "spacing_nm": 2000 },
+        { "gds": [167, 5], "spacing_nm": 10000 },
         { "gds": [42, 0], "spacing_nm": 1000 },
         { "gds": [81, 0], "spacing_nm": 1000 },
         { "gds": [75, 0], "spacing_nm": 6000 },
@@ -115,6 +121,7 @@
       "edge_spacing_nm": 490,
       "keepouts": [
         { "gds": [81, 5], "spacing_nm": 2000 },
+        { "gds": [167, 5], "spacing_nm": 10000 },
         { "gds": [46, 0], "spacing_nm": 1000 },
         { "gds": [75, 0], "spacing_nm": 6000 },
         { "gds": [220, 0], "spacing_nm": 6000 },
@@ -138,6 +145,7 @@
       "obstruction_spacing_nm": 5000,
       "edge_spacing_nm": 550,
       "keepouts": [
+        { "gds": [167, 5], "spacing_nm": 10000 },
         { "gds": [34, 0], "spacing_nm": 2000 },
         { "gds": [36, 0], "spacing_nm": 2000 },
         { "gds": [22, 0], "spacing_nm": 3200 },

@@ -112,9 +112,10 @@ fills Metal1–5 and Poly2 for the `gf180mcuD` stack. Two sources set its limits
   and the coverage rules in [7.8 Poly2](https://gf180mcu-pdk.readthedocs.io/en/latest/physical_verification/design_manual/drm_07_08.html),
   [7.14 Metaln](https://gf180mcu-pdk.readthedocs.io/en/latest/physical_verification/design_manual/drm_07_14.html) and
   [7.16 MetalTop](https://gf180mcu-pdk.readthedocs.io/en/latest/physical_verification/design_manual/drm_07_16.html). Read on 2027-01-02.
-- The KLayout deck of open_pdks `f6eeac7dad085ffcc829ccfd721f7b4ce39edcf7`,
-  files `density.rb`, `dummy_metal.rb`, `dummy_poly2.rb` and `dummy_comp.rb`
-  under `gf180mcuD/libs.tech/klayout/tech/drc/rule_decks/`.
+- The KLayout deck of open_pdks `f6eeac7dad085ffcc829ccfd721f7b4ce39edcf7`
+  under `gf180mcuD/libs.tech/klayout/tech/drc/`. See `generic_layers.rb` and
+  the files `density.rb`, `dummy_metal.rb`, `dummy_poly2.rb`, `dummy_comp.rb`,
+  `guard_ring.rb` and `efuse.rb` in `rule_decks/`.
 
 ### PDK requirements
 
@@ -131,6 +132,8 @@ fills Metal1–5 and Poly2 for the `gf180mcuD` stack. Two sources set its limits
 | IND_MK | none | 3 µm (`DPF.14`) | 3 µm (`DCF.12`) |
 | PMNDMY, MTPMARK | 6, 6 µm (`DM.8`) | 8, 3 µm (`DPF.19`, `DPF.16`) | none |
 | FuseTop, POLYFUSE, FUSEWINDOW_D, OTP_MK | 6 µm (`DM.8`) | none | none |
+| GUARD_RING_MK (167/5) | 10 µm (`GR.2`) | 10 µm (`GR.2`) | inside Poly2 |
+| PLFUSE (125/5) | Metal1 and Metal2 must stay outside (`EF.18`, `EF.19`) | none | none |
 | Pad | none | 6.7 µm (`DPF.9`) | 7 µm (`DCF.9`, a guideline) |
 | Least density, whole layout | 30% (`M1.4`–`M5.4`, `MT.3`) | 14% (`PL.8`) | 25% (`DCF.1b`) |
 | Greatest density | none published | none published | 70% (`DCF.1d`) |
@@ -138,6 +141,10 @@ fills Metal1–5 and Poly2 for the `gf180mcuD` stack. Two sources set its limits
 The pinned deck has its checks for `DM.4`–`DM.7`, `DPF.12` and `DPF.13`
 commented out, so a clean native run does not show that fill obeys them. The
 request applies them as `keepouts` on the neighbouring drawn pairs.
+
+The deck combines drawn and dummy shapes for Metal1–5 and Poly2, so the
+guard-ring and fuse rules apply to fill too. PLFUSE (125/5) and POLYFUSE
+(220/0) are separate markers with different rules.
 
 The deck maps Metal5 to top metal in the five-metal stack, so Metal5 answers
 both `M5.4` and `MT.3`. The manual asks for metal coverage **above** 30%. The
@@ -154,6 +161,7 @@ These values are not PDK limits. Change them freely.
 | `max_pct` | 60 for metal and Poly2 | A guard only, since the PDK publishes no maximum |
 | `edge_spacing_nm` | 490 metal, 550 Poly2, 950 COMP | Half the fill spacing, so that two filled blocks can abut |
 | `obstruction_spacing_nm` | 2000, 5000, 3500 | The circuit spacing of the layer |
+| Metal1 and Metal2 keep-out from PLFUSE | 5 nm | One grid step prevents contact. The deck checks exclusion without specifying a distance |
 | Keep-out from 34, 36, 42, 46, 81: `/5` | 2000 | The `Metaln_BLK` place-and-route blockages of [section 4.1](https://gf180mcu-pdk.readthedocs.io/en/latest/physical_verification/design_manual/drm_04_1.html). No fill rule names them. The request treats them like the same metal's LEF `OBS` and DEF `BLOCKAGES`, so a blockage that is only in the GDS counts too |
 | `offset_nm` | 0.5 µm on Metal2 and Metal4 | Consecutive layers start apart, after `DM.9` |
 
@@ -179,6 +187,6 @@ cargo test -p ariadne-pnr --test density_fill
 ```
 
 The tests read the emitted GDSII with a reader of their own, count covered
-100 nm cells and measure distances between rectangles. One test runs the
-GF180MCU request and measures its fill against the layers above and below. The
+100 nm cells and measure distances between rectangles. The GF180MCU tests
+measure fill against adjacent layers, blockages, GUARD_RING_MK and PLFUSE. The
 [GF180MCU counter](counter-gf180mcu.md#density-fill) is the measured run.
