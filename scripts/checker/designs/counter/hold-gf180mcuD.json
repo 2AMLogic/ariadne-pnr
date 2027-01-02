@@ -1,0 +1,15 @@
+{
+  "hold_margin_ps": 50.0,
+  "setup_margin_ps": 1000.0,
+  "max_cells_per_endpoint": 4,
+  "delay_cells": [
+    "gf180mcu_fd_sc_mcu7t5v0__buf_1",
+    "gf180mcu_fd_sc_mcu7t5v0__dlya_1",
+    "gf180mcu_fd_sc_mcu7t5v0__dlyb_1",
+    "gf180mcu_fd_sc_mcu7t5v0__dlyc_1",
+    "gf180mcu_fd_sc_mcu7t5v0__dlyd_1"
+  ],
+  "slew_ns": [0.02, 0.5],
+  "load_pf": [0.001, 0.02],
+  "layer_rc_environment": { "METAL_OPTION": "5LM_1TM", "CORNER": "TC" }
+}

@@ -8,7 +8,8 @@
 //! footprint, or splits the net with non-inverting repeaters. The edited
 //! design is legalized with [`legalize::legalize`] and verified with
 //! [`legalize::verify`]; a failure of either is an error and no partial
-//! design comes back. The input is never modified, `FIXED` and `COVER`
+//! design comes back. [`hold`] is a separate pass that inserts delay cells
+//! where a hold check fails. The input is never modified, `FIXED` and `COVER`
 //! components keep their locations, and [`Repaired::report`] states, for
 //! every net it touched, what the edited design's electrical model says.
 //!
@@ -309,6 +310,7 @@ use std::fmt;
 mod edit;
 pub(crate) mod electrical;
 mod guidance;
+pub mod hold;
 mod report;
 pub mod request;
 mod slew;
@@ -689,6 +691,8 @@ pub struct Repaired {
 pub enum RepairError {
     /// The named option is out of its range.
     InvalidOption(&'static str),
+    /// The hold timing is of another design than the DEF.
+    TimingDesign { design: String, timing: String },
     /// A component of the input has no location.
     UnplacedComponent { component: String },
     /// The guidance cannot be read under the contract.
@@ -712,6 +716,9 @@ impl fmt::Display for RepairError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidOption(name) => write!(f, "option {name} is out of range"),
+            Self::TimingDesign { design, timing } => {
+                write!(f, "the hold timing is of design {timing}, not {design}")
+            }
             Self::UnplacedComponent { component } => {
                 write!(f, "component {component} is not placed")
             }

@@ -3,9 +3,12 @@
 Ariadne routed all 62 signal nets of the committed 8-bit counter on
 `gf180mcuD`. Two runs from RTL produced byte-identical routed DEF, route-only
 GDS, full-layout GDS, SPEF and reports. Both passed all eight `ariadne-check`
-gates, OpenROAD placement and supply checks, and sequential equivalence. A
-separate run of the installed PDK's native DRC deck reported nine findings on
-the full layout.
+gates, OpenROAD placement and supply checks, and sequential equivalence. That
+run failed hold by 0.229 ns. With [hold repair](#hold-repair), eight delay
+cells bring the routed hold slack to 0.303 ns, all eight gates pass and setup
+still holds. A separate run of the installed PDK's native DRC deck reported
+nine findings on the full layout without the repair. Everything below describes
+the run without repair unless it says hold repair.
 
 ## Reproduce
 
@@ -83,7 +86,7 @@ The 15 µm tap spacing follows the PDK's 5 V diffusion-to-tap limits. A
 out candidates wider than every free run of their site when a narrower
 candidate fits. [Fix for #346 (PR #348)](https://github.com/2AMLogic/ariadne-pnr/pull/348)
 
-`route.json` retains 28 unverified or unsupported input-rule
+`route.json` retains 27 unverified or unsupported input-rule
 diagnostics and 12 unused via definitions rejected
 by the enclosure checks. `power.json` records 278
 well-only pin contacts as unverified. The checker probes metal connectivity
@@ -93,7 +96,7 @@ and reports the well pins it sets aside.
 
 `ariadne-gds` streamed the routes and special nets from `8-route.def`
 using the GF180 drawing layers in `layer-map.json`. Its report counts
-2,925 rectangles and 547 via instances. The complete checker GDS
+2,924 rectangles and 547 via instances. The complete checker GDS
 comes from `klt place-and-route --from-def` on the same DEF with the
 pinned cell GDS. Its 0.0005 µm database unit preserves the exact DEF
 coordinates. `build/logs/merge.out` identifies the DEF hash, selected
@@ -120,6 +123,7 @@ hold WNS/TNS were -0.22891/-1.4 ns. Power was
 1325.9008 µm² of cell area and 1955.565 µm of
 DEF signal path length. Both max-capacitance and max-transition violation
 counts were 0. Hold timing misses the constraint by 0.229 ns on the worst path.
+[Hold repair](#hold-repair) closes it.
 
 ### Native GF180 DRC
 
@@ -133,7 +137,7 @@ PDK=gf180mcuD klt drc "$attempt/1/submission/output.gds" --engine klayout \
 
 | Measurement | Result |
 |---|---|
-| Current routed layout, native deck | 9 findings. Eight die-density rules (`DCF.1b`, `PL.8`, `M1.4` through `M5.4`, `MT.3`) each reported one. The layout has no dummy fill. `DBU` reported the exact 0.0005 µm output grid. |
+| Routed layout of 2026-12-31, native deck | 9 findings. Eight die-density rules (`DCF.1b`, `PL.8`, `M1.4` through `M5.4`, `MT.3`) each reported one. The layout has no dummy fill. `DBU` reported the exact 0.0005 µm output grid. |
 | Historical **pre-route** layout, native deck | 30 findings on GDS assembled from `7-power.def` in [#345](https://github.com/2AMLogic/ariadne-pnr/pull/345). The 21 unwired signal pins accounted for 10 `M1.3` and 11 `M2.3` minimum-area findings. Eight density findings and one `DBU` finding made up the balance. |
 
 The checker's curated deck used KLayout module 0.30.14 and deck
@@ -141,10 +145,105 @@ The checker's curated deck used KLayout module 0.30.14 and deck
 `libs.tech/klayout/tech/drc/gf180mcu.drc` used standalone KLayout
 0.30.12 and deck `sha256:e7c7d2597890cfcb4cf0e5312f5652051a119fb3e1cc1772a6e5c04594bc65d8`.
 
+## Hold repair
+
+Measured on 2027-01-02 with the tools, PDK and inputs above, except rustc
+1.100.0.
+
+```sh
+work=$(mktemp -d /tmp/ariadne-gf180-hold.XXXXXX)
+python3 scripts/checker/gf180_counter.py --hold-repair --work "$work" --bin "$PWD/target/release"
+jq '{check, hold, repeat}' "$work/counter/chain.json"
+```
+
+| Measurement | Without repair | With `--hold-repair` |
+|---|---|---|
+| Hold WNS/TNS | -0.22891/-1.4 ns | **0.30347/0 ns** |
+| Setup WNS/TNS | 16.6127/0 ns | **16.0143/0 ns** |
+| `inputs_unchanged`, `def_netlist_agree`, `equivalence`, `placement_legal` | pass | pass |
+| `nets_routed`, `power_connected`, `antenna_ratios`, `drc_clean` | pass | pass |
+| Signal nets, unjoined terminals, router violations | 62, 0, 0 | 70, 0, 0 |
+| Cell area | 1325.9008 µm² | 1519.0784 µm² |
+| DEF signal path length | 1955.565 µm | 2089.075 µm |
+| Power at activity 0.1 | 449.2 µW | 462.2 µW |
+
+Both columns are `ariadne-check` metrics at `tt_025C_5v00` with a propagated
+20 ns clock, zero input and output delays and the SPEF that OpenRCX extracted
+from that column's routed DEF. No hold violation remains. This is one corner,
+with no derating or clock uncertainty.
+
+### The failing paths
+
+The worst baseline path starts at the input port `rst` and ends at `_85_/D`. It
+is an input-to-register path, as are the other seven: `rst` reaches each
+flip-flop through one gate. With an input delay of zero, `rst` changes at the
+ideal clock edge, while the edge itself takes 0.2225 ns through the clock
+tree. On the worst path the data arrives at 0.0810 ns, and the register's
+hold time of 0.0874 ns puts the required time at 0.3099 ns. All
+register-to-output paths meet hold.
+
+| Endpoint | Baseline routed hold slack (ns) | Placed hold slack given to the repair (ns) | Inserted cell | Repaired routed hold slack (ns) | Repaired routed setup slack (ns) |
+|---|---:|---:|---|---:|---:|
+| `_85_/D` | -0.228907 | -0.219604 | `_06__hold1` | 0.303588 | 17.273224 |
+| `_83_/D` | -0.209273 | -0.210324 | `_00__hold1` | 0.378428 | 16.014330 |
+| `_86_/D` | -0.195539 | -0.189825 | `_05__hold1` | 0.303473 | 17.569963 |
+| `_84_/D` | -0.172704 | -0.186181 | `_07__hold1` | 0.383026 | 16.033432 |
+| `_88_/D` | -0.153532 | -0.148022 | `_03__hold1` | 0.391273 | 16.619787 |
+| `_82_/D` | -0.153286 | -0.149444 | `_01__hold1` | 0.391631 | 16.363134 |
+| `_87_/D` | -0.147786 | -0.143049 | `_04__hold1` | 0.381656 | 17.038231 |
+| `_81_/D` | -0.138973 | -0.133525 | `_02__hold1` | 0.382653 | 16.423725 |
+
+`time-hold.tcl` reads the routed DEF and the submitted SPEF, and its worst
+slacks agree with the checker's.
+
+### The repair
+
+The stage runs between CTS and fill. OpenSTA times `5-cts.def` under the
+checker's constraints, with wires estimated from the placement by the pinned
+`setRC.tcl` (`5LM_1TM`, typical). `ariadne-repair --hold-request` then inserts
+the cells, and `5-hold.def` takes the place of `5-cts.def`. The
+[settings](../scripts/checker/designs/counter/hold-gf180mcuD.json) ask for 50 ps
+of hold slack, because the wires are not routed yet, and keep 1 ns of setup
+slack. They offer `buf_1` and the four `dly*_1` cells. The delay bounds of each
+are the extremes of its Liberty tables on both edges, for input transitions of
+0.02–0.5 ns and loads of 1–20 fF.
+
+Each endpoint got one `gf180mcu_fd_sc_mcu7t5v0__dlya_1`, bounded at 372.5 and
+768.602 ps, and none was skipped. The cells fill 88 of the free sites and no
+other component moved. Before routing, hold WNS went from -0.21960 to 0.31236 ns.
+`hold.json` is the report, `hold-placed.json` has the slacks around the repair
+and `hold-routed.json` those of the routed design.
+
+### Compared outputs of the repair
+
+Two builds from synthesis gave 34 byte-identical files, the routed DEF, both GDS
+files and the submitted SPEF included. The files up to `5-cts.def` have the
+digests of the table below.
+
+| Artifact | SHA-256 |
+|---|---|
+| `build/5-hold.def` | `05554691cef9cf4e186d68dcfd6eb5ce63b1d657cda5c6ad13b676c275d35613` |
+| `build/hold-request.json` | `96eedfd6ae02052657b31880cf1ea895abce945b51b18f46260161bf83736c08` |
+| `build/hold-timing.json` | `47c6eb13c6172baac7d5cdd572ff47be0dbd6e96449c22270f1f202cc4937223` |
+| `build/hold.json` | `b65ae22d9fe27f11f02fef56bc2743bf871d70cb10d3ca202ff41dad4915451d` |
+| `build/hold-placed.json` | `432e9d1ee2391f4dc6b880ff65447eb5ecb6be55f83a2d59bd77db9318c4f748` |
+| `build/hold-routed.json` | `3945002870ca00ebae5310b25522e724661f2efd5d45f8a3c31cb704fb44ceb2` |
+| `build/6-fill.def` | `cd5033fdb00d86b134e9b467c555d924bffd8f82f72677f7aa1fa2f489ce9cc9` |
+| `build/7-power.def` | `f3482af533225602f060b1424f1e80b0f8df1b14064b0165fb9da1ec3ca73360` |
+| `build/8-route.def` | `81948072bb3e142c34e85b75701f36c9dc6b174ed5280f0ef44d5241dfac646c` |
+| `build/route.json` | `ce92700cc5412979da0164546cf227202b162a7533b7868e1ddf6048405319de` |
+| `build/final.v` | `f7241fae7d5aa1ded8fa14adc864c578185052b5da7d44c20241618f8864ceba` |
+| `build/route.gds` | `b4203258d22b8a020444d116479da71c02e1980a45c8995b7eeca18a2a2cb5fa` |
+| `submission/output.gds` | `908dd5f011636476036038bff2074c65d139752071458e42f1bc32d15d2110aa` |
+| `submission/output.spef` | `a95123e8e42b2a112e8343478979f2ee4c94a4e01130767f84f04c5c283aaa80` |
+| `submission/report.json` | `60a314a1da6723058664843da57f8d9f911a8f4d66acac34f044a5381e54b797` |
+
 ## Compared outputs
 
-Both builds produced the following SHA-256 digests. Paths are relative to
-either numbered run directory.
+Both builds without hold repair produced the following SHA-256 digests. Paths
+are relative to either numbered run directory. They were refreshed on 2027-01-02
+at `7ec62cc`, after router fixes had changed the routed DEF, both GDS files and
+the reports that describe them. The timing metrics and the SPEF stayed the same.
 
 | Artifact | SHA-256 |
 |---|---|
@@ -165,17 +264,17 @@ either numbered run directory.
 | `build/power-request.json` | `2a5d4964c45d430e7fb5f3d2a9dcb9cc6e008d3d957416b038ef21e7e93a6374` |
 | `build/7-power.def` | `b93051820d7018a74e42ccc5a0a854ceaceb824e6655a6ed52f47cdd9c73f54f` |
 | `build/power.json` | `34461026e67871a3a03fd9344c36ac1d1151f7eb75cb7b7a33f55ef15108bba5` |
-| `build/8-route.def` | `f49496f70ea174ff951f9b35fb4cf23f162fcacc09736f4e4dec8d30b46361c7` |
-| `build/route.json` | `d51d5a9116fd813660694fac716542630da03f86c050b083d3affbcd5b6cce90` |
+| `build/8-route.def` | `c3658f963e9e935a670ca241475b8516003c87dc4e8f663c0afc993b645ea53f` |
+| `build/route.json` | `6a6ffce94312d9866d8a840d1c9aba7542c5d9c283507b4d30f903b47646bdbc` |
 | `build/final.v` | `81bf413fb7e5570dbd1a09f40b170d53a0f221a7f10c88a4048fb8963a915328` |
 | `build/verilog.json` | `1844ec6522875641ed9b4371f4fb075a657d62d3b295ac4e6daa553a4e716743` |
 | `build/layer-map.json` | `2eaf5df16090296a4b568b3fc7563f360976560297b09e6b638be8d7da4d4153` |
-| `build/route.gds` | `738b1a6e10524583a9b18768bf83f4d01b69ad46290323e6f5a6d1146af02be0` |
-| `build/gds.json` | `cc36e2581120ea10945d7eadf52629865e22c5a379a169228aff52f85d415963` |
-| `submission/output.gds` | `b8327c4304d9ca3e9a28eff8fc242ede6770935a3cfb88efca2f20c2f3892d26` |
+| `build/route.gds` | `ca439fb8aa002ef2ec1b4465504a9c8f2708f0e1257ca3096586adffc3e02135` |
+| `build/gds.json` | `7faf1fa90b897c2a6ed1c341b328c3d67f7b23bc77a7139bf59bda8483853d9f` |
+| `submission/output.gds` | `658a53b4ad4f1ad2343716d2f6f55c8e548d9c852759ea4e65905cb8b1108380` |
 | `submission/output.spef` | `15381673a59780ea380be25449e5ee568c4ea4ebbf1e7c85ef6cb4fa9ce49cb0` |
 | `submission/request.json` | `047ee41aee4c851496053efb8192e0cb65560698fdd36ae6c3f71ac754bd27f9` |
-| `submission/report.json` | `36011a1febadfcaa27f2fc6f29c71729eab282ec56102875b75b2d593c502132` |
+| `submission/report.json` | `b00cf86320970d55f69e135c3343bc8551b80e10772a74cdf449d5fd5255f72d` |
 
 ## What the routed run exercised
 

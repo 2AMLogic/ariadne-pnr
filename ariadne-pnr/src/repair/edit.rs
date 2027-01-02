@@ -2035,6 +2035,6 @@ impl<'a> Plan<'a> {
 }
 
 /// Whether a net or port of this `USE` carries a digital signal.
-fn is_digital(purpose: Use) -> bool {
+pub(super) fn is_digital(purpose: Use) -> bool {
     matches!(purpose, Use::Signal | Use::Clock | Use::Reset | Use::Scan)
 }

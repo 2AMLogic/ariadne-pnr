@@ -513,6 +513,31 @@ impl<'a> Geometry<'a> {
         }
     }
 
+    /// Whether a port or a LEF pin of the connection declares `USE CLOCK`.
+    pub(super) fn is_clock_pin(&self, connection: &Connection) -> bool {
+        match connection {
+            Connection::Pin(name) => self
+                .ports
+                .get(name.as_str())
+                .is_some_and(|&index| self.design.pins[index].purpose == Some(Use::Clock)),
+            Connection::Component { .. } => {
+                self.component_pins(connection)
+                    .into_iter()
+                    .any(|(_, cell, pin)| {
+                        self.macros
+                            .get(cell)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|macro_| {
+                                macro_.pins.iter().any(|declared| {
+                                    declared.name == pin && declared.purpose == PinUse::Clock
+                                })
+                            })
+                    })
+            }
+        }
+    }
+
     /// The component pins a connection stands for, as `(instance, cell,
     /// pin)`: one for a named pin, and for `( * pin )` every component whose
     /// cell declares the pin.

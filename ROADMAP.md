@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated on 2026-12-31 with the routed GF180MCU counter result.
+Updated on 2027-01-02 with hold repair of the GF180MCU counter.
 
 Ariadne takes a mapped Verilog netlist and LEF through floorplanning,
 placement, clock-tree synthesis (CTS), power-grid generation and routing.
@@ -24,7 +24,7 @@ SKY130 and GF180MCU.
 | Design and inputs | Recorded result |
 |---|---|
 | 8-bit counter on installed SKY130 | All 64 signal nets routed after CTS, fill and power. Two runs from synthesis produced identical routed DEF, GDS, SPEF and checker reports. All eight gates passed. [Run and reproduction command](docs/sky130-block.md#powered-and-routed-counter-350) |
-| 8-bit counter on installed GF180MCU | All 62 signal nets routed. Two builds produced 28 identical artifacts, including routed DEF, GDS, SPEF and checker reports. All eight gates passed. The separate native DRC deck reported nine findings. [Run and reproduction command](docs/counter-gf180mcu.md) |
+| 8-bit counter on installed GF180MCU | All 62 signal nets routed. Two builds produced 28 identical artifacts, including routed DEF, GDS, SPEF and checker reports. All eight gates passed. The separate native DRC deck reported nine findings. Opt-in hold repair moved routed hold WNS from -0.229 to 0.303 ns with all gates passing. [Run and reproduction command](docs/counter-gf180mcu.md) |
 | SERV and PicoRV32 on SKY130 | SERV reached a powered DEF with placement, supply and equivalence checks. PicoRV32 has a placement comparison against OpenROAD. [SERV run](docs/pre-route-serv-sky130.md) · [PicoRV32 run](docs/placement-picorv32-sky130.md) |
 
 Of the four synthetic fixture sets, SKY130-like and SG13G2-like are OpenROAD
@@ -47,6 +47,7 @@ polygons, which the recorded OpenROAD version rejects on import.
 3. **Placement and timing inputs.** The Nesterov global placer hands its
    result to the legalizer. It can weight nets by criticality from Chronos,
    and post-placement electrical repair can size gates or insert repeaters.
+   A hold pass inserts delay cells from STA slacks.
    The checker reads Liberty cell, pin and sequential-state declarations
    and takes a submitted SPEF for timing analysis.
    [Global placer (#3)](https://github.com/2AMLogic/ariadne-pnr/issues/3) ·
