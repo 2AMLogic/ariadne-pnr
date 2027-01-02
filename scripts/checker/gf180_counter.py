@@ -1,7 +1,6 @@
 """Route and check the committed counter on the pinned GF180MCU library."""
 
 import argparse
-import functools
 import json
 import os
 import shutil
@@ -47,9 +46,8 @@ def hold_settings(design):
     return {"hold": settings | {"constraints": driver.request(design)["metrics"]["sta"]}}
 
 
-def build(design, work, directory, binaries, extra_settings=None):
+def build(design, work, directory, binaries, settings):
     """One run of the chain into `directory`, as `chain.chain` is for SKY130."""
-    settings = json.loads((HERE / "designs" / design / SETTINGS).read_text()) | (extra_settings or {})
     run = directory / "build"
     install(run)
     openroad_shim(work)
@@ -75,7 +73,7 @@ def build(design, work, directory, binaries, extra_settings=None):
     """
     # Keep ABC's temporary files and compiled Liberty cache local to this run.
     logged(["yosys", "-p", synthesis], run / "synth.log", cwd=run, env=os.environ | {"TMPDIR": "."})
-    run, made, steps = chain.stages(run, work, binaries, settings["floorplan"], settings, {})
+    run, made, steps = chain.stages(run, work, binaries, settings, {})
     check_design(run, directory / "submission", work, binaries, top, settings["checker"], made, steps)
     if "hold" in settings:
         routed = hold.measure(
@@ -152,6 +150,6 @@ if __name__ == "__main__":
     work.mkdir(parents=True, exist_ok=True)
     extra = hold_settings("counter") if args.hold_repair else {}
     chain.run(
-        "counter", work, args.bin.resolve(), build=functools.partial(build, extra_settings=extra),
+        "counter", work, args.bin.resolve(), build=build,
         settings_name=SETTINGS, extra_settings=extra, allow_unverified=True,
     )
