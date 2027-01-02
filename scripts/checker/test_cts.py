@@ -20,6 +20,15 @@ library ("l") {
     slew_derate_from_library : 1.0;
     slew_lower_threshold_pct_rise : 20.0;
     slew_upper_threshold_pct_rise : 80.0;
+    cell ("ff") {
+        ff ("IQ", "IQ_N") {}
+        pin ("CLK") {
+            rise_capacitance : 0.002;
+        }
+        pin ("CLK2") {
+            capacitance : 0.0;
+        }
+    }
     cell ("buf") {
         pin ("A") {
             direction : "input";
@@ -89,17 +98,9 @@ class CtsCommand(unittest.TestCase):
         }))
         submission = previous / "submission"
         submission.mkdir()
-        liberty = LIBERTY + '''
-cell ("ff") {
-    ff ("IQ", "IQ_N") {}
-    pin ("CLK") {
-        rise_capacitance : 0.002;
-    }
-}
-'''
         files = {}
         self.inputs = [placed]
-        for name, content in (("tech.lef", ""), ("cells.lef", ""), ("cells.lib", liberty)):
+        for name, content in (("tech.lef", ""), ("cells.lef", ""), ("cells.lib", LIBERTY)):
             path = submission / name
             path.write_text(content)
             files[name] = {"path": name, "sha256": cts.driver.sha256(path)}
@@ -312,6 +313,38 @@ class OtherLibraryStyle(unittest.TestCase):
         resistance, capacitance = cts.layer_rc(setup, "Metal4", LIBERTY)
         self.assertAlmostEqual(resistance, 0.15)
         self.assertAlmostEqual(capacitance, 0.2)
+
+
+class ClockLoads(unittest.TestCase):
+    def test_shared_pin_is_read_once_for_both_sinks(self):
+        components, ports, nets = cts.netlist(BEFORE)
+        with patch.object(cts, "cell_group", wraps=cts.cell_group) as lookup:
+            pins, sinks, clocked = cts.clock_loads(components, nets, ports["clk"], "clk", LIBERTY)
+        lookup.assert_called_once_with(LIBERTY, "ff")
+        self.assertEqual(pins, {("ff", "CLK"): 2.0})
+        self.assertEqual(sinks, ["f1/CLK", "f2/CLK"])
+        self.assertEqual(clocked, {"f1", "f2"})
+
+    def test_distinct_pins_on_one_master_include_zero_capacitance(self):
+        components, ports, nets = cts.netlist(BEFORE)
+        nets["clk"].update({("f1", "CLK2"), ("f2", "CLK2")})
+        with patch.object(cts, "input_capacitance", wraps=cts.input_capacitance) as read:
+            pins, sinks, _ = cts.clock_loads(components, nets, ports["clk"], "clk", LIBERTY)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(pins, {("ff", "CLK"): 2.0, ("ff", "CLK2"): 0.0})
+        self.assertEqual(sinks, ["f1/CLK", "f1/CLK2", "f2/CLK", "f2/CLK2"])
+
+    def test_one_lookup_per_master_keeps_off_clock_flip_flops(self):
+        components, ports, nets = cts.netlist(BEFORE)
+        components.update(f3="ff", b1="buf", b2="buf")
+        nets["clk"].add(("b1", "A"))
+        _, _, clocked = cts.clock_loads(components, nets, ports["clk"], "clk", LIBERTY)
+        with patch.object(cts, "cell_group", wraps=cts.cell_group) as lookup:
+            flops = cts.flip_flops(components, LIBERTY)
+        self.assertEqual([call.args[1] for call in lookup.call_args_list], ["ff", "buf"])
+        self.assertEqual(flops, {"f1", "f2", "f3"})
+        self.assertEqual(flops - clocked, {"f3"})
+        self.assertEqual(clocked - flops, {"b1"})
 
 
 class Connectivity(unittest.TestCase):

@@ -344,11 +344,23 @@ def clock_loads(components, nets, net, port, liberty):
         if name == "PIN":
             sys.exit(f"clock net {net} drives the port {pin}; no capacitance is chosen for a port")
         master = components[name]
-        body = pin_group(cell_group(liberty, master), pin)
-        pins[master, pin] = input_capacitance(body) * 1000
+        if (master, pin) not in pins:
+            body = pin_group(cell_group(liberty, master), pin)
+            pins[master, pin] = input_capacitance(body) * 1000
         clocked.add(name)
         sinks.append(spelling(end))
     return pins, sorted(sinks), clocked
+
+
+def flip_flops(components, liberty):
+    """All flip-flop instances, including those off the clock net."""
+    # Visit masters in DEF order so the first missing cell is reported first.
+    masters = {
+        master
+        for master in dict.fromkeys(components.values())
+        if re.search(r"^\s*ff \(", cell_group(liberty, master), re.MULTILINE)
+    }
+    return {name for name, master in components.items() if master in masters}
 
 
 def cts_request(text, net, setup, liberty, buffers, pins, wire_layer=WIRE_LAYER):
@@ -495,11 +507,7 @@ def run(design, work, cts):
     net = ports[port]
     liberty = (out / "cells.lib").read_text()
     pins, sinks, clocked = clock_loads(components, nets, net, port, liberty)
-    flops = {
-        name
-        for name, master in components.items()
-        if re.search(r"^\s*ff \(", cell_group(liberty, master), re.M)
-    }
+    flops = flip_flops(components, liberty)
 
     env = {
         "OPENROAD_CHECKER_LEF": " ".join(str(path) for path in lef),
