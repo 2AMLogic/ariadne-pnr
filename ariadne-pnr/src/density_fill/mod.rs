@@ -58,6 +58,10 @@ use region::{decompose, outside, union_area, Obstacles, Trapezoid};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+/// The most legal places one layer may have. It bounds the memory and time of
+/// a search whose squares are tiny next to the layout.
+const MAX_PLACES: usize = 4_000_000;
+
 /// What to fill. Lengths are whole nanometres and multiples of the grid.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
@@ -127,7 +131,8 @@ impl LayerFill {
 /// Why a layout was not filled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FillError {
-    /// The request does not read, or holds a value out of range.
+    /// The request does not read, holds a value out of range, or gives a
+    /// layer too many places to search.
     Request(String),
     /// The GDSII stream does not read, or has no exact area.
     Layout(String),
@@ -319,6 +324,27 @@ fn first_not(most: usize, below: impl Fn(usize) -> bool) -> usize {
         }
     }
     low
+}
+
+/// Keeps an even choice of `count` of the `places`. A count that is not
+/// below their number keeps all.
+fn spread<T>(places: &mut Vec<T>, count: usize) {
+    let total = places.len();
+    if count >= total {
+        return;
+    }
+    // The running remainder of `index * count / total`. It stays below
+    // `total`, so that no product can overflow.
+    let mut remainder = 0;
+    places.retain(|_| {
+        let keep = remainder >= total - count;
+        if keep {
+            remainder -= total - count;
+        } else {
+            remainder += count;
+        }
+        keep
+    });
 }
 
 impl Chosen<'_> {
@@ -541,9 +567,10 @@ impl Context<'_> {
                 break;
             }
             blocked.clear();
-            for part in &parts {
+            for part in &mut parts {
                 let from = blocked.len();
                 let [_, y0, _, y1] = part.rect((0.0, y));
+                part.obstacles.forget_below(y0);
                 part.obstacles.blocked(y0, y1, part.size.0, &mut blocked);
                 for interval in &mut blocked[from..] {
                     *interval = (interval.0 - part.inset, interval.1 - part.inset);
@@ -555,6 +582,12 @@ impl Context<'_> {
             let ends = blocked.iter().copied().chain([(high.0, f64::INFINITY)]);
             for (from, to) in ends {
                 while x <= from && x <= high.0 {
+                    if places.len() == MAX_PLACES {
+                        return Err(FillError::Request(format!(
+                            "layer {} has over {MAX_PLACES} legal places in this layout",
+                            layer.shapes.layer
+                        )));
+                    }
                     places.push((x, y));
                     x += advance;
                 }
@@ -583,12 +616,7 @@ impl Context<'_> {
                 (count, limit) = (room, reason);
             }
         }
-        // An even choice of `count` of the legal places.
-        let mut index = 0;
-        places.retain(|_| {
-            index += 1;
-            index * count / legal > (index - 1) * count / legal
-        });
+        spread(&mut places, count);
         Ok(Chosen {
             parts,
             places,
@@ -600,4 +628,23 @@ impl Context<'_> {
 
 fn box_points(a: (i64, i64), b: (i64, i64)) -> [(i64, i64); 4] {
     [a, (b.0, a.1), b, (a.0, b.1)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spread;
+
+    #[test]
+    fn an_even_choice_keeps_exactly_the_planned_count() {
+        // 110,889 times 75,000 is above 32 bits.
+        for (total, count) in [(110_889, 75_000), (36, 29), (9, 5), (7, 0), (7, 7), (0, 0)] {
+            let mut kept: Vec<u64> = (1..=total).collect();
+            spread(&mut kept, count as usize);
+            let expected: Vec<u64> = (1..=total)
+                .filter(|i| i * count / total > (i - 1) * count / total)
+                .collect();
+            assert_eq!(kept.len() as u64, count);
+            assert_eq!(kept, expected);
+        }
+    }
 }

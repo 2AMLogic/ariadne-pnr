@@ -140,11 +140,26 @@ impl Gds {
     }
 
     fn path(&mut self, pair: Pair, kind: i16, width: i32, points: &[(i64, i64)]) {
+        self.path_with_ends(pair, kind, width, [0, 0], points);
+    }
+
+    fn path_with_ends(
+        &mut self,
+        pair: Pair,
+        kind: i16,
+        width: i32,
+        ends: [i32; 2],
+        points: &[(i64, i64)],
+    ) {
         self.record(0x09, 0x00, &[]);
         self.shorts(0x0D, &[pair.0]);
         self.shorts(0x0E, &[pair.1]);
         self.shorts(0x21, &[kind]);
         self.record(0x0F, 0x03, &width.to_be_bytes());
+        if kind == 4 {
+            self.record(0x30, 0x03, &ends[0].to_be_bytes());
+            self.record(0x31, 0x03, &ends[1].to_be_bytes());
+        }
         self.xy(points);
         self.record(0x11, 0x00, &[]);
     }
@@ -859,6 +874,38 @@ fn a_layout_that_cannot_be_measured_is_refused() {
         &chip(|gds| gds.place("chip", false, DEGREES_0, Some([3, 1]), &[(0, 0)])),
         "no usable origin",
     );
+    refused(
+        &chip(|gds| {
+            let points = [(4000, 4000), (8000, 4000), (8000, 4100), (8000, 4200)];
+            gds.path((34, 0), 0, 2000, &points)
+        }),
+        "ends inside its own bend on layer 34/0",
+    );
+    refused(
+        &chip(|gds| {
+            let points = [(0, 0), (9000, 0)];
+            gds.path_with_ends((34, 0), 4, 2000, [-5000, -4100], &points)
+        }),
+        "shorter than its negative extensions on layer 34/0",
+    );
+    // The structure of the design under another one, once and in an array,
+    // also where only a structure between them is placed.
+    for (counts, points) in [
+        (None, &[(0, 0)][..]),
+        (Some([2, 1]), &[(0, 0), (200_000, 0), (0, 0)]),
+    ] {
+        let gds = Gds::new()
+            .cell("chip", |gds| gds.rect((0, 0), DIE))
+            .cell("middle", |gds| {
+                gds.place("chip", false, DEGREES_0, counts, points)
+            })
+            .cell("root", |gds| {
+                gds.rect((34, 0), [0, 0, 60_000, 30_000]);
+                gds.place("middle", false, DEGREES_0, None, &[(0, 0)]);
+            })
+            .end();
+        refused(&gds, "middle places chip");
+    }
     // A long chain of structures, each placing the one defined before it.
     let leaf = |gds: &mut Gds| gds.rect((34, 0), DIE);
     let deep = (0..20_000).fold(Gds::new().cell("s0", leaf), |gds, i| {
@@ -889,7 +936,14 @@ fn a_layout_that_cannot_be_measured_is_refused() {
         gds.path((7, 0), 0, 400, &[(1000, 1000), (9000, 1000), (1000, 1500)]);
     };
     type Draw<'a> = &'a dyn Fn(&mut Gds);
-    let inexact: [(Draw, bool); 7] = [
+    let pulled = |gds: &mut Gds, back| {
+        let points = [(20_000, 30_000), (30_000, 30_000)];
+        gds.path_with_ends((7, 0), 4, 0, [back, 0], &points);
+    };
+    let inexact: [(Draw, bool); 9] = [
+        // Drawn back past its far end, to where the extent does not reach.
+        (&|gds| pulled(gds, -40_001), false),
+        (&|gds| pulled(gds, -11_000), true),
         (&round(500), false),
         (&round(20_000), true),
         (&bent, false),
@@ -932,6 +986,96 @@ fn a_layout_that_cannot_be_measured_is_refused() {
             fill(&whole, &library(), &gds[..end], &request),
             Err(FillError::Layout(_))
         ));
+    }
+}
+
+#[test]
+fn a_path_has_the_area_and_the_extent_that_its_ends_give() {
+    let small = design(&[(0, 0), (10, 10)], "");
+    let outline = [0, 0, 10_000, 10_000];
+    let request = request(&[metal("Metal1", 34, 20.0, r#""max_pct":20"#).replace(
+        r#""circuit_spacing_nm":2000"#,
+        r#""circuit_spacing_nm":1000"#,
+    )]);
+    type Case<'a> = (i16, i32, [i32; 2], &'a [(i64, i64)], &'a [Rect]);
+    let cases: [Case; 4] = [
+        // The last leg ends just where the bend does.
+        (
+            0,
+            2000,
+            [0, 0],
+            &[(1000, 1000), (5000, 1000), (5000, 2000)],
+            &[[1000, 0, 6000, 2000]],
+        ),
+        // Its points split a leg, and the middle leg is short.
+        (
+            0,
+            2000,
+            [0, 0],
+            &[
+                (1000, 1000),
+                (4900, 1000),
+                (5000, 1000),
+                (5000, 1300),
+                (7000, 1300),
+            ],
+            &[
+                [1000, 0, 6000, 2000],
+                [4000, 0, 6000, 2300],
+                [4000, 300, 7000, 2300],
+            ],
+        ),
+        (
+            4,
+            1000,
+            [-500, 700],
+            &[(1000, 1000), (1000, 4000), (3000, 4000)],
+            &[[500, 1500, 1500, 4500], [500, 3500, 3700, 4500]],
+        ),
+        (4, 0, [-5000, 0], &[(-4000, 3000), (9000, 3000)], &[]),
+    ];
+    for (kind, width, ends, points, covers) in cases {
+        let gds = layout(outline, |gds| {
+            gds.path_with_ends((34, 0), kind, width, ends, points)
+        });
+        let (filled, rects) = run(&small, &gds, &request);
+        assert_eq!(filled.report.extent_um, [0.0, 0.0, 10.0, 10.0]);
+        let report = &filled.report.layers[0];
+        close(report.before.density_pct, counted(outline, covers));
+        let all = [covers, &only(&rects, (34, 4))].concat();
+        close(report.after.density_pct, counted(outline, &all));
+        assert!(report.after.density_pct <= 20.0);
+    }
+}
+
+#[test]
+fn a_die_whose_outline_doubles_back_is_filled_only_where_it_encloses() {
+    let corners = [(0, 0), (10, 0), (10, 3), (0, 3), (0, 10)];
+    let gds = layout([0, 0, 10_000, 10_000], |_| {});
+    let request = request(&[metal("Metal1", 34, 30.0, r#""max_pct":60"#)]);
+    let (filled, rects) = run(&design(&corners, ""), &gds, &request);
+    assert_eq!(rects.len(), 3);
+    assert!(rects.iter().all(|(_, r)| r[1] == 500 && r[3] == 2500));
+    assert_eq!(filled.report.layers[0].outcome, Outcome::Shortfall);
+}
+
+#[test]
+fn a_layer_with_too_many_places_is_refused() {
+    let gds = layout([0, 0, 1_000_000, 1_000_000], |_| {});
+    let layer = metal("Metal1", 34, 0.000001, r#""max_pct":0.000001"#)
+        .replace("_nm\":2000,", "_nm\":100,")
+        .replace(r#""spacing_nm":1000"#, r#""spacing_nm":100"#);
+    match fill(
+        &design(&[(0, 0), (1000, 1000)], ""),
+        &library(),
+        &gds,
+        &request(&[layer]),
+    ) {
+        Err(FillError::Request(message)) => assert!(
+            message.contains("Metal1 has over 4000000 legal places"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
     }
 }
 

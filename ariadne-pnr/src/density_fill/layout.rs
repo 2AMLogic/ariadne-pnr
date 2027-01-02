@@ -310,12 +310,20 @@ fn path(element: &Element) -> Result<Vec<[i64; 4]>, &'static str> {
         4 => (2 * element.extensions.0, 2 * element.extensions.1),
         _ => return Err("a path with round ends"),
     };
-    let mut points = element.points.clone();
-    points.dedup();
-    let directions: Vec<Point> = points
-        .windows(2)
-        .map(|w| ((w[1].0 - w[0].0).signum(), (w[1].1 - w[0].1).signum()))
-        .collect();
+    let direction = |a: Point, b: Point| ((b.0 - a.0).signum(), (b.1 - a.1).signum());
+    // The corners alone, so that every leg runs from bend to bend.
+    let mut points: Vec<Point> = Vec::with_capacity(element.points.len());
+    for &point in &element.points {
+        match points[..] {
+            [.., last] if last == point => continue,
+            [.., before, last] if direction(before, last) == direction(last, point) => {
+                points.pop();
+            }
+            _ => {}
+        }
+        points.push(point);
+    }
+    let directions: Vec<Point> = points.windows(2).map(|w| direction(w[0], w[1])).collect();
     if directions.is_empty() || directions.iter().any(|d| d.0 != 0 && d.1 != 0) {
         return Err("a path that is not rectilinear");
     }
@@ -325,16 +333,22 @@ fn path(element: &Element) -> Result<Vec<[i64; 4]>, &'static str> {
     {
         return Err("a path that turns back");
     }
+    let end = directions.len() - 1;
     let mut out = Vec::new();
     for (index, (w, d)) in points.windows(2).zip(&directions).enumerate() {
+        let length = 2 * ((w[1].0 - w[0].0).abs() + (w[1].1 - w[0].1).abs());
         // A right-angle turn is filled out to the corner.
-        let turn = |other: Option<&Point>, end| match other {
-            Some(other) if other == d => 0,
-            Some(_) => width,
-            None => end,
-        };
-        let before = turn(index.checked_sub(1).map(|i| &directions[i]), first);
-        let after = turn(directions.get(index + 1), last);
+        let before = if index == 0 { first } else { width };
+        let after = if index == end { last } else { width };
+        // An end inside the square of a bend cuts that square, and ends
+        // drawn back past each other leave no path.
+        let outer = index == 0 || index == end;
+        if end > 0 && outer && length + before + after < 2 * width {
+            return Err("a path that ends inside its own bend");
+        }
+        if length + before + after < 0 {
+            return Err("a path shorter than its negative extensions");
+        }
         let (a, b) = (
             (2 * w[0].0 - d.0 * before, 2 * w[0].1 - d.1 * before),
             (2 * w[1].0 + d.0 * after, 2 * w[1].1 + d.1 * after),
@@ -354,7 +368,8 @@ fn path(element: &Element) -> Result<Vec<[i64; 4]>, &'static str> {
 /// its full miter, and an end at the corner of a square cap.
 fn path_reach(element: &Element) -> i64 {
     let half = element.width as f64 / 2.0;
-    let cap = element.extensions.0.max(element.extensions.1) as f64;
+    // A negative extension longer than the path comes out at the other end.
+    let cap = element.extensions.0.abs().max(element.extensions.1.abs()) as f64;
     let mut points = element.points.clone();
     points.dedup();
     let bends = points.windows(3).map(|p| {
@@ -418,12 +433,12 @@ impl Structure {
                 }
             }
             0x09 => match path(&element) {
-                Ok(_) if element.width == 0 => self.extent.grow(element.points),
                 Ok(rects) if rects.iter().flatten().all(|edge| edge % 2 == 0) => {
                     for rect in rects {
                         let [x0, y0, x1, y1] = rect.map(|edge| edge / 2);
                         self.extent.grow([(x0, y0), (x1, y1)]);
-                        if wanted.contains(&pair) {
+                        // A path without width has an extent and no area.
+                        if element.width > 0 && wanted.contains(&pair) {
                             let corners = vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
                             self.shapes.entry(pair).or_default().push(corners);
                         }
@@ -517,7 +532,22 @@ impl<'a> Layout<'a> {
             },
         };
         layout.measure = layout.measured()?;
+        layout.check_top()?;
         Ok(layout)
+    }
+
+    /// Refuses a stream that places the top structure in another one. Shapes
+    /// outside it would go unseen, and its fill would repeat with it.
+    fn check_top(&self) -> Result<(), FillError> {
+        let places_top = |s: &Structure| s.references.iter().any(|r| r.target == self.top);
+        let parents = self.structures.iter().filter(|(_, s)| places_top(s));
+        match parents.map(|(name, _)| name).min() {
+            Some(parent) => refuse(format!(
+                "{parent} places {}, the structure of the DEF design, which must be a top structure",
+                self.top
+            )),
+            None => Ok(()),
+        }
     }
 
     /// The bounding box of everything under the top structure. Refuses a
@@ -528,7 +558,7 @@ impl<'a> Layout<'a> {
         if exact != reach {
             return refuse(
                 "its extent is not certain, because a NODE or a path with round ends, \
-                 diagonal segments or an odd width may reach past every other shape",
+                 diagonal segments, an odd width or a cut bend may reach past every other shape",
             );
         }
         match exact {

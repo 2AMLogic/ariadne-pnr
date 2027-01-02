@@ -5,7 +5,7 @@
 //! Points of nonzero winding are inside. Coordinates are `f64` database
 //! units. GDSII coordinates have 32 bits, so the corners and areas of a
 //! rectilinear layout are exact.
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// The points between two sides from `y0` to `y1`. Each side gives its `x`
 /// at `y0` and at `y1`.
@@ -193,7 +193,8 @@ pub(super) fn union_area(trapezoids: &[Trapezoid]) -> f64 {
 }
 
 /// The part of the bounding box of a rectilinear `polygon` that is outside
-/// it, and that box.
+/// it, and that box. Heights at which the polygon has no interior, as where
+/// its edges double back, are outside over the whole box.
 pub(super) fn outside(polygon: &[(f64, f64)]) -> (Vec<Trapezoid>, [f64; 4]) {
     let mut inside = Vec::new();
     decompose(polygon, &mut inside);
@@ -207,7 +208,12 @@ pub(super) fn outside(polygon: &[(f64, f64)]) -> (Vec<Trapezoid>, [f64; 4]) {
         |b, p| [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)],
     );
     let mut gaps = Vec::new();
+    let mut top = bounds[1];
     for row in inside.chunk_by(|a, b| a.y0 == b.y0) {
+        if row[0].y0 > top {
+            gaps.push(Trapezoid::rect([bounds[0], top, bounds[2], row[0].y0]));
+        }
+        top = row[0].y1;
         let mut from = bounds[0];
         let ends = row.iter().map(|t| (t.left.0, t.right.0));
         for (left, right) in ends.chain([(bounds[2], bounds[2])]) {
@@ -217,13 +223,16 @@ pub(super) fn outside(polygon: &[(f64, f64)]) -> (Vec<Trapezoid>, [f64; 4]) {
             from = right;
         }
     }
+    if bounds[3] > top {
+        gaps.push(Trapezoid::rect([bounds[0], top, bounds[2], bounds[3]]));
+    }
     (gaps, bounds)
 }
 
 /// Trapezoids, each with the spacing kept from it, found by height.
 pub(super) struct Obstacles {
     bin: f64,
-    bins: HashMap<i64, Vec<(Trapezoid, f64)>>,
+    bins: BTreeMap<i64, Vec<(Trapezoid, f64)>>,
 }
 
 impl Obstacles {
@@ -231,7 +240,7 @@ impl Obstacles {
     pub fn new(bin: f64) -> Self {
         Self {
             bin,
-            bins: HashMap::new(),
+            bins: BTreeMap::new(),
         }
     }
 
@@ -242,6 +251,15 @@ impl Obstacles {
     pub fn add(&mut self, trapezoid: Trapezoid, spacing: f64) {
         for row in self.rows(trapezoid.y0 - spacing, trapezoid.y1 + spacing) {
             self.bins.entry(row).or_default().push((trapezoid, spacing));
+        }
+    }
+
+    /// Drops the bins that end below height `low`, for a search that only
+    /// rises from there.
+    pub fn forget_below(&mut self, low: f64) {
+        let row = (low / self.bin).floor() as i64;
+        while self.bins.first_key_value().is_some_and(|(r, _)| *r < row) {
+            self.bins.pop_first();
         }
     }
 
@@ -326,6 +344,32 @@ mod tests {
         let (gaps, bounds) = outside(&ell);
         assert_eq!(gaps, [Trapezoid::rect([1.0, 1.0, 3.0, 3.0])]);
         assert_eq!(bounds, [0.0, 0.0, 3.0, 3.0]);
+    }
+
+    #[test]
+    fn a_height_without_interior_is_outside() {
+        // The closing edge runs back down over the left side.
+        let flag = [(0.0, 0.0), (9.0, 0.0), (9.0, 3.0), (0.0, 3.0), (0.0, 9.0)];
+        let (gaps, bounds) = outside(&flag);
+        assert_eq!(gaps, [Trapezoid::rect([0.0, 3.0, 9.0, 9.0])]);
+        assert_eq!(bounds, [0.0, 0.0, 9.0, 9.0]);
+        // The same below and between two parts.
+        let spine = [
+            (0.0, 0.0),
+            (0.0, 2.0),
+            (4.0, 2.0),
+            (4.0, 3.0),
+            (0.0, 3.0),
+            (0.0, 5.0),
+            (4.0, 5.0),
+            (4.0, 6.0),
+            (0.0, 6.0),
+        ];
+        let (gaps, _) = outside(&spine);
+        let gap = |y0, y1| Trapezoid::rect([0.0, y0, 4.0, y1]);
+        assert_eq!(gaps, [gap(0.0, 2.0), gap(3.0, 5.0)]);
+        let (gaps, _) = outside(&[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (4.0, 0.0)]);
+        assert_eq!(gaps, [gap(0.0, 4.0)]);
     }
 
     #[test]
