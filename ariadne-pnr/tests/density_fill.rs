@@ -613,6 +613,20 @@ fn a_layer_at_or_above_its_target_gets_nothing() {
 }
 
 #[test]
+fn a_layer_that_needs_no_fill_still_requires_placed_components() {
+    let unplaced = design(
+        &CORNERS,
+        "COMPONENTS 1 ;\n- a block + UNPLACED ;\nEND COMPONENTS\n",
+    );
+    let gds = layout(DIE, |gds| gds.rect((34, 0), DIE));
+    let request = request(&[metal("Metal1", 34, 30.0, r#""max_pct":60"#)]);
+    assert!(matches!(
+        fill(&unplaced, &library(), &gds, &request),
+        Err(FillError::Design(message)) if message.contains("component a is not placed")
+    ));
+}
+
+#[test]
 fn a_target_out_of_reach_is_a_shortfall_within_every_limit() {
     // A 3.5 um gap between wires leaves no room 2 um from both.
     let wires: Vec<Rect> = (0..12)

@@ -5,7 +5,6 @@
 //! Points of nonzero winding are inside. Coordinates are `f64` database
 //! units. GDSII coordinates have 32 bits, so the corners and areas of a
 //! rectilinear layout are exact.
-use std::collections::BTreeMap;
 
 /// The points between two sides from `y0` to `y1`. Each side gives its `x`
 /// at `y0` and at `y1`.
@@ -234,53 +233,49 @@ pub(super) fn outside(polygon: &[(f64, f64)]) -> (Vec<Trapezoid>, [f64; 4]) {
     (gaps, bounds)
 }
 
-/// Trapezoids, each with the spacing kept from it, found by height.
+/// A bottom-up sweep. Each trapezoid is stored once, even when it spans
+/// the entire die. The next one to reach the search row is last in `pending`.
 pub(super) struct Obstacles {
-    bin: f64,
-    bins: BTreeMap<i64, Vec<(Trapezoid, f64)>>,
+    pending: Vec<(Trapezoid, f64)>,
+    active: Vec<(Trapezoid, f64)>,
 }
 
 impl Obstacles {
-    /// An empty set with bins `bin` database units high.
-    pub fn new(bin: f64) -> Self {
+    pub fn new(mut pending: Vec<(Trapezoid, f64)>) -> Self {
+        let bottom = |(t, gap): &(Trapezoid, f64)| t.y0 - gap;
+        pending.sort_unstable_by(|a, b| bottom(b).total_cmp(&bottom(a)));
         Self {
-            bin,
-            bins: BTreeMap::new(),
+            pending,
+            active: Vec::new(),
         }
     }
 
-    fn rows(&self, low: f64, high: f64) -> std::ops::RangeInclusive<i64> {
-        (low / self.bin).floor() as i64..=(high / self.bin).floor() as i64
-    }
-
-    pub fn add(&mut self, trapezoid: Trapezoid, spacing: f64) {
-        for row in self.rows(trapezoid.y0 - spacing, trapezoid.y1 + spacing) {
-            self.bins.entry(row).or_default().push((trapezoid, spacing));
-        }
-    }
-
-    /// Drops the bins that end below height `low`, for a search that only
-    /// rises from there.
-    pub fn forget_below(&mut self, low: f64) {
-        let row = (low / self.bin).floor() as i64;
-        while self.bins.first_key_value().is_some_and(|(r, _)| *r < row) {
-            self.bins.pop_first();
-        }
+    /// A fill rectangle placed in the current row is already active.
+    pub fn add_fill(&mut self, rect: [f64; 4], spacing: f64) {
+        self.active.push((Trapezoid::rect(rect), spacing));
     }
 
     /// The open intervals of `x` at which a rectangle `width` wide between
     /// heights `low` and `high` comes closer to an obstacle than its
-    /// spacing, along `x` and along `y` at once.
-    pub fn blocked(&self, low: f64, high: f64, width: f64, out: &mut Vec<(f64, f64)>) {
-        for row in self.rows(low, high) {
-            for (trapezoid, spacing) in self.bins.get(&row).into_iter().flatten() {
-                let (from, to) = (low - spacing, high + spacing);
-                if trapezoid.y1 > from && trapezoid.y0 < to {
-                    let (left, right) = trapezoid.span(from, to);
-                    out.push((left - spacing - width, right + spacing));
-                }
-            }
+    /// spacing, along `x` and along `y` at once. Both heights must rise
+    /// monotonically, so an obstacle that ends below this row can be dropped.
+    pub fn blocked(&mut self, low: f64, high: f64, width: f64, out: &mut Vec<(f64, f64)>) {
+        while self
+            .pending
+            .last()
+            .is_some_and(|(t, gap)| t.y0 - gap < high)
+        {
+            self.active.push(self.pending.pop().expect("checked above"));
         }
+        self.active.retain(|(t, gap)| {
+            let from = low - gap;
+            if t.y1 <= from {
+                return false;
+            }
+            let (left, right) = t.span(from, high + gap);
+            out.push((left - gap - width, right + gap));
+            true
+        });
     }
 }
 
@@ -379,17 +374,34 @@ mod tests {
 
     #[test]
     fn an_interval_is_blocked_within_the_spacing_and_open_at_it() {
-        let mut obstacles = Obstacles::new(5.0);
-        obstacles.add(Trapezoid::rect([10.0, 10.0, 20.0, 20.0]), 2.0);
-        let blocked = |low, high| {
+        let rect = Trapezoid::rect([10.0, 10.0, 20.0, 20.0]);
+        let mut obstacles = Obstacles::new(vec![(rect, 2.0)]);
+        let mut blocked = |low, high| {
             let mut out = Vec::new();
             obstacles.blocked(low, high, 3.0, &mut out);
-            out.dedup();
             out
         };
-        assert_eq!(blocked(9.0, 12.0), [(5.0, 22.0)]);
         assert_eq!(blocked(5.0, 8.0), []);
         assert_eq!(blocked(5.0, 8.5), [(5.0, 22.0)]);
+        assert_eq!(blocked(9.0, 12.0), [(5.0, 22.0)]);
         assert_eq!(blocked(22.0, 25.0), []);
+    }
+
+    #[test]
+    fn a_tall_rail_stays_active_once_while_short_obstacles_come_and_go() {
+        let rail = Trapezoid::rect([0.0, 0.0, 0.5, 5000.0]);
+        let wire = Trapezoid::rect([20.0, 12.0, 22.0, 13.0]);
+        let mut obstacles = Obstacles::new(vec![(wire, 4.0), (rail, 2.0)]);
+        let mut blocked = Vec::new();
+        obstacles.blocked(6.0, 8.0, 2.0, &mut blocked);
+        assert_eq!(blocked, [(-4.0, 2.5)]);
+        obstacles.add_fill([6.0, 6.0, 8.0, 8.0], 1.0);
+        blocked.clear();
+        obstacles.blocked(7.0, 9.0, 2.0, &mut blocked);
+        blocked.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(blocked, [(-4.0, 2.5), (3.0, 9.0), (14.0, 26.0)]);
+        blocked.clear();
+        obstacles.blocked(4998.0, 5000.0, 2.0, &mut blocked);
+        assert_eq!(blocked, [(-4.0, 2.5)]);
     }
 }

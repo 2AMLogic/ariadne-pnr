@@ -54,8 +54,8 @@ pub use layout::Pair;
 pub use report::{Coverage, LayerReport, Limit, Outcome, Report, SupportReport, REPORT_SCHEMA};
 pub use request::{LAYER_LIMIT, REQUEST_SCHEMA};
 
-use crate::def::{Blockage, BlockagePurpose, Design, PinRule, ViaGeometry};
-use crate::lef::{Shape, Technology};
+use crate::def::{Blockage, BlockagePurpose, Design, PinRule, Position, ViaGeometry};
+use crate::lef::{Macro, Shape, Technology};
 use layout::Layout;
 use region::{decompose, outside, union_area, Obstacles, Trapezoid};
 use std::collections::{BTreeMap, BTreeSet};
@@ -172,16 +172,45 @@ struct Part<'a> {
     shapes: &'a Shapes,
     inset: f64,
     size: (f64, f64),
-    obstacles: Obstacles,
     /// The areas covered before fill and of the whole extent.
     before: f64,
     extent: f64,
 }
 
+struct Placed<'a> {
+    position: Position,
+    model: &'a Macro,
+    size: (i64, i64),
+}
+
+/// Resolve the components once, even if every layer already meets its target.
+fn placements<'a>(design: &Design, library: &'a Technology) -> Result<Vec<Placed<'a>>, FillError> {
+    let macros = library.macro_index();
+    let mut placed = Vec::with_capacity(design.components.len());
+    for component in &design.components {
+        let refuse = |what| FillError::Design(format!("component {} {what}", component.name));
+        let Some(position) = component.placement.position() else {
+            return Err(refuse("is not placed"));
+        };
+        let Some(Some(model)) = macros.get(component.model.as_str()) else {
+            return Err(refuse("has no unique LEF macro"));
+        };
+        let Some(size) = model.size else {
+            return Err(refuse("has a macro without SIZE"));
+        };
+        placed.push(Placed {
+            position,
+            model,
+            size,
+        });
+    }
+    Ok(placed)
+}
+
 /// The layout and design every layer is filled against.
 struct Context<'a> {
     design: &'a Design,
-    library: &'a Technology,
+    placed: Vec<Placed<'a>>,
     polygons: BTreeMap<Pair, Vec<Vec<(i64, i64)>>>,
     die: Vec<(f64, f64)>,
     extent: [f64; 4],
@@ -189,6 +218,8 @@ struct Context<'a> {
     dbu: i64,
     /// DEF database units per micron.
     def_dbu: i64,
+    /// LEF database units per micron.
+    lef_dbu: i64,
 }
 
 /// `value` in units of `to` per micron, from units of `from` per micron. A
@@ -241,12 +272,13 @@ pub fn fill(
     }
     let context = Context {
         design,
-        library,
+        placed: placements(design, library)?,
         polygons: layout.flatten()?,
         die,
         extent,
         dbu,
         def_dbu,
+        lef_dbu: library.scale.dbu_per_micron(),
     };
     let (_, bounds) = outside(&context.die);
     if bounds.iter().any(|v| v.abs() > f64::from(i32::MAX)) {
@@ -440,7 +472,7 @@ impl Context<'_> {
     }
 
     /// Everything fill on `shapes` keeps away from, with its spacing.
-    fn blocking(&self, shapes: &Shapes) -> Result<Vec<(Trapezoid, f64)>, FillError> {
+    fn blocking(&self, shapes: &Shapes) -> Vec<(Trapezoid, f64)> {
         let mut out = Vec::new();
         let mut add = |parts: Vec<Trapezoid>, spacing| {
             out.extend(parts.into_iter().map(|part| (part, spacing)));
@@ -455,7 +487,7 @@ impl Context<'_> {
         }
         add(outside(&self.die).0, self.nm(shapes.edge_spacing_nm));
         let spacing = self.nm(shapes.obstruction_spacing_nm);
-        add(self.obstructions(&shapes.layer)?, spacing);
+        add(self.obstructions(&shapes.layer), spacing);
         for blockage in &self.design.blockages {
             let Blockage::Layer(blockage) = blockage else {
                 continue;
@@ -481,27 +513,20 @@ impl Context<'_> {
             }
             add(parts, spacing.max(own));
         }
-        Ok(out)
+        out
     }
 
     /// The LEF `OBS` of `layer` in every component.
-    fn obstructions(&self, layer: &str) -> Result<Vec<Trapezoid>, FillError> {
-        let refuse =
-            |name: &str, what: &str| Err(FillError::Design(format!("component {name} {what}")));
-        let macros = self.library.macro_index();
-        let lef_dbu = self.library.scale.dbu_per_micron();
+    fn obstructions(&self, layer: &str) -> Vec<Trapezoid> {
+        let lef_dbu = self.lef_dbu;
         let scaled = |(x, y)| (rescale(x, lef_dbu, self.dbu), rescale(y, lef_dbu, self.dbu));
         let mut out = Vec::new();
-        for component in &self.design.components {
-            let Some(position) = component.placement.position() else {
-                return refuse(&component.name, "is not placed");
-            };
-            let Some(Some(model)) = macros.get(component.model.as_str()) else {
-                return refuse(&component.name, "has no unique LEF macro");
-            };
-            let Some(size) = model.size else {
-                return refuse(&component.name, "has a macro without SIZE");
-            };
+        for &Placed {
+            position,
+            model,
+            size,
+        } in &self.placed
+        {
             let geometry = model.obstructions.iter().filter(|g| g.layer == layer);
             for shape in geometry.flat_map(|g| &g.shapes) {
                 let corners = match shape {
@@ -522,7 +547,7 @@ impl Context<'_> {
                 decompose(&points, &mut out);
             }
         }
-        Ok(out)
+        out
     }
 
     /// Chooses the places of one layer.
@@ -530,36 +555,18 @@ impl Context<'_> {
         let grid = self.nm(grid_nm);
         let extent = self.extent;
         let mut parts = Vec::new();
-        let mut heights = BTreeSet::new();
-        // The rows in which a slanted obstacle blocks less and less.
-        let mut slopes = Vec::new();
         let insets = std::iter::once(0).chain(layer.support.iter().map(|s| s.inset_nm));
-        // Rows of grid steps, so that heights order as integers.
-        let step = |v: f64| (v / grid).ceil() as i64;
         for (shapes, inset) in layer.parts().zip(insets) {
             let size = (
                 self.nm(layer.width_nm - 2 * inset),
                 self.nm(layer.height_nm - 2 * inset),
             );
-            let inset = self.nm(inset);
-            let blocking = self.blocking(shapes)?;
-            let reach = blocking.iter().fold(0.0, |most: f64, b| most.max(b.1));
-            let mut obstacles = Obstacles::new(size.1 + 2.0 * reach + grid);
-            for (trapezoid, spacing) in blocking {
-                let end = step(trapezoid.y1 + spacing - inset);
-                heights.insert(end);
-                if trapezoid.narrows() {
-                    slopes.push((step(trapezoid.y0 + spacing - inset), end));
-                }
-                obstacles.add(trapezoid, spacing);
-            }
             let covered = shapes.drawn.iter().copied().chain([shapes.fill]);
             let before = union_area(&self.trapezoids(covered));
             parts.push(Part {
                 shapes,
-                inset,
+                inset: self.nm(inset),
                 size,
-                obstacles,
                 before,
                 extent: (extent[2] - extent[0]) * (extent[3] - extent[1]),
             });
@@ -571,6 +578,23 @@ impl Context<'_> {
                 legal: 0,
                 limit: None,
             });
+        }
+
+        // Only layers that need fill need a sweep. Heights count grid steps.
+        let step = |v: f64| (v / grid).ceil() as i64;
+        let mut heights = BTreeSet::new();
+        let mut slopes = Vec::new();
+        let mut obstacles = Vec::new();
+        for part in &parts {
+            let blocking = self.blocking(part.shapes);
+            for (trapezoid, spacing) in &blocking {
+                let end = step(trapezoid.y1 + spacing - part.inset);
+                heights.insert(end);
+                if trapezoid.narrows() {
+                    slopes.push((step(trapezoid.y0 + spacing - part.inset), end));
+                }
+            }
+            obstacles.push(Obstacles::new(blocking));
         }
 
         // The corners a rectangle may have inside the extent and the box of
@@ -606,11 +630,10 @@ impl Context<'_> {
                 break;
             }
             blocked.clear();
-            for part in &mut parts {
+            for (part, sweep) in parts.iter().zip(&mut obstacles) {
                 let from = blocked.len();
                 let [_, y0, _, y1] = part.rect((0.0, y));
-                part.obstacles.forget_below(y0);
-                part.obstacles.blocked(y0, y1, part.size.0, &mut blocked);
+                sweep.blocked(y0, y1, part.size.0, &mut blocked);
                 for interval in &mut blocked[from..] {
                     *interval = (interval.0 - part.inset, interval.1 - part.inset);
                 }
@@ -636,9 +659,9 @@ impl Context<'_> {
                 heights.insert(row + step(rise));
             }
             for &at in &places[first..] {
-                for part in &mut parts {
+                for (part, sweep) in parts.iter().zip(&mut obstacles) {
                     let spacing = self.nm(part.shapes.spacing_nm);
-                    part.obstacles.add(Trapezoid::rect(part.rect(at)), spacing);
+                    sweep.add_fill(part.rect(at), spacing);
                 }
             }
         }
