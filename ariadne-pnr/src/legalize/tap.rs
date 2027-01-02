@@ -79,15 +79,7 @@ impl fmt::Display for TapError {
                 write!(f, "tap macro {model} has the signal pin {pin}")
             }
             Self::DoesNotFit { model, misfit } => {
-                let reason = match misfit {
-                    Misfit::NoSize => "it declares no SIZE",
-                    Misfit::NoSite => "it names no SITE of the library",
-                    Misfit::NoRowOfSite => "no row uses its site",
-                    Misfit::Height => "it is not one site high",
-                    Misfit::Width => "it is not a whole number of sites wide",
-                    Misfit::TooWide => "it is too many sites wide",
-                    Misfit::Orientation => "no row takes an orientation it allows",
-                };
+                let reason = misfit.reason();
                 write!(f, "tap macro {model} does not fit the rows: {reason}")
             }
             Self::RowTooLong { row } => {

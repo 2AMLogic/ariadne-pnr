@@ -6,7 +6,9 @@ use ariadne_pnr::cts::buffer::{insert, Request as CtsRequest};
 use ariadne_pnr::def::{self, ComponentSource, Design, Orientation, Placement, RegionError};
 use ariadne_pnr::geometry::Dbu;
 use ariadne_pnr::lef::{self, Symmetry, Technology};
-use ariadne_pnr::legalize::{fill, legalize, tap, verify, LegalizeError, Misfit, TapError, Tapped};
+use ariadne_pnr::legalize::{
+    fill, legalize, tap, verify, FillError, LegalizeError, Misfit, TapError, Tapped,
+};
 use ariadne_pnr::place::global::{place, GlobalPlaceOptions};
 use ariadne_pnr::power::{generate, Request as PowerRequest};
 use std::collections::HashMap;
@@ -623,4 +625,30 @@ fn openroad_accepts_a_tapped_design() {
     assert!(run.status.success() && log.contains("ACCEPTED"), "{log}");
     assert!(!log.contains("Error"), "{log}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Filler and tap errors give the same reason for each misfit.
+#[test]
+fn misfit_messages_share_their_reasons() {
+    let reasons = [
+        (Misfit::NoSize, "it declares no SIZE"),
+        (Misfit::NoSite, "it names no SITE of the library"),
+        (Misfit::NoRowOfSite, "no row uses its site"),
+        (Misfit::Height, "it is not one site high"),
+        (Misfit::Width, "it is not a whole number of sites wide"),
+        (Misfit::TooWide, "it is too many sites wide"),
+        (Misfit::Orientation, "no row takes an orientation it allows"),
+    ];
+    for (misfit, reason) in reasons {
+        let model = "M".to_owned();
+        assert_eq!(
+            FillError::DoesNotFit { model, misfit }.to_string(),
+            format!("filler macro M does not fit the rows: {reason}")
+        );
+        let model = "M".to_owned();
+        assert_eq!(
+            TapError::DoesNotFit { model, misfit }.to_string(),
+            format!("tap macro M does not fit the rows: {reason}")
+        );
+    }
 }
