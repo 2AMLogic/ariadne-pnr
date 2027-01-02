@@ -19,6 +19,7 @@ from run import HERE, MANIFEST, fetch, openroad_shim, pdk_root, pinned
 REPO = HERE.parent.parent
 SETTINGS = "chain-gf180mcuD.json"
 HOLD_SETTINGS = "hold-gf180mcuD.json"
+DENSITY_FILL = "density-fill-gf180mcuD.json"
 
 
 def logged(command, log, *, cwd, env=None):
@@ -76,7 +77,8 @@ def build(design, work, directory, binaries, extra_settings=None):
     # Keep ABC's temporary files and compiled Liberty cache local to this run.
     logged(["yosys", "-p", synthesis], run / "synth.log", cwd=run, env=os.environ | {"TMPDIR": "."})
     run, made, steps = chain.stages(run, work, binaries, settings["floorplan"], settings, {})
-    check_design(run, directory / "submission", work, binaries, top, settings["checker"], made, steps)
+    check_design(run, directory / "submission", work, binaries, top, settings["checker"], made, steps,
+                 density_fill=settings.get("density_fill"))
     if "hold" in settings:
         routed = hold.measure(
             "time-route", run, work, chain.LEF, chain.def_name("route"), settings["hold"]["constraints"], steps,
@@ -117,7 +119,7 @@ def checker_request(top, checker):
     return check
 
 
-def check_design(run, submission, work, binaries, top, checker, made, steps):
+def check_design(run, submission, work, binaries, top, checker, made, steps, *, density_fill=None):
     verify_route(run)
     layers = checker["layer_map"]
     (run / "layer-map.json").write_text(json.dumps(layers, indent=2) + "\n")
@@ -138,6 +140,7 @@ def check_design(run, submission, work, binaries, top, checker, made, steps):
     chain.check_routed(
         run, submission, work, binaries, top, made, steps, pdk=MANIFEST["gf180mcu_pdk"]["name"],
         rules=run / "rcx.rules", check_request=checker_request(top, checker), output_dbu_um=0.0005,
+        density_fill=density_fill,
     )
 
 
@@ -147,10 +150,14 @@ if __name__ == "__main__":
     parser.add_argument("--bin", type=Path, required=True, help="the directory of the ariadne release binaries")
     parser.add_argument("--hold-repair", action="store_true",
                         help=f"insert delay cells where the placed design fails hold, with {HOLD_SETTINGS}")
+    parser.add_argument("--density-fill", action="store_true",
+                        help=f"add dummy metal and poly to the submitted GDS, with {DENSITY_FILL}")
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     extra = hold_settings("counter") if args.hold_repair else {}
+    if args.density_fill:
+        extra["density_fill"] = HERE / "designs/counter" / DENSITY_FILL
     chain.run(
         "counter", work, args.bin.resolve(), build=functools.partial(build, extra_settings=extra),
         settings_name=SETTINGS, extra_settings=extra, allow_unverified=True,

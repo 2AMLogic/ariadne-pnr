@@ -66,6 +66,10 @@ path = "src/bin/verilog.rs"
 name = "ariadne-gds"
 path = "src/bin/gds.rs"
 
+[[bin]]
+name = "ariadne-density-fill"
+path = "src/bin/density_fill.rs"
+
 [dependencies]
 dashu-base = "0.6.2"
 dashu-ratio = { version = "0.6.2", default-features = false, features = ["std"] }

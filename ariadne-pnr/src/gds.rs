@@ -703,7 +703,7 @@ fn draw(
 }
 
 /// One GDSII record: its length, type, data type and body.
-fn record(out: &mut Vec<u8>, kind: u8, data_type: u8, body: &[u8]) {
+pub(crate) fn record(out: &mut Vec<u8>, kind: u8, data_type: u8, body: &[u8]) {
     let length = body.len() + 4;
     out.extend_from_slice(&(length as u16).to_be_bytes());
     out.push(kind);

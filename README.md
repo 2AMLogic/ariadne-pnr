@@ -70,7 +70,9 @@ through the flow from a script
 cells to a floorplan's rows before placement. `ariadne-fill` then fills
 the empty row sites of a placed design with filler cells, and `ariadne-verilog`
 writes the structural Verilog netlist of the result. `ariadne-gds` streams
-routed wiring to GDSII for an external DRC.
+routed wiring to GDSII for an external DRC. `ariadne-density-fill` adds
+dummy metal and poly to a full layout for its density rules
+([`docs/density-fill.md`](docs/density-fill.md)).
 
 ## Why build this
 

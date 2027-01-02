@@ -43,6 +43,32 @@ class Counter(unittest.TestCase):
         self.assertEqual(request["metrics"]["sta"]["corner"], "tt_025C_5v00")
         self.assertIn("rules.openrcx.gf180mcuD.nom", request["metrics"]["extractor"])
 
+    def test_the_density_fill_request_keeps_the_deck_limits(self):
+        request = json.loads((gf.HERE / "designs/counter" / gf.DENSITY_FILL).read_text())
+        layers = {entry["layer"]: entry for entry in request["layers"]}
+        drawn = json.loads((gf.HERE / "designs/counter" / gf.SETTINGS).read_text())["checker"]["layer_map"]
+        for i in range(1, 6):
+            metal = layers.pop(f"Metal{i}")
+            layer = drawn[f"Metal{i}"]
+            self.assertEqual((metal["drawn"], metal["fill"]), ([layer], [layer[0], 4]))
+            # DM.1, DM.2b, DM.3 and Mn.4.
+            self.assertEqual((metal["width_nm"], metal["height_nm"]), (2000, 2000))
+            self.assertGreaterEqual(metal["spacing_nm"], 980)
+            self.assertGreaterEqual(metal["circuit_spacing_nm"], 2000)
+            self.assertGreater(metal["target_pct"], 30)
+        poly = layers.pop("Poly2")
+        self.assertFalse(layers)
+        active = poly["support"]
+        self.assertEqual((poly["fill"], active["fill"]), ([30, 4], [22, 4]))
+        # DPF.1, DCF.1c, DPF.2b, DCF.2b, DPF.5, DCF.4, PL.8 and DCF.1d.
+        self.assertEqual((poly["width_nm"], poly["height_nm"], active["inset_nm"]), (5600, 5600, 300))
+        self.assertGreaterEqual(poly["spacing_nm"], 1100)
+        self.assertGreaterEqual(active["spacing_nm"], 1900)
+        self.assertGreaterEqual(poly["circuit_spacing_nm"], 5000)
+        self.assertGreaterEqual(active["circuit_spacing_nm"], 3500)
+        self.assertGreater(poly["target_pct"], 14)
+        self.assertLessEqual(active["max_pct"], 70)
+
 
 if __name__ == "__main__":
     unittest.main()
