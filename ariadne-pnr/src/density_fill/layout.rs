@@ -9,6 +9,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// A GDSII layer and datatype.
 pub type Pair = (i16, i16);
 
+/// How far the database unit may be from a whole fraction of a micron. It
+/// covers the rounding of an eight-byte real, and moves no 32-bit coordinate
+/// by more than 0.003 of a unit.
+const UNIT_ROUNDOFF: f64 = 1e-12;
+
 /// The most polygons and placements one flattened layout may have.
 const MAX_FLATTENED: u64 = 20_000_000;
 
@@ -219,6 +224,28 @@ struct Element {
     magnification: Option<f64>,
     angle: f64,
     counts: (i64, i64),
+}
+
+impl Element {
+    /// What is wrong with the points of a shape of this `kind`. Readers drop
+    /// or complete such a shape, each in its own way, so it has no extent.
+    fn fault(&self, kind: u8) -> Option<&'static str> {
+        let (fine, fault) = match (kind, &self.points[..]) {
+            (0x08, points) => (
+                points.len() >= 4 && points.first() == points.last(),
+                "a BOUNDARY that is not a closed ring of at least four points",
+            ),
+            (0x2D, points) => (
+                matches!(*points, [a, b, c, d, end] if end == a
+                    && ([b, d] == [(c.0, a.1), (a.0, c.1)]
+                        || [d, b] == [(c.0, a.1), (a.0, c.1)])),
+                "a BOX that is not a closed ring of four corners",
+            ),
+            (0x0C, points) => (points.len() == 1, "a TEXT without a single point"),
+            (_, points) => (!points.is_empty(), "a PATH or NODE without points"),
+        };
+        (!fine).then_some(fault)
+    }
 }
 
 fn element(records: &mut Records) -> Result<Element, FillError> {
@@ -478,7 +505,7 @@ impl<'a> Layout<'a> {
                     let per_micron = 1e-6 / meters;
                     let rounded = per_micron.round();
                     if !(1.0..=1e6).contains(&rounded)
-                        || (per_micron - rounded).abs() > 1e-6 * rounded
+                        || (per_micron - rounded).abs() > UNIT_ROUNDOFF * rounded
                     {
                         return refuse("the database unit is not a whole fraction of a micron");
                     }
@@ -504,7 +531,11 @@ impl<'a> Layout<'a> {
                         .push(reference(element(&mut records)?)?);
                 }
                 (0x08 | 0x09 | 0x0C | 0x15 | 0x2D, Some((_, structure))) => {
-                    structure.draw(record.kind, element(&mut records)?, wanted);
+                    let element = element(&mut records)?;
+                    if let Some(fault) = element.fault(record.kind) {
+                        return refuse(format!("the element at byte {} is {fault}", record.at));
+                    }
+                    structure.draw(record.kind, element, wanted);
                 }
                 (0x04, None) => break,
                 (0x04 | 0x05, Some((name, _))) => {

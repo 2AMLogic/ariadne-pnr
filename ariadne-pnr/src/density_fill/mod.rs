@@ -37,7 +37,10 @@
 //!
 //! Rows rise from the bottom of that area. Each starts at the lowest height
 //! where an obstacle or a placed rectangle stops blocking, and takes every
-//! rectangle that fits from left to right. When more places are legal than
+//! rectangle that fits from left to right. Beside a slanted side that leans
+//! away, space opens at any height, so every grid step there is a row. Where
+//! that is over 100,000 steps in one layer, only every second, third or
+//! later one is, as the limit needs. When more places are legal than
 //! the target needs, an even choice along that order is used. The result is
 //! deterministic. It is greedy, so a shortfall says that this placement
 //! found no more room, not that none exists.
@@ -61,6 +64,10 @@ use std::fmt;
 /// The most legal places one layer may have. It bounds the memory and time of
 /// a search whose squares are tiny next to the layout.
 const MAX_PLACES: usize = 4_000_000;
+
+/// The most rows one layer may have for slanted obstacles alone. It bounds the
+/// time of a search whose grid is tiny next to the layout.
+const MAX_SLOPE_ROWS: i64 = 100_000;
 
 /// What to fill. Lengths are whole nanometres and multiples of the grid.
 #[derive(Debug, Clone, PartialEq)]
@@ -211,11 +218,14 @@ pub fn fill(
     layout.check(&wanted)?;
     let extent = layout.extent()?.map(|v| v as f64);
     let scale = design.scale.ok_or(refuse("it has no UNITS"))?;
-    let corners = &design
+    let die_area = design
         .die_area
         .as_ref()
-        .ok_or(refuse("it has no DIEAREA"))?
-        .points;
+        .ok_or(refuse("it has no DIEAREA"))?;
+    die_area
+        .validate()
+        .map_err(|error| refuse(&error.to_string()))?;
+    let corners = &die_area.points;
     let dbu = layout.dbu_per_micron;
     let def_dbu = scale.dbu_per_micron();
     let scaled = |(x, y)| (rescale(x, def_dbu, dbu), rescale(y, def_dbu, dbu));
@@ -324,6 +334,27 @@ fn first_not(most: usize, below: impl Fn(usize) -> bool) -> usize {
         }
     }
     low
+}
+
+/// The rows from `low` to `high` that lie in one of `ranges`, both ends
+/// included. Above `limit` rows, evenly spaced ones and every start remain.
+fn rows_within(mut ranges: Vec<(i64, i64)>, low: i64, high: i64, limit: i64) -> Vec<i64> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (from, to) in ranges {
+        let (from, to) = (from.max(low), to.min(high));
+        match merged.last_mut() {
+            _ if from > to => {}
+            Some(last) if from <= last.1 + 1 => last.1 = last.1.max(to),
+            _ => merged.push((from, to)),
+        }
+    }
+    let total: i64 = merged.iter().map(|(from, to)| to - from + 1).sum();
+    let stride = (total - 1).max(0) / limit + 1;
+    merged
+        .into_iter()
+        .flat_map(|(from, to)| (from..=to).step_by(stride as usize))
+        .collect()
 }
 
 /// Keeps an even choice of `count` of the `places`. A count that is not
@@ -500,6 +531,8 @@ impl Context<'_> {
         let extent = self.extent;
         let mut parts = Vec::new();
         let mut heights = BTreeSet::new();
+        // The rows in which a slanted obstacle blocks less and less.
+        let mut slopes = Vec::new();
         let insets = std::iter::once(0).chain(layer.support.iter().map(|s| s.inset_nm));
         // Rows of grid steps, so that heights order as integers.
         let step = |v: f64| (v / grid).ceil() as i64;
@@ -513,7 +546,11 @@ impl Context<'_> {
             let reach = blocking.iter().fold(0.0, |most: f64, b| most.max(b.1));
             let mut obstacles = Obstacles::new(size.1 + 2.0 * reach + grid);
             for (trapezoid, spacing) in blocking {
-                heights.insert(step(trapezoid.y1 + spacing - inset));
+                let end = step(trapezoid.y1 + spacing - inset);
+                heights.insert(end);
+                if trapezoid.narrows() {
+                    slopes.push((step(trapezoid.y0 + spacing - inset), end));
+                }
                 obstacles.add(trapezoid, spacing);
             }
             let covered = shapes.drawn.iter().copied().chain([shapes.fill]);
@@ -559,6 +596,8 @@ impl Context<'_> {
             .map(|part| part.size.1 + self.nm(part.shapes.spacing_nm))
             .fold(0.0, f64::max);
         heights.insert(low.1);
+        let last = (high.1 / grid).floor() as i64;
+        heights.extend(rows_within(slopes, low.1, last, MAX_SLOPE_ROWS));
         let mut heights = heights.split_off(&low.1);
         let (mut places, mut blocked) = (Vec::new(), Vec::new());
         while let Some(row) = heights.pop_first() {
@@ -632,7 +671,18 @@ fn box_points(a: (i64, i64), b: (i64, i64)) -> [(i64, i64); 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::spread;
+    use super::{rows_within, spread};
+
+    #[test]
+    fn slopes_give_every_row_up_to_the_limit_and_even_ones_past_it() {
+        let ranges = vec![(20, 24), (-5, 2), (1, 4), (5, 6), (30, 99), (50, 40)];
+        let all: Vec<i64> = (0..=6).chain(20..=24).chain(30..=32).collect();
+        assert_eq!(rows_within(ranges.clone(), 0, 32, 15), all);
+        let half = [0, 2, 4, 6, 20, 22, 24, 30, 32];
+        assert_eq!(rows_within(ranges.clone(), 0, 32, 14), half);
+        assert_eq!(rows_within(ranges, 7, 19, 14), []);
+        assert_eq!(rows_within(Vec::new(), 0, 9, 14), []);
+    }
 
     #[test]
     fn an_even_choice_keeps_exactly_the_planned_count() {

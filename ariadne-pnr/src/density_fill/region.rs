@@ -27,6 +27,11 @@ impl Trapezoid {
         }
     }
 
+    /// Whether a side leans inwards, so that it blocks less with height.
+    pub fn narrows(&self) -> bool {
+        self.left.1 > self.left.0 || self.right.1 < self.right.0
+    }
+
     fn at(&self, side: (f64, f64), y: f64) -> f64 {
         if side.0 == side.1 {
             return side.0;

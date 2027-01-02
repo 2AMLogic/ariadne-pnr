@@ -79,15 +79,15 @@ fn real(mut value: f64) -> [u8; 8] {
 
 impl Gds {
     fn new() -> Self {
-        Self::with_units(1000)
+        Self::with_units(1.0 / 1000.0)
     }
 
-    fn with_units(per_micron: i32) -> Self {
+    /// A stream whose database unit is `unit` microns.
+    fn with_units(unit: f64) -> Self {
         let mut gds = Self(Vec::new());
         gds.record(0x00, 0x02, &600i16.to_be_bytes());
         gds.record(0x01, 0x02, &[0; 24]);
         gds.record(0x02, 0x06, b"lib\0");
-        let unit = 1.0 / f64::from(per_micron);
         let units = [real(unit), real(unit * 1e-6)].concat();
         gds.record(0x03, 0x05, &units);
         gds
@@ -132,6 +132,15 @@ impl Gds {
         self.shorts(0x0D, &[pair.0]);
         self.shorts(0x0E, &[pair.1]);
         self.xy(&[points, &points[..1]].concat());
+        self.record(0x11, 0x00, &[]);
+    }
+
+    /// A BOUNDARY or BOX on 7/0 with just the given points.
+    fn raw(&mut self, kind: u8, points: &[(i64, i64)]) {
+        self.record(kind, 0x00, &[]);
+        self.shorts(0x0D, &[7]);
+        self.shorts(if kind == 0x2D { 0x2E } else { 0x0E }, &[0]);
+        self.xy(points);
         self.record(0x11, 0x00, &[]);
     }
 
@@ -770,7 +779,7 @@ fn a_target_equal_to_the_upper_bound_is_reached_exactly() {
 fn a_database_unit_that_is_not_a_whole_nanometre_keeps_sizes_and_grid() {
     // 1,440 nm is 2,016 units and the 5 nm grid is 7.
     let side = 60 * 1400;
-    let gds = Gds::with_units(1400)
+    let gds = Gds::with_units(1.0 / 1400.0)
         .cell("chip", |gds| gds.rect((0, 0), [0, 0, side, side]))
         .end();
     let layer = metal("Metal1", 34, 30.0, r#""max_pct":60"#)
@@ -797,12 +806,87 @@ fn a_database_unit_that_is_not_a_whole_nanometre_keeps_sizes_and_grid() {
     );
 }
 
-/// The request of the GF180MCU counter on wires that cross on every layer.
 #[test]
-fn the_gf180mcu_request_keeps_fill_clear_of_the_layers_above_and_below() {
+fn a_database_unit_that_misses_the_grid_is_refused() {
+    // 10 mm from the origin, 1 / 1200 um cut to six digits is off by 4 nm.
+    let far = design(&[(10_000, 0), (10_020, 20)], "");
+    let request = request(&[metal("Metal1", 34, 30.0, r#""max_pct":60"#)]);
+    let gds = |unit| {
+        Gds::with_units(unit)
+            .cell("chip", |gds| {
+                gds.rect((0, 0), [12_000_000, 0, 12_024_000, 24_000])
+            })
+            .end()
+    };
+    let (_, rects) = run(&far, &gds(1.0 / 1200.0), &request);
+    assert!(!rects.is_empty());
+    assert!(rects
+        .iter()
+        .all(|(_, r)| r[0] >= 12_000_600 && r[2] <= 12_023_400));
+    for unit in [0.000833333, 0.00083333333333] {
+        match fill(&far, &library(), &gds(unit), &request) {
+            Err(FillError::Layout(message)) => {
+                assert!(message.contains("whole fraction of a micron"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The request of the GF180MCU counter.
+fn gf180mcu() -> Request {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../scripts/checker/designs/counter/density-fill-gf180mcuD.json");
-    let request = Request::parse_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    Request::parse_json(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn space_that_a_slanted_side_uncovers_between_rows_is_filled() {
+    // A Metal2 side on the line x + y = 25 um leaves one corner open.
+    let side = 24_000;
+    let wire = [0, 0, 5000, side];
+    let slanted = [(0, 0), (side, 0), (side, 1000), (1000, side), (0, side)];
+    let gds = layout([0, 0, side, side], |gds| {
+        gds.rect((34, 0), wire);
+        gds.polygon((36, 0), &slanted);
+    });
+    let (filled, rects) = run(&design(&[(0, 0), (24, 24)], ""), &gds, &gf180mcu());
+    let report = &filled.report.layers[0];
+    assert_eq!(report.outcome, Outcome::Reached);
+    let own = only(&rects, (34, 4));
+    // 14 squares of 4 um2 take 20.83% above 30.5%.
+    assert_eq!(own.len(), 14);
+    assert_apart(&own, 980.0);
+    assert_clear(&own, &[wire], 2000.0);
+    for [x0, y0, x1, y1] in own {
+        assert!((x0 + y0 - 25_000) as f64 / 2f64.sqrt() >= 1000.0);
+        assert!(x1 <= side - 490 && y1 <= side - 490);
+        assert!(x0 % 5 == 0 && y0 % 5 == 0);
+    }
+}
+
+#[test]
+fn the_gf180mcu_request_keeps_fill_clear_of_blockage_markers() {
+    let marker = [0, 0, 30_000, 60_000];
+    for (index, (_, layer)) in METALS.iter().enumerate() {
+        let gds = layout(DIE, |gds| gds.rect((*layer, 5), marker));
+        let (filled, rects) = run(&design(&CORNERS, ""), &gds, &gf180mcu());
+        for (other, (_, metal)) in METALS.iter().enumerate() {
+            let own = only(&rects, (*metal, 4));
+            assert!(!own.is_empty());
+            if other == index {
+                assert_clear(&own, &[marker], 2000.0);
+            } else {
+                assert_eq!(filled.report.layers[other].outcome, Outcome::Reached);
+            }
+        }
+    }
+}
+
+/// Wires that cross on every layer.
+#[test]
+fn the_gf180mcu_request_keeps_fill_clear_of_the_layers_above_and_below() {
+    let request = gf180mcu();
     let side = 120_000;
     let circuit = [
         (30, [30_000, 40_000, 30_400, 60_000]),
@@ -888,6 +972,29 @@ fn a_layout_that_cannot_be_measured_is_refused() {
         }),
         "shorter than its negative extensions on layer 34/0",
     );
+    // Shapes that readers drop or complete, on a layer that is not requested
+    // and where they would pass the extent or not.
+    let ring = [(0, 0), (70_000, 0), (70_000, 5000), (0, 5000), (0, 0)];
+    let bow = [ring[0], ring[2], ring[1], ring[3], ring[0]];
+    type Malformed<'a> = (u8, &'a [(i64, i64)], &'a str);
+    let malformed: [Malformed; 8] = [
+        (0x08, &[(70_000, 0)], "BOUNDARY"),
+        (0x08, &[(1000, 0)], "BOUNDARY"),
+        (0x08, &[], "BOUNDARY"),
+        (0x08, &[ring[0], ring[1], ring[0]], "BOUNDARY"),
+        (0x08, &ring[..4], "BOUNDARY"),
+        (0x2D, &ring[..4], "BOX"),
+        (0x2D, &[ring[0], ring[2]], "BOX"),
+        (0x2D, &bow, "BOX"),
+    ];
+    for (kind, points, words) in malformed {
+        refused(&layout(DIE, |gds| gds.raw(kind, points)), words);
+    }
+    for kind in [0x08, 0x2D] {
+        let gds = layout(DIE, |gds| gds.raw(kind, &ring));
+        let filled = fill(&whole, &library(), &gds, &request).unwrap();
+        assert_eq!(filled.report.extent_um, [0.0, 0.0, 70.0, 60.0]);
+    }
     // The structure of the design under another one, once and in an array,
     // also where only a structure between them is placed.
     for (counts, points) in [
@@ -1057,6 +1164,24 @@ fn a_die_whose_outline_doubles_back_is_filled_only_where_it_encloses() {
     assert_eq!(rects.len(), 3);
     assert!(rects.iter().all(|(_, r)| r[1] == 500 && r[3] == 2500));
     assert_eq!(filled.report.layers[0].outcome, Outcome::Shortfall);
+}
+
+#[test]
+fn a_die_built_in_code_that_the_def_reader_would_refuse_is_an_error() {
+    let gds = layout([0, 0, 10_000, 10_000], |_| {});
+    let request = request(&[metal("Metal1", 34, 30.0, r#""max_pct":60"#)]);
+    let triangle = vec![(0, 0), (10_000, 0), (0, 10_000)];
+    for (points, words) in [
+        (triangle, "diagonal"),
+        (vec![(0, 0)], "at least two points"),
+    ] {
+        let mut die = design(&[(0, 0), (10, 10)], "");
+        die.die_area.as_mut().unwrap().points = points;
+        match fill(&die, &library(), &gds, &request) {
+            Err(FillError::Design(message)) => assert!(message.contains(words), "{message}"),
+            other => panic!("{words}: {other:?}"),
+        }
+    }
 }
 
 #[test]

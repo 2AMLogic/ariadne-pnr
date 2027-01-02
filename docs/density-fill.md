@@ -59,8 +59,10 @@ with overlaps counted once, over the bounding box of the whole layout. This is
 how the GF180MCU deck measures it. Fill stays inside both the die and that
 box, so it never changes the area it is measured over. A layout that covers
 only part of its die is filled only there. Placement is greedy from the bottom
-of that area. If more places are legal than the target needs, the command spreads its
-choice evenly over them.
+of that area. Beside a slanted side that leans away it tries every grid step,
+up to 100,000 rows for each layer and evenly spaced ones past that. If more
+places are legal than the target needs, the command spreads its choice evenly
+over them.
 
 The `ariadne-pnr/density-fill/1` report gives the SHA-256 of both streams, the
 layout's extent as `extent_um`, and for each layer:
@@ -89,6 +91,11 @@ The command refuses layouts it cannot measure exactly:
   only where it may reach past every other shape, because readers would then
   disagree about the extent.
 - A layout in which another structure places the one named after the DEF design.
+- A database unit that is not a whole fraction of a micron, beyond the rounding
+  of an eight-byte real. Coordinates would drift off the grid.
+- A `BOUNDARY` that is not a closed ring of at least four points, a `BOX` that
+  is not a closed rectangle, or a path, `NODE` or label without its points, on
+  any pair. Readers drop or complete such shapes in different ways.
 - An extent without area, such as an empty top structure or a lone label.
 - More than 20,000,000 placements and selected shapes once flattened.
 - More than 4,000,000 legal places for one layer, whatever its target. Larger
@@ -147,6 +154,7 @@ These values are not PDK limits. Change them freely.
 | `max_pct` | 60 for metal and Poly2 | A guard only, since the PDK publishes no maximum |
 | `edge_spacing_nm` | 490 metal, 550 Poly2, 950 COMP | Half the fill spacing, so that two filled blocks can abut |
 | `obstruction_spacing_nm` | 2000, 5000, 3500 | The circuit spacing of the layer |
+| Keep-out from 34, 36, 42, 46, 81: `/5` | 2000 | The `Metaln_BLK` place-and-route blockages of [section 4.1](https://gf180mcu-pdk.readthedocs.io/en/latest/physical_verification/design_manual/drm_04_1.html). No fill rule names them. The request treats them like the same metal's LEF `OBS` and DEF `BLOCKAGES`, so a blockage that is only in the GDS counts too |
 | `offset_nm` | 0.5 µm on Metal2 and Metal4 | Consecutive layers start apart, after `DM.9` |
 
 ### Rules this fill does not apply
