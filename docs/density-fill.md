@@ -12,11 +12,11 @@ cargo run --release -p ariadne-pnr --bin ariadne-density-fill -- \
   --gds-out filled.gds --output density-fill.json
 ```
 
-`--gds` takes the full layout, cells included. The structure named after the DEF
-design must be a top structure, so no other may place it. The DEF gives the die, the placed macros and the
-blockages, and the LEF gives the macros' obstructions. The output is the input
-stream with rectangles added at the end of the top structure. All other bytes
-stay the same. The exit status is 0 when the files are written, **with or
+`--gds` takes the full layout, cells included. The structure named after the
+DEF design must be a top structure, so no other may place it. The DEF gives the
+die, the placed macros and the blockages, and the LEF gives the macros'
+obstructions. The output is the input stream with rectangles added at the end
+of the top structure. All other bytes stay the same. The exit status is 0 when the files are written, **with or
 without a shortfall**, 1 when an input is refused, 2 for a usage error and 3
 when an output cannot be written.
 
@@ -85,10 +85,10 @@ The command refuses layouts it cannot measure exactly:
 - A placement that is magnified or not at a multiple of 90°.
 - A path on a pair the request names that has round ends, diagonal segments or
   an odd width, that ends inside its own bend, or that is shorter than its
-  negative extensions. On any other pair such a path, or a `NODE`, is refused only
-  where it may reach past every other shape, because readers would then
+  negative extensions. On any other pair such a path, or a `NODE`, is refused
+  only where it may reach past every other shape, because readers would then
   disagree about the extent.
-- A structure of the DEF design that another structure places.
+- A layout in which another structure places the one named after the DEF design.
 - An extent without area, such as an empty top structure or a lone label.
 - More than 20,000,000 placements and selected shapes once flattened.
 - More than 4,000,000 legal places for one layer, whatever its target. Larger
