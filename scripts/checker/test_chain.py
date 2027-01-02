@@ -38,6 +38,53 @@ class Openroad(unittest.TestCase):
         self.assertEqual(findings, ["[WARNING TEST-1] from stdout", "[ERROR TEST-2] from stderr"])
 
 
+class DensityFill(unittest.TestCase):
+    def check(self, **options):
+        """`check_routed` on a stub merge. Returns the commands it measured,
+        the files two runs compare and the GDS the checker saw."""
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        run, submission = work / "build", work / "submission"
+        run.mkdir()
+        submission.mkdir()
+        made, steps, commands, seen = [], {}, [], []
+
+        def merge(*arguments, **keywords):
+            self.assertNotIn("density_fill", keywords)
+            (submission / "output.gds").write_bytes(b"merged")
+            (submission / "output.spef").write_bytes(b'*DATE "today"\n')
+
+        def measured(name, command, *arguments):
+            commands.append(command)
+            self.assertEqual((run / "unfilled.gds").read_bytes(), b"merged")
+            Path(command[command.index("--gds-out") + 1]).write_bytes(b"filled")
+            return {}, ""
+
+        def verdict(*arguments, **keywords):
+            seen.append((submission / "output.gds").read_bytes())
+            return {}, "{}"
+
+        with patch.object(chain.driver, "checker_submission", side_effect=merge), \
+                patch.object(chain.driver, "measured", side_effect=measured), \
+                patch.object(chain.driver, "verdict", side_effect=verdict):
+            chain.check_routed(run, submission, work, Path("/bin"), "top", made, steps, **options)
+        return commands, made, seen
+
+    def test_the_checker_reads_the_filled_gds_and_both_runs_compare_it(self):
+        request = chain.HERE / "designs/counter/density-fill-gf180mcuD.json"
+        commands, made, seen = self.check(density_fill=request)
+        self.assertEqual(seen, [b"filled"])
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0][0], "/bin/ariadne-density-fill")
+        self.assertEqual(commands[0][commands[0].index("--def") + 1], "8-route.def")
+        for name in ("density-fill-request.json", "density-fill.json", "unfilled.gds", "../submission/output.gds"):
+            self.assertIn(name, made)
+
+    def test_a_chain_without_fill_submits_the_merged_gds(self):
+        commands, made, seen = self.check()
+        self.assertEqual((commands, seen), ([], [b"merged"]))
+        self.assertFalse([name for name in made if "fill" in name])
+
+
 class Publication(unittest.TestCase):
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))

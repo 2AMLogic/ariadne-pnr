@@ -7,8 +7,10 @@ gates, OpenROAD placement and supply checks, and sequential equivalence. That
 run failed hold by 0.229 ns. With [hold repair](#hold-repair), eight delay
 cells bring the routed hold slack to 0.303 ns, all eight gates pass and setup
 still holds. A separate run of the installed PDK's native DRC deck reported
-nine findings on the full layout without the repair. Everything below describes
-the run without repair unless it says hold repair.
+nine findings on the full layout without the repair. Opt-in
+[density fill](#density-fill) raises the metal densities but clears none of
+them, and it adds none. Everything below describes the run without repair or
+fill unless it says otherwise.
 
 ## Reproduce
 
@@ -144,6 +146,126 @@ The checker's curated deck used KLayout module 0.30.14 and deck
 `sha256:0cfbff588151af5c5a11070418b5debef03c4b2ba72261c1d4ae0d7564c0b29d`. The native
 `libs.tech/klayout/tech/drc/gf180mcu.drc` used standalone KLayout
 0.30.12 and deck `sha256:e7c7d2597890cfcb4cf0e5312f5652051a119fb3e1cc1772a6e5c04594bc65d8`.
+
+## Density fill
+
+Eight of the nine native findings are density rules. With `--density-fill` the
+runner adds dummy Metal1–5 and Poly2 to the merged GDS before the checker reads
+it. **All eight density findings remain.** The manual's clearances to circuit
+shapes on the same and the neighbouring layers leave too little room on this
+small block. The [density fill page](density-fill.md) describes the command
+and separates PDK rules from this request's own settings.
+
+```sh
+work=$(mktemp -d /tmp/ariadne-gf180-fill.XXXXXX)
+python3 scripts/checker/gf180_counter.py --work "$work" --bin "$PWD/target/release" --density-fill
+set -- "$work"/counter/chain-runs/attempt-*
+attempt=$1
+jq '{versions, check, density_fill, repeat}' "$work/counter/chain.json"
+PDK=gf180mcuD klt drc "$attempt/1/submission/output.gds" --engine klayout \
+  --pdk gf180mcuD --deck gf180mcu --top counter --format json -o "$attempt/native-drc.json"
+```
+
+Measured on 2027-01-02 on x86-64 Linux from commit `ce1f4cc` plus this
+feature, with rustc 1.100.0, Yosys 0.67+post (`b8e7da6f40ae`), klt 0.10.14 and
+OpenROAD `26Q3-1510-g6cb3f2b704`. The PDK, curated deck and native deck are
+those named above. An unfilled run with the same tools and inputs is the
+comparison.
+
+### Density by layer
+
+Percent of the 65.735 µm square layout, from `build/density-fill.json`. KLayout
+region areas of the unfilled and filled GDS give the same densities.
+
+| Layer | Rule | Before | After | Required | Rectangles | Most possible |
+|---|---|---|---|---|---|---|
+| Metal1 | `M1.4` | 21.522 | 25.132 | 30 | 39 | 25.872 |
+| Metal2 | `M2.4` | 8.146 | 11.571 | 30 | 37 | 12.497 |
+| Metal3 | `M3.4` | 5.362 | 15.174 | 30 | 106 | 18.322 |
+| Metal4 | `M4.4` | 11.377 | 23.226 | 30 | 128 | 27.484 |
+| Metal5 | `M5.4`, `MT.3` | 9.736 | 25.936 | 30 | 175 | 30.749 |
+| Poly2 | `PL.8` | 10.126 | 10.126 | 14 | 0 | 10.126 |
+| COMP | `DCF.1b` | 10.455 | 10.455 | 25 | 0 | 16.241 |
+
+“Most possible” is an upper bound for rectangles of the manual's size at the
+request's spacings to fill, circuit and keep-outs. It comes from
+[`density_bound.py`](../scripts/checker/density_bound.py), which shares no code
+with the fill command:
+
+```sh
+uv run --no-project --with klayout==0.30.14 --with scipy==1.18.1 \
+  python scripts/checker/density_bound.py "$attempt/1/build/unfilled.gds" \
+  scripts/checker/designs/counter/density-fill-gf180mcuD.json
+```
+
+### Native findings by rule
+
+| Rule | Unfilled | Filled | Why it remains |
+|---|---|---|---|
+| `M1.4` | 1 | 1 | Cell metal and rails leave too few 2 µm squares 2 µm from the circuit (`DM.1`, `DM.3`) and 1 µm from Poly2 and Metal2 (`DM.4`–`DM.7`). No placement passes 25.872% |
+| `M2.4` | 1 | 1 | The same rules around the signal wires and the metal above and below. No placement passes 12.497% |
+| `M3.4` | 1 | 1 | The same. No placement passes 18.322% |
+| `M4.4` | 1 | 1 | The same. No placement passes 27.484% |
+| `M5.4`, `MT.3` | 1 each | 1 each | The same around the Metal4 wires and the straps. The bound of 30.749% is above the rule, so a denser placement is not ruled out. This greedy one finds no more room |
+| `PL.8` | 1 | 1 | Dummy Poly2 stays 5 µm from Poly2 (`DPF.5`), 1 µm from the wells and Dualgate (`DPF.6a`, `c`, `d`) and 2 µm from Metal1 and Metal2 (`DPF.12`, `DPF.13`). No square fits |
+| `DCF.1b` | 1 | 1 | COMP is added only under Poly2, so none is. 5 µm squares of dummy COMP alone could not pass 16.25% either |
+| `DBU` | 1 | 1 | Not a density rule. The output keeps the 0.0005 µm grid of the DEF, and fill does not change it |
+| All others | 0 | 0 | No spacing, width, off-grid or dummy-layer finding |
+
+The native deck does not check `DM.4`–`DM.7`, `DPF.12` or `DPF.13`. A separate
+KLayout measurement of the filled GDS found no fill nearer to a neighbouring
+circuit layer than those rules allow, and no overlap. Without these clearances
+Metal4 and Metal5 pass 30%, but on fill that the manual forbids.
+
+On this block the density rules need more open area, from a larger die or a
+looser route, or fill shapes other than the manual's squares.
+
+### Checker, timing and repeatability
+
+All eight gates pass on the filled GDS. The curated deck again checked 82 rules
+with zero violations, and lists 12 layers without rules where the unfilled
+layout has 7. The other five are the metal fill layers.
+
+The DEF and the SPEF are byte-identical with and without fill, so all nine
+metrics are too: setup WNS/TNS 16.6127/0 ns and hold WNS/TNS
+-0.22891/-1.4 ns at `tt_025C_5v00`. **This does not measure the effect of fill
+on timing.** OpenRCX extracts from the DEF, which has no fill in it.
+
+Both runs wrote the same 31 artifacts. A KLayout comparison found that the
+filled GDS differs from the merged one only by added shapes on the five metal
+fill layers.
+
+The counter contains neither GUARD_RING_MK (167/5) nor PLFUSE (125/5).
+Repeating the flow with rustc 1.99.0 and the keep-outs for these markers
+changed only the request digest. The filled GDS and density report also
+matched their earlier versions with hold repair enabled.
+
+| Artifact | SHA-256 |
+|---|---|
+| `build/density-fill-request.json` | `4d3cae60e15bf6ff9b6998cda884b6095b27fdedfc33d19033250eb954cb8853` |
+| `build/unfilled.gds`, and `submission/output.gds` without fill | `658a53b4ad4f1ad2343716d2f6f55c8e548d9c852759ea4e65905cb8b1108380` |
+| `build/density-fill.json` | `99825343551bd741e3ff344db08106d7b4bd9fef8e5f443176bc56901603ee12` |
+| `submission/output.gds` | `d0a7c9ade2af4bff006822bd9943ce0d91ce1a8d2ada3dcd1fef4c0f41a34f05` |
+| `submission/report.json` | `aecabd56ca595b7d97d830de611a9a627daf0dda87b55beebcd1efc7ab24e91f` |
+
+The other artifacts have the digests of the [unfilled run](#compared-outputs).
+
+### With hold repair
+
+`--density-fill --hold-repair` fills the repaired layout. All eight gates pass,
+the metrics are those of [hold repair](#hold-repair) alone, and both runs wrote
+the same 37 artifacts. The native findings are the same nine.
+
+| Layer | Before | After |
+|---|---|---|
+| Metal1 | 22.485 | 26.095 |
+| Metal2 | 8.577 | 12.095 |
+| Metal3 | 6.533 | 16.531 |
+| Metal4 | 11.003 | 23.037 |
+| Metal5 | 9.736 | 26.213 |
+| Poly2 | 11.315 | 11.315 |
+
+The upper bounds above were computed for the layout without hold repair only.
 
 ## Hold repair
 

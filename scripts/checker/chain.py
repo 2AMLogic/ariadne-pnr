@@ -64,8 +64,9 @@ def chain(design, work, directory, binaries):
     return run, made, steps
 
 
-def check_routed(run, submission, work, binaries, top, made, steps, *, pdk=None, **options):
-    """Merge and extract the final DEF, run the checker and compare its submission."""
+def check_routed(run, submission, work, binaries, top, made, steps, *, pdk=None, density_fill=None, **options):
+    """Merge and extract the final DEF, run the checker and compare its submission.
+    `density_fill` names a request that fills the merged GDS before the check."""
     driver.checker_submission(
         run, submission, work, top,
         reference=run / def_name("pins"), routed=run / def_name("route"),
@@ -80,10 +81,29 @@ def check_routed(run, submission, work, binaries, top, made, steps, *, pdk=None,
     if dates != 1:
         sys.exit(f"expected a single SPEF date in {spef}")
     spef.write_bytes(data)
+    if density_fill:
+        fill_density(run, submission, work, binaries, density_fill, made, steps)
     steps["check"], report = driver.verdict("check", submission, binaries / "ariadne-check", work, pdk=pdk)
     (submission / "report.json").write_text(report)
     for name in ("output.gds", "output.spef", "request.json", "report.json"):
         made.append(f"../submission/{name}")
+
+
+def fill_density(run, submission, work, binaries, request, made, steps):
+    """Replace the submitted GDS with its filled layout, and keep the merged one."""
+    shutil.copyfile(request, run / "density-fill-request.json")
+    (submission / "output.gds").replace(run / "unfilled.gds")
+    steps["density_fill"], _ = driver.measured(
+        "density-fill",
+        [
+            str(binaries / "ariadne-density-fill"), *place.lef_arguments(LEF), "--def", def_name("route"),
+            "--gds", "unfilled.gds", "--request", "density-fill-request.json",
+            "--gds-out", str(submission / "output.gds"), "--output", "density-fill.json",
+        ],
+        run,
+        work,
+    )  # fmt: skip
+    made.extend(["density-fill-request.json", "unfilled.gds", "density-fill.json"])
 
 
 def stages(run, work, binaries, floorplan, settings, steps):
@@ -347,6 +367,8 @@ def run(design, work, binaries, *, build=None, settings_name="chain.json", extra
         if "hold" in settings:
             summary["hold"] = json.loads((first / "hold-placed.json").read_text())
             summary["hold"]["routed"] = json.loads((first / "hold-routed.json").read_text())
+        if "density_fill" in settings:
+            summary["density_fill"] = json.loads((first / "density-fill.json").read_text())["layers"]
     summary["repeat"] = {
         "files": made, "identical": True, "sha256": {name: driver.sha256(first / name) for name in made},
     }

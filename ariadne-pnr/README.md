@@ -899,6 +899,14 @@ outputs, or as `--gds` with standard output redirected to it) and 3 for an outpu
 published as the [stage commands](#stage-commands) publish theirs, and two runs
 on one input give byte-identical files.
 
+## Density fill
+
+`ariadne-density-fill` adds unconnected dummy rectangles to the merged GDSII
+layout of a design, cells included, until each selected layer reaches a target
+density. It is `density_fill::fill`. The request, the
+`ariadne-pnr/density-fill/1` report and the GF180MCU settings are in
+[`docs/density-fill.md`](../docs/density-fill.md).
+
 ## Stage commands
 
 `ariadne-place`, `ariadne-repair`, `ariadne-cts` and `ariadne-route` run
